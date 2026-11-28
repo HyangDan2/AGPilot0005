@@ -22,12 +22,17 @@ Nothing here trusts an MCP server's self-description: annotations are handled by
 """
 from __future__ import annotations
 
+import dataclasses
 import ipaddress
 import os
+import platform
 import re
 import shlex
 import shutil
 import socket
+import subprocess
+import sys
+import tempfile
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlsplit, urlunsplit
 
@@ -43,8 +48,10 @@ __all__ = [
     "validate_endpoint",
     "validate_command",
     "resolve_host_addresses",
+    "resolve_pinned_address",
     "assert_egress_target",
     "resolve_executable",
+    "trusted_bin_dirs",
     "validate_exec_arguments",
     "is_sensitive_env_key",
     "sanitize_child_env",
@@ -55,6 +62,12 @@ __all__ = [
     "assert_server_access",
     "require_mcp_admin",
     "MANAGEMENT_TOOL_ROLES",
+    "SandboxCapability",
+    "probe_sandbox",
+    "build_sandboxed_argv",
+    "create_sandbox_workdir",
+    "validate_workdir",
+    "stdio_allowed_without_sandbox",
 ]
 
 #: Interpreter/launcher names an operator may start over stdio.  Everything else (a shell,
@@ -116,6 +129,18 @@ DANGEROUS_ARG_FLAGS: Tuple[str, ...] = (
     "--inspect", "--inspect-brk", "-i", "--interactive", "--exec", "--system",
 )
 _SHORT_FLAG_CLUSTER = re.compile(r"^-[A-Za-z]{1,6}$")
+
+#: Mandatory native options that no environment whitelist may re-enable: they change the
+#: loader/exec path of the child before its own code runs.
+_FORBIDDEN_ENV_KEYS = frozenset(
+    {
+        "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "LD_DEBUG",
+        "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH",
+        "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP",
+        "NODE_OPTIONS", "NODE_PATH", "RUBYOPT", "RUBYLIB", "JAVA_TOOL_OPTIONS",
+        "BASH_ENV", "ENV", "IFS",
+    }
+)
 
 #: Environment variables that never reach a third-party server process.
 SENSITIVE_ENV_PREFIXES: Tuple[str, ...] = (
@@ -278,32 +303,97 @@ def assert_egress_target(
     return target
 
 
+#: Directories a stdio launcher may be resolved from (absolute-path allowlist, FIX-04).
+#: ``PATH`` of the parent process is deliberately *not* one of them: an attacker who can
+#: prepend a directory to PATH must not be able to choose the interpreter an MCP server runs.
+_STATIC_TRUSTED_BIN_DIRS: Tuple[str, ...] = (
+    "/usr/local/bin",
+    "/usr/bin",
+    "/bin",
+    "/usr/local/sbin",
+    "/usr/sbin",
+    "/sbin",
+    "/opt/homebrew/bin",
+    "/opt/local/bin",
+)
+
+
+def trusted_bin_dirs(extra: Iterable[str] = ()) -> Tuple[str, ...]:
+    """Absolute directories an MCP stdio launcher may live in.
+
+    The running interpreter's own directory is trusted as well (it is the deployment's
+    interpreter, not a directory chosen by a request), plus whatever an operator adds.
+    """
+    dirs: List[str] = []
+    candidates = list(_STATIC_TRUSTED_BIN_DIRS)
+    candidates.append(os.path.dirname(os.path.realpath(sys.executable)))
+    candidates.append(os.path.dirname(os.path.abspath(sys.executable)))
+    candidates.extend(str(item) for item in extra if str(item).strip())
+    for item in candidates:
+        cleaned = os.path.realpath(os.path.expanduser(str(item).strip())) if str(item).strip() else ""
+        if cleaned and os.path.isdir(cleaned) and cleaned not in dirs:
+            dirs.append(cleaned)
+    return tuple(dirs)
+
+
+def _under_dirs(path: str, dirs: Sequence[str]) -> bool:
+    real = os.path.realpath(path)
+    for directory in dirs:
+        base = os.path.realpath(directory)
+        if real == base or real.startswith(base.rstrip(os.sep) + os.sep):
+            return True
+    return False
+
+
 def resolve_executable(
     argv0: str,
     *,
     allowlist: Iterable[str] = (),
     search_path: Optional[Mapping[str, str]] = None,
+    trusted_dirs: Optional[Iterable[str]] = None,
+    require_trusted_dir: bool = True,
 ) -> str:
-    """Resolve a stdio launcher to its real path and check it against the allowlist.
+    """Resolve a stdio launcher to its real absolute path and check it against the allowlist.
 
-    ``PYTHONPATH``-style tricks and a shadowing symlink in ``PATH`` are what this stops: the
-    *resolved* file name must be an allowlisted interpreter, and both the declared name and
-    the resolved name are checked so ``python`` -> ``/tmp/evil`` cannot pass.
+    FIX-04 closes the gaps of a plain ``PATH`` lookup:
+
+    * a **relative** launcher (``./python``, ``bin/python``, ``../x/python``) is refused;
+    * a bare name is searched only in :func:`trusted_bin_dirs`, never in the caller's
+      ``PATH`` (a request can no longer pick the interpreter by prepending a directory);
+    * the resolved file must still be an allowlisted interpreter name (a symlink or
+      shadowing wrapper that points at ``/bin/sh`` is refused) and must live in a trusted
+      directory.
     """
     declared = (argv0 or "").strip()
     if not declared:
         raise MCPSecurityError("mcp_command_required")
+    if "\x00" in declared or "\n" in declared or "\r" in declared:
+        raise MCPSecurityError("mcp_command_invalid", "control character")
     trusted = {str(item).strip().lower() for item in (allowlist or DEFAULT_COMMAND_ALLOWLIST) if str(item).strip()}
     declared_name = os.path.basename(declared).lower()
     if declared_name not in trusted:
         raise MCPSecurityError("mcp_command_not_allowlisted", declared_name)
-    if os.sep in declared or (os.altsep and os.altsep in declared):
+    has_separator = os.sep in declared or (os.altsep is not None and os.altsep in declared)
+    if has_separator and not os.path.isabs(declared):
+        # A relative program path is resolved against the (attacker-influenced) cwd.
+        raise MCPSecurityError("mcp_command_relative_path_forbidden", declared[:120])
+    dirs = tuple(trusted_dirs) if trusted_dirs is not None else trusted_bin_dirs()
+    if has_separator:
         resolved = os.path.realpath(declared)
     else:
-        resolved = shutil.which(declared, path=(search_path or {}).get("PATH") if search_path else None)
+        resolved = ""
+        for directory in dirs:
+            candidate = os.path.join(directory, declared)
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                resolved = os.path.realpath(candidate)
+                break
+        if not resolved and search_path:
+            # Explicit injection is only honoured for a trusted caller (tests); the value
+            # is still filtered through the same trusted-directory check below.
+            found = shutil.which(declared, path=search_path.get("PATH"))
+            resolved = os.path.realpath(found) if found else ""
         if not resolved:
             raise MCPSecurityError("mcp_command_not_found", declared_name)
-        resolved = os.path.realpath(resolved)
     if not os.path.isfile(resolved):
         raise MCPSecurityError("mcp_command_not_a_file", resolved[:200])
     if not os.access(resolved, os.X_OK):
@@ -312,13 +402,36 @@ def resolve_executable(
     # A symlink/shadow that resolves to a different, non-allowlisted program is refused.
     if resolved_name not in trusted:
         raise MCPSecurityError("mcp_command_path_escape", f"{declared_name} -> {resolved_name}")
+    if require_trusted_dir and not _under_dirs(resolved, dirs):
+        raise MCPSecurityError("mcp_command_untrusted_location", resolved[:200])
     return resolved
 
 
-def validate_exec_arguments(argv: Sequence[str]) -> None:
-    """Refuse inline-code / interactive interpreter flags (``-c``, ``-e``, ``--eval`` …)."""
+_PATH_ESCAPE = re.compile(r"(^|/)\.\.(/|$)")
+
+
+def validate_exec_arguments(argv: Sequence[str], *, script_roots: Iterable[str] = ()) -> None:
+    """Refuse inline-code flags and path-escaping arguments (FIX-04).
+
+    Beyond ``-c`` / ``-e`` / ``--eval`` style inline execution this refuses an argument that
+    walks out of its directory (``../``), uses a home shortcut (``~``), carries control
+    characters, or names an existing script outside the declared ``script_roots``.
+    """
+    roots = [os.path.realpath(str(item)) for item in script_roots if str(item).strip()]
     for argument in argv:
         text = str(argument or "").strip()
+        if "\x00" in text or "\n" in text or "\r" in text:
+            raise MCPSecurityError("mcp_command_invalid", "control character in argument")
+        if text.startswith("~"):
+            raise MCPSecurityError("mcp_command_path_escape", text[:120])
+        if _PATH_ESCAPE.search(text):
+            raise MCPSecurityError("mcp_command_path_escape", text[:120])
+        if not text.startswith("-") and roots:
+            candidate = text.split("=", 1)[-1]
+            if os.path.exists(candidate):
+                real = os.path.realpath(candidate)
+                if not any(real == root or real.startswith(root.rstrip(os.sep) + os.sep) for root in roots):
+                    raise MCPSecurityError("mcp_command_script_outside_root", real[:200])
         lowered = text.lower()
         if not lowered.startswith("-"):
             continue
@@ -336,6 +449,8 @@ def validate_command(
     allowlist: Iterable[str] = (),
     extra_env_denied: Sequence[str] = (),
     check_executable: bool = True,
+    trusted_dirs: Optional[Iterable[str]] = None,
+    script_roots: Iterable[str] = (),
 ) -> str:
     """Validate a stdio command: trusted launcher only, no shell, no inline code.
 
@@ -358,19 +473,253 @@ def validate_command(
     trusted = {str(item).strip().lower() for item in (allowlist or DEFAULT_COMMAND_ALLOWLIST) if str(item).strip()}
     if launcher not in trusted:
         raise MCPSecurityError("mcp_command_not_allowlisted", launcher)
-    validate_exec_arguments(argv[1:])
+    validate_exec_arguments(argv[1:], script_roots=script_roots)
     for denied in extra_env_denied:
         if not str(denied).strip():
             raise MCPSecurityError("mcp_command_env_denied_invalid")
     if check_executable:
-        resolve_executable(argv[0], allowlist=trusted)
+        resolve_executable(argv[0], allowlist=trusted, trusted_dirs=trusted_dirs)
     return target
 
 
+# --------------------------------------------------------------------------------------
+# FIX-04: platform sandbox capability + working-directory containment
+# --------------------------------------------------------------------------------------
+@dataclasses.dataclass(frozen=True)
+class SandboxCapability:
+    """What the host can actually enforce for a third-party stdio server process."""
+
+    platform: str
+    mechanism: Optional[str] = None
+    network_isolation: bool = False
+    filesystem_isolation: bool = False
+    process_isolation: bool = False
+    detail: str = ""
+
+    @property
+    def available(self) -> bool:
+        return bool(self.mechanism)
+
+    def as_dict(self) -> Dict[str, Any]:
+        return {
+            "platform": self.platform,
+            "mechanism": self.mechanism,
+            "network_isolation": self.network_isolation,
+            "filesystem_isolation": self.filesystem_isolation,
+            "process_isolation": self.process_isolation,
+            "available": self.available,
+            "detail": self.detail,
+        }
+
+
+_SANDBOX_CACHE: Optional[SandboxCapability] = None
+
+
+def _which(name: str) -> Optional[str]:
+    for directory in trusted_bin_dirs(("/usr/local/bin", "/usr/bin", "/bin", "/sbin")):
+        candidate = os.path.join(directory, name)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return os.path.realpath(candidate)
+    return None
+
+
+def _unshare_usable() -> bool:
+    """True only when an unprivileged network namespace can actually be created here."""
+    executable = _which("unshare")
+    if executable is None:
+        return False
+    try:
+        completed = subprocess.run(
+            [executable, "--user", "--map-root-user", "--net", "true"],
+            capture_output=True, timeout=3, check=False,
+        )
+        return completed.returncode == 0
+    except (OSError, subprocess.SubprocessError):  # pragma: no cover - platform dependent
+        return False
+
+
+def probe_sandbox(*, refresh: bool = False) -> SandboxCapability:
+    """Probe the host for a sandbox that can isolate a stdio MCP server (FIX-04).
+
+    A mechanism only counts when it can cut **network** access and confine the file system;
+    a launcher that merely starts a new session does not qualify, because the server would
+    still be able to reach the internal network.  The result is cached: probing spawns a
+    process and must not happen on every call.
+    """
+    global _SANDBOX_CACHE
+    if _SANDBOX_CACHE is not None and not refresh:
+        return _SANDBOX_CACHE
+    system = platform.system().lower()
+    result: SandboxCapability
+    if system == "linux":
+        if _which("bwrap"):
+            result = SandboxCapability(
+                platform=system, mechanism="bwrap", network_isolation=True,
+                filesystem_isolation=True, process_isolation=True,
+            )
+        elif _which("firejail"):
+            result = SandboxCapability(
+                platform=system, mechanism="firejail", network_isolation=True,
+                filesystem_isolation=True, process_isolation=True,
+            )
+        elif _unshare_usable():
+            result = SandboxCapability(
+                platform=system, mechanism="unshare", network_isolation=True,
+                filesystem_isolation=False, process_isolation=True,
+                detail="network namespace only",
+            )
+        else:
+            result = SandboxCapability(
+                platform=system, detail="no bwrap/firejail/usable user+net namespace",
+            )
+    elif system == "darwin":
+        executable = _which("sandbox-exec")
+        result = SandboxCapability(
+            platform=system, mechanism="sandbox-exec" if executable else None,
+            network_isolation=bool(executable), filesystem_isolation=bool(executable),
+            process_isolation=False,
+            detail="" if executable else "sandbox-exec unavailable",
+        )
+    elif system == "windows":
+        result = SandboxCapability(
+            platform=system, detail="job objects confine resources but not network/file system",
+        )
+    else:
+        result = SandboxCapability(platform=system or "unknown", detail="unsupported platform")
+    _SANDBOX_CACHE = result
+    return result
+
+
+def stdio_allowed_without_sandbox(*, allow_unsandboxed: Optional[bool] = None) -> bool:
+    """Whether stdio may run without a sandbox.  Default: never (fail-closed).
+
+    The only opt-in is explicit: ``allow_unsandboxed=True`` on the server declaration / client
+    (test and local-development use) or ``AGCORE_MCP_STDIO_ALLOW_UNSANDBOXED=true`` in the
+    process environment.  Neither is derived from a request.
+    """
+    if allow_unsandboxed is not None:
+        return bool(allow_unsandboxed)
+    return str(os.environ.get("AGCORE_MCP_STDIO_ALLOW_UNSANDBOXED", "")).strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
+def build_sandboxed_argv(
+    capability: SandboxCapability,
+    executable: str,
+    argv: Sequence[str],
+    *,
+    workdir: str,
+    allow_network: bool = False,
+) -> List[str]:
+    """Wrap ``executable + argv`` with the probed sandbox (FIX-04).
+
+    Raises ``MCPSecurityError("mcp_sandbox_unavailable")`` when there is nothing to wrap: a
+    caller that reaches this point with no mechanism must fail closed instead of spawning a
+    raw process.
+    """
+    if not capability.available:
+        raise MCPSecurityError("mcp_sandbox_unavailable", capability.detail or capability.platform)
+    work = os.path.realpath(workdir)
+    if capability.mechanism == "bwrap":
+        bwrap = _which("bwrap")
+        if bwrap is None:  # pragma: no cover - probe/exec race
+            raise MCPSecurityError("mcp_sandbox_unavailable", "bwrap")
+        wrapper = [
+            bwrap, "--die-with-parent", "--new-session",
+            "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try",
+            "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+            "--tmpfs", "/tmp", "--bind", work, work, "--chdir", work,
+        ]
+        if not allow_network:
+            wrapper.append("--unshare-net")
+        return wrapper + [executable, *argv]
+    if capability.mechanism == "firejail":
+        firejail = _which("firejail")
+        if firejail is None:  # pragma: no cover
+            raise MCPSecurityError("mcp_sandbox_unavailable", "firejail")
+        wrapper = [firejail, f"--private={work}", "--quiet", "--nosound", "--nonewprivs"]
+        if not allow_network:
+            wrapper.append("--net=none")
+        return wrapper + [executable, *argv]
+    if capability.mechanism == "unshare":
+        unshare = _which("unshare")
+        if unshare is None:  # pragma: no cover
+            raise MCPSecurityError("mcp_sandbox_unavailable", "unshare")
+        wrapper = [unshare, "--user", "--map-root-user", "--pid", "--fork"]
+        if not allow_network:
+            wrapper.append("--net")
+        return wrapper + [executable, *argv]
+    if capability.mechanism == "sandbox-exec":
+        sandbox = _which("sandbox-exec")
+        if sandbox is None:  # pragma: no cover
+            raise MCPSecurityError("mcp_sandbox_unavailable", "sandbox-exec")
+        network = "(allow network-outbound)" if allow_network else "(deny network*)"
+        profile = (
+            "(version 1)(deny default)(allow process-exec)(allow process-fork)"
+            "(allow file-read*)(allow file-write* (subpath \"" + work + "\"))"
+            f"{network}"
+        )
+        return [sandbox, "-p", profile, executable, *argv]
+    raise MCPSecurityError("mcp_sandbox_unavailable", capability.mechanism or "unknown")
+
+
+def validate_workdir(path: Optional[str], *, root: Optional[str] = None) -> Optional[str]:
+    """An explicitly configured working directory must be absolute and inside ``root``."""
+    if not path:
+        return None
+    if not os.path.isabs(path):
+        raise MCPSecurityError("mcp_workdir_relative_forbidden", path[:160])
+    real = os.path.realpath(path)
+    if root and not _under_dirs(real, [os.path.realpath(root)]):
+        raise MCPSecurityError("mcp_workdir_outside_root", real[:200])
+    if not os.path.isdir(real):
+        raise MCPSecurityError("mcp_workdir_not_a_directory", real[:200])
+    return real
+
+
+def create_sandbox_workdir(*, root: Optional[str] = None, prefix: str = "mcp-") -> str:
+    """Create a private per-server working directory (0700) for the child process."""
+    base = os.path.realpath(root) if root else None
+    if base is not None and not os.path.isdir(base):
+        raise MCPSecurityError("mcp_workdir_root_missing", base[:200])
+    return tempfile.mkdtemp(prefix=prefix, dir=base)
+
+
+def resolve_pinned_address(
+    url: str,
+    *,
+    resolver: Optional[Callable[..., List[str]]] = None,
+    allowed_hosts: Iterable[str] = (),
+    allow_private_network: bool = False,
+) -> Optional[str]:
+    """Resolve an endpoint to **one** vetted IP that the connection must use (FIX-03).
+
+    Returning the address lets the transport connect to exactly the IP that was checked, so
+    a second DNS answer (DNS rebinding / TOCTOU) cannot redirect the request after the
+    policy check.  ``None`` means pinning is disabled (explicit private-network opt-in).
+    """
+    if allow_private_network:
+        return None
+    parts = urlsplit((url or "").strip())
+    host = (parts.hostname or "").strip().lower()
+    if not host:
+        raise MCPSecurityError("mcp_host_required")
+    addresses = resolver(host) if resolver is not None else resolve_host_addresses(host, port=parts.port)
+    if not addresses:
+        raise MCPSecurityError("mcp_host_unresolvable", host)
+    allowed = [address for address in addresses if not _is_blocked_ip(address)]
+    if not allowed:
+        raise MCPSecurityError("mcp_private_endpoint_blocked", f"{host} -> {addresses[0]}")
+    return allowed[0]
+
+
 def is_sensitive_env_key(key: str) -> bool:
-    """True for variables that carry a secret and must never reach a child process."""
+    """True for variables that carry a secret or change the loader and must never reach a child."""
     name = str(key or "").strip().upper()
     if not name:
+        return True
+    if name in _FORBIDDEN_ENV_KEYS:
         return True
     if name in _SENSITIVE_ENV_NAMES:
         return True
@@ -401,7 +750,7 @@ def sanitize_child_env(
             result[key] = str(value)
     for key, value in (env or {}).items():
         name = str(key or "").strip()
-        if not name or is_sensitive_env_key(name):
+        if not name or name.upper() in _FORBIDDEN_ENV_KEYS or is_sensitive_env_key(name):
             continue
         if name.upper() not in allowed_keys:
             continue

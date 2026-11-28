@@ -118,17 +118,25 @@ class OfficeAvailability(BaseModel):
 
 @dataclass(frozen=True)
 class AdapterCallScope:
-    """Identity propagated to the R2.1 runtime on every capability call (FIX-08).
+    """Identity propagated to the R2.1 runtime on every capability call (FIX-08/FIX-02).
 
     The credential is carried as a token that is only rendered into an ``Authorization``
-    header; it never appears in a trajectory, a log line or a repr.
+    header; it never appears in a trajectory, a log line or a repr.  ``workspace_id`` and
+    ``conversation_id`` are the *verified* attribution of the run: a workspace capability
+    may only be called for that workspace, never for an id chosen by the step body.
     """
 
     tenant_id: str
     owner_id: str
     service_id: Optional[str] = None
+    workspace_id: Optional[str] = None
+    conversation_id: Optional[str] = None
     access_token: Optional[str] = field(default=None, repr=False)
     extra_headers: Mapping[str, str] = field(default_factory=dict, repr=False)
+
+    @property
+    def authenticated(self) -> bool:
+        return bool(str(self.tenant_id or "").strip() and str(self.owner_id or "").strip())
 
     @classmethod
     def from_context(cls, context: Any, *, access_token: Optional[str] = None) -> Optional["AdapterCallScope"]:
@@ -147,6 +155,8 @@ class AdapterCallScope:
             tenant_id=str(tenant_id),
             owner_id=str(owner_id),
             service_id=(str(_read("service_id")) if _read("service_id") else None),
+            workspace_id=(str(_read("workspace_id")) if _read("workspace_id") else None),
+            conversation_id=(str(_read("conversation_id")) if _read("conversation_id") else None),
             access_token=access_token,
         )
 
@@ -157,6 +167,10 @@ class AdapterCallScope:
         }
         if self.service_id:
             headers["X-HD2Lab-Service"] = self.service_id
+        if self.workspace_id:
+            headers["X-HD2Lab-Workspace"] = self.workspace_id
+        if self.conversation_id:
+            headers["X-HD2Lab-Conversation"] = self.conversation_id
         if self.access_token:
             headers["Authorization"] = f"Bearer {self.access_token}"
         headers.update({str(k): str(v) for k, v in (self.extra_headers or {}).items()})
@@ -169,6 +183,19 @@ current_adapter_scope: ContextVar[Optional[AdapterCallScope]] = ContextVar(
     "current_adapter_scope", default=None,
 )
 
+#: Nesting depth of an ``invoke`` that already authorized this call, so a capability
+#: method reached through dispatch does not repeat the workspace verification.
+current_adapter_authorization: ContextVar[int] = ContextVar(
+    "current_adapter_authorization", default=0,
+)
+
+
+#: Capabilities that only mean something inside an authenticated workspace.
+WORKSPACE_SCOPED_CAPABILITIES: Tuple[str, ...] = (
+    "workspace.rag.search",
+    "workspace.file.write",
+)
+
 
 class OfficeCapabilityAdapter(ABC):
     """The five-capability interface shared by Mock and Runtime adapters."""
@@ -176,6 +203,9 @@ class OfficeCapabilityAdapter(ABC):
     name: ClassVar[str] = "abstract"
     capabilities: ClassVar[Tuple[str, ...]] = OFFICE_CAPABILITIES
     is_mock: ClassVar[bool] = False
+    #: A real adapter refuses a workspace capability without a verified workspace binding;
+    #: only the in-memory development mock relaxes this (and it never runs in production).
+    enforce_workspace_scope: ClassVar[bool] = True
 
     # -- individual capabilities -------------------------------------------------------
     @abstractmethod
@@ -201,6 +231,73 @@ class OfficeCapabilityAdapter(ABC):
         self, *, workspace_id: str, path: str, content: str, overwrite: bool = False
     ) -> OfficeResult: ...
 
+    # -- workspace authorization (FIX-02) ----------------------------------------------
+    def _workspace_flag(self, scope: Optional[AdapterCallScope]) -> bool:
+        """Feature flag for the calling service (default: the AGCore workspace flag)."""
+        enabled = getattr(self, "_workspace_enabled", None)
+        if enabled is not None:
+            return bool(enabled(getattr(scope, "service_id", None) if scope else None))
+        from app.config import is_workspace_enabled_for_service
+
+        return bool(is_workspace_enabled_for_service(getattr(scope, "service_id", None) if scope else None))
+
+    def _verify_workspace(self, workspace_id: str, scope: AdapterCallScope) -> None:
+        """Prove the workspace is open for this owner; fail closed when it cannot be proven."""
+        verifier = getattr(self, "_workspace_verifier", None)
+        if verifier is None:
+            if self.is_mock:
+                return
+            raise OfficeAdapterError(
+                "workspace_verification_unavailable",
+                f"{workspace_id}: no workspace verifier is configured for the runtime adapter",
+            )
+        try:
+            verifier(workspace_id, scope)
+        except OfficeAdapterError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - an unreadable registry is a refusal
+            raise OfficeAdapterError(
+                "workspace_binding_unverified", f"{workspace_id}: {type(exc).__name__}",
+            ) from exc
+
+    def authorize_call(
+        self,
+        capability: str,
+        payload: Mapping[str, Any],
+        call_scope: Optional[AdapterCallScope],
+    ) -> None:
+        """Read/write workspace calls need an authenticated, matching, open workspace.
+
+        FIX-02 closed the read-only hole: ``workspace.rag.search`` is checked exactly like
+        ``workspace.file.write`` - identity, attribution, feature flag and liveness.
+        """
+        if capability not in WORKSPACE_SCOPED_CAPABILITIES:
+            return
+        workspace_id = str((payload or {}).get("workspace_id") or "").strip()
+        if not self.enforce_workspace_scope:
+            # Development mock only: no Workspace engine exists.  Attribution is still
+            # cross-checked when the run carries one.
+            if call_scope is not None and call_scope.workspace_id and workspace_id \
+                    and str(call_scope.workspace_id) != workspace_id:
+                raise OfficeAdapterError(
+                    "workspace_scope_mismatch",
+                    f"{capability}: scope={call_scope.workspace_id} requested={workspace_id}",
+                )
+            return
+        if not workspace_id:
+            raise OfficeAdapterError("workspace_required", capability)
+        if call_scope is None or not call_scope.authenticated:
+            raise OfficeAdapterError("adapter_scope_required", f"{capability}: no authenticated caller scope")
+        if call_scope.workspace_id and str(call_scope.workspace_id) != workspace_id:
+            raise OfficeAdapterError(
+                "workspace_scope_mismatch", f"{capability}: scope={call_scope.workspace_id} requested={workspace_id}",
+            )
+        if not self._workspace_flag(call_scope):
+            raise OfficeAdapterError(
+                "workspace_tool_disabled", f"{capability}: service={call_scope.service_id or '-'}",
+            )
+        self._verify_workspace(workspace_id, call_scope)
+
     # -- generic dispatch --------------------------------------------------------------
     async def invoke(
         self,
@@ -217,6 +314,7 @@ class OfficeCapabilityAdapter(ABC):
         """
         if capability not in self.capabilities:
             raise OfficeAdapterError("unknown_capability", capability)
+        self.authorize_call(capability, params or {}, call_scope)
         availability = self.availability(capability)
         if not availability.available:
             raise OfficeAdapterUnavailable(
@@ -224,6 +322,7 @@ class OfficeCapabilityAdapter(ABC):
             )
         payload = dict(params or {})
         token = current_adapter_scope.set(call_scope)
+        depth_token = current_adapter_authorization.set(current_adapter_authorization.get() + 1)
         try:
             if capability == "workspace.rag.search":
                 return await self.workspace_rag_search(
@@ -244,6 +343,7 @@ class OfficeCapabilityAdapter(ABC):
         except TypeError as exc:
             raise OfficeAdapterError("invalid_parameters", str(exc)) from exc
         finally:
+            current_adapter_authorization.reset(depth_token)
             current_adapter_scope.reset(token)
         raise OfficeAdapterError("unknown_capability", capability)
 
@@ -267,11 +367,15 @@ class MockOfficeAdapter(OfficeCapabilityAdapter):
     """Deterministic in-memory adapter for R3 pre-development and Scenario A.
 
     Every result is a pure function of the inputs (plus, for file writes, the current
-    in-memory workspace), so assertions never depend on timing or hashing randomness.
+    in-memory workspace), so assertions never depend on timing or hashing randomness.  It
+    is a development stand-in only: production refuses it
+    (:func:`assert_adapter_allowed`) and the real adapter keeps the strict workspace
+    contract.
     """
 
     name: ClassVar[str] = "mock"
     is_mock: ClassVar[bool] = True
+    enforce_workspace_scope: ClassVar[bool] = False
 
     def __init__(self, *, documents: Optional[Mapping[str, str]] = None, environment: Optional[str] = None) -> None:
         self.files: Dict[str, str] = dict(documents or {})
@@ -483,6 +587,8 @@ class RuntimeOfficeAdapter(OfficeCapabilityAdapter):
         auth_header: Optional[Callable[[], Mapping[str, str]]] = None,
         token_provider: Optional[Callable[[], Optional[str]]] = None,
         provided_capabilities: Optional[Sequence[str]] = None,
+        workspace_enabled: Optional[Callable[[Optional[str]], bool]] = None,
+        workspace_verifier: Optional[Callable[[str, AdapterCallScope], None]] = None,
     ) -> None:
         base = (base_url or "").strip().rstrip("/")
         if not base.startswith(("http://", "https://")):
@@ -497,6 +603,41 @@ class RuntimeOfficeAdapter(OfficeCapabilityAdapter):
         self.provided_capabilities: frozenset = frozenset(
             provided_capabilities if provided_capabilities is not None else AGTOOLS_PROVIDED_CAPABILITIES
         )
+        self._workspace_enabled = workspace_enabled
+        self._workspace_verifier = workspace_verifier or self._verify_via_r2_workspace
+
+    @staticmethod
+    def _verify_via_r2_workspace(workspace_id: str, scope: AdapterCallScope) -> None:
+        """Default verifier: open the workspace with the R2 workspace manager.
+
+        When the Workspace engine is disabled there is no registry to prove ownership
+        against, so the call is refused rather than forwarded on an opaque id.
+        """
+        from app.config import is_workspace_enabled
+
+        if not is_workspace_enabled():
+            raise OfficeAdapterError(
+                "workspace_verification_unavailable", f"{workspace_id}: workspace engine disabled",
+            )
+        from app.core.auth import ExecutionScope
+        from app.workspace.manager import WorkspaceFailure
+        from app.workspace.runtime import get_runtime
+
+        execution_scope = ExecutionScope(
+            tenant_id=scope.tenant_id,
+            owner_id=scope.owner_id,
+            service_id=scope.service_id or "",
+            role="user",
+            authenticated=True,
+            auth_source="workflow_runtime",
+        )
+        try:
+            get_runtime().manager.ensure_open(workspace_id, execution_scope)
+        except WorkspaceFailure as exc:
+            code = getattr(getattr(exc, "error", None), "code", None)
+            raise OfficeAdapterError(
+                "workspace_binding_unverified", f"{workspace_id}: {getattr(code, 'value', code) or type(exc).__name__}",
+            ) from exc
 
     # -- availability ------------------------------------------------------------------
     def availability(self, capability: Optional[str] = None) -> OfficeAvailability:
@@ -555,6 +696,11 @@ class RuntimeOfficeAdapter(OfficeCapabilityAdapter):
         endpoint = self.ENDPOINTS.get(capability)
         if endpoint is None:
             raise OfficeAdapterError("unknown_capability", capability)
+        # Direct capability methods are the same outbound contract as ``invoke``: a
+        # workspace call that did not pass through the dispatch boundary still has to
+        # prove its scope (FIX-02).
+        if current_adapter_authorization.get() == 0:
+            self.authorize_call(capability, payload, current_adapter_scope.get())
         url = f"{self.base_url}{endpoint}"
         body = {"capability": capability, "params": dict(payload)}
         self.calls.append({"capability": capability, "url": url})

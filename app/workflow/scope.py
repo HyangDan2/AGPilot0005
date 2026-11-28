@@ -384,19 +384,21 @@ class WorkspaceToolPolicy:
     When the Workspace engine is disabled there is nothing to verify against, so those
     capabilities are refused instead of being executed on an opaque id.
 
-    Adapter-delegated capabilities (the R2.1 boundary, e.g. ``workspace.file.write`` served
-    by ``RuntimeOfficeAdapter``) cannot be opened by the R3 runtime, so they are gated by:
-    attribution always, and the Workspace/Canvas feature flag for every **mutating** call
-    (``write``/``external``/``destructive``) — a deployment with Workspace switched off can
-    no longer write into one.  Read-only workspace calls stay with the adapter's own scope
-    contract (``AdapterCallScope``), which is where the remaining R2.1 integration lands
-    (see ``docs/r3/WORKFLOW_EXECUTION_CONTRACT.md`` §18.9).  The in-memory development mock
+    Adapter-delegated capabilities (the R2.1 boundary, e.g. ``workspace.rag.search`` and
+    ``workspace.file.write`` served by ``RuntimeOfficeAdapter``) are gated the same way in
+    **both directions** since FIX-03: attribution always, the Workspace/Canvas feature flag
+    for every call (read-only included), and a liveness check of the binding through the
+    configured verifier.  A deployment with Workspace switched off can no longer read from
+    (or write into) a workspace it does not serve (see
+    ``docs/r3/WORKFLOW_EXECUTION_CONTRACT.md`` §18.9/§19).  The in-memory development mock
     (``is_mock``) is exempt because it has no Workspace engine at all and never runs in
     production.
     """
 
     #: Transports whose execution the R3 runtime owns end-to-end (full verification).
     VERIFIED_TRANSPORTS = frozenset({"registry", "mcp", "engine"})
+    #: Real R2.1 adapter calls: the runtime cannot execute them, but it still gates them.
+    ADAPTER_TRANSPORTS = frozenset({"office"})
     #: In-memory development adapters: no Workspace engine exists to verify against.
     DEVELOPMENT_TRANSPORTS = frozenset({"adapter_dev"})
 
@@ -477,12 +479,13 @@ class WorkspaceToolPolicy:
         if name in self.DEVELOPMENT_TRANSPORTS:
             return
         verified = name in self.VERIFIED_TRANSPORTS
-        flag_gate = verified or bool(mutating)
+        adapter = name in self.ADAPTER_TRANSPORTS
+        flag_gate = verified or adapter or bool(mutating)
         if kind == "canvas" and flag_gate and not self._canvas_flag(context.service_id):
             raise ScopeViolation("canvas_tool_disabled", detail=f"{capability}: service={context.service_id or '-'}")
         if flag_gate and not self._workspace_flag(context.service_id):
             raise ScopeViolation(
                 "workspace_tool_disabled", detail=f"{capability}: service={context.service_id or '-'}",
             )
-        if verified:
+        if verified or adapter:
             self._verify(context)

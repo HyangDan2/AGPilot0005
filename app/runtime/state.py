@@ -50,6 +50,8 @@ class AgentState(BaseModel):
 
     # FIX-02 P1: common R3 stack exposed to this run (capabilities / skills / rules / MCP).
     shared_context: Dict[str, Any] = Field(default_factory=dict)
+    # FIX-05: executable shared tool runtime (MCP tools, unified registry, lazy skills).
+    shared_runtime: Optional[Any] = None
 
     model_config = {"arbitrary_types_allowed": True}
 

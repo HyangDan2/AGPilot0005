@@ -326,6 +326,7 @@ class AgentRunner:
                 workspace_id=workspace_id,
                 workspace_bound=req.bind_workspace,
                 shared_context=shared_context,
+                shared_runtime=getattr(shared_services, "tool_runtime", None),
                 approvals=list(req.approvals or ()),
                 document_titles=titles,
                 messages=messages,
@@ -399,6 +400,15 @@ class AgentRunner:
             from app.tracing.store import get_trajectory_logger
 
             allowed_tool_set = {t.name for t in registry.list_tools(service=state.service_id)}
+            # FIX-05: shared-stack tools (MCP / unified-only / skill.load) are reachable from
+            # this run only when they are exposed for its scope; the constraint set must
+            # agree with what the model was shown.
+            shared_runtime = getattr(state, "shared_runtime", None)
+            if shared_runtime is not None:
+                try:
+                    allowed_tool_set |= set(shared_runtime.tool_names())
+                except Exception:  # noqa: BLE001 - a broken catalogue cannot widen authority
+                    pass
             constraints = ConstraintSpec.from_runtime(
                 service_id=state.service_id,
                 owner_id=state.owner_id,

@@ -27,8 +27,10 @@ plain chat request behaves exactly as before.
 from __future__ import annotations
 
 import inspect
+import re
 from typing import Any, Dict, List, Mapping, Optional
 
+from app.tools.registry import registry
 from app.workflow.hooks import HookEvent
 from app.workflow.runtime import WorkflowRunRequest, WorkflowRunResult, WorkflowRuntimeError
 
@@ -41,6 +43,14 @@ __all__ = [
 ]
 
 WORKFLOW_CAPABILITY_ID = "workflow.run"
+
+#: Conservative natural-language trigger for entering the workflow graph (FIX-05).  It is a
+#: text match only: deciding the route must never cost an extra model call, and a plain
+#: chat stays on the direct path.
+WORKFLOW_INTENT_PATTERN = re.compile(
+    r"(워크플로|워크플로우|workflow|단계별|멀티스텝|multi[- ]?step|step[- ]by[- ]step)",
+    re.IGNORECASE,
+)
 
 #: R3 run status -> the ``AgentRunResponse.status`` vocabulary (R1.3 contract).
 AGENT_STATUS_MAP: Dict[str, str] = {
@@ -64,9 +74,27 @@ class OmniSharedServices:
     never fails because a hook did).
     """
 
-    def __init__(self, *, context: Mapping[str, Any], hooks: Any = None) -> None:
+    def __init__(self, *, context: Mapping[str, Any], hooks: Any = None, tool_runtime: Any = None) -> None:
         self.context: Dict[str, Any] = dict(context or {})
         self._hooks = hooks
+        #: FIX-05: executable MCP / unified tools, rules, hooks and lazy skills for a chat.
+        self.tool_runtime = tool_runtime
+
+    @property
+    def runtime_available(self) -> bool:
+        return self.tool_runtime is not None and bool(getattr(self.tool_runtime, "tool_names", lambda: [])())
+
+    async def prepare(self) -> None:
+        """Discover registered MCP servers so their tools can be exposed to the model."""
+        if self.tool_runtime is None:
+            return
+        ensure = getattr(self.tool_runtime, "ensure_catalogue", None)
+        if ensure is None:
+            return
+        try:
+            await ensure()
+        except Exception:  # noqa: BLE001 - an unavailable MCP server exposes nothing
+            return
 
     @property
     def capabilities(self) -> List[str]:
@@ -162,16 +190,41 @@ class OmniRuntimeBridge:
                 return matched
         return []
 
-    def available_capabilities(self) -> List[str]:
+    def available_capabilities(self, scope: Any = None) -> List[str]:
         runtime = self.runtime
         capabilities: List[str] = []
         if runtime.office is not None:
             capabilities.extend(runtime.office.capabilities)
+        policy = getattr(self.service, "tool_policy", None)
+        service_id = getattr(scope, "service_id", None) if scope is not None else None
         if runtime.registry is not None:
             for spec in runtime.registry.list_specs():
-                if spec.capability not in capabilities:
-                    capabilities.append(spec.capability)
+                if spec.capability in capabilities:
+                    continue
+                if policy is not None and service_id:
+                    try:
+                        allowed, _reason = policy.is_tool_allowed(spec.qualified_name, service_id)
+                    except Exception:  # noqa: BLE001 - a broken policy is a refusal
+                        allowed = False
+                    if not allowed:
+                        continue
+                capabilities.append(spec.capability)
         return capabilities
+
+    def detect_workflow_intent(self, agent_request: Any) -> bool:
+        """A plain chat that clearly asks for a multi-step workflow (FIX-05).
+
+        Text-only and conservative: an explicit ``execution_mode`` always wins, attachments
+        and document analysis keep their own routes, and nothing here calls a model.
+        """
+        if getattr(agent_request, "execution_mode", None):
+            return False
+        if getattr(agent_request, "context_refs", None) or getattr(agent_request, "analysis_refs", None):
+            return False
+        if getattr(agent_request, "workspace_id", None) or getattr(agent_request, "bind_workspace", False):
+            return False
+        message = str(getattr(agent_request, "message", "") or "")
+        return bool(WORKFLOW_INTENT_PATTERN.search(message))
 
     # -- requests -----------------------------------------------------------------------
     def workflow_request(self, agent_request: Any, *, scope: Any) -> WorkflowRunRequest:
@@ -273,7 +326,42 @@ class OmniRuntimeBridge:
             context["hooks"] = 0
         if not any(context.get(key) for key in ("capabilities", "skills", "rules", "mcp")):
             return None
-        return OmniSharedServices(context=context, hooks=runtime.hooks)
+        tool_runtime = self.build_tool_runtime(agent_request, scope, context)
+        return OmniSharedServices(context=context, hooks=runtime.hooks, tool_runtime=tool_runtime)
+
+    def build_tool_runtime(self, agent_request: Any, scope: Any, shared_context: Mapping[str, Any]) -> Any:
+        """FIX-05: the shared stack as an executable tool runtime for the Omni path."""
+        from app.workflow.authorization import RuleEnforcer
+        from app.workflow.omni_tools import OmniToolRuntime
+        from app.workflow.safety import ExecutionContext
+
+        runtime = self.runtime
+        try:
+            legacy_names = {tool.name for tool in registry.list_tools(service=getattr(scope, "service_id", None))}
+        except Exception:  # noqa: BLE001
+            legacy_names = set()
+        try:
+            execution_context = ExecutionContext(
+                tenant_id=str(getattr(scope, "tenant_id", "") or ""),
+                owner_id=str(getattr(scope, "owner_id", "") or ""),
+                service_id=(str(getattr(scope, "service_id", None)) if getattr(scope, "service_id", None) else None),
+                conversation_id=getattr(agent_request, "conversation_id", None),
+                workspace_id=(str(getattr(agent_request, "workspace_id", "") or "") or None),
+            )
+        except Exception:  # noqa: BLE001 - an invalid identity is no scope at all
+            execution_context = None
+        return OmniToolRuntime(
+            registry=runtime.registry,
+            mcp=runtime.mcp,
+            hooks=runtime.hooks,
+            skills=runtime.skills,
+            rules=RuleEnforcer(dict(shared_context.get("rules") or {})),
+            context=execution_context,
+            service_id=getattr(scope, "service_id", None),
+            workspace_id=(str(getattr(agent_request, "workspace_id", "") or "") or None),
+            legacy_names=legacy_names,
+            tool_policy=getattr(self.service, "tool_policy", None),
+        )
 
     async def dispatch_session_start(self, agent_request: Any, scope: Any) -> None:
         """Run ``session_start`` on the common hook registry (fail-open for a plain chat)."""

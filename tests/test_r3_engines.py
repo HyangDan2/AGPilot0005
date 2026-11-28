@@ -549,8 +549,19 @@ class TestRuntimeOfficeAdapter:
             calls.append({"method": method, "url": url, "payload": payload})
             return 200, {"ok": True, "capability": "workspace.rag.search", "data": {"hits": []}}
 
-        adapter = RuntimeOfficeAdapter("https://agtools.internal", transport=transport)
-        result = await adapter.workspace_rag_search(workspace_id="ws-1", query="pricing")
+        adapter = RuntimeOfficeAdapter(
+            "https://agtools.internal", transport=transport,
+            workspace_enabled=lambda _service: True, workspace_verifier=lambda _ws, _scope: None,
+        )
+        # FIX-03: a workspace capability is dispatched with the caller's verified scope.
+        from app.workflow.office_adapter import AdapterCallScope
+
+        scope = AdapterCallScope(
+            tenant_id="tenant-a", owner_id="user-1", service_id="agcore", workspace_id="ws-1",
+        )
+        result = await adapter.invoke(
+            "workspace.rag.search", {"workspace_id": "ws-1", "query": "pricing"}, call_scope=scope,
+        )
         assert result.data == {"hits": []}
         assert result.untrusted is True
         assert calls[0]["url"] == "https://agtools.internal/api/v1/search"

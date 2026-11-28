@@ -22,6 +22,7 @@ of :meth:`WorkflowRuntime.start` / :meth:`WorkflowRuntime.resume`.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import inspect
 import json
 import re
@@ -44,6 +45,13 @@ from typing import (
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.workflow.authorization import (
+    AuthorizationError,
+    RuleEnforcer,
+    RuleViolation,
+    ToolAuthorization,
+    ToolAuthorizationPolicy,
+)
 from app.workflow.budget import BudgetExceeded, ContextBudgetManager
 from app.workflow.checkpoint import WorkflowCheckpoint, WorkflowCheckpointStore
 from app.workflow.hooks import HookEvent, HookValidationError
@@ -425,6 +433,12 @@ class _RunContext:
         self.error: Optional[Dict[str, Any]] = None
         self.recovery: Optional[Dict[str, Any]] = None
         self.capabilities: List[str] = []
+        # FIX-01: capability -> actual tool authorization, settled before approval and
+        # never re-derived from the plan body afterwards.
+        self.authorizer = ToolAuthorizationPolicy(runtime.registry)
+        self.authorizations: Dict[str, ToolAuthorization] = {}
+        # FIX-05: rules resolved for this run, executable at call time.
+        self.rule_enforcer = RuleEnforcer({})
         self.started_at = time.perf_counter()
         self.budget = runtime.new_budget(request)
         self._token_usage = self.trajectory.token_usage
@@ -595,6 +609,7 @@ class _RunContext:
         except Exception as exc:  # noqa: BLE001 - rules are mandatory context: fail closed
             return await self._fail_phase("rules", "rule_resolution_failed", f"{type(exc).__name__}: {exc}")
         self.rules_effective = dict(resolution.effective)
+        self.rule_enforcer = RuleEnforcer.from_resolution(resolution)
         self.trajectory.add_rules([record.model_dump(mode="json") for record in resolution.applied])
         if resolution.blocked:
             self.trajectory.metadata["rule_conflicts_blocked"] = [
@@ -651,6 +666,14 @@ class _RunContext:
             await self._bind_skills(self.plan)
         except PlannerError as exc:
             return await self._fail_phase("planner", exc.code, str(exc))
+        # FIX-01: the same capability/tool policy is applied to a planner-generated plan and
+        # to an explicit plan_steps body, before any step can run.
+        try:
+            await self._authorize_plan(self.plan)
+        except AuthorizationError as exc:
+            return await self._fail_phase("authorization", exc.code, str(exc))
+        except RuleViolation as exc:
+            return await self._fail_phase("rules", exc.code, str(exc))
         self.trajectory.set_plan(self.plan.summary())
         self.trajectory.set_token_usage(self._token_usage.add(context_tokens=int(self.plan.estimated_tokens or 0)))
         await self.save_checkpoint(status="running")
@@ -825,9 +848,20 @@ class _RunContext:
             )
             return await self._finalize_failure(step, failure)
 
+        # FIX-01: settle what actually runs (capability -> tool) before the approval gate,
+        # the ledger claim or the budget check, so every one of them uses the real tool.
+        try:
+            authorization = await self._authorize_step(step)
+        except (AuthorizationError, RuleViolation) as exc:
+            failure = await self._register_failure(
+                step, code=exc.code, message=str(exc), cause_type=type(exc).__name__,
+                attempts=0, source="authorization",
+            )
+            return await self._finalize_failure(step, failure)
+
         # The approval gate binds the token to the exact step *and* its resolved arguments
         # (FIX-06), so the parameters must be settled before the pause.
-        if self._needs_approval(step) and not self.granted_approvals.get(step.step_id):
+        if authorization.approval_required and not self.granted_approvals.get(step.step_id):
             return await self._pause_for_approval(step, params)
 
         try:
@@ -841,7 +875,7 @@ class _RunContext:
 
         # FIX-02: side effects are claimed in the durable ledger *before* they run, so a
         # retry, a resume or a second worker can never repeat them.
-        side_effect = self._side_effect_of(step)
+        side_effect = authorization.side_effect
         ledger_claimed = False
         if side_effect in SIDE_EFFECT_STEPS:
             claim = self.runtime.execution_ledger.claim(
@@ -1076,14 +1110,57 @@ class _RunContext:
             self.trajectory.metadata.setdefault("condition_errors", []).append(condition)
             return False
 
+    async def _authorize_step(self, step: PlanStep) -> ToolAuthorization:
+        """Settle (and record) the actual tool a step will run (FIX-01).
+
+        An MCP capability is discovered first so its server policy - not an annotation and
+        not the plan body - decides side effect and the approval gate.
+        """
+        capability = step.capability
+        if capability.startswith("mcp.") and self.runtime.mcp is not None:
+            parts = capability.split(".")
+            if len(parts) >= 3:
+                try:
+                    await self.runtime.ensure_mcp_tool(parts[1])
+                except Exception:  # noqa: BLE001 - surfaced as a typed failure at invocation
+                    pass
+        decision = self.authorizer.authorize(step, self.request.capabilities)
+        if step.skill_name and step.skill_name in self.skill_grants and self.skills is not None:
+            self.skills.enforce_tool_call(self.skill_grants[step.skill_name], capability)
+        # FIX-05: the rules a run resolved are enforced here, not only described in a prompt.
+        self.rule_enforcer.check_tool(capability, decision.tool_name)
+        if self.rule_enforcer.needs_approval(capability, decision.tool_name) and not decision.approval_required:
+            decision = dataclasses.replace(decision, approval_required=True)
+        self.authorizations[step.step_id] = decision
+        self.trajectory.metadata.setdefault("tool_authorization", {})[step.step_id] = decision.as_dict()
+        return decision
+
+    async def _authorize_plan(self, plan: ExecutionPlan) -> None:
+        """Authorize every step of a plan before anything executes (FIX-01)."""
+        for step in plan.steps:
+            if step.step_id in self.completed_steps:
+                continue
+            decision = self.authorizer.authorize(step, self.request.capabilities)
+            self.rule_enforcer.check_tool(step.capability, decision.tool_name)
+            self.authorizations.setdefault(step.step_id, decision)
+        self.trajectory.metadata["plan_authorization"] = {
+            step_id: decision.as_dict() for step_id, decision in self.authorizations.items()
+        }
+
     def _needs_approval(self, step: PlanStep) -> bool:
+        decision = self.authorizations.get(step.step_id)
+        if decision is not None:
+            return bool(decision.approval_required)
         if step.approval_required:
             return True
         spec = self._spec_for(step)
         return bool(getattr(spec, "approval_required", False))
 
     def _side_effect_of(self, step: PlanStep) -> str:
-        """Classify a step's side effect from the registry (never from the plan body)."""
+        """Classify a step's side effect from the authorized tool (never from the plan body)."""
+        decision = self.authorizations.get(step.step_id)
+        if decision is not None:
+            return decision.side_effect
         spec = self._spec_for(step)
         if spec is not None:
             return str(getattr(spec, "side_effect", "write") or "write")
@@ -1162,6 +1239,12 @@ class _RunContext:
         capability = step.capability
         if capability not in self.request.capabilities:
             raise WorkflowRuntimeError("capability_not_granted", capability)
+        # FIX-01: re-authorize at execution time from the registry's current state (an MCP
+        # tool may have been discovered after planning) and never from the plan body.
+        authorization = await self._authorize_step(step)
+        spec = authorization.spec if authorization.spec is not None else self._spec_for(step)
+        if spec is not None and str(getattr(spec, "capability", capability)) != capability:
+            raise AuthorizationError("capability_tool_mismatch", f"{capability} -> {getattr(spec, 'qualified_name', '')}")
         workspace_id = params.get("workspace_id")
         if workspace_id is not None:
             if self.context.workspace_id is None or str(workspace_id) != str(self.context.workspace_id):
@@ -1203,14 +1286,17 @@ class _RunContext:
                 "server_id": server_id, "tool": tool_name, "suspicious": result.suspicious,
             }
 
-        spec = self._spec_for(step)
         if spec is None or self.registry is None:
             raise WorkflowRuntimeError("unknown_capability", capability)
         # FIX-01: the AGCore tool policy decides whether *this service* may run the tool.
         if self.runtime.tool_policy is not None:
             self.runtime.tool_policy.authorize(spec, self.context)
+        # The granted permission follows the *tool's* declared floor; the registry then
+        # refuses a tool whose floor is higher than what the run was granted.
+        granted = "admin" if str(getattr(spec, "permission", "read")) == "admin" else (
+            "read" if getattr(spec, "is_read_only", False) else "write"
+        )
         self.budget.guard_tool_call()
-        granted = "read" if getattr(spec, "is_read_only", False) else "write"
         value = await self.registry.execute(
             spec.qualified_name, dict(params), context=self.context, granted_permission=granted,
         )

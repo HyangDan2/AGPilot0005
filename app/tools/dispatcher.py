@@ -172,6 +172,7 @@ class ToolDispatcher:
         remaining_input_tokens: Optional[int] = None,
         batch_size: int = 1,
         constraints: Optional[Any] = None,
+        shared: Optional[Any] = None,
     ) -> DispatchResult:
         func_name = call.function.name
         call_id = call.id
@@ -204,6 +205,12 @@ class ToolDispatcher:
             arguments=args,
             status="running",
         )
+
+        # FIX-05: MCP tools, unified-registry-only tools and the lazy ``skill.load`` are
+        # executed through the shared workflow stack - same rules, hooks and scope filter as
+        # a workflow step - instead of the legacy catalogue lookup below.
+        if shared is not None and getattr(shared, "handles", lambda _n: False)(func_name):
+            return await self._execute_shared(shared, call_id, func_name, args, trace, timeout_sec)
 
         if func_name.startswith("document.") and allowed_document_ids is not None and args.get("doc_id") not in allowed_document_ids:
             trace.status = "failed"
@@ -346,6 +353,57 @@ class ToolDispatcher:
             error_json = json.dumps({"error": True, "code": "execution_error", "message": str(e)}, ensure_ascii=False)
             return DispatchResult(call_id, func_name, error_json, trace, is_error=True)
 
+    async def _execute_shared(
+        self,
+        shared: Any,
+        call_id: str,
+        func_name: str,
+        args: Dict[str, Any],
+        trace: ToolExecutionTrace,
+        timeout_sec: float,
+    ) -> DispatchResult:
+        """Run one shared-stack tool call (MCP / unified registry / skill.load)."""
+        from app.workflow.authorization import RuleViolation
+        from app.workflow.hooks import HookValidationError
+        from app.workflow.omni_tools import OmniToolError
+
+        start_time = time.monotonic()
+        try:
+            async with asyncio.timeout(timeout_sec):
+                value = await shared.execute(func_name, args, timeout=timeout_sec)
+        except asyncio.TimeoutError:
+            trace.status = "failed"
+            trace.duration_ms = int((time.monotonic() - start_time) * 1000)
+            trace.error_code = "tool_timeout"
+            trace.error_message = f"도구 실행 제한 시간({timeout_sec}초)을 초과했습니다."
+            return DispatchResult(call_id, func_name, json.dumps({"error": True, "code": "tool_timeout"}, ensure_ascii=False), trace, is_error=True)
+        except (RuleViolation, HookValidationError, OmniToolError) as exc:
+            trace.status = "failed"
+            trace.duration_ms = int((time.monotonic() - start_time) * 1000)
+            trace.error_code = str(getattr(exc, "code", "tool_denied"))
+            trace.error_message = str(exc)
+            return DispatchResult(
+                call_id, func_name,
+                json.dumps({"error": True, "code": trace.error_code, "message": str(exc)}, ensure_ascii=False),
+                trace, is_error=True,
+            )
+        except Exception as exc:  # noqa: BLE001 - classified, never escapes the dispatcher
+            trace.status = "failed"
+            trace.duration_ms = int((time.monotonic() - start_time) * 1000)
+            trace.error_code = "execution_error"
+            trace.error_message = f"{type(exc).__name__}: {exc}"
+            return DispatchResult(
+                call_id, func_name,
+                json.dumps({"error": True, "code": "execution_error", "message": str(exc)}, ensure_ascii=False),
+                trace, is_error=True,
+            )
+        duration_ms = int((time.monotonic() - start_time) * 1000)
+        res_str = json.dumps(value, ensure_ascii=False) if not isinstance(value, str) else value
+        trace.status = "completed"
+        trace.duration_ms = duration_ms
+        trace.result_size_bytes = len(res_str.encode("utf-8"))
+        return DispatchResult(call_id, func_name, res_str, trace, is_error=False)
+
     async def execute_batch(
         self,
         calls: List[ToolCall],
@@ -356,12 +414,18 @@ class ToolDispatcher:
         input_budget_tokens: Optional[int] = None,
         remaining_input_tokens: Optional[int] = None,
         constraints: Optional[Any] = None,
+        shared: Optional[Any] = None,
     ) -> List[DispatchResult]:
         """Executes read-only tool calls concurrently and side-effect calls sequentially (R1-FIX-12 C)."""
         batch_size = max(1, len(calls))
         read_only_indices: List[int] = []
         side_effect_indices: List[int] = []
         for idx, call in enumerate(calls):
+            if shared is not None and getattr(shared, "handles", lambda _n: False)(call.function.name):
+                # A shared tool's policy (MCP server policy / approval) is not known here,
+                # so it is executed sequentially like any other side effect.
+                side_effect_indices.append(idx)
+                continue
             reg = self.registry.get_registration(call.function.name)
             if reg is None or reg.is_read_only:
                 read_only_indices.append(idx)
@@ -381,6 +445,7 @@ class ToolDispatcher:
                     remaining_input_tokens=remaining_input_tokens,
                     batch_size=batch_size,
                     constraints=constraints,
+                    shared=shared,
                 )
                 for i in read_only_indices
             ]
@@ -399,6 +464,7 @@ class ToolDispatcher:
                 remaining_input_tokens=remaining_input_tokens,
                 batch_size=batch_size,
                 constraints=constraints,
+                shared=shared,
             )
 
         return [r for r in results if r is not None]

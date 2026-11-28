@@ -131,6 +131,20 @@ async def create_agent_run(req: AgentRunRequest, request: Request):
     if mode == "workflow":
         # FIX-04: the R3 graph is a capability of this same runtime, not a second one.
         return await _create_workflow_run(req, scope)
+    if mode is None and not workspace_active:
+        # FIX-05: a natural-language request that clearly asks for a multi-step run enters
+        # the workflow graph.  Text-only detection, so a direct chat keeps its single model
+        # call; without a wired workflow stack the request stays an ordinary chat.
+        from app.workflow.omni import get_omni_bridge
+
+        intent_bridge = get_omni_bridge()
+        if intent_bridge is not None and intent_bridge.detect_workflow_intent(req):
+            capabilities = list(req.capabilities or ()) or intent_bridge.available_capabilities(scope)
+            if capabilities:
+                req = req.model_copy(update={
+                    "execution_mode": "workflow", "capabilities": list(capabilities),
+                })
+                return await _create_workflow_run(req, scope)
     if mode == "document_analysis":
         if not has_document_refs:
             raise HTTPException(422, "document_references_required")
@@ -187,6 +201,9 @@ async def create_agent_run(req: AgentRunRequest, request: Request):
         # FIX-02 P1: a chat run gets the shared Skills / Rules / Tool Registry / MCP
         # catalogue too.  Reading it constructs nothing when R3 is not wired.
         shared_services = bridge.shared_services(req, scope)
+        # FIX-05: expose the MCP tools the caller may use (bounded, best-effort discovery).
+        if shared_services is not None:
+            await shared_services.prepare()
     try:
         session = await runner.create_run(
             req, service_id=service_id, owner_id=owner, caller_scope=scope,

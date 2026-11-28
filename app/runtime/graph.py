@@ -74,6 +74,18 @@ async def model_node(
     
     # 2. Get tool definitions for this service
     tools = registry.get_definitions(service=state.service_id, binding=state.workspace_binding)
+    # FIX-05: the same run may also call the shared stack (MCP servers, unified tools, lazy
+    # skills).  Only the capabilities exposed for this caller's scope are added.
+    shared_runtime = getattr(state, "shared_runtime", None)
+    if shared_runtime is not None:
+        try:
+            shared_definitions = shared_runtime.definitions()
+        except Exception:  # noqa: BLE001 - a broken catalogue must not break chat
+            shared_definitions = []
+        known = {tool.function.name for tool in tools}
+        tools = list(tools) + [
+            item for item in shared_definitions if item.get("function", {}).get("name") not in known
+        ]
     first_document_step = bool(state.context_refs) and state.tool_call_count == 0
     if first_document_step:
         tools = [tool for tool in tools if tool.function.name == "document.get_outline"]
@@ -278,6 +290,7 @@ async def tool_node(
             input_budget_tokens=route_input_budget,
             remaining_input_tokens=remaining_input_tokens,
             constraints=constraints,
+            shared=getattr(state, "shared_runtime", None),
         )
     finally:
         current_run_workspace_binding.reset(workspace_token)

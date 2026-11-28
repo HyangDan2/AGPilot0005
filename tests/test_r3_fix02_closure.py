@@ -516,6 +516,8 @@ class TestFix02StdioIsolation:
         client = StdioMCPClient(
             ENV_SERVER, timeout_seconds=10,
             env={"OPENAI_API_KEY": "sk-live-secret", "GITHUB_TOKEN": "ghp_secret"},
+            # FIX-04 test-only opt-in: no sandbox mechanism exists in this container.
+            allow_unsandboxed_stdio=True,
         )
         await client.initialize()
         try:

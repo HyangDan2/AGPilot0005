@@ -33,12 +33,19 @@ from typing import Any, Deque, Dict, Iterable, List, Mapping, Optional, Sequence
 
 from app.workflow.isolation import (
     MCPSecurityError,
+    SandboxCapability,
     assert_egress_target,
+    build_sandboxed_argv,
+    create_sandbox_workdir,
     limit_child_process,
     mask_endpoint,
+    probe_sandbox,
     resolve_executable,
+    resolve_pinned_address,
     sanitize_child_env,
+    stdio_allowed_without_sandbox,
     validate_exec_arguments,
+    validate_workdir,
 )
 
 __all__ = [
@@ -151,13 +158,20 @@ def jsonlib_dumps(value: Any) -> str:
 class StdioMCPClient:
     """MCP client over a child process' stdin/stdout (newline-delimited JSON-RPC).
 
-    FIX-02 P1 process isolation:
+    FIX-02/FIX-04 process isolation:
 
-    * the launcher is resolved to its **real path** and must be an allowlisted interpreter
-      (a shadowing symlink in ``PATH`` or a path escape is refused);
-    * dangerous inline-execution flags (``-c``/``-e``/``--eval`` …) are refused;
+    * the launcher is resolved to its **real absolute path** from a trusted directory
+      allowlist (a relative path, a shadowing ``PATH`` entry or a symlink to another program
+      is refused);
+    * dangerous inline-execution flags (``-c``/``-e``/``--eval`` …) and path-escaping
+      arguments (``../``, ``~``, scripts outside ``script_roots``) are refused;
     * the child gets a **sanitized environment** (whitelist, no ``*_API_KEY`` / ``AWS_*`` /
-      ``DATABASE_URL`` / this service's credentials) instead of the parent's ``os.environ``;
+      ``DATABASE_URL`` / loader variables / this service's credentials) instead of the
+      parent's ``os.environ``;
+    * it runs in a **fresh private working directory** (not the process cwd) under the
+      probed platform sandbox (bwrap/firejail/unshare/sandbox-exec).  When no sandbox is
+      available the client refuses to start at all unless the caller made an explicit
+      test-only opt-in (``allow_unsandboxed_stdio=True``);
     * it runs in its own session/process group (``start_new_session=True``) with optional
       rlimits, and closing kills the whole group, so a server that forked children cannot
       outlive the workflow.
@@ -170,23 +184,37 @@ class StdioMCPClient:
         timeout_seconds: float = 15.0,
         env: Optional[Mapping[str, str]] = None,
         cwd: Optional[str] = None,
+        workdir_root: Optional[str] = None,
         max_stderr_lines: int = 200,
         command_allowlist: Iterable[str] = (),
         env_allowlist: Iterable[str] = (),
         start_new_session: bool = True,
         memory_limit_bytes: Optional[int] = 2 * 1024 * 1024 * 1024,
         max_open_files: int = 1024,
+        sandbox: Optional[SandboxCapability] = None,
+        require_sandbox: bool = True,
+        allow_unsandboxed_stdio: Optional[bool] = None,
+        allow_network: bool = False,
+        script_roots: Iterable[str] = (),
+        trusted_bin_dirs: Optional[Iterable[str]] = None,
     ) -> None:
         self.command = command
         self.timeout = float(timeout_seconds)
         self._env = dict(env) if env else None
         self._cwd = cwd
+        self._workdir_root = workdir_root
         self._max_stderr_lines = max_stderr_lines
         self._command_allowlist = tuple(command_allowlist or ())
         self._env_allowlist = tuple(env_allowlist or ())
         self._start_new_session = bool(start_new_session)
         self._memory_limit_bytes = memory_limit_bytes
         self._max_open_files = max_open_files
+        self._sandbox = sandbox
+        self._require_sandbox = bool(require_sandbox)
+        self._allow_unsandboxed = allow_unsandboxed_stdio
+        self._allow_network = bool(allow_network)
+        self._script_roots = tuple(str(item) for item in script_roots if str(item).strip())
+        self._trusted_bin_dirs = tuple(trusted_bin_dirs or ()) or None
         self.session = JsonRpcSession()
         self._process: Optional[asyncio.subprocess.Process] = None
         self._pgid: Optional[int] = None
@@ -194,8 +222,21 @@ class StdioMCPClient:
         self._stderr_task: Optional[asyncio.Task] = None
         self._write_lock = asyncio.Lock()
         self.resolved_command: Optional[str] = None
+        #: The private working directory the child runs in (created on first start).
+        self.workdir: Optional[str] = None
+        #: The sandbox that was actually applied (``None`` when running unsandboxed).
+        self.applied_sandbox: Optional[str] = None
         #: Exit status of the server process once :meth:`close` returned (None = still running).
         self.returncode: Optional[int] = None
+
+    def sandbox_report(self) -> Dict[str, Any]:
+        capability = self._sandbox or probe_sandbox()
+        return {
+            **capability.as_dict(),
+            "applied": self.applied_sandbox,
+            "unsandboxed_opt_in": bool(stdio_allowed_without_sandbox(allow_unsandboxed=self._allow_unsandboxed))
+            and not capability.available,
+        }
 
     @property
     def running(self) -> bool:
@@ -216,13 +257,46 @@ class StdioMCPClient:
         argv = shlex.split(self.command)
         if not argv:
             raise MCPTransportError("mcp_command_required")
+        capability = self._sandbox or probe_sandbox()
+        self._sandbox = capability
+        if not capability.available and not stdio_allowed_without_sandbox(
+            allow_unsandboxed=self._allow_unsandboxed,
+        ):
+            # FIX-04: no verifiable isolation -> no process.  A test/local deployment must
+            # opt in explicitly; nothing in a request can turn this on.
+            raise MCPTransportError(
+                "mcp_sandbox_unavailable",
+                f"{capability.platform}: {capability.detail or 'no sandbox'} (set allow_unsandboxed_stdio for tests)",
+            )
         try:
-            validate_exec_arguments(argv[1:])
-            executable = resolve_executable(argv[0], allowlist=self._command_allowlist or None)
+            validate_exec_arguments(argv[1:], script_roots=self._script_roots)
+            executable = resolve_executable(
+                argv[0], allowlist=self._command_allowlist or None,
+                trusted_dirs=self._trusted_bin_dirs,
+            )
+            workdir = validate_workdir(self._cwd, root=self._workdir_root)
         except MCPSecurityError as exc:
             raise MCPTransportError(exc.code, str(exc)) from exc
+        if workdir is None:
+            try:
+                workdir = create_sandbox_workdir(root=self._workdir_root)
+            except (MCPSecurityError, OSError) as exc:
+                raise MCPTransportError("mcp_workdir_unavailable", str(exc)) from exc
+        self.workdir = workdir
         self.resolved_command = executable
         env = sanitize_child_env(self._env, extra_allow=self._env_allowlist)
+        if capability.available:
+            try:
+                launch = build_sandboxed_argv(
+                    capability, executable, argv[1:], workdir=workdir, allow_network=self._allow_network,
+                )
+            except MCPSecurityError as exc:
+                raise MCPTransportError(exc.code, str(exc)) from exc
+            program, program_args = launch[0], launch[1:]
+            self.applied_sandbox = capability.mechanism
+        else:
+            program, program_args = executable, list(argv[1:])
+            self.applied_sandbox = None
         kwargs: Dict[str, Any] = {}
         if os.name == "posix":
             kwargs["start_new_session"] = self._start_new_session
@@ -234,12 +308,12 @@ class StdioMCPClient:
             )
         try:
             self._process = await asyncio.create_subprocess_exec(
-                executable, *argv[1:],
+                program, *program_args,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=env,
-                cwd=self._cwd,
+                cwd=workdir,
                 **kwargs,
             )
         except (OSError, ValueError) as exc:
@@ -415,14 +489,48 @@ class StdioMCPClient:
         return True
 
 
+class _PinnedNetworkBackend:  # pragma: no cover - thin httpcore adapter
+    """``httpcore`` network backend that dials one already-vetted IP (FIX-03).
+
+    Only the TCP peer is replaced.  The request URL keeps the original hostname, so the
+    ``Host`` header and the TLS SNI/certificate name stay the declared endpoint while the
+    socket cannot be re-resolved to an internal address between the policy check and the
+    connection (DNS rebinding / TOCTOU).
+    """
+
+    def __init__(self, pinned_ip: str, port: int) -> None:
+        import httpcore
+
+        self._ip = pinned_ip
+        self._port = int(port)
+        self._backend = httpcore.AnyIOBackend()
+
+    async def connect_tcp(self, host: str, port: int, timeout=None, local_address=None, socket_options=None):
+        if int(port) != self._port:
+            raise ConnectionError("pinned_port_mismatch")
+        return await self._backend.connect_tcp(
+            self._ip, port, timeout=timeout, local_address=local_address, socket_options=socket_options,
+        )
+
+    async def connect_unix_socket(self, path=None, timeout=None, socket_options=None):
+        raise ConnectionError("unix_socket_not_allowed")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._backend.sleep(seconds)
+
+
 class StreamableHTTPMCPClient:
     """MCP ``streamable-http`` client (JSON body or SSE framed JSON-RPC).
 
-    FIX-02 P1 egress hardening: the endpoint is re-validated (scheme, host allowlist and a
-    fresh DNS resolution of the *actual* destination) immediately before every request, so
-    a name that starts pointing at a private/metadata address after registration is refused
-    (DNS rebinding), and redirects are never followed — a ``3xx`` is reported as
-    ``mcp_redirect_blocked`` instead of becoming an egress pivot.
+    FIX-03 egress hardening, applied identically to **every** verb (POST / GET / DELETE):
+
+    * the endpoint is re-validated (scheme, host allowlist) and resolved **once** before each
+      request; the connection is pinned to the vetted IP while the URL hostname is kept for
+      the ``Host`` header and TLS SNI (no DNS rebinding window);
+    * redirects are never followed — a ``3xx`` is reported as ``mcp_redirect_blocked``
+      instead of becoming an egress pivot, on POST and DELETE alike;
+    * the client ignores proxy environment variables (``trust_env=False``), so
+      ``HTTP(S)_PROXY`` cannot route an MCP call around the egress policy.
     """
 
     def __init__(
@@ -435,6 +543,7 @@ class StreamableHTTPMCPClient:
         allow_private_network: bool = False,
         allowed_hosts: Iterable[str] = (),
         validate_target: bool = True,
+        pin_resolved_address: bool = True,
     ) -> None:
         self.url = url
         self.timeout = float(timeout_seconds)
@@ -445,29 +554,44 @@ class StreamableHTTPMCPClient:
         self._allow_private_network = bool(allow_private_network)
         self._allowed_hosts = tuple(allowed_hosts or ())
         self._validate_target = bool(validate_target)
+        self._pin_resolved_address = bool(pin_resolved_address)
         self.session_id: Optional[str] = None
+        #: The IP the last request was actually dialled at (diagnostics / tests).
+        self.last_pinned_ip: Optional[str] = None
 
     async def _http(self) -> Any:
         if self._client is None:
             import httpx
 
-            # Redirects are refused: an MCP endpoint returns JSON-RPC, never a redirect.
-            self._client = httpx.AsyncClient(timeout=self.timeout, follow_redirects=False)
+            # Redirects are refused and proxies are ignored: neither can move an MCP call
+            # off the vetted destination.
+            self._client = httpx.AsyncClient(
+                timeout=self.timeout, follow_redirects=False, trust_env=False,
+            )
         return self._client
 
-    async def _assert_egress(self) -> None:
-        if not self._validate_target:
-            return
+    async def _egress_plan(self) -> Optional[str]:
+        """Return the IP to dial, or ``None`` when pinning does not apply."""
+        if not self._validate_target or not self._owns_client or not self._pin_resolved_address:
+            return None
         try:
-            # DNS lookups block, so they never run on the event loop.
+            from app.workflow.isolation import validate_endpoint
+
+            # String-level policy first (scheme / userinfo / host allowlist), then exactly
+            # one DNS resolution whose answer is pinned for the request.
             await asyncio.to_thread(
-                assert_egress_target,
-                self.url,
+                validate_endpoint, self.url,
+                allowed_hosts=self._allowed_hosts,
+                allow_private_network=self._allow_private_network,
+                resolve_dns=False,
+            )
+            return await asyncio.to_thread(
+                resolve_pinned_address, self.url,
                 allowed_hosts=self._allowed_hosts,
                 allow_private_network=self._allow_private_network,
             )
         except MCPSecurityError as exc:
-            raise MCPTransportError("mcp_egress_blocked", f"{exc.code}") from exc
+            raise MCPTransportError("mcp_egress_blocked", exc.code) from exc
 
     def _request_headers(self) -> Dict[str, str]:
         headers = {
@@ -498,9 +622,8 @@ class StreamableHTTPMCPClient:
 
     async def close(self) -> None:
         try:
-            if self.session_id or True:
-                client = await self._http()
-                await client.delete(self.url, headers=self._request_headers())
+            # A session teardown is an outbound call too: same egress policy, same 3xx ban.
+            await self._send("DELETE")
         except Exception:  # noqa: BLE001 - cleanup must never raise
             pass
         finally:
@@ -513,17 +636,29 @@ class StreamableHTTPMCPClient:
             self.session_id = None
 
     # -- transport ---------------------------------------------------------------------
-    async def _post(self, payload: Mapping[str, Any], *, request_id: Optional[int]) -> tuple:
+    async def _send(self, method: str, payload: Optional[Mapping[str, Any]] = None, *, request_id: Optional[int] = None) -> tuple:
         import httpx
 
-        await self._assert_egress()
-        client = await self._http()
+        pinned_ip = await self._egress_plan()
+        self.last_pinned_ip = pinned_ip
+        headers = self._request_headers()
         try:
-            response = await client.post(self.url, json=dict(payload), headers=self._request_headers())
+            if pinned_ip is not None:
+                response = await self._pinned_request(method, pinned_ip, payload, headers)
+            else:
+                client = await self._http()
+                response = await client.request(
+                    method, self.url,
+                    json=(dict(payload) if payload is not None else None),
+                    headers=headers,
+                )
         except httpx.TimeoutException as exc:
-            raise MCPTransportTimeout(f"{payload.get('method')} after {self.timeout}s") from exc
-        except httpx.HTTPError as exc:
+            raise MCPTransportTimeout(f"{method} after {self.timeout}s") from exc
+        except asyncio.TimeoutError as exc:
+            raise MCPTransportTimeout(f"{method} after {self.timeout}s") from exc
+        except (httpx.HTTPError, ConnectionError, OSError) as exc:
             raise MCPTransportError("mcp_http_error", type(exc).__name__) from exc
+
         if 300 <= int(response.status_code) < 400:
             location = response.headers.get("location") or ""
             raise MCPTransportError("mcp_redirect_blocked", mask_endpoint(location)[:120])
@@ -531,7 +666,7 @@ class StreamableHTTPMCPClient:
             raise MCPTransportError("mcp_http_unavailable", f"status={response.status_code}")
         if response.status_code >= 400:
             raise MCPTransportError("mcp_http_rejected", f"status={response.status_code}")
-        if request_id is None:
+        if request_id is None or method != "POST":
             return {}, response.headers
         content_type = (response.headers.get("content-type") or "").lower()
         if "text/event-stream" in content_type:
@@ -547,6 +682,57 @@ class StreamableHTTPMCPClient:
             raise MCPTransportError("mcp_invalid_frame", "response_without_matching_id")
         self.session.raise_for_error(message)
         return dict(message.get("result") or {}), response.headers
+
+    async def _pinned_request(self, method: str, pinned_ip: str, payload: Optional[Mapping[str, Any]], headers: Mapping[str, str]) -> Any:
+        """Send one request over a connection pinned to ``pinned_ip`` (hostname kept)."""
+        import httpcore
+        import httpx
+        from urllib.parse import urlsplit
+
+        parts = urlsplit(self.url)
+        host = parts.hostname or ""
+        port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
+        target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+        body = json.dumps(dict(payload), ensure_ascii=False).encode("utf-8") if payload is not None else b""
+        request_headers = [(str(k).lower().encode(), str(v).encode()) for k, v in headers.items()]
+        if parts.scheme.lower() == "https":
+            ssl_context = httpx.create_ssl_context()
+        else:
+            ssl_context = None
+        backend = _PinnedNetworkBackend(pinned_ip, port)
+        pool = httpcore.AsyncConnectionPool(ssl_context=ssl_context, network_backend=backend)
+        try:
+            request = httpcore.Request(
+                method=method,
+                url=httpcore.URL(
+                    scheme=parts.scheme.encode(), host=host.encode(), port=port, target=target.encode(),
+                ),
+                headers=request_headers,
+                content=body,
+            )
+            response = await asyncio.wait_for(pool.handle_async_request(request), timeout=self.timeout)
+            raw = await response.aread()
+            await response.aclose()
+            return httpx.Response(
+                status_code=response.status,
+                headers=response.headers,
+                content=raw,
+                request=httpx.Request(method, self.url),
+            )
+        finally:
+            try:
+                await pool.aclose()
+            except Exception:  # noqa: BLE001
+                pass
+
+    async def _get(self, payload: Optional[Mapping[str, Any]] = None) -> tuple:
+        return await self._send("GET", payload)
+
+    async def _delete(self) -> tuple:
+        return await self._send("DELETE")
+
+    async def _post(self, payload: Mapping[str, Any], *, request_id: Optional[int]) -> tuple:
+        return await self._send("POST", payload, request_id=request_id)
 
     async def _request(self, method: str, params: Mapping[str, Any]) -> Any:
         request_id = self.session.next_id()

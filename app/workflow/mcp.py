@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import os
 import re
 from enum import Enum
 from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple
@@ -137,6 +138,13 @@ class MCPServerConfig(BaseModel):
     allowed_hosts: Tuple[str, ...] = ()
     command_allowlist: Tuple[str, ...] = ()
     allow_private_network: bool = False
+    # -- FIX-04: stdio sandbox policy
+    sandbox_required: bool = True
+    allow_unsandboxed_stdio: bool = False
+    sandbox_allow_network: bool = False
+    workdir_root: Optional[str] = None
+    script_roots: Tuple[str, ...] = ()
+    trusted_bin_dirs: Tuple[str, ...] = ()
 
     @field_validator("server_id")
     @classmethod
@@ -154,9 +162,9 @@ class MCPServerConfig(BaseModel):
             raise ValueError("invalid_mcp_transport")
         return normalized
 
-    @field_validator("allowed_tools", mode="before")
+    @field_validator("allowed_tools", "script_roots", "trusted_bin_dirs", mode="before")
     @classmethod
-    def _allowed_tools(cls, value: Any) -> Tuple[str, ...]:
+    def _string_tuple(cls, value: Any) -> Tuple[str, ...]:
         if value is None:
             return ()
         if isinstance(value, str):
@@ -203,12 +211,18 @@ class MCPServerConfig(BaseModel):
         unknown = [name for name in self.tool_policies if self.tool_policies[name] not in TOOL_POLICY_VALUES]
         if unknown:
             raise ValueError(f"invalid_mcp_tool_policy: {','.join(sorted(unknown))}")
+        if self.workdir_root is not None and not os.path.isabs(self.workdir_root):
+            raise ValueError("mcp_workdir_root_must_be_absolute")
         try:
             if self.transport == "streamable_http":
                 validate_endpoint(target, allowed_hosts=self.allowed_hosts,
                                   allow_private_network=self.allow_private_network)
             else:
-                validate_command(target, allowlist=self.command_allowlist)
+                validate_command(
+                    target, allowlist=self.command_allowlist,
+                    trusted_dirs=self.trusted_bin_dirs or None,
+                    script_roots=self.script_roots,
+                )
         except MCPSecurityError as exc:
             raise ValueError(exc.code) from exc
         return self
@@ -232,6 +246,11 @@ class MCPServerConfig(BaseModel):
             "policy_mode": self.policy_mode,
             "tool_policies": dict(self.tool_policies),
             "access": self.access.as_dict(),
+            "sandbox": {
+                "required": self.sandbox_required,
+                "allow_unsandboxed_stdio": self.allow_unsandboxed_stdio,
+                "allow_network": self.sandbox_allow_network,
+            },
         }
 
 
@@ -404,6 +423,12 @@ def default_client_factory(config: MCPServerConfig, secret: Optional[str]) -> MC
             config.command_or_url,
             timeout_seconds=config.timeout_seconds,
             command_allowlist=config.command_allowlist,
+            require_sandbox=config.sandbox_required,
+            allow_unsandboxed_stdio=config.allow_unsandboxed_stdio,
+            allow_network=config.sandbox_allow_network,
+            workdir_root=config.workdir_root,
+            script_roots=config.script_roots,
+            trusted_bin_dirs=config.trusted_bin_dirs or None,
         )
     return StreamableHTTPMCPClient(
         config.command_or_url,

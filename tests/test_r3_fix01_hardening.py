@@ -620,6 +620,8 @@ class TestFix03RealMcpTransport:
             server_id="stdio", transport="stdio", command_or_url=STDIO_COMMAND,
             allowed_tools=("echo", "purge"), timeout_seconds=10, max_retries=0,
             tool_policies={"echo": "read_only", "purge": "destructive"}, policy_mode="strict",
+            # FIX-04 test-only opt-in: this container has no bwrap/user+net namespace.
+            allow_unsandboxed_stdio=True,
         )
         manager.register_server(config)
         assert await manager.connect("stdio") == manager.state("stdio")
@@ -652,6 +654,7 @@ class TestFix03RealMcpTransport:
             server_id="stdio", transport="stdio", command_or_url=STDIO_COMMAND,
             allowed_tools=("echo",), timeout_seconds=10, max_retries=0,
             tool_policies={"echo": "read_only"}, policy_mode="strict",
+            allow_unsandboxed_stdio=True,
         ))
         await manager.discover_tools("stdio")
         runtime = runtime_for(mcp=manager, registry=registry)
@@ -694,7 +697,7 @@ class TestFix03RealMcpTransport:
     async def test_transport_timeout_is_typed_as_ambiguous(self):
         from app.workflow.transport import MCPTransportTimeout
 
-        client = StdioMCPClient(STDIO_COMMAND, timeout_seconds=0.3)
+        client = StdioMCPClient(STDIO_COMMAND, timeout_seconds=0.3, allow_unsandboxed_stdio=True)
         await client.initialize()
         with pytest.raises(MCPTransportTimeout):
             await client.call_tool("slow", {"seconds": 2})
@@ -1333,8 +1336,11 @@ class TestFix08R21AdapterContract:
 
         adapter = RuntimeOfficeAdapter(
             "https://agtools.internal", transport=transport, token_provider=lambda: "svc-token-123",
+            workspace_enabled=lambda _service: True, workspace_verifier=lambda _ws, _scope: None,
         )
-        scope = AdapterCallScope(tenant_id="tenant-a", owner_id="user-1", service_id="agcore")
+        scope = AdapterCallScope(
+            tenant_id="tenant-a", owner_id="user-1", service_id="agcore", workspace_id="ws-1",
+        )
         result = await adapter.invoke(
             "workspace.rag.search", {"workspace_id": "ws-1", "query": "pricing"}, call_scope=scope,
         )
@@ -1353,7 +1359,10 @@ class TestFix08R21AdapterContract:
             calls.append(payload.get("capability"))
             return 200, {"ok": True, "capability": payload.get("capability"), "data": {"hits": [{"path": "x"}]}}
 
-        adapter = RuntimeOfficeAdapter("https://agtools.internal", transport=transport)
+        adapter = RuntimeOfficeAdapter(
+            "https://agtools.internal", transport=transport,
+            workspace_enabled=lambda _service: True, workspace_verifier=lambda _ws, _scope: None,
+        )
         runtime = runtime_for(adapter)
         result = await runtime.start(
             WorkflowRunRequest(
