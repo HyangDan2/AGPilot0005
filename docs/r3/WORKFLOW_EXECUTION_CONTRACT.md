@@ -1092,7 +1092,7 @@ $ /workspace/.venv-r2canvas/bin/python -m pytest -q
 # 19. WO-R3-PREDEV-FIX-03 — 통합 준비 (Capability 권한, Adapter 스코프, MCP Egress/Process 격리, 통합 Omni)
 
 기준 브랜치: `feat/r3-workflow-extensibility`, Base `5dbe010` → FIX-03 커밋 `cb4ad69`, 계약 정렬 `bea6699`,
-문서/테스트 보강 `698ae02`(이후 커밋은 테스트·문서·비충돌 파일만 추가).
+문서/테스트 보강 `698ae02`, R2.1 정렬 `2f92758`(최종 tip).
 R2.1(`AGPilot0006`) 브랜치와 `main`은 건드리지 않았다. 모든 변경은 R3 브랜치에만 있다.
 
 ## 19.0 신규/변경 파일
@@ -1252,10 +1252,10 @@ false), HOTFIX-08B의 `source_refs` 처리 블록보다 뒤에서 평가된다. 
 
 ## 19.9 샌드박스 가상 병합 검증 (2026-11-28)
 
-원본 브랜치를 오염시키지 않기 위해 `git worktree` 임시 디렉터리에서 `698ae02`(R3 FIX-03 + 계약 정렬) + `4e12f7a`를 병합했다.
+원본 브랜치를 오염시키지 않기 위해 `git worktree` 임시 디렉터리에서 `2f92758`(최종 tip) + `4e12f7a`를 병합했다.
 
 ```
-$ git worktree add /workspace/tmp/mergecheck --detach 698ae02
+$ git worktree add /workspace/tmp/mergecheck --detach 2f92758
 $ git merge --no-commit --no-ff 4e12f7a
 CONFLICT (content): Merge conflict in app/runtime/graph.py
 CONFLICT (content): Merge conflict in app/runtime/runner.py
