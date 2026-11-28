@@ -25,6 +25,7 @@ from abc import ABC, abstractmethod
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, ClassVar, Dict, List, Mapping, Optional, Sequence, Tuple
+from urllib.parse import quote
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -210,7 +211,8 @@ class OfficeCapabilityAdapter(ABC):
     # -- individual capabilities -------------------------------------------------------
     @abstractmethod
     async def workspace_rag_search(
-        self, *, workspace_id: str, query: str, limit: int = 5, filters: Optional[Dict[str, Any]] = None
+        self, *, workspace_id: str, query: str, limit: int = 5, filters: Optional[Dict[str, Any]] = None,
+        document_id: Optional[str] = None,
     ) -> OfficeResult: ...
 
     @abstractmethod
@@ -406,9 +408,12 @@ class MockOfficeAdapter(OfficeCapabilityAdapter):
 
     # -- capabilities ------------------------------------------------------------------
     async def workspace_rag_search(
-        self, *, workspace_id: str, query: str, limit: int = 5, filters: Optional[Dict[str, Any]] = None
+        self, *, workspace_id: str, query: str, limit: int = 5, filters: Optional[Dict[str, Any]] = None,
+        document_id: Optional[str] = None,
     ) -> OfficeResult:
-        self._record("workspace.rag.search", {"workspace_id": workspace_id, "query": query, "limit": limit})
+        self._record("workspace.rag.search", {
+            "workspace_id": workspace_id, "query": query, "limit": limit, "document_id": document_id,
+        })
         if not workspace_id:
             raise OfficeAdapterError("workspace_required")
         terms = self._tokens(query)
@@ -577,6 +582,16 @@ class RuntimeOfficeAdapter(OfficeCapabilityAdapter):
         "workspace.file.write": "/api/v1/workspace/files",
     }
 
+    #: AGPilot0006 `98113bc` provides ``workspace.rag.search`` as **document-scoped**
+    #: ``POST /api/v1/documents/{doc_id}/search`` (``r3-capability/v1`` manifest, tool
+    #: ``document.search``).  A deployment that points the runtime adapter at AGTools must
+    #: pass this map as ``endpoint_overrides`` (or wire a dedicated adapter) and send
+    #: ``doc_id`` - AGTools has no workspace-wide search route.  The default map above is
+    #: the pre-integration contract and is never silently used against AGTools.
+    AGTOOLS_ENDPOINT_OVERRIDES: ClassVar[Dict[str, str]] = {
+        "workspace.rag.search": "/api/v1/documents/{doc_id}/search",
+    }
+
     def __init__(
         self,
         base_url: str,
@@ -589,6 +604,7 @@ class RuntimeOfficeAdapter(OfficeCapabilityAdapter):
         provided_capabilities: Optional[Sequence[str]] = None,
         workspace_enabled: Optional[Callable[[Optional[str]], bool]] = None,
         workspace_verifier: Optional[Callable[[str, AdapterCallScope], None]] = None,
+        endpoint_overrides: Optional[Mapping[str, str]] = None,
     ) -> None:
         base = (base_url or "").strip().rstrip("/")
         if not base.startswith(("http://", "https://")):
@@ -605,6 +621,26 @@ class RuntimeOfficeAdapter(OfficeCapabilityAdapter):
         )
         self._workspace_enabled = workspace_enabled
         self._workspace_verifier = workspace_verifier or self._verify_via_r2_workspace
+        self.endpoint_overrides: Dict[str, str] = {
+            str(key): str(value) for key, value in (endpoint_overrides or {}).items()
+        }
+
+    def endpoint_for(self, capability: str) -> Optional[str]:
+        return self.endpoint_overrides.get(capability) or self.ENDPOINTS.get(capability)
+
+    def _render_url(self, capability: str, payload: Mapping[str, Any]) -> Optional[str]:
+        """Render an endpoint that carries path parameters (e.g. ``{doc_id}``)."""
+        endpoint = self.endpoint_for(capability)
+        if endpoint is None:
+            return None
+        values: Dict[str, str] = {}
+        for token in {part.split("}")[0] for part in endpoint.split("{")[1:]}:
+            token = token.strip()
+            value = payload.get(token) or payload.get("document_id")
+            if not value:
+                raise OfficeAdapterError("missing_parameter", f"{capability}: {token}")
+            values[token] = quote(str(value), safe="")
+        return f"{self.base_url}{endpoint.format(**values)}"
 
     @staticmethod
     def _verify_via_r2_workspace(workspace_id: str, scope: AdapterCallScope) -> None:
@@ -693,15 +729,14 @@ class RuntimeOfficeAdapter(OfficeCapabilityAdapter):
         return headers
 
     async def _call(self, capability: str, payload: Mapping[str, Any]) -> OfficeResult:
-        endpoint = self.ENDPOINTS.get(capability)
-        if endpoint is None:
+        url = self._render_url(capability, payload)
+        if url is None:
             raise OfficeAdapterError("unknown_capability", capability)
         # Direct capability methods are the same outbound contract as ``invoke``: a
         # workspace call that did not pass through the dispatch boundary still has to
         # prove its scope (FIX-02).
         if current_adapter_authorization.get() == 0:
             self.authorize_call(capability, payload, current_adapter_scope.get())
-        url = f"{self.base_url}{endpoint}"
         body = {"capability": capability, "params": dict(payload)}
         self.calls.append({"capability": capability, "url": url})
         last_error_code = "unavailable"
@@ -746,11 +781,14 @@ class RuntimeOfficeAdapter(OfficeCapabilityAdapter):
 
     # -- capabilities ------------------------------------------------------------------
     async def workspace_rag_search(
-        self, *, workspace_id: str, query: str, limit: int = 5, filters: Optional[Dict[str, Any]] = None
+        self, *, workspace_id: str, query: str, limit: int = 5, filters: Optional[Dict[str, Any]] = None,
+        document_id: Optional[str] = None, doc_id: Optional[str] = None,
     ) -> OfficeResult:
-        return await self._call("workspace.rag.search", {
-            "workspace_id": workspace_id, "query": query, "limit": limit, "filters": filters or {},
-        })
+        payload = {"workspace_id": workspace_id, "query": query, "limit": limit, "filters": filters or {}}
+        target_doc = document_id or doc_id
+        if target_doc:
+            payload["doc_id"] = target_doc
+        return await self._call("workspace.rag.search", payload)
 
     async def xlsx_analyze(
         self, *, file_ref: str, operations: Sequence[str] = ("summary",), sheet: Optional[str] = None

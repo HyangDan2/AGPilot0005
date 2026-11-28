@@ -1091,7 +1091,8 @@ $ /workspace/.venv-r2canvas/bin/python -m pytest -q
 
 # 19. WO-R3-PREDEV-FIX-03 — 통합 준비 (Capability 권한, Adapter 스코프, MCP Egress/Process 격리, 통합 Omni)
 
-기준 브랜치: `feat/r3-workflow-extensibility`, Base `5dbe010` → FIX-03 커밋 `cb4ad69`, 계약 정렬 `bea6699`.
+기준 브랜치: `feat/r3-workflow-extensibility`, Base `5dbe010` → FIX-03 커밋 `cb4ad69`, 계약 정렬 `bea6699`,
+문서/테스트 보강 `698ae02`(이후 커밋은 테스트·문서·비충돌 파일만 추가).
 R2.1(`AGPilot0006`) 브랜치와 `main`은 건드리지 않았다. 모든 변경은 R3 브랜치에만 있다.
 
 ## 19.0 신규/변경 파일
@@ -1109,7 +1110,7 @@ R2.1(`AGPilot0006`) 브랜치와 `main`은 건드리지 않았다. 모든 변경
 | 변경 | `app/workflow/omni.py` | FIX-05 공용 도구 런타임 배선, 자연어 Workflow 진입, `partial` 상태 매핑, `source_refs` 전달 |
 | 변경 | `app/api/agent.py` | 자연어 Workflow 진입, `sources`/`evidence_coverage`/`partial` 응답 |
 | 변경 | `app/runtime/runner.py`, `app/runtime/state.py`, `app/runtime/graph.py`, `app/tools/dispatcher.py` | 공용 스택 도구 노출·실행 경로 |
-| 테스트 | `tests/test_r3_fix03_hardening.py` | 신규 39건 |
+| 테스트 | `tests/test_r3_fix03_hardening.py` | 신규 41건 |
 | 테스트 | `tests/test_r3_engines.py`, `test_r3_fix01_hardening.py`, `test_r3_fix02_closure.py` | 강화된 계약에 맞춘 5건 조정(아래 19.10) |
 
 ## 19.1 FIX-01 (P0) Capability Authorization — 선언된 capability와 실행 tool의 일치 강제
@@ -1242,19 +1243,19 @@ false), HOTFIX-08B의 `source_refs` 처리 블록보다 뒤에서 평가된다. 
 2. `git merge 4e12f7a`(또는 `codex/r2-hotfix08b` 최신) → 19.7의 2개 hunk만 수동 해결.
 3. 해결 규칙: `graph.py`는 공용 스택 정의 블록 유지 + `not state.sources` 조건 채택, `runner.py`는 import 2개 모두 유지.
 4. `python -m compileall app` 후 아래 명령으로 검증:
-   - `pytest tests/test_r3_engines.py tests/test_r3_workflow_acceptance.py tests/test_r3_fix01_hardening.py tests/test_r3_fix02_closure.py tests/test_r3_fix03_hardening.py -q` → 284 passed
+   - `pytest tests/test_r3_engines.py tests/test_r3_workflow_acceptance.py tests/test_r3_fix01_hardening.py tests/test_r3_fix02_closure.py tests/test_r3_fix03_hardening.py -q` → 286 passed
    - `pytest tests/test_r2_integration_cp05.py -q` → 19 passed
-   - `pytest -q` → 710 passed, 1 failed(선행 결함 `test_r1_2_final_addendum::test_add_02...`, `bootstrap.py:41`)
+   - `pytest -q` → 712 passed, 1 failed(선행 결함 `test_r1_2_final_addendum::test_add_02...`, `bootstrap.py:41`)
 5. `partial`/`sources` 계약은 19.6 표대로 확인: Workflow 실행 응답에 `sources`, `evidence_coverage`,
    `status=partial`이 실려야 한다(`TestFix03Hotfix08bContract`).
 6. `main` 병합·배포는 하지 않는다. R2.1(`AGPilot0006`)은 `98113bc` 계약만 참조하고 파일을 수정하지 않는다.
 
 ## 19.9 샌드박스 가상 병합 검증 (2026-11-28)
 
-원본 브랜치를 오염시키지 않기 위해 `git worktree` 임시 디렉터리에서 `bea6699`(R3 FIX-03) + `4e12f7a`를 병합했다.
+원본 브랜치를 오염시키지 않기 위해 `git worktree` 임시 디렉터리에서 `698ae02`(R3 FIX-03 + 계약 정렬) + `4e12f7a`를 병합했다.
 
 ```
-$ git worktree add /workspace/tmp/mergecheck --detach bea6699
+$ git worktree add /workspace/tmp/mergecheck --detach 698ae02
 $ git merge --no-commit --no-ff 4e12f7a
 CONFLICT (content): Merge conflict in app/runtime/graph.py
 CONFLICT (content): Merge conflict in app/runtime/runner.py
@@ -1263,13 +1264,13 @@ CONFLICT (content): Merge conflict in app/runtime/runner.py
 $ pytest tests/test_r3_engines.py tests/test_r3_workflow_acceptance.py \
          tests/test_r3_fix01_hardening.py tests/test_r3_fix02_closure.py \
          tests/test_r3_fix03_hardening.py -q
-284 passed
+286 passed
 
 $ pytest tests/test_r2_integration_cp05.py -q
 19 passed
 
 $ pytest -q
-1 failed, 710 passed
+1 failed, 712 passed
 # 유일한 실패: test_r1_2_final_addendum.py::test_add_02_durable_analysis_real_orchestrator_create_resume_and_no_legacy_fallback
 #  → 5dbe010 이전부터 존재하던 선행 결함(bootstrap.py:41 `_DummyNoop.create`), R3 범위 밖
 ```
@@ -1283,12 +1284,12 @@ $ /workspace/.venv-r2canvas/bin/python -m pytest \
     tests/test_r3_engines.py tests/test_r3_workflow_acceptance.py \
     tests/test_r3_fix01_hardening.py tests/test_r3_fix02_closure.py \
     tests/test_r3_fix03_hardening.py -q
-284 passed
+286 passed
 
-# 내역: 기존 245 (116 + 40 + 57 + 32) + 신규 39 (test_r3_fix03_hardening.py)
+# 내역: 기존 245 (116 + 40 + 57 + 32) + 신규 41 (test_r3_fix03_hardening.py)
 
 $ /workspace/.venv-r2canvas/bin/python -m pytest -q
-1 failed, 708 passed
+1 failed, 710 passed
 # 선행 결함 1건 외 전부 통과(위와 동일)
 ```
 
@@ -1311,6 +1312,23 @@ $ /workspace/.venv-r2canvas/bin/python -m pytest -q
 | 19.4 절대경로·인자·Sandbox | `TestFix03ProcessIsolation` (8) |
 | 19.5 통합 Omni | `TestFix03OmniTools` (6), `TestFix03OmniDispatch` (2), `TestFix03NaturalLanguageEntry` (2) |
 | 19.6 HOTFIX-08B 계약 | `TestFix03Hotfix08bContract` (3) |
+| 19.12 R2.1 Ready | `TestFix03R21Readiness` (2) |
+
+## 19.12 R2.1 (AGPilot0006 `98113bc`) API 계약 동기화 및 연결 준비 사항
+
+`r3-capability/v1` 매니페스트(`AGPilot0006 app/r3_capabilities.py`, `docs/r3/AGTOOLS_R3_CAPABILITY_CONTRACT.md`)와
+R3 Adapter 계약을 대조한 결과와, 실 연결 시 필요한 조치:
+
+| 항목 | R2.1 실태(98113bc) | R3 Adapter | 연결 시 조치 |
+|---|---|---|---|
+| `workspace.rag.search` | `document.search` — **단일 문서** `POST /api/v1/documents/{id}/search` (`doc_id` 경로, body `query/limit`) | 기본 `POST /api/v1/search` (워크스페이스 단위, 사전 통합 계약) | `RuntimeOfficeAdapter(endpoint_overrides=AGTOOLS_ENDPOINT_OVERRIDES)`로 `/api/v1/documents/{doc_id}/search` 지정, 호출 파라미터에 `doc_id` 전달. 경로 파라미터 누락 시 `missing_parameter`. |
+| `office.docx.compare` / `xlsx.analyze` / `pptx.generate` / `workspace.file.write` | `not_provided` (매니페스트 §4) | `availability()`가 `capability_unavailable`로 명시 | Mock은 선행개발 전용, 프로덕션 금지. 실 제공은 R2.1 후속 과제. |
+| 인증 | 서비스 토큰 `Authorization: Bearer` 또는 `X-Service-Token`, `document_scoped`는 소유권 검사. `X-Access-Scope: admin`은 R3가 스스로 보내면 안 됨 | `AdapterCallScope.headers()`가 `X-HD2Lab-Tenant/User/Service/Workspace/Conversation` + `Authorization` 전달 | R2.1이 `X-HD2Lab-*`를 무시해도 무해. 서비스 토큰은 `token_provider`로 주입(로그·repr 비노출). |
+| Workspace 귀속 | AGTools에는 "관리 Workspace" 개념이 없음(문서 단위) | FIX-02: 읽기/쓰기 모두 인증·귀속·플래그·liveness 검증, 실 Adapter 기본 fail-closed | R2.1이 관리 Workspace를 도입하기 전까지 `workspace_verifier`는 R2 WorkspaceManager(AGCore) 기준으로 주입. 문서 단위 호출은 `doc_id`로 매핑. |
+| Evidence/partial | `4e12f7a`에서 소스 증거·partial 도입 | §19.6: 선언 소스는 미커버로 정직 보고(`complete=false`) | R2.1 `source_evidence` 계약을 Workflow step 결과에 연결하는 후속 작업 필요. |
+
+준비 상태: **계약·코드 수준 정렬 완료**(엔드포인트 오버라이드·경로 파라미터·인증 헤더·fail-closed 스코프),
+실 라우트 개통과 `doc_id` 매핑은 R2.1 배포 환경에서 확인 필요(§19.11-4).
 
 ## 19.11 남은 항목 (본 WO 범위 밖)
 

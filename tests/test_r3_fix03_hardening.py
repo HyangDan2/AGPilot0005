@@ -817,3 +817,38 @@ class TestFix03Hotfix08bContract:
             assert body["evidence_coverage"]["complete"] is False
         finally:
             set_workflow_service(None)
+
+
+# ======================================================================================
+# R2.1 (AGPilot0006 98113bc) readiness — document-scoped RAG endpoint mapping
+# ======================================================================================
+class TestFix03R21Readiness:
+    async def test_the_agtools_document_scoped_search_endpoint_is_used(self):
+        transport = _RecordingTransport()
+        adapter = RuntimeOfficeAdapter(
+            "https://agtools.internal", transport=transport,
+            workspace_enabled=lambda _service: True,
+            workspace_verifier=lambda _ws, _scope: None,
+            endpoint_overrides=RuntimeOfficeAdapter.AGTOOLS_ENDPOINT_OVERRIDES,
+        )
+        await adapter.invoke(
+            "workspace.rag.search",
+            {"workspace_id": "ws-1", "doc_id": "doc 1", "query": "pricing"},
+            call_scope=_scope(),
+        )
+        url = transport.calls[0]["url"]
+        assert url == "https://agtools.internal/api/v1/documents/doc%201/search"
+        assert transport.calls[0]["payload"]["params"]["doc_id"] == "doc 1"
+
+    async def test_a_missing_path_parameter_is_reported(self):
+        adapter = RuntimeOfficeAdapter(
+            "https://agtools.internal", transport=_RecordingTransport(),
+            workspace_enabled=lambda _service: True,
+            workspace_verifier=lambda _ws, _scope: None,
+            endpoint_overrides=RuntimeOfficeAdapter.AGTOOLS_ENDPOINT_OVERRIDES,
+        )
+        with pytest.raises(OfficeAdapterError) as excinfo:
+            await adapter.invoke(
+                "workspace.rag.search", {"workspace_id": "ws-1", "query": "x"}, call_scope=_scope(),
+            )
+        assert excinfo.value.code == "missing_parameter"
