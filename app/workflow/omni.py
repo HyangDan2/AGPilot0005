@@ -33,6 +33,7 @@ from typing import Any, Dict, List, Mapping, Optional
 from app.tools.registry import registry
 from app.workflow.hooks import HookEvent
 from app.workflow.runtime import WorkflowRunRequest, WorkflowRunResult, WorkflowRuntimeError
+from app.workflow.safety import ExecutionContext
 
 __all__ = [
     "WORKFLOW_CAPABILITY_ID",
@@ -212,10 +213,32 @@ class OmniRuntimeBridge:
             capabilities.extend(runtime.office.capabilities)
         policy = getattr(self.service, "tool_policy", None)
         service_id = getattr(scope, "service_id", None) if scope is not None else None
+        # FIX-04: an MCP capability is only visible when the caller may use that server.
+        accessible_servers: Optional[set] = None
+        if runtime.mcp is not None and scope is not None:
+            try:
+                context = ExecutionContext(
+                    tenant_id=str(getattr(scope, "tenant_id", "") or ""),
+                    owner_id=str(getattr(scope, "owner_id", "") or ""),
+                    service_id=(str(getattr(scope, "service_id", None)) if getattr(scope, "service_id", None) else None),
+                )
+                accessible_servers = set(runtime.mcp.servers(context))
+            except Exception:  # noqa: BLE001 - an unreadable ACL shows nothing
+                accessible_servers = set()
         if runtime.registry is not None:
             for spec in runtime.registry.list_specs():
                 if spec.capability in capabilities:
                     continue
+                if spec.source == "mcp":
+                    parts = spec.qualified_name.split(".")
+                    if accessible_servers is None and scope is not None:
+                        continue  # no verified scope -> no remote tool
+                    if accessible_servers is not None and (
+                        len(parts) < 3 or parts[1] not in accessible_servers
+                    ):
+                        continue
+                    if scope is None and len(parts) >= 3:
+                        continue
                 if policy is not None and service_id:
                     try:
                         allowed, _reason = policy.is_tool_allowed(spec.qualified_name, service_id)
@@ -255,6 +278,27 @@ class OmniRuntimeBridge:
                 "workflow_capabilities_required",
                 "execution_mode=workflow needs an explicit capability list",
                 http_status=422,
+            )
+        # FIX-04: the capability list the planner sees is the caller's slice, not the body's.
+        from app.workflow.capability_scope import ScopedCapabilityIndex, scope_to_context
+
+        index = ScopedCapabilityIndex(
+            registry=getattr(self.runtime, "registry", None),
+            mcp=getattr(self.runtime, "mcp", None),
+            office=getattr(self.runtime, "office", None),
+            tool_policy=getattr(self.service, "tool_policy", None),
+        )
+        scoped = scope_to_context(
+            scope,
+            conversation_id=getattr(agent_request, "conversation_id", None),
+            workspace_id=(str(getattr(agent_request, "workspace_id", "") or "") or None),
+        )
+        explicit, refused = index.filter_requested(explicit, scoped, scope=scope)
+        if refused:
+            raise WorkflowRuntimeError(
+                "capability_not_permitted",
+                ", ".join(sorted(refused)),
+                http_status=403,
             )
         workflow_context = dict(getattr(agent_request, "workflow", None) or {})
         if getattr(agent_request, "conversation_id", None):
@@ -305,7 +349,7 @@ class OmniRuntimeBridge:
             return None
         context: Dict[str, Any] = {}
         try:
-            context["capabilities"] = self.available_capabilities()
+            context["capabilities"] = self.available_capabilities(scope)
         except Exception:  # noqa: BLE001 - a broken catalogue must not break chat
             context["capabilities"] = []
         try:
@@ -335,10 +379,22 @@ class OmniRuntimeBridge:
             ] if runtime.registry is not None else []
         except Exception:  # noqa: BLE001
             mcp_tools = []
-        context["mcp"] = {
-            "servers": list(runtime.mcp.servers()) if runtime.mcp is not None else [],
-            "tools": mcp_tools,
-        }
+        # FIX-04: the chat context only carries the servers/credentials this caller owns.
+        try:
+            context["mcp"] = {
+                "servers": [],
+                "tools": [],
+            }
+            execution_context = self._execution_context(agent_request, scope)
+            if runtime.mcp is not None and execution_context is not None:
+                accessible = set(runtime.mcp.servers(execution_context))
+                context["mcp"]["servers"] = sorted(accessible)
+                context["mcp"]["tools"] = [
+                    name for name in mcp_tools
+                    if name.split(".")[1] in accessible
+                ]
+        except Exception:  # noqa: BLE001 - an unreadable ACL exposes nothing
+            context["mcp"] = {"servers": [], "tools": []}
         try:
             context["registry"] = runtime.registry.describe() if runtime.registry is not None else {}
         except Exception:  # noqa: BLE001
@@ -356,23 +412,13 @@ class OmniRuntimeBridge:
         """FIX-05: the shared stack as an executable tool runtime for the Omni path."""
         from app.workflow.authorization import RuleEnforcer
         from app.workflow.omni_tools import OmniToolRuntime
-        from app.workflow.safety import ExecutionContext
 
         runtime = self.runtime
         try:
             legacy_names = {tool.name for tool in registry.list_tools(service=getattr(scope, "service_id", None))}
         except Exception:  # noqa: BLE001
             legacy_names = set()
-        try:
-            execution_context = ExecutionContext(
-                tenant_id=str(getattr(scope, "tenant_id", "") or ""),
-                owner_id=str(getattr(scope, "owner_id", "") or ""),
-                service_id=(str(getattr(scope, "service_id", None)) if getattr(scope, "service_id", None) else None),
-                conversation_id=getattr(agent_request, "conversation_id", None),
-                workspace_id=(str(getattr(agent_request, "workspace_id", "") or "") or None),
-            )
-        except Exception:  # noqa: BLE001 - an invalid identity is no scope at all
-            execution_context = None
+        execution_context = self._execution_context(agent_request, scope)
         return OmniToolRuntime(
             registry=runtime.registry,
             mcp=runtime.mcp,
@@ -384,7 +430,33 @@ class OmniRuntimeBridge:
             workspace_id=(str(getattr(agent_request, "workspace_id", "") or "") or None),
             legacy_names=legacy_names,
             tool_policy=getattr(self.service, "tool_policy", None),
+            # FIX-01: the shared Approval Authority verifies any approval a caller holds.
+            # A plain chat holds none, so a side-effecting tool fails closed with
+            # ``approval_required`` and is deferred to the workflow approval gate.
+            approvals=getattr(runtime, "approvals", None),
+            approval_grants={},
         )
+
+    @staticmethod
+    def _execution_context(agent_request: Any, scope: Any) -> Any:
+        """The verified tenant/owner/service/conversation/workspace of this call, or ``None``.
+
+        Nothing here comes from the request body except identifiers the server already bound
+        (conversation/workspace), and an unusable identity yields no scope at all - which
+        every catalogue filter treats as "no tools" (FIX-04, fail-closed).
+        """
+        from app.workflow.safety import ExecutionContext
+
+        try:
+            return ExecutionContext(
+                tenant_id=str(getattr(scope, "tenant_id", "") or ""),
+                owner_id=str(getattr(scope, "owner_id", "") or ""),
+                service_id=(str(getattr(scope, "service_id", None)) if getattr(scope, "service_id", None) else None),
+                conversation_id=getattr(agent_request, "conversation_id", None),
+                workspace_id=(str(getattr(agent_request, "workspace_id", "") or "") or None),
+            )
+        except Exception:  # noqa: BLE001 - an invalid identity is no scope at all
+            return None
 
     async def dispatch_session_start(self, agent_request: Any, scope: Any) -> None:
         """Run ``session_start`` on the common hook registry (fail-open for a plain chat)."""

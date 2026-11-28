@@ -575,12 +575,19 @@ class RuntimeOfficeAdapter(OfficeCapabilityAdapter):
     is_mock: ClassVar[bool] = False
 
     ENDPOINTS: ClassVar[Dict[str, str]] = {
-        "workspace.rag.search": "/api/v1/search",
+        # R2.1 (`feat/r21-document-knowledge-engine`) is the knowledge owner: the federated
+        # search route is ``POST /api/v1/knowledge/search`` (``dk/v1``), not a workspace-wide
+        # ``/api/v1/search``.  The AGTools document-scoped route remains available through
+        # ``AGTOOLS_ENDPOINT_OVERRIDES`` for a pre-R2.1 deployment.
+        "workspace.rag.search": "/api/v1/knowledge/search",
         "office.xlsx.analyze": "/api/v1/xlsx/analyze",
         "office.docx.compare": "/api/v1/docx/compare",
         "office.pptx.generate": "/api/v1/pptx/generate",
         "workspace.file.write": "/api/v1/workspace/files",
     }
+
+    #: R2.1 knowledge contract version this adapter speaks (``docs/r21/DOCUMENT_KNOWLEDGE_CONTRACT.md``).
+    KNOWLEDGE_CONTRACT: ClassVar[str] = "dk/v1"
 
     #: AGPilot0006 `98113bc` provides ``workspace.rag.search`` as **document-scoped**
     #: ``POST /api/v1/documents/{doc_id}/search`` (``r3-capability/v1`` manifest, tool
@@ -728,6 +735,92 @@ class RuntimeOfficeAdapter(OfficeCapabilityAdapter):
         headers.update(self._scope_headers())
         return headers
 
+    def _is_knowledge_route(self, capability: str) -> bool:
+        """True when this capability speaks the R2.1 ``dk/v1`` body (no R3 envelope)."""
+        endpoint = self.endpoint_for(capability) or ""
+        return endpoint.startswith("/api/v1/knowledge")
+
+    def _knowledge_search_body(self, payload: Mapping[str, Any]) -> Dict[str, Any]:
+        """Map the R3 ``workspace.rag.search`` call onto ``FederatedSearchRequest``.
+
+        R3 carries ``workspace_id``/``query``/``limit``/``filters`` and (for a document-scoped
+        call) ``doc_id``.  R2.1 expects ``query``/``mode``/``top_k``/``filters`` plus the
+        federated scope (``workspace_id``, ``conversation_id``, ``sources``,
+        ``document_ids``).  Nothing is invented: a missing workspace stays missing and R2.1
+        refuses it with its own ``workspace_required`` code.
+        """
+        filters = payload.get("filters") or {}
+        if not isinstance(filters, Mapping):
+            filters = {}
+        body: Dict[str, Any] = {
+            "query": str(payload.get("query") or ""),
+            "mode": str(payload.get("mode") or "hybrid"),
+            "top_k": int(payload.get("limit") or payload.get("top_k") or 8),
+            "filters": dict(filters),
+            "workspace_id": payload.get("workspace_id"),
+            "sources": list(payload.get("sources") or ("workspace", "session_attachment")),
+        }
+        scope = current_adapter_scope.get()
+        conversation_id = payload.get("conversation_id")
+        if conversation_id is None and scope is not None:
+            conversation_id = getattr(scope, "conversation_id", None)
+        if conversation_id:
+            body["conversation_id"] = conversation_id
+        document = payload.get("doc_id") or payload.get("document_id")
+        if document:
+            body["document_ids"] = [str(document)]
+        if payload.get("file_ids"):
+            body["file_ids"] = [str(item) for item in payload["file_ids"]]
+        return body
+
+    def _unwrap_knowledge_search(self, capability: str, response: Mapping[str, Any]) -> OfficeResult:
+        """Turn an R2.1 ``SearchResponse`` into the hit envelope the workflow already reads."""
+        error = response.get("error")
+        if isinstance(error, Mapping):
+            raise OfficeAdapterError(str(error.get("code") or "knowledge_error"), str(error.get("message") or "")[:200])
+        results = response.get("results") or []
+        hits: List[Dict[str, Any]] = []
+        for item in results:
+            if not isinstance(item, Mapping):
+                continue
+            document = item.get("document") if isinstance(item.get("document"), Mapping) else {}
+            citation = item.get("citation") if isinstance(item.get("citation"), Mapping) else {}
+            locator = item.get("locator") if isinstance(item.get("locator"), Mapping) else {}
+            hits.append({
+                "path": document.get("metadata", {}).get("path") if isinstance(document.get("metadata"), Mapping) else None,
+                "name": document.get("name"),
+                "document_id": document.get("document_id"),
+                "namespace": document.get("namespace"),
+                "revision": document.get("revision"),
+                "hit_id": item.get("hit_id"),
+                "chunk_id": item.get("chunk_id"),
+                "score": item.get("score"),
+                "snippet": item.get("excerpt"),
+                "citation_ref": citation.get("citation_id"),
+                "citation_id": citation.get("citation_id"),
+                "locator": dict(locator),
+                "matched_by": list(item.get("matched_by") or ()),
+            })
+        total = int(response.get("total_matches") or len(hits))
+        return OfficeResult(
+            capability=capability,
+            ok=True,
+            adapter=self.name,
+            untrusted=True,
+            data={
+                "hits": hits,
+                "hit_count": len(hits),
+                "total_candidates": total,
+                "truncated": total > len(hits),
+                "contract_version": response.get("contract_version") or self.KNOWLEDGE_CONTRACT,
+                "mode_requested": response.get("mode_requested"),
+                "mode_effective": response.get("mode_effective"),
+                "degraded": bool(response.get("degraded")),
+                "degradation_reason": response.get("degradation_reason"),
+                "warnings": list(response.get("warnings") or ()),
+            },
+        )
+
     async def _call(self, capability: str, payload: Mapping[str, Any]) -> OfficeResult:
         url = self._render_url(capability, payload)
         if url is None:
@@ -737,8 +830,9 @@ class RuntimeOfficeAdapter(OfficeCapabilityAdapter):
         # prove its scope (FIX-02).
         if current_adapter_authorization.get() == 0:
             self.authorize_call(capability, payload, current_adapter_scope.get())
-        body = {"capability": capability, "params": dict(payload)}
-        self.calls.append({"capability": capability, "url": url})
+        native = self._is_knowledge_route(capability)
+        body = self._knowledge_search_body(payload) if native else {"capability": capability, "params": dict(payload)}
+        self.calls.append({"capability": capability, "url": url, "contract": self.KNOWLEDGE_CONTRACT if native else "r3-capability/v1"})
         last_error_code = "unavailable"
         last_error_detail = ""
         attempts = self.max_retries + 1
@@ -759,6 +853,8 @@ class RuntimeOfficeAdapter(OfficeCapabilityAdapter):
                 elif status >= 400:
                     raise OfficeAdapterError("upstream_rejected", f"{capability} status={status}")
                 else:
+                    if native:
+                        return self._unwrap_knowledge_search(capability, response if isinstance(response, Mapping) else {})
                     return self._unwrap(capability, response)
             if attempt + 1 < attempts and self._retry_delay > 0:
                 await asyncio.sleep(self._retry_delay)

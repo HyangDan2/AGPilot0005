@@ -145,6 +145,8 @@ class MCPServerConfig(BaseModel):
     workdir_root: Optional[str] = None
     script_roots: Tuple[str, ...] = ()
     trusted_bin_dirs: Tuple[str, ...] = ()
+    #: FIX-02: extra host paths the sandboxed child may read (declared resource roots).
+    resource_roots: Tuple[str, ...] = ()
 
     @field_validator("server_id")
     @classmethod
@@ -162,7 +164,7 @@ class MCPServerConfig(BaseModel):
             raise ValueError("invalid_mcp_transport")
         return normalized
 
-    @field_validator("allowed_tools", "script_roots", "trusted_bin_dirs", mode="before")
+    @field_validator("allowed_tools", "script_roots", "trusted_bin_dirs", "resource_roots", mode="before")
     @classmethod
     def _string_tuple(cls, value: Any) -> Tuple[str, ...]:
         if value is None:
@@ -213,6 +215,10 @@ class MCPServerConfig(BaseModel):
             raise ValueError(f"invalid_mcp_tool_policy: {','.join(sorted(unknown))}")
         if self.workdir_root is not None and not os.path.isabs(self.workdir_root):
             raise ValueError("mcp_workdir_root_must_be_absolute")
+        if self.allow_unsandboxed_stdio and not self._unsandboxed_allowed_here():
+            # FIX-02: production never accepts an unsandboxed stdio opt-in, so a declaration
+            # that carries one is refused at registration time (explicit refusal, not silence).
+            raise ValueError("mcp_unsandboxed_stdio_forbidden")
         try:
             if self.transport == "streamable_http":
                 validate_endpoint(target, allowed_hosts=self.allowed_hosts,
@@ -226,6 +232,12 @@ class MCPServerConfig(BaseModel):
         except MCPSecurityError as exc:
             raise ValueError(exc.code) from exc
         return self
+
+    def _unsandboxed_allowed_here(self) -> bool:
+        """FIX-02: is this deployment allowed to accept the unsandboxed test/local opt-in?"""
+        from app.workflow.isolation import unsandboxed_stdio_forbidden_in_production
+
+        return not unsandboxed_stdio_forbidden_in_production()
 
     @property
     def access(self) -> MCPServerAccess:
@@ -250,6 +262,7 @@ class MCPServerConfig(BaseModel):
                 "required": self.sandbox_required,
                 "allow_unsandboxed_stdio": self.allow_unsandboxed_stdio,
                 "allow_network": self.sandbox_allow_network,
+                "resource_roots": list(self.resource_roots),
             },
         }
 
@@ -429,6 +442,7 @@ def default_client_factory(config: MCPServerConfig, secret: Optional[str]) -> MC
             workdir_root=config.workdir_root,
             script_roots=config.script_roots,
             trusted_bin_dirs=config.trusted_bin_dirs or None,
+            read_only_paths=config.resource_roots,
         )
     return StreamableHTTPMCPClient(
         config.command_or_url,
@@ -514,6 +528,36 @@ class MCPClientManager:
             server_id for server_id, config in sorted(self._configs.items())
             if context is None or config.access.matches(context)
         ]
+
+    def accessible_servers(
+        self, context: Optional[ExecutionContext], *, admin_owner: bool = False,
+    ) -> List[str]:
+        """Servers this caller may see, with an explicit owner-widening for an admin role (FIX-04).
+
+        ``admin_owner`` widens only the *owner* dimension and only inside the caller's own
+        tenant + allowed services; it never crosses a tenant and never turns an unverified
+        context into "everything" (a ``None`` context still sees only ``shared`` servers).
+        """
+        visible: List[str] = []
+        for server_id, config in sorted(self._configs.items()):
+            access = config.access
+            if access.shared:
+                visible.append(server_id)
+                continue
+            if context is None:
+                continue
+            if access.tenant_id is not None and str(access.tenant_id) != str(context.tenant_id):
+                continue
+            if access.owner_id is not None and not admin_owner and str(access.owner_id) != str(context.owner_id):
+                continue
+            if (
+                access.service_id is not None
+                and context.service_id is not None
+                and str(access.service_id) != str(context.service_id)
+            ):
+                continue
+            visible.append(server_id)
+        return visible
 
     def servers_for(self, context: ExecutionContext) -> List[str]:
         return self.servers(context)

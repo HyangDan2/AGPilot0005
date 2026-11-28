@@ -1332,7 +1332,7 @@ class TestFix08R21AdapterContract:
 
         async def transport(method, url, headers, payload, timeout):
             seen.append({"method": method, "url": url, "headers": headers, "payload": payload})
-            return 200, {"ok": True, "capability": "workspace.rag.search", "data": {"hits": []}}
+            return 200, {"contract_version": "dk/v1", "query": "pricing", "total_matches": 0, "results": []}
 
         adapter = RuntimeOfficeAdapter(
             "https://agtools.internal", transport=transport, token_provider=lambda: "svc-token-123",
@@ -1344,20 +1344,28 @@ class TestFix08R21AdapterContract:
         result = await adapter.invoke(
             "workspace.rag.search", {"workspace_id": "ws-1", "query": "pricing"}, call_scope=scope,
         )
-        assert result.data == {"hits": []}
+        assert result.data["hits"] == []
         headers = seen[0]["headers"]
         assert headers["X-HD2Lab-Tenant"] == "tenant-a"
         assert headers["X-HD2Lab-User"] == "user-1"
         assert headers["X-HD2Lab-Service"] == "agcore"
         assert headers["Authorization"] == "Bearer svc-token-123"
         assert "svc-token-123" not in repr(scope)
+        # R2.1 contract: the federated search body carries the scope, not an R3 envelope.
+        assert seen[0]["url"].endswith("/api/v1/knowledge/search")
+        assert seen[0]["payload"]["workspace_id"] == "ws-1"
 
     async def test_runtime_step_fails_explicitly_instead_of_returning_mock_data(self):
         calls: List[str] = []
 
         async def transport(method, url, headers, payload, timeout):
-            calls.append(payload.get("capability"))
-            return 200, {"ok": True, "capability": payload.get("capability"), "data": {"hits": [{"path": "x"}]}}
+            calls.append(url.rsplit("/api/v1/", 1)[-1])
+            if url.endswith("/knowledge/search"):
+                return 200, {"contract_version": "dk/v1", "query": "x", "total_matches": 1, "results": [
+                    {"hit_id": "h1", "document": {"document_id": "doc-1", "name": "x.md"},
+                     "excerpt": "x", "score": 0.9},
+                ]}
+            return 200, {"ok": True, "capability": "office.xlsx.analyze", "data": {"hits": [{"path": "x"}]}}
 
         adapter = RuntimeOfficeAdapter(
             "https://agtools.internal", transport=transport,
@@ -1384,8 +1392,8 @@ class TestFix08R21AdapterContract:
         )
         assert result.status == "failed"
         assert result.error["code"] == "capability_unavailable"
-        assert "office.xlsx.analyze" not in calls       # nothing was sent for a not-provided capability
-        assert "workspace.rag.search" in calls
+        assert "xlsx/analyze" not in calls      # nothing was sent for a not-provided capability
+        assert "knowledge/search" in calls
 
     def test_mock_adapter_is_unavailable_in_production(self):
         production = MockOfficeAdapter(environment="production")

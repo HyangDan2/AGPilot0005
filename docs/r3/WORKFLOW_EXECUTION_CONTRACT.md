@@ -1340,3 +1340,180 @@ R3 Adapter 계약을 대조한 결과와, 실 연결 시 필요한 조치:
 4. **R2.1 실제 Adapter 엔드포인트** — `RuntimeOfficeAdapter.ENDPOINTS`는 AGPilot0006 `98113bc` 계약 기준이며
    실제 라우트 개통 시 재확인 필요.
 5. HD2AI Workflow UI 통합(AGPilot0011) — §18.9-2 유지.
+
+## 20. WO-R3-PREDEV-FIX-04 — Final Handoff Gate (2026-11-28)
+
+FIX-01~05 백엔드 계약 정합과 R2.1 최신 Knowledge 계약(`feat/r21-document-knowledge-engine`
+`60a163f`) 확인 결과를 확정한다. 이 WO는 신규 기능을 만들지 않는다: 이미 선언된 계약을 실제
+실행 경로에서 집행하고, HD2AI(`AGPilot0011`)가 요청한 두 엔드포인트를 맞춘다.
+
+### 20.0 신규/변경 파일
+
+| 구분 | 파일 | 내용 |
+|---|---|---|
+| 신규 | `app/workflow/capability_scope.py` | FIX-04 `ScopedCapabilityIndex` — REST/Planner/Omni 공용 스코프 필터 |
+| 신규 | `app/workflow/events_journal.py` | FIX-05 `EventJournal` — run별 `seq`/`event_id` 이벤트 저널(재연결 재생) |
+| 신규 | `app/workflow/evidence.py` | R2.1 `EvidenceCoverage` 연결 — 실제 검색 결과 기반 소스 증거 |
+| 변경 | `app/workflow/omni_tools.py` | FIX-01 공통 실행 승인 게이트, FIX-03 레거시 도구 공통 규칙/훅/예산 |
+| 변경 | `app/tools/dispatcher.py` | FIX-03 레거시 경로에 Rules·Hooks·Budget 집행 |
+| 변경 | `app/workflow/omni.py` | FIX-01 Approval Authority 주입, FIX-04 공용 카탈로그 스코프 필터 |
+| 변경 | `app/workflow/isolation.py` | FIX-02 최소 노출 샌드박스·보호 경로·production unsandboxed 거부 |
+| 변경 | `app/workflow/transport.py` | FIX-02 read 격리 필수 판정, 선언된 resource root만 노출 |
+| 변경 | `app/workflow/mcp.py` | `resource_roots`, `accessible_servers()`, production opt-in 거부 |
+| 변경 | `app/workflow/runtime.py` | FIX-05 이벤트 저널 발행·`reject()`, R2.1 증거 커버리지 기록 |
+| 변경 | `app/api/workflow.py` | FIX-04 `/tools`·`/plan`·`/runs` 스코프 필터, FIX-05 `/events`·`/reject` |
+| 변경 | `app/workflow/office_adapter.py` | R2.1 `dk/v1` federated search 계약(엔드포인트·body·응답 매핑) |
+| 테스트 | `tests/test_r3_fix04_gate.py` | 신규 36건 |
+| 테스트 | `tests/test_r3_engines.py`, `tests/test_r3_fix01_hardening.py` | R2.1 계약에 맞춘 3건 조정 + AGTools override 회귀 1건 추가 |
+
+### 20.1 FIX-01 (P0) Common Tool Approval
+
+- `OmniToolRuntime.policy_for()`가 도구의 **spec**에서 permission/side effect를 확정하고,
+  `side_effect ∈ {write, external, destructive}` 또는 `approval_required` 또는
+  `RuleEnforcer.needs_approval()`이면 승인 필요로 판정한다. 모델이 준 인자로 정책을 바꾸지 않는다.
+- `check_tool(name, arguments)`가 **실행 직전** 승인을 검증한다.
+  - 승인 토큰이 없으면 `approval_required`로 차단하고 `context.delegation="workflow"`로
+    기존 Workflow 승인 경로를 가리킨다(채팅에는 승인 채널이 없으므로 fail-closed).
+  - 토큰이 있으면 `ApprovalAuthority.verify_user_approval()`로 검증한다. `capability`와
+    `args_hash`(정확한 인자)에 결속되므로 `a.md` 승인이 `b.md`를 열지 못한다.
+    검증기(`approvals`)가 없으면 `approval_unverifiable`로 거부한다.
+- MCP 호출은 검증된 승인이 있을 때만 `user_approved=True`다(이전에는 승인 불필요 도구에
+  `user_approved=True`를 보내는 역전된 표현이 있었다).
+- `ToolDispatcher`는 이 거부를 도구 오류(`approval_required`)로 변환해 모델/클라이언트에 전달한다.
+- 모델 정의(`definitions()`)에는 승인 필요 도구에 `[requires human approval: use a workflow
+  run for this tool]`이 붙어, 모델이 반복 시도하지 않는다.
+- 증빙: `TestFix04CommonToolApproval` (9).
+
+### 20.2 FIX-02 (P0) MCP Sandbox Confidentiality
+
+- `build_sandboxed_argv()`의 bwrap 인자에서 **`--ro-bind / /`를 제거**했다. 자식은 다음만 본다.
+  - 실행 파일 디렉터리, `/usr/lib*`, `/usr/local/lib`, `/usr/share/zoneinfo`
+  - 최소 설정 **파일**: `/etc/ld.so.cache`, `/etc/ld.so.conf(.d)`, `/etc/passwd`, `/etc/group`,
+    `/etc/nsswitch.conf`, `/etc/localtime`, `/etc/ssl/certs`, `/etc/resolv.conf`, `/etc/hosts`
+  - 선언된 `resource_roots`(있을 때), 그리고 자신의 0700 작업 디렉터리(rw)
+- `protected_paths()`는 저장소 `data/`(체크포인트·원장·`*.db`), 관리 Workspace 루트,
+  `~/.ssh`·`~/.aws`·`~/.gnupg`·`~/.config`·`~/.netrc`·`~/.docker`·`~/.kube`,
+  `/etc/shadow`·`/etc/gshadow`·`/etc/sudoers`를 포함한다. `sandbox_read_paths()`는 이 경로를
+  허용 목록에서 제외하고, `resource_roots`가 보호 경로로 해석되면
+  `mcp_resource_path_forbidden`으로 **거부**한다(조용히 포함하지 않는다).
+- **읽기 격리를 보장하지 못하면 stdio를 켜지 않는다**: `SandboxCapability.confines_reads`가
+  참일 때만 샌드박스 실행으로 간주한다. `unshare`(네트워크만 분리)와 `firejail`(운영자 검토
+  프로필 필요)은 `confines_reads=False`로 보고되어 stdio가 차단된다.
+- **production에서 unsandboxed opt-in 금지**: `unsandboxed_stdio_forbidden_in_production()`
+  (`production`/`prod`/`live`)이면 `allow_unsandboxed_stdio` 선언은 등록 단계에서
+  `mcp_unsandboxed_stdio_forbidden`으로 거부되고, 실행 단계에서도
+  `MCPTransportError("mcp_unsandboxed_stdio_forbidden")`로 프로세스를 만들지 않는다.
+  환경변수 `AGCORE_MCP_STDIO_ALLOW_UNSANDBOXED`도 production에서는 효력이 없다.
+- macOS `sandbox-exec` 프로필도 무제한 `(allow file-read*)`를 제거하고 노출 경로별
+  `(subpath ...)`/`(literal ...)`만 허용한다.
+- 증빙: `TestFix04SandboxConfidentiality` (6).
+
+### 20.3 FIX-03 (P1) Unified Execution Policy
+
+- `ToolDispatcher`의 레거시 경로가 실행 전에 `OmniToolRuntime.check_legacy_tool()`을 호출한다.
+  - 공통 `RuleEnforcer`의 `tools.deny`/`tools.allow`/`tools.approval_required`/`limits.max_tool_calls`
+  - 공통 도구 예산(`note_tool_call()`) — 레거시/통합 도구가 **하나의 카운터**를 공유한다
+  - 규칙이 승인을 강제한 레거시 도구는 R2의 서버측 실행 승인(`AgentRunRequest.approvals` /
+    `current_run_approvals` contextvar)이 있을 때만 실행된다. 모델이 준 `confirm` 플래그는
+    여전히 승인으로 인정하지 않는다(R2-INT-FIX-03-BE 유지).
+- 공통 `before_tool_call`/`after_tool_call` 훅이 레거시 도구 앞뒤에서 발화하고, FAIL_CLOSED 훅이
+  막으면 핸들러에 도달하지 않는다.
+- 기존 R2 인증·Workspace Binding(`app/core/auth.py`, `app/workspace/binding.py`)은 변경하지 않는다.
+- 증빙: `TestFix04UnifiedExecutionPolicy` (4).
+
+### 20.4 FIX-04 (P1) Scoped Capability Discovery
+
+- `ScopedCapabilityIndex`가 단일 필터다. 입력은 **검증된** `ExecutionContext`와 MCP 서버 ACL이며,
+  요청 body로 넓힐 수 없다. 검증된 스코프가 없으면 카탈로그는 **빈 목록**이다(와일드카드 아님).
+- REST `GET /agent/workflows/tools`: 이 호출자가 볼 수 있는 도구/카파빌리티/서버 수만 반환한다.
+  `registry.describe()`(전역 네임스페이스 이름 포함)는 더 이상 그대로 노출하지 않고
+  `registry_summary()`(스코프 내 집계)로 대체했다. 스코프 해석 실패는 `403
+  execution_scope_unavailable`이다.
+- `POST /agent/workflows/plan`·`POST /agent/workflows/runs`: 요청한 `capabilities`를 스코프 허용
+  집합과 교집합하고, 허용되지 않은 카파빌리티가 있으면 **조용히 버리지 않고** `403
+  capability_not_permitted`(`context.refused`)로 거부한다. Planner 프롬프트는 그 결과만 본다.
+- Omni 프롬프트: `shared_services`의 `capabilities`/`mcp.servers`/`mcp.tools`가 같은 필터를 통과하고,
+  `workflow_request()`의 `capabilities`도 실행 전에 필터링된다(`403 capability_not_permitted`).
+- 관리자 역할은 **같은 tenant 안에서 owner 차원만** 넓힌다(`accessible_servers(admin_owner=True)`).
+  tenant·service 경계는 넓히지 않는다.
+- 증빙: `TestFix04ScopedCapabilityDiscovery` (7).
+
+### 20.5 FIX-05 API 계약 정합 (HD2AI `r3-wf/v1`)
+
+HD2AI(`AGPilot0011`, `docs/r3/HD2AI_R3_WORKFLOW_CONTRACT.md` §4·§5·§11)가 요청한 두 가지:
+
+| 요구 | AGCore 구현 | 의미 |
+|---|---|---|
+| `GET {workflows}/runs/{run_id}/events` + `Last-Event-ID` (410 `event_replay_expired`) | `GET /agent/workflows/runs/{run_id}/events` (`Last-Event-ID` 헤더 또는 `?after=`) | 저널에서 그 이후 이벤트를 `id:`+`seq`로 재생하고, 실행 중이면 하트비트로 계속 따라간다. 서로 다른 tenant/owner의 run은 404(존재하지 않는 run과 동일). |
+| 승인 거절 전용 의미 | `POST /agent/workflows/runs/{run_id}/reject` | `202 {approval_id, accepted: true, status}`. **cancel과 분리**: 대기 중 단계를 `approval_rejected`로 실패 기록하고(부작용 없음) 게이트를 지우며 run을 `failed`로 종료한다. 승인과 동일하게 사람 principal만 가능하다. |
+
+- `EventJournal`은 run별 단조 증가 `seq`와 `evt_{run_id}_{seq}` id를 부여하고, 스트림 프레임도 같은
+  `id:`/`seq`를 싣는다. 재생 불가(프로세스 재시작·보존 창 초과·알 수 없는 id)는 `410
+  event_replay_expired`(+ `snapshot` 경로)이며, 클라이언트는 스냅샷 폴백으로 간다.
+- 저널 보존: run당 2,000건, 프로세스당 512 run(초과 시 오래된 run부터 evict → 재생 시 410).
+  영속 저장이 아니라는 사실을 숨기지 않는다(`GET /runs/{run_id}` 스냅샷이 정본).
+- `/approvals/{approval_id}`(choice=`reject`) 표기는 채택하지 않았다. HD2AI의 기본 전략은
+  `/approve`+`/resume`(승인)과 `/reject`(거절)이며, 프론트의 `approval-endpoint` 전략은 여전히
+  feature flag 뒤에 있다. `edit_plan`도 미구현이다.
+- 증빙: `TestFix04EventReplay` (4), `TestFix04ApprovalReject` (3).
+
+### 20.6 R2.1 최신 Knowledge 계약 (AGPilot0006 `60a163f`) — 확인과 연결
+
+`origin/feat/r21-document-knowledge-engine`의 실제 tip은 `60a163f`(이전 `98113bc` 매니페스트가
+아니다)이며, `1363cad`(dk/v1 동결) → `59676b2`(wire smoke) → `60a163f`(통합 참조·증거 커버리지)다.
+
+| 항목 | R2.1 실제 계약 (`60a163f`) | R3 Adapter 처리 |
+|---|---|---|
+| 라우트 | `POST /api/v1/knowledge/search` (prefix `/api/v1/knowledge`; `capabilities`/`read`/`context`/`artifacts*`/`vision/analyze`도 같은 라우터) | `RuntimeOfficeAdapter.ENDPOINTS["workspace.rag.search"] = "/api/v1/knowledge/search"` |
+| 요청 | `FederatedSearchRequest`: `query`, `mode(keyword\|vector\|hybrid)`, `top_k(1..50)`, `filters`, `document_ids[]`, `workspace_id`, `conversation_id`, `sources[workspace\|session_attachment]`, `file_ids[]`, `allow_degraded`, `rerank` | `_knowledge_search_body()`가 R3의 `query/limit/filters/workspace_id/doc_id`를 이 body로 매핑한다(스코프의 `conversation_id` 자동 첨부). `{capability, params}` 봉투는 보내지 않는다. |
+| 응답 | `SearchResponse`: `results[SearchHit{hit_id, document{namespace,document_id,name,revision,...}, locator, excerpt, score, matched_by, citation{citation_id}, chunk_id}]`, `total_matches`, `mode_effective`, `degraded`, `degradation_reason`, `warnings` | `_unwrap_knowledge_search()`가 기존 워크플로가 읽는 `hits[]`/`hit_count`/`truncated`/`contract_version`으로 매핑한다(`hits`는 planner 바인딩 `$outputs.research.hit_count` 호환 유지). |
+| 인증·게이트 | `resolve_caller_scope` + `AGCORE_KNOWLEDGE_ENABLED` + `AGCORE_KNOWLEDGE_ALLOWED_SERVICES` | 기존 `AdapterCallScope` 헤더(`X-HD2Lab-*`, `Authorization`)를 그대로 보낸다. `X-Access-Scope: admin`은 보내지 않는다(§19.12 유지). |
+| 하위호환 | AGTools 문서 단위 `POST /api/v1/documents/{doc_id}/search` | `endpoint_overrides=RuntimeOfficeAdapter.AGTOOLS_ENDPOINT_OVERRIDES`로 봉투 계약 유지(회귀 테스트 `test_agtools_document_scoped_override_keeps_the_envelope_contract`). |
+| Evidence Coverage | `app/knowledge/references.py`: `EvidenceCoverage(status not_requested\|covered\|partial\|missing, requested/covered/missing/failed, entries[EvidenceEntry{reference: DocumentReference, status covered\|missing\|failed, reads, search_calls, chunks, citation_refs, missing_reason, last_error_code}])`, `DocumentReference.citation_ref = "<source>:<document_id>@<revision>"` | `app/workflow/evidence.py:WorkflowEvidenceTracker`가 실제 `workspace.rag.search` step 결과의 hit를 선언 소스(id/name/citation_ref)와 대조해 항목별 커버리지를 기록한다. R2.1 타입이 import 가능하면(통합 브랜치) `EvidenceCoverage/EvidenceEntry/DocumentReference`로 검증·직렬화하고, R3 단독 브랜치에서는 같은 JSON 형태를 직접 만든다(`contract_source`로 구분). |
+
+증거 커버리지 결과는 `WorkflowRunResult.evidence_coverage`와 `trajectory.metadata.evidence_coverage`에
+실린다. `complete=false`면 `app/api/agent.py`가 run 상태를 `partial`로 매핑한다(§19.6 계약 유지).
+소스 본문을 실제로 읽지 않은 run은 여전히 `missing`/`partial`로 **정직하게** 보고하며, 완료로
+위장하지 않는다.
+
+### 20.7 검증 증빙 (2026-11-28)
+
+```
+$ /workspace/.venv-r2canvas/bin/python -m pytest \
+    tests/test_r3_engines.py tests/test_r3_workflow_acceptance.py \
+    tests/test_r3_fix01_hardening.py tests/test_r3_fix02_closure.py \
+    tests/test_r3_fix03_hardening.py tests/test_r3_fix04_gate.py -q
+323 passed
+
+$ /workspace/.venv-r2canvas/bin/python -m pytest -q
+1 failed, 747 passed
+# 유일한 실패: test_r1_2_final_addendum.py::test_add_02_...
+#  bootstrap.py:41 `_DummyNoop.create` — 5dbe010 이전부터 있던 선행 결함(R3 범위 밖)
+```
+
+시나리오 ↔ 테스트:
+
+| FIX-04 항목 | 테스트 |
+|---|---|
+| 20.1 공통 승인 | `TestFix04CommonToolApproval` (9) |
+| 20.2 샌드박스 기밀성 | `TestFix04SandboxConfidentiality` (6) |
+| 20.3 통합 실행 정책 | `TestFix04UnifiedExecutionPolicy` (4) |
+| 20.4 스코프 카파빌리티 | `TestFix04ScopedCapabilityDiscovery` (7) |
+| 20.5 이벤트 재생/거절 | `TestFix04EventReplay` (4), `TestFix04ApprovalReject` (3) |
+| 20.6 R2.1 계약·증거 | `TestFix04R21KnowledgeContract` (3) + `test_r3_engines` AGTools override |
+
+### 20.8 남은 항목 (정직한 미완)
+
+1. **통합 브랜치 실측** — `integration/r3-handoff-candidate`에서 R2.1 `app/knowledge/*`가 실제로
+   import되는 경로(`evidence.py`의 R2.1 검증)를 실행해 확인해야 한다. R3 단독 브랜치에서는
+   fallback JSON만 검증했다.
+2. **저널 영속성** — `EventJournal`은 프로세스 메모리다. 재시작 후 재연결은 `410`이며 클라이언트는
+   `GET /runs/{id}` 스냅샷으로 복구한다. 영속 저널은 후속 과제다.
+3. **`/approvals/{approval_id}`·`edit_plan`** — HD2AI `approval-endpoint` 전략은 미채택(feature
+   flag). 거절은 `/reject`가 정본이다.
+4. **Sandbox 실환경** — bwrap가 설치된 Linux 호스트에서 최소 노출 목록으로 stdio 서버가 실제
+   기동하는지(파이썬 인터프리터 의존 경로 포함) 실측 필요. 이 컨테이너는 `confines_reads=false`라
+   fail-closed 경로만 검증했다.
+5. **R2.1 운영 라우트 개통** — `/api/v1/knowledge/search`가 `AGCORE_KNOWLEDGE_ALLOWED_SERVICES`에
+   AGCore 서비스를 포함해야 실제 호출이 통과한다(배포 설정 확인 필요).
+6. HD2AI Workflow UI 통합(AGPilot0011) — §18.9-2 유지.

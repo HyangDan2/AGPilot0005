@@ -543,11 +543,14 @@ class TestMockOfficeAdapter:
 
 class TestRuntimeOfficeAdapter:
     async def test_contract_is_unwrapped(self):
+        """R2.1 (`dk/v1`) is the knowledge owner: the search body and response are native."""
         calls: List[Dict[str, Any]] = []
 
         async def transport(method, url, headers, payload, timeout):
             calls.append({"method": method, "url": url, "payload": payload})
-            return 200, {"ok": True, "capability": "workspace.rag.search", "data": {"hits": []}}
+            return 200, {
+                "contract_version": "dk/v1", "query": "pricing", "total_matches": 0, "results": [],
+            }
 
         adapter = RuntimeOfficeAdapter(
             "https://agtools.internal", transport=transport,
@@ -562,9 +565,41 @@ class TestRuntimeOfficeAdapter:
         result = await adapter.invoke(
             "workspace.rag.search", {"workspace_id": "ws-1", "query": "pricing"}, call_scope=scope,
         )
-        assert result.data == {"hits": []}
+        assert result.data["hits"] == []
+        assert result.data["hit_count"] == 0
+        assert result.data["contract_version"] == "dk/v1"
         assert result.untrusted is True
-        assert calls[0]["url"] == "https://agtools.internal/api/v1/search"
+        assert calls[0]["url"] == "https://agtools.internal/api/v1/knowledge/search"
+        # The R2.1 federated search body, not the R3 {capability, params} envelope.
+        assert calls[0]["payload"]["query"] == "pricing"
+        assert calls[0]["payload"]["workspace_id"] == "ws-1"
+        assert "capability" not in calls[0]["payload"]
+
+    async def test_agtools_document_scoped_override_keeps_the_envelope_contract(self):
+        """A pre-R2.1 AGTools deployment keeps its document-scoped route and envelope."""
+        calls: List[Dict[str, Any]] = []
+
+        async def transport(method, url, headers, payload, timeout):
+            calls.append({"url": url, "payload": payload})
+            return 200, {"ok": True, "capability": "workspace.rag.search", "data": {"hits": []}}
+
+        adapter = RuntimeOfficeAdapter(
+            "https://agtools.internal", transport=transport,
+            workspace_enabled=lambda _service: True, workspace_verifier=lambda _ws, _scope: None,
+            endpoint_overrides=RuntimeOfficeAdapter.AGTOOLS_ENDPOINT_OVERRIDES,
+        )
+        from app.workflow.office_adapter import AdapterCallScope
+
+        scope = AdapterCallScope(
+            tenant_id="tenant-a", owner_id="user-1", service_id="agcore", workspace_id="ws-1",
+        )
+        result = await adapter.invoke(
+            "workspace.rag.search",
+            {"workspace_id": "ws-1", "query": "pricing", "doc_id": "doc-42"},
+            call_scope=scope,
+        )
+        assert result.data == {"hits": []}
+        assert calls[0]["url"] == "https://agtools.internal/api/v1/documents/doc-42/search"
         assert calls[0]["payload"]["capability"] == "workspace.rag.search"
 
     async def test_capability_mismatch_is_rejected(self):

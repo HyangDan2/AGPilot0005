@@ -65,9 +65,12 @@ __all__ = [
     "SandboxCapability",
     "probe_sandbox",
     "build_sandboxed_argv",
+    "sandbox_read_paths",
+    "protected_paths",
     "create_sandbox_workdir",
     "validate_workdir",
     "stdio_allowed_without_sandbox",
+    "unsandboxed_stdio_forbidden_in_production",
 ]
 
 #: Interpreter/launcher names an operator may start over stdio.  Everything else (a shell,
@@ -500,6 +503,11 @@ class SandboxCapability:
     def available(self) -> bool:
         return bool(self.mechanism)
 
+    @property
+    def confines_reads(self) -> bool:
+        """FIX-02: only a mechanism that confines *file reads* may run stdio."""
+        return bool(self.mechanism) and bool(self.filesystem_isolation)
+
     def as_dict(self) -> Dict[str, Any]:
         return {
             "platform": self.platform,
@@ -538,13 +546,138 @@ def _unshare_usable() -> bool:
         return False
 
 
-def probe_sandbox(*, refresh: bool = False) -> SandboxCapability:
-    """Probe the host for a sandbox that can isolate a stdio MCP server (FIX-04).
+#: Read-only system paths a launcher genuinely needs.  Everything else on the host - the
+#: repository, ``data/*.db``, credentials, other workspaces - is deliberately absent from a
+#: sandboxed child (FIX-02): a third-party MCP server must not be able to read them.
+_MINIMAL_READ_PATHS: Tuple[str, ...] = (
+    "/usr/lib",
+    "/usr/lib64",
+    "/usr/local/lib",
+    "/usr/share/zoneinfo",
+    "/etc/ld.so.cache",
+    "/etc/ld.so.conf",
+    "/etc/ld.so.conf.d",
+    "/etc/passwd",
+    "/etc/group",
+    "/etc/nsswitch.conf",
+    "/etc/localtime",
+    "/etc/ssl/certs",
+    "/etc/ca-certificates",
+    "/etc/resolv.conf",
+    "/etc/hosts",
+    "/etc/hostname",
+)
 
-    A mechanism only counts when it can cut **network** access and confine the file system;
-    a launcher that merely starts a new session does not qualify, because the server would
-    still be able to reach the internal network.  The result is cached: probing spawns a
-    process and must not happen on every call.
+#: Host paths a stdio child must never be able to read, whatever it was asked to expose.
+#: The list is checked twice: while building the allowlist and again right before the bind.
+_PROTECTED_SUFFIX_PATHS: Tuple[str, ...] = (
+    "/.ssh",
+    "/.aws",
+    "/.gnupg",
+    "/.config",
+    "/.netrc",
+    "/.git-credentials",
+    "/.docker",
+    "/.kube",
+)
+_PROTECTED_FILES: Tuple[str, ...] = ("/etc/shadow", "/etc/gshadow", "/etc/sudoers")
+
+
+def protected_paths() -> Tuple[str, ...]:
+    """Paths no MCP child may read: repo data, credentials, workspace roots, home secrets.
+
+    ``AGCORE_MCP_PROTECTED_PATHS`` (``os.pathsep``-separated) adds deployment-specific
+    roots; the repository's own ``data/`` directory and the managed workspace root are
+    always included because that is where checkpoints, ledgers and user documents live.
+    """
+    roots: List[str] = []
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+    roots.append(os.path.join(repo_root, "data"))
+    for env_key in ("AGCORE_WORKSPACE_ROOT", "AGCORE_R2_WORKSPACE_ROOT"):
+        value = (os.environ.get(env_key) or "").strip()
+        if value:
+            roots.append(os.path.expanduser(value))
+    roots.append(os.path.join(repo_root, "workspace"))
+    extra = (os.environ.get("AGCORE_MCP_PROTECTED_PATHS") or "").strip()
+    if extra:
+        roots.extend(item.strip() for item in extra.split(os.pathsep) if item.strip())
+    home = os.path.expanduser("~")
+    if home and home != "~":
+        roots.extend(home + suffix for suffix in _PROTECTED_SUFFIX_PATHS)
+    roots.extend(_PROTECTED_FILES)
+    cleaned: List[str] = []
+    for item in roots:
+        real = os.path.realpath(item)
+        if real and real not in cleaned:
+            cleaned.append(real)
+    return tuple(cleaned)
+
+
+def sandbox_read_paths(
+    executable: str,
+    *,
+    extra_read: Iterable[str] = (),
+    protected: Optional[Iterable[str]] = None,
+) -> Tuple[str, ...]:
+    """The minimal set of host paths a sandboxed stdio child may read (FIX-02).
+
+    Only the launcher's own directory, the shared library/runtime directories and a short
+    list of system configuration *files* are exposed.  An explicitly declared resource
+    root is honoured only when it exists and does not resolve into a protected path; a
+    declaration that does is refused (``mcp_resource_path_forbidden``) instead of being
+    silently included.
+    """
+    blocked = tuple(protected) if protected is not None else protected_paths()
+    candidates: List[str] = []
+    resolved_executable = os.path.realpath(executable) if executable else ""
+    if resolved_executable:
+        candidates.append(os.path.dirname(resolved_executable))
+    candidates.extend(_MINIMAL_READ_PATHS)
+    for item in extra_read:
+        text = str(item or "").strip()
+        if not text:
+            continue
+        real = os.path.realpath(os.path.expanduser(text))
+        if not os.path.exists(real):
+            raise MCPSecurityError("mcp_resource_path_missing", real[:200])
+        if _under_dirs(real, blocked):
+            raise MCPSecurityError("mcp_resource_path_forbidden", real[:200])
+        candidates.append(real)
+    exposed: List[str] = []
+    for item in candidates:
+        real = os.path.realpath(item)
+        if real in exposed or not os.path.exists(real):
+            continue
+        if _under_dirs(real, blocked):
+            continue
+        exposed.append(real)
+    return tuple(exposed)
+
+
+def unsandboxed_stdio_forbidden_in_production() -> bool:
+    """True when an unsandboxed stdio opt-in must be refused outright (FIX-02).
+
+    ``production``/``prod``/``live`` never accept the test/local escape hatch, whatever the
+    server declaration or the environment variable says.
+    """
+    try:
+        from app.config import settings
+
+        environment = str(getattr(settings, "ENVIRONMENT", "") or "")
+    except Exception:  # noqa: BLE001 - a missing config module is not a production claim
+        environment = os.environ.get("AGCORE_ENV", "")
+    return environment.strip().lower() in ("production", "prod", "live")
+
+
+def probe_sandbox(*, refresh: bool = False) -> SandboxCapability:
+    """Probe the host for a sandbox that can isolate a stdio MCP server (FIX-04/FIX-02).
+
+    A mechanism only counts when it can cut **network** access *and* confine **file reads**.
+    ``unshare`` gives a network namespace but leaves the whole host file system readable, and
+    ``firejail`` needs an operator-reviewed profile before its read rules can be trusted, so
+    neither is reported as read-confining: stdio then stays disabled (fail-closed) instead
+    of handing a third-party server the repository, credentials and databases.  The result
+    is cached: probing spawns a process and must not happen on every call.
     """
     global _SANDBOX_CACHE
     if _SANDBOX_CACHE is not None and not refresh:
@@ -560,17 +693,18 @@ def probe_sandbox(*, refresh: bool = False) -> SandboxCapability:
         elif _which("firejail"):
             result = SandboxCapability(
                 platform=system, mechanism="firejail", network_isolation=True,
-                filesystem_isolation=True, process_isolation=True,
+                filesystem_isolation=False, process_isolation=True,
+                detail="firejail needs an reviewed profile for read isolation",
             )
         elif _unshare_usable():
             result = SandboxCapability(
                 platform=system, mechanism="unshare", network_isolation=True,
                 filesystem_isolation=False, process_isolation=True,
-                detail="network namespace only",
+                detail="network namespace only; host file system stays readable",
             )
         else:
             result = SandboxCapability(
-                platform=system, detail="no bwrap/firejail/usable user+net namespace",
+                platform=system, detail="no bwrap/usable user+net namespace",
             )
     elif system == "darwin":
         executable = _which("sandbox-exec")
@@ -595,8 +729,11 @@ def stdio_allowed_without_sandbox(*, allow_unsandboxed: Optional[bool] = None) -
 
     The only opt-in is explicit: ``allow_unsandboxed=True`` on the server declaration / client
     (test and local-development use) or ``AGCORE_MCP_STDIO_ALLOW_UNSANDBOXED=true`` in the
-    process environment.  Neither is derived from a request.
+    process environment.  Neither is derived from a request, and **production never accepts
+    either** (FIX-02): there the answer is always ``False``.
     """
+    if unsandboxed_stdio_forbidden_in_production():
+        return False
     if allow_unsandboxed is not None:
         return bool(allow_unsandboxed)
     return str(os.environ.get("AGCORE_MCP_STDIO_ALLOW_UNSANDBOXED", "")).strip().lower() in (
@@ -611,16 +748,31 @@ def build_sandboxed_argv(
     *,
     workdir: str,
     allow_network: bool = False,
+    read_only_paths: Iterable[str] = (),
+    protected: Optional[Iterable[str]] = None,
 ) -> List[str]:
-    """Wrap ``executable + argv`` with the probed sandbox (FIX-04).
+    """Wrap ``executable + argv`` with the probed sandbox (FIX-04, FIX-02 confidentiality).
 
-    Raises ``MCPSecurityError("mcp_sandbox_unavailable")`` when there is nothing to wrap: a
-    caller that reaches this point with no mechanism must fail closed instead of spawning a
-    raw process.
+    The child sees a **minimal** file system: the launcher's directory, the runtime/library
+    directories and a short list of system configuration files, plus its own private work
+    directory (read-write).  A host-wide ``--ro-bind / /`` is gone: it let every stdio server
+    read the repository, ``data/*.db``, credentials and every other workspace.
+
+    ``read_only_paths`` adds explicitly declared resource roots; a path that resolves inside
+    :func:`protected_paths` is refused.  Raises ``MCPSecurityError("mcp_sandbox_unavailable")``
+    when there is no mechanism that also confines reads - a caller that reaches this point
+    must fail closed instead of spawning a raw process.
     """
-    if not capability.available:
-        raise MCPSecurityError("mcp_sandbox_unavailable", capability.detail or capability.platform)
+    if not capability.confines_reads:
+        raise MCPSecurityError(
+            "mcp_sandbox_read_isolation_unavailable",
+            capability.detail or capability.mechanism or capability.platform,
+        )
     work = os.path.realpath(workdir)
+    blocked = tuple(protected) if protected is not None else protected_paths()
+    if _under_dirs(work, blocked):  # pragma: no cover - the caller's choice of root
+        raise MCPSecurityError("mcp_workdir_outside_root", work[:200])
+    exposed = sandbox_read_paths(executable, extra_read=read_only_paths, protected=blocked)
     if capability.mechanism == "bwrap":
         bwrap = _which("bwrap")
         if bwrap is None:  # pragma: no cover - probe/exec race
@@ -628,40 +780,35 @@ def build_sandboxed_argv(
         wrapper = [
             bwrap, "--die-with-parent", "--new-session",
             "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try",
-            "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
-            "--tmpfs", "/tmp", "--bind", work, work, "--chdir", work,
+            "--dev", "/dev", "--proc", "/proc",
+            "--tmpfs", "/tmp",
         ]
+        for path in exposed:
+            wrapper.extend(["--ro-bind", path, path])
+        wrapper.extend(["--bind", work, work, "--chdir", work])
         if not allow_network:
             wrapper.append("--unshare-net")
-        return wrapper + [executable, *argv]
-    if capability.mechanism == "firejail":
-        firejail = _which("firejail")
-        if firejail is None:  # pragma: no cover
-            raise MCPSecurityError("mcp_sandbox_unavailable", "firejail")
-        wrapper = [firejail, f"--private={work}", "--quiet", "--nosound", "--nonewprivs"]
-        if not allow_network:
-            wrapper.append("--net=none")
-        return wrapper + [executable, *argv]
-    if capability.mechanism == "unshare":
-        unshare = _which("unshare")
-        if unshare is None:  # pragma: no cover
-            raise MCPSecurityError("mcp_sandbox_unavailable", "unshare")
-        wrapper = [unshare, "--user", "--map-root-user", "--pid", "--fork"]
-        if not allow_network:
-            wrapper.append("--net")
         return wrapper + [executable, *argv]
     if capability.mechanism == "sandbox-exec":
         sandbox = _which("sandbox-exec")
         if sandbox is None:  # pragma: no cover
             raise MCPSecurityError("mcp_sandbox_unavailable", "sandbox-exec")
         network = "(allow network-outbound)" if allow_network else "(deny network*)"
+        reads = "".join(
+            f'(allow file-read* (subpath "{path}"))' if os.path.isdir(path)
+            else f'(allow file-read* (literal "{path}"))'
+            for path in exposed
+        )
         profile = (
             "(version 1)(deny default)(allow process-exec)(allow process-fork)"
-            "(allow file-read*)(allow file-write* (subpath \"" + work + "\"))"
-            f"{network}"
+            + reads
+            + '(allow file-write* (subpath "' + work + '"))'
+            + network
         )
         return [sandbox, "-p", profile, executable, *argv]
-    raise MCPSecurityError("mcp_sandbox_unavailable", capability.mechanism or "unknown")
+    raise MCPSecurityError(
+        "mcp_sandbox_read_isolation_unavailable", capability.mechanism or "unknown",
+    )
 
 
 def validate_workdir(path: Optional[str], *, root: Optional[str] = None) -> Optional[str]:

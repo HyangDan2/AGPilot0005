@@ -20,17 +20,19 @@ import json
 import os
 import threading
 import uuid
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Sequence
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.config import settings
 from app.core.auth import ExecutionScope, require_admin_caller, require_authenticated_caller
 from app.schemas.events import SSEEvent
 from app.workflow import build_workflow_stack
+from app.workflow.capability_scope import ScopedCapabilityIndex
 from app.workflow.checkpoint import WorkflowCheckpoint, WorkflowCheckpointStore, default_checkpoint_path
+from app.workflow.events_journal import EVENT_REPLAY_EXPIRED, EventReplayExpired
 from app.workflow.isolation import require_mcp_admin
 from app.workflow.ledger import default_ledger_path
 from app.workflow.mcp import MCPConfigError, MCPError, MCPRegistrationError, MCPServerConfig
@@ -113,6 +115,20 @@ class RecoveryBody(BaseModel):
     action: Literal["retry", "abandon"]
 
 
+class RejectBody(BaseModel):
+    """A human answer to a pending approval gate (FIX-05).
+
+    ``approval_id`` is optional and only narrows the decision to the gate the caller saw
+    (a mismatch is refused).  ``reason`` is recorded, never executed.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    approval_id: Optional[str] = None
+    reason: Optional[str] = None
+    note: Optional[str] = None
+
+
 class MCPServerBody(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -132,6 +148,8 @@ class MCPServerBody(BaseModel):
     allowed_hosts: List[str] = Field(default_factory=list)
     command_allowlist: List[str] = Field(default_factory=list)
     allow_private_network: bool = False
+    # FIX-02: extra read-only resource roots for a sandboxed stdio child (never a host root).
+    resource_roots: List[str] = Field(default_factory=list)
 
 
 # --------------------------------------------------------------------------------------
@@ -291,6 +309,53 @@ class WorkflowService:
             }
         return office.availability_report()
 
+    # -- scoped capability discovery (FIX-04) ------------------------------------------
+    def capability_index(self) -> ScopedCapabilityIndex:
+        """The filter every capability surface goes through (never the raw registry)."""
+        return ScopedCapabilityIndex(
+            registry=self.runtime.registry,
+            mcp=self.runtime.mcp,
+            office=self.runtime.office,
+            tool_policy=self.tool_policy,
+        )
+
+    def scoped_catalogue(self, scope: ExecutionScope, *, context: Optional[ExecutionContext] = None) -> Dict[str, Any]:
+        """Tools + capabilities this caller may see; a missing scope is a refusal."""
+        if context is None:
+            try:
+                context = self.execution_context(scope, WorkflowRunRequest(context={}))
+            except HTTPException:
+                raise _http(403, "execution_scope_unavailable", "the caller scope could not be verified")
+        index = self.capability_index()
+        tools = index.tool_envelopes(context, scope=scope)
+        return {
+            "scope": index.describe(context, scope=scope),
+            "tools": tools,
+            "capabilities": index.permitted_capabilities(context, scope=scope),
+            "masked": True,
+        }
+
+    def filter_capabilities(
+        self,
+        scope: ExecutionScope,
+        requested: Sequence[str],
+        *,
+        context: Optional[ExecutionContext] = None,
+    ) -> List[str]:
+        """Refuse a capability the caller does not hold instead of executing it (FIX-04)."""
+        if not requested:
+            return []
+        if context is None:
+            context = self.execution_context(scope, WorkflowRunRequest(context={}))
+        allowed, refused = self.capability_index().filter_requested(requested, context, scope=scope)
+        if refused:
+            raise _http(
+                403, "capability_not_permitted",
+                f"capability not permitted for this scope: {', '.join(sorted(refused))}",
+                refused=sorted(refused), permitted=sorted(allowed),
+            )
+        return allowed
+
 
 def _clean(value: Any) -> Optional[str]:
     if value is None:
@@ -360,15 +425,18 @@ def _sse(payload: Dict[str, Any]) -> str:
     event = str(payload.get("event") or "workflow.started")
     run_id = str(payload.get("run_id") or "-")
     data = {key: value for key, value in payload.items() if key not in ("event", "run_id")}
+    event_id = str(payload.get("event_id") or f"evt_{uuid.uuid4().hex[:16]}")
     try:
         frame = SSEEvent(
-            run_id=run_id, event_id=f"evt_{uuid.uuid4().hex[:16]}", event=event,  # type: ignore[arg-type]
+            run_id=run_id, event_id=event_id, event=event,  # type: ignore[arg-type]
             status=str(payload.get("status") or "running"), data=data,
         )
-        return frame.to_sse()
+        body = frame.to_sse()
+        # ``id:`` is what a browser sends back as Last-Event-ID on a reconnect (FIX-05).
+        return f"id: {event_id}\n{body}"
     except Exception:  # noqa: BLE001 - unknown event names still reach the client
-        body = {"run_id": run_id, "status": payload.get("status"), **data}
-        return f"event: {event}\ndata: {json.dumps(body, ensure_ascii=False, default=str)}\n\n"
+        body = {"run_id": run_id, "event_id": event_id, "status": payload.get("status"), **data}
+        return f"id: {event_id}\nevent: {event}\ndata: {json.dumps(body, ensure_ascii=False, default=str)}\n\n"
 
 
 @router.post("/plan")
@@ -378,12 +446,21 @@ async def plan_workflow(
 ) -> JSONResponse:
     """Route decision + plan without executing anything (fast path lives here)."""
     service = _service()
+    context = None
+    try:
+        context = service.execution_context(scope, WorkflowRunRequest(context=dict(body.context or {})))
+    except HTTPException:
+        context = None
+    # FIX-04: the planner prompt may only list capabilities this scope can execute.
+    available = service.filter_capabilities(
+        scope, list(body.available_capabilities or ()), context=context,
+    ) if body.available_capabilities else []
     request = PlannerRequest(
         query=body.query,
         context=body.context,
         budget=body.budget,
         execution_mode=body.execution_mode,
-        available_capabilities=tuple(body.available_capabilities),
+        available_capabilities=tuple(available),
     )
     try:
         decision = await service.runtime.planner.aplan(request)
@@ -414,6 +491,14 @@ async def create_run(
     service = _service()
     request = WorkflowRunRequest(**body.model_dump(exclude={"stream"}))
     context = service.execution_context(scope, request)
+    # FIX-04: a run may only execute capabilities its scope holds; the request is filtered
+    # (and refused when it names one it does not) before the planner ever sees it.
+    if request.capabilities:
+        request = request.model_copy(
+            update={"capabilities": tuple(service.filter_capabilities(
+                scope, list(request.capabilities), context=context,
+            ))}
+        )
     if not body.stream:
         try:
             result = await service.runtime.start(request, context)
@@ -578,6 +663,127 @@ async def approve_run(
     )
 
 
+@router.post("/runs/{run_id}/reject")
+async def reject_run(
+    run_id: str,
+    body: RejectBody,
+    scope: ExecutionScope = Depends(require_authenticated_caller),
+) -> JSONResponse:
+    """Refuse the pending approval gate - a decision, not a cancellation (FIX-05).
+
+    Only a human principal may answer a gate (the same rule as ``/approve``).  The pending
+    step is recorded as failed with ``approval_rejected``, nothing executes, the gate is
+    cleared and the run ends ``failed`` with that code.  ``cancel`` remains the way to stop
+    a run for any other reason (they are different decisions and map to different client
+    states).  ``202`` + ``{accepted: true}`` matches the ``r3-wf/v1`` approval submission
+    contract; the outcome is also published on the run stream.
+    """
+    service = _service()
+    if not _is_interactive_principal(scope):
+        raise _http(
+            403, "approval_requires_user_principal",
+            f"principal={classify_principal(scope)} role={scope.role}",
+        )
+    checkpoint = service.authorize_run(run_id, scope)
+    context = service.run_context(scope, checkpoint)
+    try:
+        updated = await service.runtime.reject(
+            run_id, context,
+            approval_id=body.approval_id,
+            rejected_by=scope.owner_id,
+            reason=(body.reason or body.note or "approval_rejected"),
+        )
+    except ApprovalError as exc:
+        raise _http(403, exc.code, str(exc)) from exc
+    except ScopeViolation as exc:
+        raise _http(404, "workflow_run_not_found", str(exc)) from exc
+    except WorkflowRuntimeError as exc:
+        raise _http(exc.http_status, exc.code, exc.detail) from exc
+    rejection = (updated.metadata or {}).get("rejection") or {}
+    return JSONResponse(
+        status_code=202,
+        content={
+            "run_id": run_id,
+            "approval_id": checkpoint.pending_approval_id,
+            "accepted": True,
+            "status": updated.status,
+            "code": "approval_rejected",
+            "step_id": rejection.get("step_id"),
+            "checkpoint": updated.public_view(),
+        },
+    )
+
+
+@router.get("/runs/{run_id}/events")
+async def replay_run_events(
+    run_id: str,
+    request: Request,
+    last_event_id: Optional[str] = Header(default=None, alias="Last-Event-ID"),
+    after: Optional[str] = Query(default=None, description="same meaning as Last-Event-ID"),
+    wait_seconds: float = Query(default=600.0, ge=1.0, le=1800.0),
+    scope: ExecutionScope = Depends(require_authenticated_caller),
+) -> Response:
+    """Replay a run's workflow events from ``Last-Event-ID``, then follow it live (FIX-05).
+
+    The client that lost its stream reconnects here with the last ``id:`` it saw; the
+    endpoint answers with every later event (``id:`` + monotonic ``seq``) and keeps the
+    connection open with heartbeats while the run is alive.  ``410 event_replay_expired``
+    means this process cannot serve that position (restart/eviction) - the client then
+    falls back to the run snapshot instead of inventing a history.  A run of another
+    tenant answers ``404`` exactly like a missing run.
+    """
+    service = _service()
+    checkpoint = service.authorize_run(run_id, scope)
+    service.run_context(scope, checkpoint)
+    journal = service.runtime.events
+    since = last_event_id or after
+    try:
+        backlog = journal.since(run_id, since)
+    except EventReplayExpired as exc:
+        raise _http(
+            410, "event_replay_expired", str(exc),
+            snapshot=f"/agent/workflows/runs/{run_id}",
+        ) from exc
+
+    async def event_stream():
+        queue, unsubscribe = journal.subscribe(run_id)
+        try:
+            for entry in backlog:
+                yield entry.to_sse()
+                if entry.terminal:
+                    return
+            deadline = asyncio.get_event_loop().time() + float(wait_seconds)
+            while True:
+                remaining = deadline - asyncio.get_event_loop().time()
+                if remaining <= 0:
+                    # Stop following; the client keeps its snapshot and can poll GET /runs.
+                    yield ": heartbeat\n\n"
+                    return
+                try:
+                    entry = await asyncio.wait_for(queue.get(), timeout=min(15.0, remaining))
+                except asyncio.TimeoutError:
+                    yield ": heartbeat\n\n"
+                    stored = service.runtime.store.load_raw(run_id)
+                    if stored is not None and stored.is_terminal:
+                        # The run ended without a terminal event reaching the journal -
+                        # say so instead of holding the connection open forever.
+                        last = journal.last(run_id)
+                        if last is None or not last.terminal:
+                            return
+                    continue
+                yield entry.to_sse()
+                if entry.terminal:
+                    return
+        finally:
+            unsubscribe()
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+    )
+
+
 @router.post("/runs/{run_id}/cancel")
 async def cancel_run(
     run_id: str,
@@ -599,35 +805,35 @@ async def cancel_run(
 async def list_tools(
     scope: ExecutionScope = Depends(require_authenticated_caller),
 ) -> JSONResponse:
+    """The tools and capabilities **this caller** may use (FIX-04).
+
+    The registry is never listed raw: another tenant's MCP server, another owner's
+    integration and a service this credential cannot use are all absent, and a scope that
+    cannot be verified gets an empty catalogue with an explicit refusal instead.
+    """
     service = _service()
     runtime = service.runtime
     context = None
     try:
         context = service.execution_context(scope, WorkflowRunRequest(context={}))
     except HTTPException:
-        context = None
-    specs = runtime.registry.list_specs() if runtime.registry is not None else []
+        raise _http(403, "execution_scope_unavailable", "the caller scope could not be verified")
+    catalogue = service.scoped_catalogue(scope, context=context)
+    mcp_view = runtime.mcp.describe(context) if runtime.mcp is not None else {"servers": []}
+    index = service.capability_index()
     return JSONResponse(
         status_code=200,
         content={
-            "registry": runtime.registry.describe() if runtime.registry is not None else {},
-            "tools": [
-                {
-                    "qualified_name": spec.qualified_name,
-                    "capability": spec.capability,
-                    "source": spec.source,
-                    "permission": spec.permission,
-                    "side_effect": spec.side_effect,
-                    "approval_required": spec.approval_required,
-                }
-                for spec in specs
-            ],
+            "registry": index.registry_summary(context, scope=scope),
+            "tools": catalogue["tools"],
+            "capabilities": catalogue["capabilities"],
+            "scope": catalogue["scope"],
             "office_capabilities": list(runtime.office.capabilities) if runtime.office is not None else [],
             # FIX-08: a capability the runtime cannot serve is reported as unavailable
             # instead of being silently answered by a stand-in implementation.
             "office_availability": service.office_availability(),
-            # FIX-07: only servers this caller may see are described, endpoints masked.
-            "mcp": runtime.mcp.describe(context) if runtime.mcp is not None else {"servers": []},
+            # FIX-07/FIX-04: only servers this caller may see are described, endpoints masked.
+            "mcp": mcp_view,
         },
     )
 
@@ -680,6 +886,7 @@ async def register_mcp_server(
             allowed_hosts=tuple(body.allowed_hosts),
             command_allowlist=tuple(body.command_allowlist),
             allow_private_network=body.allow_private_network,
+            resource_roots=tuple(body.resource_roots),
         )
         runtime.mcp.register_server(config)
     except MCPRegistrationError as exc:

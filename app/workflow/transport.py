@@ -44,6 +44,7 @@ from app.workflow.isolation import (
     resolve_pinned_address,
     sanitize_child_env,
     stdio_allowed_without_sandbox,
+    unsandboxed_stdio_forbidden_in_production,
     validate_exec_arguments,
     validate_workdir,
 )
@@ -169,9 +170,13 @@ class StdioMCPClient:
       ``DATABASE_URL`` / loader variables / this service's credentials) instead of the
       parent's ``os.environ``;
     * it runs in a **fresh private working directory** (not the process cwd) under the
-      probed platform sandbox (bwrap/firejail/unshare/sandbox-exec).  When no sandbox is
-      available the client refuses to start at all unless the caller made an explicit
-      test-only opt-in (``allow_unsandboxed_stdio=True``);
+      probed platform sandbox.  The sandbox must confine **file reads**: only the launcher's
+      directory, the runtime/library directories, a short list of system configuration files
+      and explicitly declared resource roots are visible (a host-wide ``--ro-bind /`` is
+      gone), so the repository, ``data/*.db``, credentials and other workspaces stay
+      unreadable.  When no read-confining sandbox exists the client refuses to start unless
+      the caller made an explicit test-only opt-in (``allow_unsandboxed_stdio=True``), and
+      production refuses that opt-in outright;
     * it runs in its own session/process group (``start_new_session=True``) with optional
       rlimits, and closing kills the whole group, so a server that forked children cannot
       outlive the workflow.
@@ -197,6 +202,8 @@ class StdioMCPClient:
         allow_network: bool = False,
         script_roots: Iterable[str] = (),
         trusted_bin_dirs: Optional[Iterable[str]] = None,
+        read_only_paths: Iterable[str] = (),
+        protected_paths: Optional[Iterable[str]] = None,
     ) -> None:
         self.command = command
         self.timeout = float(timeout_seconds)
@@ -215,6 +222,9 @@ class StdioMCPClient:
         self._allow_network = bool(allow_network)
         self._script_roots = tuple(str(item) for item in script_roots if str(item).strip())
         self._trusted_bin_dirs = tuple(trusted_bin_dirs or ()) or None
+        #: FIX-02: explicitly declared resource roots the child may read (nothing else).
+        self._read_only_paths = tuple(str(item) for item in read_only_paths if str(item).strip())
+        self._protected_paths = tuple(protected_paths) if protected_paths is not None else None
         self.session = JsonRpcSession()
         self._process: Optional[asyncio.subprocess.Process] = None
         self._pgid: Optional[int] = None
@@ -234,9 +244,11 @@ class StdioMCPClient:
         capability = self._sandbox or probe_sandbox()
         return {
             **capability.as_dict(),
+            "confines_reads": capability.confines_reads,
             "applied": self.applied_sandbox,
             "unsandboxed_opt_in": bool(stdio_allowed_without_sandbox(allow_unsandboxed=self._allow_unsandboxed))
-            and not capability.available,
+            and not capability.confines_reads,
+            "read_only_paths": list(self._read_only_paths),
         }
 
     @property
@@ -260,15 +272,28 @@ class StdioMCPClient:
             raise MCPTransportError("mcp_command_required")
         capability = self._sandbox or probe_sandbox()
         self._sandbox = capability
-        if not capability.available and not stdio_allowed_without_sandbox(
-            allow_unsandboxed=self._allow_unsandboxed,
-        ):
-            # FIX-04: no verifiable isolation -> no process.  A test/local deployment must
-            # opt in explicitly; nothing in a request can turn this on.
-            raise MCPTransportError(
-                "mcp_sandbox_unavailable",
-                f"{capability.platform}: {capability.detail or 'no sandbox'} (set allow_unsandboxed_stdio for tests)",
-            )
+        # FIX-02: the sandbox must confine *reads* too.  A mechanism that only cuts the
+        # network (``unshare``) or that needs an operator-reviewed profile (``firejail``)
+        # leaves the host file system readable, so it does not count as isolation here.
+        if not capability.confines_reads:
+            if unsandboxed_stdio_forbidden_in_production() and (
+                self._allow_unsandboxed is not None
+                or str(os.environ.get("AGCORE_MCP_STDIO_ALLOW_UNSANDBOXED", "")).strip().lower() in ("1", "true", "yes", "on")
+            ):
+                # FIX-02: production refuses an unsandboxed opt-in outright - a declaration
+                # cannot turn it into one, and neither can the process environment.
+                raise MCPTransportError(
+                    "mcp_unsandboxed_stdio_forbidden",
+                    "production requires a read-confining sandbox for stdio servers",
+                )
+            if not stdio_allowed_without_sandbox(allow_unsandboxed=self._allow_unsandboxed):
+                # FIX-04: no verifiable isolation -> no process.  A test/local deployment
+                # must opt in explicitly; nothing in a request can turn this on.
+                raise MCPTransportError(
+                    "mcp_sandbox_unavailable",
+                    f"{capability.platform}: {capability.detail or 'no read-confining sandbox'}"
+                    " (set allow_unsandboxed_stdio for tests)",
+                )
         try:
             validate_exec_arguments(argv[1:], script_roots=self._script_roots)
             executable = resolve_executable(
@@ -287,10 +312,11 @@ class StdioMCPClient:
         self.workdir = workdir
         self.resolved_command = executable
         env = sanitize_child_env(self._env, extra_allow=self._env_allowlist)
-        if capability.available:
+        if capability.confines_reads:
             try:
                 launch = build_sandboxed_argv(
                     capability, executable, argv[1:], workdir=workdir, allow_network=self._allow_network,
+                    read_only_paths=self._read_only_paths, protected=self._protected_paths,
                 )
             except MCPSecurityError as exc:
                 raise MCPTransportError(exc.code, str(exc)) from exc

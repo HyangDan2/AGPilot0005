@@ -252,6 +252,27 @@ class ToolDispatcher:
             error_json = json.dumps({"error": True, "code": "permission_denied", "message": trace.error_message}, ensure_ascii=False)
             return DispatchResult(call_id, func_name, error_json, trace, is_error=True)
 
+        # FIX-03: a legacy tool runs the same common Rules, tool budget and (rule-forced)
+        # approval as a unified tool.  The legacy approval channel itself stays R2's
+        # server-side ``AgentRunRequest.approvals`` grant, never a model-supplied flag.
+        if shared is not None and hasattr(shared, "check_legacy_tool"):
+            try:
+                shared.check_legacy_tool(
+                    func_name, read_only=bool(getattr(reg, "is_read_only", True)), arguments=args,
+                )
+            except Exception as exc:  # noqa: BLE001 - every policy refusal is a tool error
+                trace.status = "failed"
+                trace.error_code = str(getattr(exc, "code", "tool_denied"))
+                trace.error_message = str(exc)
+                return DispatchResult(
+                    call_id, func_name,
+                    json.dumps(
+                        {"error": True, "code": trace.error_code, "message": trace.error_message},
+                        ensure_ascii=False,
+                    ),
+                    trace, is_error=True,
+                )
+
         # 2.2 Validate arguments against JSON Schema (R1-FIX-12 B)
         from app.core.auth import current_run_workspace_binding
 
@@ -304,6 +325,22 @@ class ToolDispatcher:
 
         # 3. Execute with Timeout
         start_time = time.monotonic()
+        if shared is not None and hasattr(shared, "before_tool_call"):
+            # FIX-03: the common ``before_tool_call`` hook guards a legacy tool too; a hook
+            # that fails closed stops the call before the handler is reached.
+            try:
+                await shared.before_tool_call(func_name, args, executor="legacy")
+            except Exception as exc:  # noqa: BLE001
+                trace.status = "failed"
+                trace.error_code = str(getattr(exc, "code", "hook_blocked_event"))
+                trace.error_message = str(exc)
+                return DispatchResult(
+                    call_id, func_name,
+                    json.dumps({"error": True, "code": trace.error_code}, ensure_ascii=False),
+                    trace, is_error=True,
+                )
+        if shared is not None and hasattr(shared, "note_tool_call"):
+            shared.note_tool_call(func_name)
         try:
             async with asyncio.timeout(timeout_sec):
                 if reg.is_async:
@@ -346,6 +383,18 @@ class ToolDispatcher:
             trace.status = "completed"
             trace.duration_ms = duration_ms
             trace.result_size_bytes = len(res_str.encode("utf-8"))
+            if shared is not None and hasattr(shared, "after_tool_call"):
+                try:
+                    await shared.after_tool_call(func_name, status="ok", executor="legacy")
+                except Exception as exc:  # noqa: BLE001 - a blocked post-hook fails the call
+                    trace.status = "failed"
+                    trace.error_code = str(getattr(exc, "code", "hook_blocked_event"))
+                    trace.error_message = str(exc)
+                    return DispatchResult(
+                        call_id, func_name,
+                        json.dumps({"error": True, "code": trace.error_code}, ensure_ascii=False),
+                        trace, is_error=True,
+                    )
             return DispatchResult(call_id, func_name, res_str, trace, is_error=False)
 
         except TimeoutError:

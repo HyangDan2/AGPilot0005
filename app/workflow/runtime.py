@@ -54,6 +54,7 @@ from app.workflow.authorization import (
 )
 from app.workflow.budget import BudgetExceeded, ContextBudgetManager
 from app.workflow.checkpoint import WorkflowCheckpoint, WorkflowCheckpointStore
+from app.workflow.events_journal import EventJournal, JournalEvent
 from app.workflow.hooks import HookEvent, HookValidationError
 from app.workflow.ledger import (
     ExecutionLedger,
@@ -485,10 +486,17 @@ class _RunContext:
         return (time.perf_counter() - self.started_at) * 1000
 
     async def emit_event(self, event: str, data: Optional[Mapping[str, Any]] = None) -> None:
+        payload_data = dict(data or {})
+        # FIX-05: every event is journaled even when nobody is streaming it, so a later
+        # reconnect (Last-Event-ID) and a non-streamed run behave the same.
+        entry = self.runtime.events.record(self.run_id, event, status=self.status, data=payload_data)
         if self.emit is None:
             return
-        payload = {"run_id": self.run_id, "event": event, "status": self.status}
-        payload.update(dict(data or {}))
+        payload = {
+            "run_id": self.run_id, "event": event, "status": self.status,
+            "event_id": entry.event_id, "seq": entry.seq,
+        }
+        payload.update(payload_data)
         try:
             result = self.emit(payload)
             if inspect.isawaitable(result):
@@ -1488,6 +1496,30 @@ class _RunContext:
             return {"stage": "validate_hooks", "status": "failed"}
         return {"stage": "validate_hooks", "status": self.status}
 
+    def _record_evidence_coverage(self) -> None:
+        """Turn what the run retrieved into coverage of the declared sources (R2.1 handoff).
+
+        Replaces the ``workflow_evidence_not_implemented`` placeholder written at context
+        resolution with per-source entries taken from the actual RAG step outputs.  A source
+        the run never touched stays ``missing`` - the run is then reported ``partial``, not
+        silently completed.
+        """
+        declared = self.trajectory.metadata.get("declared_sources") or []
+        if not declared:
+            return
+        from app.workflow.evidence import WorkflowEvidenceTracker
+
+        tracker = WorkflowEvidenceTracker(declared)
+        for step in (self.plan.steps if self.plan else ()):
+            if step.capability != "workspace.rag.search":
+                continue
+            if step.step_id in self.completed_steps:
+                tracker.observe_search(self.outputs.get(step.key), step_id=step.step_id)
+        for failure in self.failures:
+            if str(failure.get("capability") or "") == "workspace.rag.search":
+                tracker.fail_all(str(failure.get("code") or "read_failed"))
+        self.trajectory.metadata["evidence_coverage"] = tracker.report()
+
     async def store_artifacts(self, state: WorkflowGraphState) -> WorkflowGraphState:
         assert self.plan is not None
         for step in self.plan.steps:
@@ -1521,6 +1553,7 @@ class _RunContext:
             self.trajectory.metadata["status_reason"] = "awaiting_human_approval"
         elif status == "recovery_required":
             self.trajectory.metadata["status_reason"] = "previous_attempt_outcome_unknown"
+        self._record_evidence_coverage()
         await self.dispatch_hook(
             HookEvent.SESSION_END,
             {"run_id": self.run_id, "status": status, "completed_steps": list(self.completed_steps)},
@@ -1621,6 +1654,7 @@ class WorkflowRuntime:
         max_tool_calls: int = 24,
         max_context_tokens: int = 12_000,
         workspace_root: Optional[str] = None,
+        event_journal: Optional[EventJournal] = None,
     ) -> None:
         self.registry = registry
         self.skills = skills
@@ -1653,6 +1687,9 @@ class WorkflowRuntime:
         self.graph_runs = 0
         self._cancel_events: Dict[str, asyncio.Event] = {}
         self._sinks: Dict[str, Optional[Callable[[Dict[str, Any]], Any]]] = {}
+        # FIX-05: the journal every workflow event goes through, so a reconnecting reader can
+        # replay from its Last-Event-ID (GET /runs/{run_id}/events).
+        self.events = event_journal if event_journal is not None else EventJournal()
 
     # -- helpers ----------------------------------------------------------------------
     def new_budget(self, request: WorkflowRunRequest) -> ContextBudgetManager:
@@ -1763,12 +1800,20 @@ class WorkflowRuntime:
     def _register_sink(self, run_id: str, emit: Optional[Callable[[Dict[str, Any]], Any]]) -> None:
         self._sinks[run_id] = emit
 
-    async def _notify(self, run_id: str, event: str, data: Mapping[str, Any]) -> None:
+    async def _notify(
+        self, run_id: str, event: str, data: Mapping[str, Any], *, status: str = "running",
+    ) -> None:
+        payload_data = dict(data or {})
+        # FIX-05: an out-of-band notice (cancel/reject) belongs in the same journal.
+        entry = self.events.record(run_id, event, status=status, data=payload_data)
         sink = self._sinks.get(run_id)
         if sink is None:
             return
         try:
-            result = sink({"run_id": run_id, "event": event, "status": "cancelled", **dict(data)})
+            result = sink({
+                "run_id": run_id, "event": event, "status": status,
+                "event_id": entry.event_id, "seq": entry.seq, **payload_data,
+            })
             if inspect.isawaitable(result):
                 await result
         except Exception:  # noqa: BLE001
@@ -2021,7 +2066,102 @@ class WorkflowRuntime:
         trajectory = WorkflowTrajectory.restore(self.store.load_trajectory(run_id), run_id=run_id)
         trajectory.finish(status="cancelled", latency_ms=trajectory.execution_latency_ms)
         self.store.save(updated, trajectory=trajectory.to_dict())
-        await self._notify(run_id, "workflow.cancelled", {"reason": "cancelled_by_caller"})
+        await self._notify(run_id, "workflow.cancelled", {"reason": "cancelled_by_caller"}, status="cancelled")
+        return updated
+
+    async def reject(
+        self,
+        run_id: str,
+        context: ExecutionContext,
+        *,
+        approval_id: Optional[str] = None,
+        rejected_by: Optional[str] = None,
+        reason: str = "approval_rejected",
+    ) -> WorkflowCheckpoint:
+        """Refuse a pending human approval (FIX-05 contract alignment).
+
+        This is deliberately **not** ``cancel``: a cancel stops a run the user no longer
+        wants, while a rejection is the human answer to a *specific gate*.  The pending step
+        is recorded as failed with ``approval_rejected`` (nothing executes, no side effect is
+        written), the run ends ``failed`` with that error code so the client can show "사용자가
+        승인하지 않음", and the gate is cleared so no resume can ride on it afterwards.
+        """
+        checkpoint = self.store.load(run_id, context=context)
+        if checkpoint.status == "completed":
+            raise WorkflowRuntimeError("workflow_run_completed", run_id)
+        if checkpoint.status in ("cancelled", "failed"):
+            raise WorkflowRuntimeError("workflow_run_terminal", f"{run_id}:{checkpoint.status}")
+        if checkpoint.status != "awaiting_approval" or not checkpoint.pending_approval_id:
+            raise WorkflowRuntimeError("approval_not_pending", f"{run_id}:{checkpoint.status}")
+        if approval_id and str(approval_id) != str(checkpoint.pending_approval_id):
+            # A decision for another gate is not a decision for this one.
+            raise WorkflowRuntimeError("approval_mismatch", f"{approval_id} != {checkpoint.pending_approval_id}")
+
+        pending = (checkpoint.metadata or {}).get("pending_approval") or {}
+        step_id = pending.get("step_id")
+        capability = pending.get("capability")
+        plan_payload = checkpoint.plan or {}
+        plan = ExecutionPlan.model_validate(plan_payload) if plan_payload.get("plan_id") else None
+        if plan is not None and not step_id:
+            step_id = self._pending_step_id(checkpoint, plan)
+        step_name = None
+        if plan is not None and step_id:
+            for step in plan.steps:
+                if step.step_id == step_id:
+                    step_name = step.name
+                    break
+
+        failure = FailureRecord(
+            step_id=step_id, capability=capability, code="approval_rejected",
+            message=f"the approver declined step {step_id or '?'}", attempts=0, source="approval",
+        )
+        trajectory = WorkflowTrajectory.restore(self.store.load_trajectory(run_id), run_id=run_id)
+        if step_id:
+            trajectory.add_step(StepRecord(
+                step_id=step_id, name=step_name, capability=capability,
+                status="failed", error_code="approval_rejected", error=failure.message,
+            ))
+        trajectory.add_failure(failure)
+        trajectory.metadata["rejection"] = {
+            "step_id": step_id,
+            "capability": capability,
+            "approval_id": checkpoint.pending_approval_id,
+            "rejected_by": rejected_by or context.owner_id,
+            "reason": reason,
+        }
+        trajectory.finish(status="failed", latency_ms=trajectory.execution_latency_ms)
+        updated = self.store.compare_and_set_status(
+            run_id,
+            expected=("awaiting_approval",),
+            status="failed",
+            clear_pending_approval=True,
+            failures=[*checkpoint.failures, failure.model_dump(mode="json")],
+            metadata={
+                "pending_approval": None,
+                "rejection": dict(trajectory.metadata["rejection"]),
+                "recovery": None,
+            },
+            context=context,
+        )
+        if updated is None:
+            current = self.store.load(run_id, context=context)
+            if current.status == "cancelled":
+                raise WorkflowRuntimeError("workflow_reject_conflict", f"{run_id}: cancelled meanwhile")
+            raise WorkflowRuntimeError("workflow_reject_conflict", f"{run_id}:{current.status}")
+        self.store.save(updated, trajectory=trajectory.to_dict())
+        await self._notify(
+            run_id, "workflow.step.completed",
+            {"step_id": step_id, "capability": capability, "status": "failed",
+             "error_code": "approval_rejected"},
+            status="failed",
+        )
+        await self._notify(
+            run_id, "workflow.failed",
+            {"error": {"code": "approval_rejected", "message": failure.message,
+                       "step_id": step_id, "capability": capability},
+             "failed_step_id": step_id, "resumable": False},
+            status="failed",
+        )
         return updated
 
     def get(self, run_id: str, *, context: Optional[ExecutionContext] = None) -> Dict[str, Any]:
