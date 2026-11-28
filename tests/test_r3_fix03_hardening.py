@@ -723,3 +723,71 @@ class TestFix03NaturalLanguageEntry:
             assert str(body.get("run_id", "")).startswith("wfrun_")
         finally:
             setter(None)
+
+
+# ======================================================================================
+# Integration preparation — HOTFIX-08B (4e12f7a) source/partial contract alignment
+# ======================================================================================
+class TestFix03Hotfix08bContract:
+    async def test_declared_sources_are_reported_as_uncovered(self):
+        runtime = runtime_for()
+        result = await runtime.start(
+            WorkflowRunRequest(
+                query="휴가 정책 검색", capabilities=["workspace.rag.search"], execution_mode="workflow",
+                plan_steps=[PlanStep(
+                    step_id="s1", capability="workspace.rag.search",
+                    input_bindings={"workspace_id": "$scope.workspace_id", "query": "휴가"}, output_key="s1",
+                )],
+                context={
+                    "workspace_id": "ws-1",
+                    "sources": [{"kind": "workspace_file", "id": "f1"}],
+                },
+            ),
+            ctx(),
+        )
+        assert result.status == "completed", result.error
+        assert result.sources == [{"kind": "workspace_file", "id": "f1"}]
+        assert result.evidence_coverage["declared"] == 1
+        assert result.evidence_coverage["covered"] == 0
+        assert result.evidence_coverage["complete"] is False
+
+    def test_the_agent_status_map_understands_partial(self):
+        from app.workflow.omni import AGENT_STATUS_MAP
+
+        assert AGENT_STATUS_MAP["partial"] == "partial"
+        assert AGENT_STATUS_MAP["completed"] == "completed"
+
+    def test_a_workflow_run_with_uncovered_sources_is_partial_over_rest(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from app.api.agent import router as agent_router
+        from app.api.workflow import set_workflow_service
+
+        runtime = runtime_for()
+        service = make_service(runtime)
+        set_workflow_service(service)
+        app = FastAPI()
+        app.include_router(agent_router, prefix="/api/v1")
+        client = TestClient(app)
+        try:
+            response = client.post(
+                "/api/v1/agent/runs",
+                json={
+                    "message": "휴가 정책 정리", "execution_mode": "workflow",
+                    "capabilities": ["workspace.rag.search"],
+                    "workflow": {
+                        "workspace_id": "ws-1",
+                        "sources": [{"kind": "workspace_file", "id": "f1"}],
+                        "params": {"workspace.rag.search": {"query": "휴가"}},
+                    },
+                },
+            )
+            body = response.json()
+            assert response.status_code in (200, 202), body
+            assert body["executor"] == "workflow"
+            assert body["workflow_status"] == "completed"
+            assert body["status"] == "partial"
+            assert body["evidence_coverage"]["complete"] is False
+        finally:
+            set_workflow_service(None)

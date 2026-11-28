@@ -59,6 +59,8 @@ AGENT_STATUS_MAP: Dict[str, str] = {
     "awaiting_approval": "paused",
     "recovery_required": "needs_input",
     "completed": "completed",
+    # HOTFIX-08B (4e12f7a): the agent vocabulary gained ``partial`` for uncovered sources.
+    "partial": "partial",
     "failed": "failed",
     "cancelled": "cancelled",
     "direct_chat": "completed",
@@ -255,6 +257,14 @@ class OmniRuntimeBridge:
         if options is not None and getattr(options, "max_tool_calls", None):
             budget.setdefault("max_tool_calls", int(options.max_tool_calls))
         plan_steps = workflow_context.pop("plan_steps", None)
+        # HOTFIX-08B (4e12f7a) contract: explicit Omni sources travel with the run so the
+        # workflow can report their (currently uncovered) evidence coverage.
+        declared_sources = [
+            ref.model_dump() if hasattr(ref, "model_dump") else dict(ref)
+            for ref in (getattr(agent_request, "source_refs", None) or ())
+        ]
+        if declared_sources:
+            workflow_context.setdefault("sources", declared_sources)
         return WorkflowRunRequest(
             query=getattr(agent_request, "message", "") or "",
             context=workflow_context,

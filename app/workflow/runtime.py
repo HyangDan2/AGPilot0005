@@ -263,6 +263,11 @@ class WorkflowRunResult(BaseModel):
     token_usage: Dict[str, Any] = Field(default_factory=dict)
     duration_ms: float = 0.0
     trajectory: Dict[str, Any] = Field(default_factory=dict)
+    # -- HOTFIX-08B compatibility: declared Omni sources and their evidence coverage.
+    # A workflow cannot retrieve source bodies yet, so a run that declares sources reports
+    # them as uncovered (``complete=False``) instead of dropping the contract silently.
+    sources: List[Dict[str, Any]] = Field(default_factory=list)
+    evidence_coverage: Dict[str, Any] = Field(default_factory=dict)
 
 
 # --------------------------------------------------------------------------------------
@@ -590,6 +595,18 @@ class _RunContext:
             {"run_id": self.run_id, "query": self.request.query, "scope": self.context.scope_map()},
             fail_open_on_error=True,
         )
+        # HOTFIX-08B (4e12f7a) contract: an Omni run may declare explicit sources.  R3 has no
+        # evidence engine yet, so the declaration is recorded and reported as uncovered.
+        declared_raw = (self.request.context or {}).get("sources")
+        if isinstance(declared_raw, (list, tuple)) and declared_raw:
+            declared = [dict(item) for item in declared_raw if isinstance(item, Mapping)]
+            self.trajectory.metadata["declared_sources"] = declared
+            self.trajectory.metadata["evidence_coverage"] = {
+                "declared": len(declared),
+                "covered": 0,
+                "complete": False,
+                "reason": "workflow_evidence_not_implemented",
+            }
         context_tokens = self.budget.count(
             json.dumps(
                 {"query": self.request.query, "context": self.request.context},
@@ -1570,6 +1587,8 @@ class _RunContext:
             token_usage=self.trajectory.token_usage.model_dump(),
             duration_ms=round(self.elapsed_ms(), 3),
             trajectory=self.trajectory.to_dict(),
+            sources=list(self.trajectory.metadata.get("declared_sources") or []),
+            evidence_coverage=dict(self.trajectory.metadata.get("evidence_coverage") or {}),
         )
 
 

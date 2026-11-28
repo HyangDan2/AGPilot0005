@@ -62,6 +62,11 @@ async def _create_workflow_run(req: AgentRunRequest, scope):
     except WorkflowRuntimeError as exc:
         raise HTTPException(exc.http_status, exc.code) from exc
     status = AGENT_STATUS_MAP.get(result.status, "running")
+    coverage = dict(getattr(result, "evidence_coverage", {}) or {})
+    if status == "completed" and coverage and coverage.get("complete") is False and coverage.get("declared"):
+        # HOTFIX-08B (4e12f7a): a run whose declared sources were not all covered is
+        # reported as ``partial`` rather than as a full completion.
+        status = "partial"
     payload = {
         "run_id": result.run_id,
         "agent_id": req.agent_id,
@@ -70,6 +75,8 @@ async def _create_workflow_run(req: AgentRunRequest, scope):
         "executor": "workflow",
         "workflow_status": result.status,
         "created_at": time.time(),
+        "sources": list(getattr(result, "sources", []) or []),
+        "evidence_coverage": coverage,
         "workflow": result.model_dump(mode="json"),
     }
     if result.status == "awaiting_approval":
@@ -300,6 +307,9 @@ def _workflow_run_response(run_id: str, request: Request, scope) -> AgentRunResp
     trajectory = payload.get("trajectory") or {}
     checkpoint_view = payload.get("checkpoint") or {}
     status = AGENT_STATUS_MAP.get(str(checkpoint_view.get("status")), "running")
+    coverage = (trajectory.get("metadata") or {}).get("evidence_coverage") or {}
+    if status == "completed" and coverage.get("complete") is False and coverage.get("declared"):
+        status = "partial"
     return AgentRunResponse(
         run_id=run_id,
         agent_id="workflow",
