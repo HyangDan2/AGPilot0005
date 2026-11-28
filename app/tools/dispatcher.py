@@ -210,6 +210,19 @@ class ToolDispatcher:
         # executed through the shared workflow stack - same rules, hooks and scope filter as
         # a workflow step - instead of the legacy catalogue lookup below.
         if shared is not None and getattr(shared, "handles", lambda _n: False)(func_name):
+            # The run's constraint set must also admit the shared tool (it is built from the
+            # same exposed catalogue, so a mismatch means the model saw more than it may run).
+            if constraints is not None:
+                allowed, deny_reason = constraints.check_tool_permission(func_name)
+                if not allowed:
+                    trace.status = "failed"
+                    trace.error_code = "permission_denied"
+                    trace.error_message = f"'{func_name}' denied ({deny_reason or 'constraint'})."
+                    return DispatchResult(
+                        call_id, func_name,
+                        json.dumps({"error": True, "code": "permission_denied"}, ensure_ascii=False),
+                        trace, is_error=True,
+                    )
             return await self._execute_shared(shared, call_id, func_name, args, trace, timeout_sec)
 
         if func_name.startswith("document.") and allowed_document_ids is not None and args.get("doc_id") not in allowed_document_ids:
