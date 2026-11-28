@@ -365,6 +365,32 @@ class TestFix03HttpEgress:
             await backend.connect_tcp("mcp.example.com", 443)
         assert seen == ["93.184.216.34"]
 
+    async def test_a_pinned_request_reaches_the_server_with_the_declared_host(self):
+        from tests.fixtures.mcp_http_server import make_server
+
+        server, state, port = make_server()
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            client = StreamableHTTPMCPClient(
+                f"http://127.0.0.1:{port}/mcp", timeout_seconds=5,
+                allow_private_network=True, validate_target=False,
+            )
+
+            async def pinned():
+                return "127.0.0.1"
+
+            client._egress_plan = pinned
+            info = await client.initialize()
+            assert info.get("name") == "fixture-http"
+            assert client.last_pinned_ip == "127.0.0.1"
+            await client.close()
+            assert state.deleted is True
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
     async def test_proxy_environment_is_ignored(self, monkeypatch):
         monkeypatch.setenv("HTTP_PROXY", "http://169.254.169.254:8080")
         monkeypatch.setenv("HTTPS_PROXY", "http://169.254.169.254:8080")

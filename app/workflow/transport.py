@@ -224,6 +224,7 @@ class StdioMCPClient:
         self.resolved_command: Optional[str] = None
         #: The private working directory the child runs in (created on first start).
         self.workdir: Optional[str] = None
+        self._owns_workdir = False
         #: The sandbox that was actually applied (``None`` when running unsandboxed).
         self.applied_sandbox: Optional[str] = None
         #: Exit status of the server process once :meth:`close` returned (None = still running).
@@ -280,6 +281,7 @@ class StdioMCPClient:
         if workdir is None:
             try:
                 workdir = create_sandbox_workdir(root=self._workdir_root)
+                self._owns_workdir = True
             except (MCPSecurityError, OSError) as exc:
                 raise MCPTransportError("mcp_workdir_unavailable", str(exc)) from exc
         self.workdir = workdir
@@ -394,6 +396,15 @@ class StdioMCPClient:
             self._stderr_task.cancel()
             self._stderr_task = None
         self.returncode = process.returncode
+        if self._owns_workdir and self.workdir:
+            try:
+                import shutil
+
+                shutil.rmtree(self.workdir, ignore_errors=True)
+            except OSError:  # pragma: no cover - best effort cleanup
+                pass
+            self._owns_workdir = False
+            self.workdir = None
 
     # -- frames ------------------------------------------------------------------------
     async def _write(self, payload: Mapping[str, Any]) -> None:
@@ -656,7 +667,9 @@ class StreamableHTTPMCPClient:
             raise MCPTransportTimeout(f"{method} after {self.timeout}s") from exc
         except asyncio.TimeoutError as exc:
             raise MCPTransportTimeout(f"{method} after {self.timeout}s") from exc
-        except (httpx.HTTPError, ConnectionError, OSError) as exc:
+        except MCPTransportError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - httpcore + httpx share the error vocabulary
             raise MCPTransportError("mcp_http_error", type(exc).__name__) from exc
 
         if 300 <= int(response.status_code) < 400:
@@ -694,7 +707,15 @@ class StreamableHTTPMCPClient:
         port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
         target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
         body = json.dumps(dict(payload), ensure_ascii=False).encode("utf-8") if payload is not None else b""
-        request_headers = [(str(k).lower().encode(), str(v).encode()) for k, v in headers.items()]
+        pinned_headers = dict(headers)
+        # httpcore does not derive Host: keep the declared endpoint name (not the pinned IP),
+        # which is also what TLS SNI uses above.
+        if not any(str(key).lower() == "host" for key in pinned_headers):
+            default_port = 443 if parts.scheme.lower() == "https" else 80
+            pinned_headers["host"] = host if port == default_port else f"{host}:{port}"
+        if payload is not None:
+            pinned_headers["content-length"] = str(len(body))
+        request_headers = [(str(k).lower().encode(), str(v).encode()) for k, v in pinned_headers.items()]
         if parts.scheme.lower() == "https":
             ssl_context = httpx.create_ssl_context()
         else:

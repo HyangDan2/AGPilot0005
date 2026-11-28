@@ -1047,14 +1047,15 @@ $ /workspace/.venv-r2canvas/bin/python -m pytest -q
   시스템 메시지로 안내한다(`[공통 스킬]`/`[공통 규칙]`/`[공통 도구 카탈로그]`). `session_end`/`on_error` 훅이
   Omni 경로에서도 발화한다(fail-open).
 - **fast-path 보존**: R3가 배선되지 않은 프로세스(`peek_workflow_service() is None`)에서는 아무것도 생성·조회하지
-  않는다(일반 Chat 무호출 유지, §17.4 계약 유지). 도구 **실행**은 여전히 레거시 디스패처가 담당하며, MCP/워크플로
-  capability의 실행은 `execution_mode=workflow` 위임 경로를 쓴다.
+  않는다(일반 Chat 무호출 유지, §17.4 계약 유지).
+- **FIX-03에서 갱신**: 도구 실행도 공용 스택으로 연결됐다(§19.5). MCP 도구·통합 Registry 도구·lazy skill은
+  `OmniToolRuntime`이 실행하고, 규칙·사전/사후 훅이 적용된다. workflow 위임 경로도 그대로 유지된다.
 
 ## 18.9 명시적 후속 통합 대상 (본 WO 범위 밖)
 
 1. **R2.1 실제 Adapter 연결** — AGTools parser/writer 라우트 개통(`RuntimeOfficeAdapter.ENDPOINTS`),
-   `workspace.rag.search`의 워크스페이스 단위 실 스코프. 함께 정리할 것: 어댑터 경계 read-only 워크스페이스
-   호출의 기능 플래그 집행을 R3 `WorkspaceToolPolicy`에서 어댑터 계약으로 넘기는 작업(§18.2 표).
+   `workspace.rag.search`의 워크스페이스 단위 실 스코프. ~~어댑터 경계 read-only 워크스페이스 호출의 기능
+   플래그 집행~~ → **FIX-03에서 해소**(§19.2: 읽기/쓰기 모두 인증·귀속·플래그·liveness 검증).
 2. **HD2AI Workflow UI 통합** — AGPilot0011 프런트: `workflow.*` SSE 9종 소비, 승인 화면
    (`pending_approval.target`/`args_hash` 표시 후 `/approve`), `recovery_required`에서 사람 결정(`/recovery`) UI,
    `needs_input`(=`recovery_required`) 상태 표시.
@@ -1075,7 +1076,7 @@ $ /workspace/.venv-r2canvas/bin/python -m pytest -q
 #  → `552df4b` 이전부터 존재하던 선행 결함(bootstrap.py:41 `_DummyNoop.create`), R3 범위 밖(§17.10과 동일)
 ```
 
-시나리오 ↔ 테스트:
+시나리오 ↔ 테스트 (FIX-03 이후 전체 증빙은 §19.10):
 
 | FIX-02 항목 | 테스트 |
 |---|---|
@@ -1087,3 +1088,237 @@ $ /workspace/.venv-r2canvas/bin/python -m pytest -q
 | 18.6 stdio 격리 | `TestFix02StdioIsolation` (5) |
 | 18.7 Human Approval | `TestFix02HumanApproval` (4) |
 | 18.8 Omni 공통 스택 | `TestFix02OmniSharedStack` (5) |
+
+# 19. WO-R3-PREDEV-FIX-03 — 통합 준비 (Capability 권한, Adapter 스코프, MCP Egress/Process 격리, 통합 Omni)
+
+기준 브랜치: `feat/r3-workflow-extensibility`, Base `5dbe010` → FIX-03 커밋 `cb4ad69`, 계약 정렬 `bea6699`.
+R2.1(`AGPilot0006`) 브랜치와 `main`은 건드리지 않았다. 모든 변경은 R3 브랜치에만 있다.
+
+## 19.0 신규/변경 파일
+
+| 구분 | 파일 | 내용 |
+|---|---|---|
+| 신규 | `app/workflow/authorization.py` | FIX-01 Capability↔Tool 바인딩(`ToolAuthorizationPolicy`), FIX-05 런타임 규칙 집행(`RuleEnforcer`) |
+| 신규 | `app/workflow/omni_tools.py` | FIX-05 Omni 공용 도구 런타임(MCP 호출, 통합 Registry 실행, 스킬 lazy 로딩, 훅/규칙 적용) |
+| 변경 | `app/workflow/runtime.py` | 계획 단계/실행 단계 권한 검증, 실제 Tool 기준 Side Effect·Approval·Ledger, 규칙 집행, `sources`/`evidence_coverage` |
+| 변경 | `app/workflow/office_adapter.py` | FIX-02 Workspace 스코프 계약(읽기 포함), R2.1 인증/귀속 전달, fail-closed 검증 |
+| 변경 | `app/workflow/isolation.py` | FIX-03 DNS pinning, FIX-04 절대경로 Allowlist·인자/스크립트 검증·Sandbox 프로빙 |
+| 변경 | `app/workflow/transport.py` | FIX-03 전 Verb egress·proxy/redirect 차단, FIX-04 Sandbox 실행·전용 작업 디렉터리 |
+| 변경 | `app/workflow/mcp.py` | `MCPServerConfig`에 Sandbox 정책 필드, 팩토리 전달 |
+| 변경 | `app/workflow/scope.py` | `WorkspaceToolPolicy`가 실 Adapter(`office`)의 읽기 호출도 플래그·검증 |
+| 변경 | `app/workflow/omni.py` | FIX-05 공용 도구 런타임 배선, 자연어 Workflow 진입, `partial` 상태 매핑, `source_refs` 전달 |
+| 변경 | `app/api/agent.py` | 자연어 Workflow 진입, `sources`/`evidence_coverage`/`partial` 응답 |
+| 변경 | `app/runtime/runner.py`, `app/runtime/state.py`, `app/runtime/graph.py`, `app/tools/dispatcher.py` | 공용 스택 도구 노출·실행 경로 |
+| 테스트 | `tests/test_r3_fix03_hardening.py` | 신규 39건 |
+| 테스트 | `tests/test_r3_engines.py`, `test_r3_fix01_hardening.py`, `test_r3_fix02_closure.py` | 강화된 계약에 맞춘 5건 조정(아래 19.10) |
+
+## 19.1 FIX-01 (P0) Capability Authorization — 선언된 capability와 실행 tool의 일치 강제
+
+- `ToolAuthorizationPolicy.authorize(step, granted)`가 실행 전에 다음을 확정한다.
+  - `step.capability`가 요청의 grant 목록에 없으면 `capability_not_granted`.
+  - `step.tool_name`이 있으면 Registry에서 해석해 **그 spec의 capability가 step.capability와 다르면
+    `capability_tool_mismatch`** 로 거부한다(`tool_name`으로 다른 도구를 실행하는 권한 우회 차단).
+  - `tool_name`이 Registry에 없으면 `unknown_tool`, 같은 capability에 구현이 여럿이고 이름이
+    일치하지 않으면 `ambiguous_capability`.
+- Permission·Side Effect·Approval은 **실제 실행 Tool의 spec**에서 가져온다.
+  - Side Effect → `execution_ledger` claim 종류, Approval → 사람 승인 게이트, Permission → Registry 실행
+    하한(`granted_permission`)과 AGCore tool policy, Budget → `budget.guard_tool_call()`.
+  - `destructive`는 계획이 승인을 생략해도 항상 승인 게이트를 연다.
+- **Planner 생성 플랜과 명시적 `plan_steps` 모두** `plan_node`의 `_authorize_plan()`에서 사전 검증되고,
+  실행 직전 `_authorize_step()`이 Registry 최신 상태(지연 발견된 MCP 도구 포함)로 다시 확정한다.
+  MCP capability는 실행 전 `ensure_mcp_tool()`로 서버 정책을 먼저 발견해 승인/사이드이펙트를 서버 정책에서
+  가져온다.
+- 증빙: `TestFix03CapabilityBinding` (5).
+
+## 19.2 FIX-02 (P0) Office Adapter Security — 읽기까지 포함한 Workspace 귀속 검증
+
+- `AdapterCallScope`가 `workspace_id`/`conversation_id`를 포함하고, 인증된 tenant/owner가 없으면
+  `authenticated=False`다. R2.1 호출 헤더에 `X-HD2Lab-Workspace`/`X-HD2Lab-Conversation`이 실린다.
+- `OfficeCapabilityAdapter.authorize_call()`이 **`workspace.rag.search`(읽기)와 `workspace.file.write`(쓰기)를
+  동일하게** 검사한다: ① Workspace ID 필수, ② 인증 스코프 필수(`adapter_scope_required`),
+  ③ 스코프의 workspace와 요청 workspace 일치(`workspace_scope_mismatch`), ④ 서비스 기능 플래그
+  (`workspace_tool_disabled`), ⑤ Workspace 열람 가능성 검증(`workspace_binding_unverified`).
+- 실 Adapter(`RuntimeOfficeAdapter`)의 기본 검증기는 R2 WorkspaceManager `ensure_open`이며, 검증기가
+  구성되지 않았거나 Workspace 엔진이 꺼져 있으면 `workspace_verification_unavailable`로 **fail-closed**한다.
+  직접 capability 메서드 호출도 `invoke()`와 같은 계약을 통과한다(디스패치 경유 시 중복 검증은 생략).
+- `WorkspaceToolPolicy`도 실 Adapter(`office`) 호출에 대해 읽기/쓰기 모두 기능 플래그와 liveness 검증을
+  수행한다. 개발용 Mock(`adapter_dev`)만 예외이며 프로덕션에서 거부된다.
+- 증빙: `TestFix03AdapterScope` (6) + `TestFix02WorkspaceToolGate`(기존).
+
+## 19.3 FIX-03 (P1) MCP HTTP Security — DNS Rebinding(TOCTOU) 교정과 전 Verb egress
+
+- `resolve_pinned_address()`가 호스트를 **한 번만** 해석하고, 검증된 IP 중 첫 주소를 연결 대상으로 고정한다.
+- `StreamableHTTPMCPClient`는 요청마다 ① URL 수준 정책(scheme/userinfo/host allowlist) 검사, ② 단일 DNS
+  해석·핀 고정, ③ `httpcore` 커스텀 NetworkBackend로 **핀 IP에만 TCP 연결**한다. URL 호스트는 그대로 두므로
+  `Host` 헤더와 TLS SNI/인증서 이름이 유지된다(IP로 바꿔치기하지 않음).
+- `POST`, `GET`, `DELETE`가 모두 같은 `_send()` 경로를 쓴다. 세션 종료 DELETE도 egress 검사를 받고 3xx를
+  거부한다(`mcp_redirect_blocked`).
+- `httpx.AsyncClient(trust_env=False, follow_redirects=False)`로 프록시 환경변수(`HTTP(S)_PROXY`)와
+  리다이렉트 우회를 막는다.
+- 증빙: `TestFix03HttpEgress` (4), `TestFix03Redirect` (1) + 기존 `TestFix02Egress`.
+
+## 19.4 FIX-04 (P1) MCP Process Isolation — 절대경로 Allowlist·인자/스크립트·Sandbox
+
+- **절대경로 기반 Allowlist**: `resolve_executable()`이 상대 경로 실행 파일(`./python`, `bin/python`)을
+  `mcp_command_relative_path_forbidden`으로 거부하고, bare 이름은 `PATH`가 아니라 신뢰 디렉터리
+  (`/usr/local/bin`, `/usr/bin`, `/bin`, … + 실행 중 인터프리터 디렉터리)에서만 찾는다. 해석된 실제 파일이
+  Allowlist 인터프리터가 아니면 `mcp_command_path_escape`, 신뢰 디렉터리 밖이면
+  `mcp_command_untrusted_location`.
+- **인자/스크립트 검증**: `-c`/`-e`/`--eval` 등 인라인 실행 플래그, `../`·`~` 경로 이탈, 제어문자,
+  `script_roots` 밖의 스크립트를 거부한다.
+- **환경/작업 디렉터리**: Whitelist 환경변수만 전달하고 `LD_PRELOAD`, `LD_LIBRARY_PATH`, `PYTHONPATH`,
+  `NODE_OPTIONS` 등 로더 계열은 `extra_allow`로도 절대 전달하지 않는다. 자식은 요청마다 생성한 0700 전용
+  작업 디렉터리에서 실행되고, 명시 `cwd`는 절대경로·`workdir_root` 하위만 허용한다.
+- **Sandbox 프로빙**: `probe_sandbox()`가 bwrap → firejail → unprivileged user+net namespace → macOS
+  `sandbox-exec` 순으로 확인하고, 네트워크·파일시스템 격리가 불가능한 환경(예: 이 컨테이너)에서는
+  `stdio` 실행을 `mcp_sandbox_unavailable`로 **차단**한다. 테스트/로컬은
+  `MCPServerConfig.allow_unsandboxed_stdio=True`(또는 `AGCORE_MCP_STDIO_ALLOW_UNSANDBOXED=true`)라는
+  **명시적 opt-in**이 있어야만 실행된다. 격리가 가능한 환경에서는 `build_sandboxed_argv()`가
+  `--unshare-net`/`--net=none`으로 네트워크를 끊고 작업 디렉터리만 bind한다.
+- 증빙: `TestFix03ProcessIsolation` (8) + 기존 `TestFix02StdioIsolation`.
+
+## 19.5 FIX-05 (P1) Unified Omni Runtime
+
+- **실제 MCP Tool 호출**: `OmniToolRuntime`이 공용 `UnifiedToolRegistry` + `MCPClientManager`로 `mcp.<server>.<tool>`을
+  실행하고, 결과는 `untrusted` 태그와 함께 반환한다. `Model`에는 `definitions()`가 노출한다.
+- **Lazy Skill**: discovery는 요약만 주고, 본문·참조 리소스는 `skill.load` 호출 시에만 로딩한다
+  (`SkillsEngine.load_skill`, 캐시 유지).
+- **Rules 런타임 집행**: `RuleEnforcer`가 `tools.deny`/`tools.allow`/`tools.approval_required`/
+  `limits.max_tool_calls`를 호출 시점에 검사한다(`rule_tool_denied`, `rule_tool_not_allowed`,
+  `rule_tool_budget_exceeded`). Workflow와 Omni 양쪽에서 동일하다.
+- **공통 Hooks**: `before_tool_call`/`after_tool_call`이 Omni 도구 실행 전후에 발화하고, FAIL_CLOSED 훅이
+  막으면 실행되지 않는다.
+- **실행 경로 통합**: `ToolDispatcher`가 공용 스택 도구를 `OmniToolRuntime`으로 라우팅하고, 나머지는 기존
+  Registry 경로를 유지한다. `AgentRunner`가 허용 도구 집합(`ConstraintSpec.allowed_tools`)에 노출된 공용
+  도구를 더해 모델이 본 것과 실행 가능한 것이 일치한다.
+- **사용자별 Capability만 노출**: Registry spec 중 legacy Registry가 이미 노출한 것은 제외하고, MCP 서버는
+  tenant/owner/service ACL(`MCPServerManager.servers(context)`)과 AGCore tool policy로 필터링한다.
+- **자연어 Workflow 진입**: `execution_mode`가 없고 명시 소스/워크스페이스/문서분석이 아닌 요청에서
+  `워크플로|워크플로우|단계별|멀티스텝|workflow|step by step` 텍스트 매치 시 Workflow로 진입한다.
+  **모델 호출 0회**로 라우팅하므로 일반 Chat fast-path는 그대로다(`execution_mode="workflow"` 기존 경로 유지).
+- 증빙: `TestFix03OmniTools` (6), `TestFix03OmniDispatch` (2), `TestFix03NaturalLanguageEntry` (2).
+
+## 19.6 HOTFIX-08B (`4e12f7a`) 호환성 검토 (코드/계약 정렬)
+
+`git show 4e12f7a` 변경 계약: `app/runtime/source_evidence.py` 신규, `AgentState.sources`/`source_sections`/
+`evidence_coverage`, `status="partial"`, `AgentRunRequest.source_refs`(`workspace_file`/`session_attachment`),
+`AgentRunResponse.sources`, `run-source-` 접두, `ToolRegistration.evidence` 계약, 작업공간 파일 메타데이터 조회.
+
+R3/Omni 정렬 결과:
+
+| 계약 | 정렬 방식 |
+|---|---|
+| Document Reference(`source_refs`) | `OmniRuntimeBridge.workflow_request()`가 `source_refs`를 `context.sources`로 전달. |
+| Evidence Coverage | R3에는 evidence 엔진이 없으므로 `trajectory.metadata.evidence_coverage = {declared, covered:0, complete:false, reason:"workflow_evidence_not_implemented"}`로 **명시 보고**. `WorkflowRunResult.sources`/`evidence_coverage`로 노출. |
+| `partial` 결과 | `AGENT_STATUS_MAP["partial"]="partial"`. Workflow가 `completed`여도 선언 소스가 미커버면 API 응답 status를 `partial`로 매핑(생성·조회 양쪽). `AgentRunResponse.status` Literal에 이미 `partial` 포함. |
+| 공통 파일 접점 | `app/runtime/graph.py`의 도구 목록/`first_document_step`, `app/runtime/runner.py` import부가 유일한 충돌 지점(19.7). 나머지는 자동 병합. |
+| `partial` 상태 집행 | `4e12f7a` 병합 시 `AgentState.status` Literal에 `partial`이 추가되어도 R3 코드는 상태 값을 열거하지 않고 그대로 전달하므로 충돌 없음. |
+
+**남은 계약 공백(정직한 미완)**: R3 Workflow는 `source_refs` 본문 증거를 실제로 수집하지 않는다(항상 미커버 보고).
+실제 수집은 R2.1 evidence 엔진 연결 후 `_RunContext`의 step 결과에 `record_result` 상당의 커버리지 기록을
+추가해야 한다. 그 전까지는 "partial"로 정직하게 보고하며, 완료로 위장하지 않는다.
+
+## 19.7 예상 Git Conflict 및 해결 방안
+
+`git worktree` 샌드박스에서 `bea6699`(FIX-03) + `4e12f7a` 가상 병합 결과 **충돌 2개**:
+
+| 파일 | 충돌 내용 | 해결 |
+|---|---|---|
+| `app/runtime/graph.py` (1 hunk) | `model_node`의 도구 목록 구성 직후: R3는 공용 스택 정의 추가 블록, HOTFIX-08B는 `first_document_step = not state.sources and …` | **둘 다 유지**. 공용 스택 정의 추가 블록 뒤에 `first_document_step = not state.sources and bool(state.context_refs) and state.tool_call_count == 0`을 둔다. |
+| `app/runtime/runner.py` (1 hunk) | import부: R3 `import inspect`, HOTFIX-08B `import httpx` | **둘 다 유지**(`import inspect` 다음 `import httpx`). |
+
+자동 병합된 파일: `app/api/agent.py`, `app/runtime/state.py`, `app/schemas/agent.py`, `app/tools/registry.py`,
+`app/workspace/store.py`, `app/workspace/tools.py`, `app/runtime/langgraph_r1.py`, `tests/test_r2_integration_cp05.py`,
+`docs/R2_SESSION_ATTACHMENT_CONTRACT.md`, 신규 `app/runtime/source_evidence.py`.
+
+주의: `app/api/agent.py`는 자동 병합되지만 **의미 충돌**이 없다. R3의 자연어 Workflow 진입은 `mode is None`이고
+`source_refs`가 비었을 때만 동작하며(`detect_workflow_intent`가 `context_refs`/`analysis_refs`/`workspace`가 있으면
+false), HOTFIX-08B의 `source_refs` 처리 블록보다 뒤에서 평가된다. 병합 후 `source_refs`가 있는 요청은 Omni
+경로로 남고 Workflow로 빼앗기지 않는다.
+
+## 19.8 Codex 최소 통합 절차 (main 병합 금지, R3 브랜치 기준)
+
+1. `git fetch origin && git switch feat/r3-workflow-extensibility && git pull --ff-only`
+2. `git merge 4e12f7a`(또는 `codex/r2-hotfix08b` 최신) → 19.7의 2개 hunk만 수동 해결.
+3. 해결 규칙: `graph.py`는 공용 스택 정의 블록 유지 + `not state.sources` 조건 채택, `runner.py`는 import 2개 모두 유지.
+4. `python -m compileall app` 후 아래 명령으로 검증:
+   - `pytest tests/test_r3_engines.py tests/test_r3_workflow_acceptance.py tests/test_r3_fix01_hardening.py tests/test_r3_fix02_closure.py tests/test_r3_fix03_hardening.py -q` → 284 passed
+   - `pytest tests/test_r2_integration_cp05.py -q` → 19 passed
+   - `pytest -q` → 710 passed, 1 failed(선행 결함 `test_r1_2_final_addendum::test_add_02...`, `bootstrap.py:41`)
+5. `partial`/`sources` 계약은 19.6 표대로 확인: Workflow 실행 응답에 `sources`, `evidence_coverage`,
+   `status=partial`이 실려야 한다(`TestFix03Hotfix08bContract`).
+6. `main` 병합·배포는 하지 않는다. R2.1(`AGPilot0006`)은 `98113bc` 계약만 참조하고 파일을 수정하지 않는다.
+
+## 19.9 샌드박스 가상 병합 검증 (2026-11-28)
+
+원본 브랜치를 오염시키지 않기 위해 `git worktree` 임시 디렉터리에서 `bea6699`(R3 FIX-03) + `4e12f7a`를 병합했다.
+
+```
+$ git worktree add /workspace/tmp/mergecheck --detach bea6699
+$ git merge --no-commit --no-ff 4e12f7a
+CONFLICT (content): Merge conflict in app/runtime/graph.py
+CONFLICT (content): Merge conflict in app/runtime/runner.py
+# -> 19.7 방식으로 2개 hunk 수동 해결 후
+
+$ pytest tests/test_r3_engines.py tests/test_r3_workflow_acceptance.py \
+         tests/test_r3_fix01_hardening.py tests/test_r3_fix02_closure.py \
+         tests/test_r3_fix03_hardening.py -q
+284 passed
+
+$ pytest tests/test_r2_integration_cp05.py -q
+19 passed
+
+$ pytest -q
+1 failed, 710 passed
+# 유일한 실패: test_r1_2_final_addendum.py::test_add_02_durable_analysis_real_orchestrator_create_resume_and_no_legacy_fallback
+#  → 5dbe010 이전부터 존재하던 선행 결함(bootstrap.py:41 `_DummyNoop.create`), R3 범위 밖
+```
+
+병합 샌드박스는 검증 후 제거하며 원본 worktree/브랜치는 변경하지 않는다.
+
+## 19.10 검증 증빙 (2026-11-28, FIX-03)
+
+```
+$ /workspace/.venv-r2canvas/bin/python -m pytest \
+    tests/test_r3_engines.py tests/test_r3_workflow_acceptance.py \
+    tests/test_r3_fix01_hardening.py tests/test_r3_fix02_closure.py \
+    tests/test_r3_fix03_hardening.py -q
+284 passed
+
+# 내역: 기존 245 (116 + 40 + 57 + 32) + 신규 39 (test_r3_fix03_hardening.py)
+
+$ /workspace/.venv-r2canvas/bin/python -m pytest -q
+1 failed, 708 passed
+# 선행 결함 1건 외 전부 통과(위와 동일)
+```
+
+기존 테스트 중 계약 강화에 맞춰 조정한 5건(모두 새 계약을 명시적으로 만족시키는 변경):
+
+| 테스트 | 변경 이유 |
+|---|---|
+| `test_r3_engines.py::TestRuntimeOfficeAdapter::test_contract_is_unwrapped` | 읽기 Workspace 호출도 인증 스코프를 요구(FIX-02). `invoke(..., call_scope=...)`로 변경. |
+| `test_r3_fix01_hardening.py::TestFix08R21AdapterContract::test_scope_and_credential_are_propagated_to_the_runtime` | 스코프에 `workspace_id` 추가 + 검증기/플래그 주입(실 Adapter 기본 fail-closed). |
+| 같은 파일 `::test_runtime_step_fails_explicitly_instead_of_returning_mock_data` | 실 Adapter가 미구성 상태로 workspace 호출하지 않도록 검증기/플래그 주입. |
+| `test_r3_fix01_hardening.py` stdio 3건 / `test_r3_fix02_closure.py` stdio 1건 | Sandbox 없는 환경의 **테스트 전용 명시적 opt-in**(`allow_unsandboxed_stdio=True`). |
+
+시나리오 ↔ 테스트:
+
+| FIX-03 항목 | 테스트 |
+|---|---|
+| 19.1 Capability↔Tool | `TestFix03CapabilityBinding` (5) |
+| 19.2 Adapter 스코프(읽기 포함) | `TestFix03AdapterScope` (6) |
+| 19.3 DNS pinning·전 Verb·proxy/redirect | `TestFix03HttpEgress` (5), `TestFix03Redirect` (1) |
+| 19.4 절대경로·인자·Sandbox | `TestFix03ProcessIsolation` (8) |
+| 19.5 통합 Omni | `TestFix03OmniTools` (6), `TestFix03OmniDispatch` (2), `TestFix03NaturalLanguageEntry` (2) |
+| 19.6 HOTFIX-08B 계약 | `TestFix03Hotfix08bContract` (3) |
+
+## 19.11 남은 항목 (본 WO 범위 밖)
+
+1. **R3 Evidence Coverage 실수집** — `source_refs` 본문 증거 수집·부분 실패 판정은 R2.1 evidence 엔진 연결 후.
+   현재는 `partial`/미커버로 정직하게 보고한다.
+2. **Sandbox 실환경 검증** — bwrap/firejail이 설치된 Linux 호스트에서 `--unshare-net` stdio 실행 실측 필요.
+   이 컨테이너에서는 프로빙이 "불가"로 판정되어 fail-closed 경로만 검증했다.
+3. **MCP `list_changed` SSE 구독** — GET 경로는 egress 정책에 포함했으나 알림 스트림 소비는 미구현.
+4. **R2.1 실제 Adapter 엔드포인트** — `RuntimeOfficeAdapter.ENDPOINTS`는 AGPilot0006 `98113bc` 계약 기준이며
+   실제 라우트 개통 시 재확인 필요.
+5. HD2AI Workflow UI 통합(AGPilot0011) — §18.9-2 유지.

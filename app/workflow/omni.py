@@ -127,6 +127,19 @@ class OmniSharedServices:
         if isinstance(rules, Mapping) and rules:
             rendered_rules = ", ".join(f"{key}={value}" for key, value in list(rules.items())[:8])
             lines.append(f"[공통 규칙] 적용 중인 규칙: {rendered_rules}")
+        tools = []
+        runtime = self.tool_runtime
+        if runtime is not None:
+            try:
+                tools = [name for name in runtime.tool_names() if name != "skill.load"]
+            except Exception:  # noqa: BLE001
+                tools = []
+        if tools:
+            lines.append(
+                "[공용 도구] 직접 호출 가능한 MCP/통합 도구: "
+                + ", ".join(tools[:16])
+                + " (스킬 본문은 skill.load(name)로 필요할 때만 읽으세요.)"
+            )
         capabilities = self.capabilities
         if capabilities:
             lines.append(
