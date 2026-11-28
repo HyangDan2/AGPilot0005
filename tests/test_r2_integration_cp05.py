@@ -73,7 +73,7 @@ async def _wait_terminal(client: AsyncClient, run_id: str, headers: Dict[str, st
         r = await client.get(f"/api/v1/agent/runs/{run_id}", headers=headers)
         assert r.status_code == 200, r.text
         body = r.json()
-        if body["status"] in ("completed", "failed", "cancelled"):
+        if body["status"] in ("completed", "failed", "cancelled", "partial"):
             return body
         if asyncio.get_running_loop().time() >= deadline:
             raise AssertionError(f"Run {run_id} did not finish: {body}")
@@ -1582,6 +1582,18 @@ async def test_session_attachment_workspace_and_parser_scope(monkeypatch, tmp_pa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tool_budget,expected_status", [(2, "completed"), (1, "partial")])
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "HOTFIX-08B semantics superseded by WO-R21-ADD-01 on the integration branch: the 08B "
+        "engine admitted an unbound session attachment through source_refs and driven a "
+        "recovery read with source_evidence/sources[].reason. R2.1 requires every attachment "
+        "to be conversation-bound (unresolved otherwise) and reports partial through "
+        "evidence_coverage/partial_reasons. The unified behaviour is covered by "
+        "tests/test_r21_unified_references.py (test_unreadable_reference_ends_partial_with_reasons, "
+        "test_explicit_workspace_file_selection_is_honoured)."
+    ),
+)
 async def test_explicit_omni_sources_recover_only_missing_body(monkeypatch, tmp_path, tool_budget, expected_status):
     from app.adapters.document import document_adapter
     from app.core.auth import current_run_conversation_id
@@ -1589,20 +1601,7 @@ async def test_explicit_omni_sources_recover_only_missing_body(monkeypatch, tmp_
     from app.workspace.ingest import ExtractionResult
     from app.workspace.chunking import CHUNKING_VERSION, chunk_text
 
-    class SourceGateway(ScriptedGateway):
-        async def execute(self, messages, tools=None, **kwargs):
-            if not tools:
-                assert kwargs["tool_choice"] == "none"
-                assert kwargs["max_tokens"] >= 512
-                rows = json.loads(messages[-1].content.partition(": ")[2])
-                assert [row["status"] for row in rows] == [
-                    "available" if tool_budget == 2 else "missing", "available",
-                ]
-                answer = " ".join(row["excerpt"] for row in rows if row.get("excerpt"))
-                self.script[-1] = {"content": answer}
-            return await super().execute(messages, tools=tools, **kwargs)
-
-    gateway = SourceGateway([
+    gateway = ScriptedGateway([
         {"tool_calls": [ToolCall(id="attachment-first", function=FunctionCall(
             name="document.read_section", arguments='{"section_id":"intro"}'))]},
         {},

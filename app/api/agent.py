@@ -2,7 +2,7 @@
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
-from typing import Literal, Optional
+from typing import Any, List, Literal, Optional
 from starlette.concurrency import run_in_threadpool
 from app.adapters.document import document_adapter
 from app.api.conversations import resolve_run_binding
@@ -206,8 +206,21 @@ async def create_agent_run(req: AgentRunRequest, request: Request):
             return StreamingResponse(deferred(), media_type='text/event-stream', headers={'Cache-Control':'no-store','X-Accel-Buffering':'no'})
         return JSONResponse({'run_id': run_id, **job}, status_code=202)
     if workspace_active:
-        # Keep the Workspace executor and admit only conversation-scoped attachments.
-        req = req.model_copy(update={"context_refs": managed_attachments, "analysis_refs": []})
+        # Keep the Workspace executor and admit only conversation-scoped attachments and the
+        # Workspace files the client selected for this turn (WO-R21-ADD-01).
+        from app.knowledge.references import is_workspace_reference_id
+
+        admitted = managed_attachments + [
+            ref for ref in req.context_refs if is_workspace_reference_id(ref)
+        ]
+        req = req.model_copy(update={"context_refs": list(dict.fromkeys(admitted)), "analysis_refs": []})
+    # HOTFIX-08B compatibility: an explicit ``source_refs`` declaration is the same request as
+    # carrying those ids in ``context_refs``, which is the unified reference channel R2.1
+    # resolves (workspace ids are verified against the binding, attachments against the
+    # conversation).  Without this bridge an 08B client would be silently ignored.
+    if req.source_refs:
+        declared = [ref.id for ref in req.source_refs if getattr(ref, "id", None)]
+        req = req.model_copy(update={"context_refs": list(dict.fromkeys([*req.context_refs, *declared]))})
     # FIX-04: the ordinary Omni path shares the R3 hook registry, so an installation's
     # session_start hook (audit/redaction/kill switch) applies to chat as well.  Fail-open:
     # a chat must never fail because a hook did, and nothing is constructed when R3 is not
@@ -290,6 +303,7 @@ async def get_agent_run(run_id: str, request: Request):
         
     require_run_session(session, request)
     state = session.state
+    coverage = state.evidence.for_report() if state.evidence is not None else None
     return AgentRunResponse(
         run_id=state.run_id,
         agent_id="general-agent",
@@ -297,7 +311,7 @@ async def get_agent_run(run_id: str, request: Request):
         status=state.status,
         answer=state.final_answer,
         model_label=state.model_label if state.status in ("completed", "partial") else None,
-        sources=state.sources,
+        sources=_sources_from_references(state),
         traces=state.traces,
         usage={
             "steps": state.step_count,
@@ -307,7 +321,34 @@ async def get_agent_run(run_id: str, request: Request):
         created_at=session.created_at,
         finished_at=session.finished_at,
         error=state.error,
+        requested_refs=state.references.requested_citation_refs if state.references is not None else [],
+        available_refs=state.references.available_citation_refs if state.references is not None else [],
+        unresolved_refs=[item.model_dump(mode="json") for item in state.references.unresolved] if state.references else [],
+        missing_references=coverage.get("missing_references", []) if coverage else [],
+        partial_reasons=coverage.get("reasons", {}) if coverage else {},
+        evidence_coverage=coverage,
+        synthesis_budget=(coverage.get("budget") if coverage else None),
     )
+
+
+def _sources_from_references(state: Any) -> List[Any]:
+    """Project the unified references onto the 08B ``sources`` list (one contract, two views)."""
+    from app.schemas.agent import SourceResult
+
+    resolution = getattr(state, "references", None)
+    if resolution is None:
+        return list(getattr(state, "sources", []) or [])
+    projected: List[Any] = []
+    for reference in list(getattr(resolution, "requested", []) or []):
+        available = str(getattr(reference, "availability", "")) == "available"
+        projected.append(SourceResult(
+            kind=str(getattr(getattr(reference, "source_type", ""), "value", reference.source_type)),
+            id=str(reference.document_id),
+            title=str(reference.name or reference.document_id),
+            status="available" if available else "missing",
+            reason=None if available else str(getattr(reference, "availability", "missing")),
+        ))
+    return projected
 
 def _workflow_run_response(run_id: str, request: Request, scope) -> AgentRunResponse:
     """FIX-04: surface an R3 workflow run through the agent status contract."""

@@ -21,7 +21,6 @@ from app.runtime.policy.ag_policy import AGPolicy, DefaultAGPolicy, PolicyPropos
 from app.runtime.policy.constraints import ActionType, ConstraintSpec
 from app.runtime.policy.validator import ActionValidator, FallbackAction, ValidatedAction, ValidationResult
 from app.runtime.state import AgentState
-from app.runtime.source_evidence import recovery_calls
 from app.schemas.gateway import FunctionCall, GatewayMessage, ToolCall
 from app.tools.adapters import EscalationGate, PostCallAdapter
 from app.tracing.store import TrajectoryLogger
@@ -123,21 +122,6 @@ async def _propose_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
     ctx = _ctx_from_config(config)
     trace = list(gstate.get("node_trace", []))
     trace.append("propose")
-    st = ctx.agent_state
-    if st.sources and not st.pending_tool_calls and not st.source_finalizing and (
-        st.step_count > 0 or ctx.constraints.max_steps == 1
-    ):
-        if not st.source_recovery:
-            st.source_recovery = True
-            remaining_tools = ctx.constraints.max_tool_calls - st.tool_call_count
-            calls = recovery_calls(st, remaining_tools, ctx.constraints.allowed_tools)
-            if calls:
-                st.pending_tool_calls = calls
-                st.messages.append(GatewayMessage(role="assistant", tool_calls=calls))
-            else:
-                st.source_finalizing = True
-        else:
-            st.source_finalizing = True
     sv = _build_state_view(gstate, ctx)
     proposal = ctx.policy.propose(sv, ctx.constraints)
     return {
@@ -313,8 +297,6 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
             )
             effective_ctx_budget = params.get("context_budget_tokens")
             is_safe_respond = action == ActionType.SAFE_RESPOND.value
-            if is_safe_respond and st.sources:
-                st.source_finalizing = True
             if is_safe_respond:
                 st.pending_tool_calls = []
 
@@ -341,17 +323,14 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
             async def on_reasoning_delta(chunk: str):
                 await _emit_with_fence(ctx, "reasoning.delta", {"delta": chunk, "step": st.step_count})
 
-            model_timeout = run_deadline.remaining_seconds()
-            if st.sources and not st.source_finalizing:
-                model_timeout = max(0.001, model_timeout - min(15.0, run_deadline.budget_seconds / 3))
-            async with asyncio.timeout(model_timeout):
+            async with asyncio.timeout(run_deadline.remaining_seconds()):
                 res = await model_node(
                     st,
-                    on_delta=on_delta if not st.sources or st.source_finalizing else None,
+                    on_delta=on_delta,
                     on_reasoning_delta=on_reasoning_delta,
                     context_budget_override=effective_ctx_budget,
                     reasoning_effort_override=effective_effort,
-                    disable_tools=is_safe_respond or st.source_finalizing,
+                    disable_tools=is_safe_respond,
                 )
 
             raw_usage = res.get("usage") or (
@@ -370,12 +349,13 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
             st.messages = res["messages"]
             st.step_count = res["step_count"]
             st.pending_tool_calls = res.get("pending_tool_calls", [])
+            if "enrichment_attempts" in res:
+                st.enrichment_attempts = int(res["enrichment_attempts"] or 0)
+            if "enrichment_attempted_keys" in res:
+                st.enrichment_attempted_keys = list(res["enrichment_attempted_keys"] or [])
             if res.get("model_label"):
                 st.model_label = res["model_label"]
-            if st.sources and not st.source_finalizing and not st.pending_tool_calls:
-                # An exploratory draft cannot escape before evidence recovery and synthesis.
-                st.messages.pop()
-            elif "final_answer" in res:
+            if "final_answer" in res:
                 st.final_answer = res["final_answer"]
 
             await _emit_with_fence(
@@ -388,9 +368,9 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
                 },
             )
 
-            if not st.pending_tool_calls and (not st.sources or st.source_finalizing):
+            if not st.pending_tool_calls:
                 escalated = False
-                if not st.sources and action != ActionType.SAFE_RESPOND.value:
+                if action != ActionType.SAFE_RESPOND.value:
                     should_esc, esc_prompt = EscalationGate.evaluate(
                         last_tool_meta,
                         set(attempted_sigs),
@@ -440,12 +420,17 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
                                     await _emit_with_fence(ctx, "answer.delta", {"delta": citation_tail, "step": st.step_count})
             await _emit_with_fence(ctx, "step.completed", {"step": st.step_count})
 
-            if (is_safe_respond or st.source_finalizing) and terminal_status is None:
-                completion = "partial" if any(source.status == "missing" for source in st.sources) else "completed"
-                if (st.final_answer or "").strip() or completion == "partial":
-                    if run_fence.try_finalize(completion):
-                        st.status = completion
-                        terminal_status = completion
+            if action == ActionType.SAFE_RESPOND.value and terminal_status is None:
+                if (st.final_answer or "").strip():
+                    safe_state = (
+                        "partial"
+                        if st.evidence is not None and st.evidence.incomplete
+                        else "completed"
+                    )
+                    if run_fence.try_finalize(safe_state):
+                        st.status = safe_state
+                        terminal_status = safe_state
+                        outcome = "partial" if safe_state == "partial" else "success"
                 else:
                     if run_fence.try_finalize("failed"):
                         st.status = "failed"
@@ -483,9 +468,6 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
                 )
 
             tool_timeout = run_deadline.cap_timeout(settings.TOOL_TIMEOUT_SECONDS)
-            if st.sources:
-                synthesis_reserve = min(15.0, run_deadline.budget_seconds / 3)
-                tool_timeout = min(tool_timeout, max(0.001, run_deadline.remaining_seconds() - synthesis_reserve))
             async with asyncio.timeout(run_deadline.remaining_seconds()):
                 t_res = await tool_node(
                     st,
@@ -503,6 +485,24 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
             st.tool_call_count = t_res["tool_call_count"]
             st.traces = t_res.get("traces", st.traces)
             st.citations = t_res.get("citations", st.citations)
+            if t_res.get("evidence") is not None:
+                st.evidence = t_res["evidence"]
+                if st.evidence.requested:
+                    await _emit_with_fence(
+                        ctx,
+                        "evidence.coverage",
+                        {
+                            "step": st.step_count,
+                            "status": st.evidence.status,
+                            "requested": st.evidence.requested,
+                            "covered": st.evidence.covered,
+                            "missing": st.evidence.missing,
+                            "failed": st.evidence.failed,
+                            "missing_references": st.evidence.missing_references(),
+                            "partial_reasons": st.evidence.reasons(),
+                            "enrichment_attempts": st.evidence.enrichment.attempts,
+                        },
+                    )
             st.pending_tool_calls = []
 
             recent_traces = st.traces[-len(validated_tc_objs):]
@@ -640,11 +640,18 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
             tstat = params.get("terminal_status") or ("completed" if (st.final_answer or "").strip() else "failed")
             if tstat == "completed" and (st.pending_tool_calls or not (st.final_answer or "").strip()):
                 tstat = "failed"
+            # WO-R21-ADD-01: an answer with requested references still unread is `partial`, not `completed`.
+            if tstat == "completed" and st.evidence is not None and st.evidence.incomplete:
+                tstat = "partial"
             terminal_status = tstat
             if tstat == "completed":
                 if run_fence.try_finalize("completed"):
                     st.status = "completed"
                     outcome = "success"
+            elif tstat == "partial":
+                if run_fence.try_finalize("partial"):
+                    st.status = "partial"
+                    outcome = "partial"
             elif tstat == "timeout":
                 if run_fence.try_finalize("failed"):
                     st.status = "failed"

@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased] — R2.1 `feat/r21-document-knowledge-engine`
+### WO-R21-ADD-01 — Unified Document Reference & Evidence Coverage
+- Added `app/knowledge/references.py` (pure, R3-reusable): `DocumentReference` (`source_type`, `document_id`, `scope`, `revision`, `analysis_target`, deterministic `citation_ref`), `ReferenceResolution` separating `available_refs` from `requested_refs` (explicit `context_refs`/`wf_` ids + natural-language name/identifier matching), `EvidenceCoverage` (`covered|missing|failed`, chunks/pages/citation refs, reasons, enrichment attempts, synthesis budget) and `plan_enrichment()`.
+- Runtime: requested references are resolved at run creation; tool results are credited per reference in `tool_node`; missing references trigger bounded enrichment through the existing tools (`AGCORE_EVIDENCE_ENRICHMENT_LIMIT`, default 2); the final synthesis budget is reserved (`AGCORE_SYNTHESIS_RESERVE_RATIO`, default 0.2). A grounded answer with unread requested references now terminates as `partial`, never `completed`.
+- REST/SSE: `AgentRunResponse` adds `requested_refs`, `available_refs`, `unresolved_refs`, `missing_references`, `partial_reasons`, `evidence_coverage`, `synthesis_budget`; SSE adds `evidence.coverage` and carries the same payload on `run.completed` (`status: partial`).
+- Integrated HOTFIX-08A candidate `2a8fbd1` (registered-schema argument normalisation for managed session attachment tools) without conflicting with the R2.1 design.
+- Tests: `tests/test_r21_unified_references.py` (9) — mixed Workspace PDF (`R2-BETA-WORKSPACE-731`) + Session Attachment PDF (`R2-BETA-ATTACHMENT-428`) in one answer, `partial` with reasons, simple chat with zero document searches, permission isolation regression.
+
 ## [R3-FIX-04] - 2026-11-28 (feat/r3-workflow-extensibility)
 ### WO-R3-PREDEV-FIX-04 — Final Handoff Gate
 - **FIX-01 (P0) Common Tool Approval**: the Omni path now enforces the shared Human Approval gate — a unified-registry or MCP tool whose side effect is `write`/`external`/`destructive` (or that a rule marks `approval_required`) never runs without an `ApprovalAuthority`-verified token bound to the capability and the exact arguments; a chat call without one fails closed with `approval_required` and points at the workflow gate. The MCP `user_approved` flag is no longer set for tools that merely need no approval.

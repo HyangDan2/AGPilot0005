@@ -4,6 +4,7 @@ from pydantic import BaseModel, Field
 from app.core.auth import ConversationWorkspace
 from app.schemas.agent import SourceResult, ToolExecutionTrace
 from app.schemas.gateway import GatewayMessage, ToolCall
+from app.knowledge.references import EvidenceCoverage, ReferenceResolution
 
 class AgentState(BaseModel):
     run_id: str
@@ -15,16 +16,21 @@ class AgentState(BaseModel):
     authenticated: bool = False
     execution_scope: Optional[Any] = None
     context_refs: List[str] = Field(default_factory=list)
+    #: HOTFIX-08B compatibility view of the unified references (projected in the REST response).
     sources: List[SourceResult] = Field(default_factory=list)
-    source_sections: Dict[str, str] = Field(default_factory=dict)
-    source_evidence: Dict[tuple[str, str], List[str]] = Field(default_factory=dict)
-    source_recovery: bool = False
-    source_finalizing: bool = False
     workspace_id: Optional[str] = None
     workspace_bound: bool = False
     approvals: List[str] = Field(default_factory=list)
     document_titles: Dict[str,str] = Field(default_factory=dict)
     citations: List[Dict[str,Any]] = Field(default_factory=list)
+
+    # WO-R21-ADD-01: unified document references + evidence coverage (None when nothing was requested)
+    references: Optional[ReferenceResolution] = None
+    evidence: Optional[EvidenceCoverage] = None
+    enrichment_attempts: int = 0
+    enrichment_attempted_keys: List[str] = Field(default_factory=list)
+    synthesis_reserve_tokens: int = 0
+    request_message: str = ""
     
     # Message history
     messages: List[GatewayMessage] = Field(default_factory=list)

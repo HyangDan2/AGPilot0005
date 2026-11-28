@@ -14,6 +14,10 @@ AGCore는 인증으로 검증된 Tenant, Owner, 서비스, 영속 대화 ID로 A
 
 관리 세션이 첨부 하나를 참조하는 경우, 문서 도구는 모델에게 해당 ID의 입력을 요구하지 않는다. 모델이 ID를 생략하면 런타임이 검증된 실행 참조로 채운 뒤 기존 정책 검증을 수행한다. 모델이 ID를 명시하면 기존 허용 목록을 그대로 검사한다. 여러 참조가 있으면 모델 도구 스키마의 후보에 승인된 참조만 포함한다. 실행 전 등록된 도구 스키마로 최상위 인자를 정규화한다. 스키마에 정의되지 않은 인자는 제거하며, 명시된 문서 ID와 등록된 인자 값은 기존 검증에 그대로 전달한다. 업로드와 AGTools 인증 범위는 동일하다.
 
+WO-R21-ADD-01은 이 첨부 참조를 워크스페이스 파일과 함께 `DocumentReference` 계약(`docs/r21/UNIFIED_DOCUMENT_REFERENCE.md`)으로 다룬다. 이번 턴의 `context_refs`는 첨부 `att-` 참조와 사용자가 선택한 워크스페이스 파일 `wf_` 참조를 함께 담을 수 있다. 요청한 자료의 근거를 확보하지 못하면 실행은 `completed`가 아니라 `partial`로 끝나고, 확보한 근거·누락 자료·사유를 REST와 SSE로 함께 반환한다. 자료를 선택하지 않은 일반 Chat은 기존 경로를 그대로 사용한다.
+
+`integration/r3-handoff-candidate`는 HOTFIX-08B(`4e12f7a`)의 `source_refs` 선언을 같은 요청의 다른 표기로 받아들인다. `source_refs[].id`를 `context_refs`로 옮겨 동일한 `DocumentReference` 해석 경로로 보내고, 응답의 `sources[]`는 `requested_refs`에서 투영한다. 따라서 08B 클라이언트의 `status`/`sources[]` 계약과 R2.1의 `requested_refs`·`evidence_coverage` 계약이 한 실행에서 함께 성립한다(08B의 단일 `source_evidence.py` 엔진은 R2.1의 `app/knowledge/references.py`로 대체됨).
+
 기존 공용 Library 및 기본 AGTools 문서는 보존한다. 정확한 기존 대화 귀속을 확인할 수 없는 파일은 현재 대화에 자동 연결하지 않는다. 확인된 원본을 사용자가 명시적으로 새 대화에 업로드하면 새 세션 범위에 등록된다. 브라우저에서 첨부 연결을 제거해도 파서 저장소는 그대로 유지한다. 롤백 시에는 기존 Workspace·Chat·Canvas와 새 세션 첨부용 파서 상태를 함께 보존한다.
 
 ### Explicit Omni source selection

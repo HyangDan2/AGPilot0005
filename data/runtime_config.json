@@ -2,5 +2,15 @@
   "max_tool_calls": 16,
   "max_agent_steps": 20,
   "run_timeout_seconds": 180.0,
-  "token_budgets": {}
+  "token_budgets": {},
+  "compaction_policy": {
+    "safety_margin_ratio": 0.05,
+    "recent_pool_ratio": 0.35,
+    "evidence_pool_ratio": 0.45,
+    "summary_pool_ratio": 0.2,
+    "soft_threshold_ratio": 0.75,
+    "compact_threshold_ratio": 0.85,
+    "hard_cap_ratio": 0.95,
+    "tool_stub_share_ratio": 0.08
+  }
 }
