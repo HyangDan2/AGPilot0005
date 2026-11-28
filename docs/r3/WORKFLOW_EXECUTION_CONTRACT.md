@@ -1517,3 +1517,50 @@ $ /workspace/.venv-r2canvas/bin/python -m pytest -q
 5. **R2.1 운영 라우트 개통** — `/api/v1/knowledge/search`가 `AGCORE_KNOWLEDGE_ALLOWED_SERVICES`에
    AGCore 서비스를 포함해야 실제 호출이 통과한다(배포 설정 확인 필요).
 6. HD2AI Workflow UI 통합(AGPilot0011) — §18.9-2 유지.
+
+### 20.9 통합 후보 실측 (integration/r3-handoff-candidate)
+
+`feat/r3-workflow-extensibility`(`b344d85`)에서 분기한 임시 worktree에서 두 상류를 순서대로 병합했다
+(원본 `worktrees/r3/AGPilot0005`·`main`은 건드리지 않았다).
+
+| 단계 | 병합 대상 | 충돌 | 해결 |
+|---|---|---|---|
+| 1 | `origin/codex/r2-hotfix08b` (`4e12f7a`) | `app/runtime/graph.py`, `app/runtime/runner.py` | §19.7 규칙 그대로: 공용 스택 정의 블록 유지 + `first_document_step = not state.sources and …`, import 2개 모두 유지 |
+| 2 | `origin/feat/r21-document-knowledge-engine` (`60a163f`) | `CHANGELOG.md`, `app/api/agent.py`, `app/runtime/graph.py`, `langgraph_r1.py`, `runner.py`, `docs/R2_SESSION_ATTACHMENT_CONTRACT.md` | R2.1이 08B의 중간 evidence 엔진을 대체하므로 런타임 파일은 R2.1 의미를 기준으로 두고 R3 전용 배선을 재적용 |
+
+2단계 해결 상세:
+
+- `graph.py`: R2.1 + R3 공용 스택 도구 정의. 공용 카탈로그는 `ToolDefinition`으로 변환해 전달한다
+  (dict를 그대로 섞으면 `ToolNameCodec`이 `tool.function.name`에서 깨진다 — 기존 R3 코드의 잠재 결함 교정).
+- `runner.py`: R2.1 + `AgentRunSession.shared_services`, `create_run(shared_services=…)`, 공용
+  context/guidance 메시지, `state.shared_context/shared_runtime`, `_dispatch_shared_hook`,
+  `allowed_tool_set` 확장, `session_end`/`on_error` 훅. 명시 문서 선택 run을 위한
+  `SOURCE_RUN_PREFIX`(08B)도 유지.
+- `langgraph_r1.py`: R2.1 그대로(evidence.coverage·bounded enrichment·partial). 08B의 source recovery
+  경로는 R2.1 enrichment로 대체됨.
+- `state.py`: 합집합에서 08B 전용 dead 필드(`source_sections`/`source_evidence`/`source_recovery`/
+  `source_finalizing`)를 제거하고, 08B 응답 호환용 `sources`만 유지.
+- `app/api/agent.py`: R3 버전(워크플로 진입·공용 서비스·`_workflow_run_response`) + R2.1 응답 필드
+  (`requested_refs`/`available_refs`/`unresolved_refs`/`missing_references`/`partial_reasons`/
+  `evidence_coverage`/`synthesis_budget`) + 워크스페이스 파일 admit + `source_refs → context_refs`
+  브리지(08B 클라이언트가 같은 통합 참조 해석 경로에 도달) + `sources[]`를 `requested_refs`에서 투영.
+- `app/runtime/source_evidence.py` 삭제: 병합 후 importer가 없고, 두 evidence 계약이 공존하면 drift한다.
+- `tests/test_r2_integration_cp05.py`: 08B source-recovery 2건은 R2.1 계약과 양립하지 않아
+  `xfail(strict)`로 표시했다(이유: R2.1은 대화에 바인딩되지 않은 첨부를 `unresolved`로 거부하고,
+  partial 사유를 `evidence_coverage`/`partial_reasons`로 낸다). 통합 동작은
+  `tests/test_r21_unified_references.py`가 검증한다.
+
+실측 결과 (2026-11-28, `/workspace/.venv-r2canvas` + PDF fixture용 `pymupdf` 설치):
+
+```
+R3 (engines/acceptance/fix01/fix02/fix03/fix04_gate)   323 passed, 1 skipped
+CP05                                                   17 passed, 2 xfailed
+R2.1 (unified refs / knowledge federation / conformance) 30 passed, 1 skipped
+full suite                                             777 passed, 1 skipped, 2 xfailed, 1 failed
+# 유일한 실패 = 선행 결함 test_r1_2_final_addendum::test_add_02 (bootstrap.py:41 _DummyNoop.create)
+```
+
+R2.1 `EvidenceCoverage` 검증 경로도 통합 브랜치에서 실제로 실행됨을 확인했다(§20.6): 선언 소스 2건 중
+1건 hit → `status=partial, requested=2, covered=1, missing=1`, `contract_version=dk/v1`,
+`entries[0].reference.citation_ref=workspace_file:wf_1@1`. 이 검증은 R2.1 패키지가 없는 R3 단독
+브랜치에서는 skip된다.
