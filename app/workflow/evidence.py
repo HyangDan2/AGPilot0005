@@ -236,6 +236,7 @@ class WorkflowEvidenceTracker:
                 DocumentReference,
                 EvidenceCoverage,
                 EvidenceEntry,
+                compute_coverage,
             )
         except Exception:  # noqa: BLE001 - the R3-only branch has no R2.1 knowledge package
             return None
@@ -259,7 +260,10 @@ class WorkflowEvidenceTracker:
                     missing_reason=item.get("missing_reason"),
                     last_error_code=item.get("last_error_code"),
                 ))
-            coverage = EvidenceCoverage(entries=entries) if entries else EvidenceCoverage()
+            # ``compute_coverage`` is what derives status/requested/covered/missing/failed
+            # from the entries; constructing ``EvidenceCoverage`` directly would leave the
+            # counts at their defaults (a report that claims nothing was requested).
+            coverage = compute_coverage(entries) if entries else EvidenceCoverage()
             payload = coverage.for_report()
             payload.update({
                 "contract_source": R21_CONTRACT_SOURCE,

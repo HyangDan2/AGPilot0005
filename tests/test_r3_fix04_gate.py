@@ -787,6 +787,25 @@ class TestFix04R21KnowledgeContract:
         assert coverage["status"] == "covered"
         assert coverage["complete"] is True
 
+    def test_r21_validation_derives_the_coverage_counters(self):
+        """On the integration branch the report is R2.1's EvidenceCoverage, counters derived."""
+        pytest.importorskip("app.knowledge.references", reason="R2.1 contract package")
+        from app.workflow.evidence import WorkflowEvidenceTracker
+
+        tracker = WorkflowEvidenceTracker([
+            {"kind": "workspace_file", "id": "wf_1", "title": "a.md"},
+            {"kind": "session_attachment", "id": "att-2", "title": "b.pdf"},
+        ])
+        tracker.observe_search({"hits": [{"document_id": "wf_1", "name": "a.md", "chunk_id": "wf_1#0"}]})
+        report = tracker.report()
+        assert report["contract_version"] == "dk/v1"
+        assert report["extension"] == "evidence-coverage"
+        assert report["requested"] == 2 and report["covered"] == 1 and report["missing"] == 1
+        assert report["status"] == "partial" and report["complete"] is False
+        entry = report["entries"][0]
+        assert entry["reference"]["citation_ref"] == "workspace_file:wf_1@1"
+        assert entry["status"] == "covered" and entry["chunks"] == ["wf_1#0"]
+
     async def test_an_untouched_source_makes_the_run_partial(self):
         adapter = office(documents={"policies/leave.md": "휴가 정책: 연차 15일"})
         runtime = runtime_for(adapter)
