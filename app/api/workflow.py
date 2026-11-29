@@ -176,6 +176,25 @@ def _office_service_roots() -> Dict[str, str]:
     return roots
 
 
+def _office_service_tokens() -> Dict[str, str]:
+    """Per-service credentials for the R3 office adapter (WO-INT-02 / WP-01).
+
+    ``AGCORE_R3_OFFICE_AGCORE_TOKEN`` and ``AGCORE_R3_OFFICE_AGTOOLS_TOKEN``: AGCore and
+    AGTools are separate services with separate secrets, and each call carries only the
+    credential of the service that owns the capability.  When neither is set the adapter keeps
+    the pre-WP-01 behaviour (no credential header) for the legacy single-root deployment.
+    """
+    tokens: Dict[str, str] = {}
+    for service, env_key in (
+        ("agcore", "AGCORE_R3_OFFICE_AGCORE_TOKEN"),
+        ("agtools", "AGCORE_R3_OFFICE_AGTOOLS_TOKEN"),
+    ):
+        value = (os.environ.get(env_key) or "").strip()
+        if value:
+            tokens[service] = value
+    return tokens
+
+
 def _default_office_adapter() -> Any:
     """The office adapter chosen by ``AGCORE_R3_OFFICE_ADAPTER`` (``mock`` | ``runtime``).
 
@@ -191,6 +210,7 @@ def _default_office_adapter() -> Any:
             environment=settings.ENVIRONMENT,
             base_url=(os.environ.get("AGCORE_AGTOOLS_BASE_URL") or "").strip() or None,
             service_roots=service_roots or None,
+            service_tokens=_office_service_tokens() or None,
         )
     except OfficeAdapterError:
         return None

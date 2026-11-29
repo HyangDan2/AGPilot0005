@@ -12,6 +12,8 @@ Deploy in dependency order from pinned `integration/r3-handoff-candidate` SHAs:
      - `AGCORE_R3_OFFICE_ADAPTER=runtime`
      - `AGCORE_R3_OFFICE_AGCORE_URL=<AGCore service root>`
      - `AGCORE_R3_OFFICE_AGTOOLS_URL=<AGTools service root>`
+     - `AGCORE_R3_OFFICE_AGCORE_TOKEN=<AGCore credential secret>` (WP-01)
+     - `AGCORE_R3_OFFICE_AGTOOLS_TOKEN=<AGTools service token>` (WP-01)
      - `AGCORE_KNOWLEDGE_ALLOWED_SERVICES=<comma-separated caller services>`
      - `AGCORE_WORKSPACE_ALLOWED_SERVICES=<comma-separated caller services>`
    - Verify `GET /api/v1/r3/office/capabilities` and `POST /api/v1/workspace/files`.
@@ -23,6 +25,7 @@ Deploy in dependency order from pinned `integration/r3-handoff-candidate` SHAs:
 - Run `GET /v1/capabilities` on Gateway, `GET /api/v1/r3/office/capabilities` on AGCore & AGTools.
 - Execute a gated Office workflow (`office.pptx.generate` → approval → `workspace.file.write`) and verify `evidence_coverage` + `partial` consistency in UI.
 - Verify `bwrap` sandbox read-confinement (`confines_reads=true`) on target Linux host.
+- **WP-01 credential checks**: `office.xlsx.analyze` must reach AGTools with `X-Owner-Id`/`X-Tenant-Id` of the run (not `default_user`/`default_tenant`) and with the AGTools token, while AGCore calls carry `X-Service-Token` of the AGCore credential; a service whose credential is removed must fail the step with `credential_missing` and send nothing.
 
 ## 3. Rollback Procedure
 If any service fails smoke checks or introduces regression:

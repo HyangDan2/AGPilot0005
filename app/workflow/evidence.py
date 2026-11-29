@@ -21,20 +21,27 @@ contract:
 Nothing here fabricates evidence (FIX-05).  A declared source is covered only by a hit that
 agrees with it on **all** of the following:
 
-1. **document identity** - the hit's document id / file id / path / name equals the declared
-   id or name *exactly*.  There is no substring or fuzzy match: a hit for
-   ``policy-2024`` no longer credits a declaration for ``policy-2024-draft``.
+1. **document identity** - a declaration that names a document id is covered only by a hit
+   on *that* id (the hit's document id / file id / path).  A matching file name alone never
+   stands in for it: the same ``report.pdf`` from another document is a different document,
+   not evidence for this one.  Only a declaration that names no id may be matched by its
+   exact name/path (or its own citation reference).  There is no substring or fuzzy match:
+   a hit for ``policy-2024`` no longer credits a declaration for ``policy-2024-draft``.
 2. **source type** - when the hit names one (``namespace`` / ``source_type`` / ``kind``) it
    must be the same kind as the declaration after normalisation
    (``workspace`` == ``workspace_file``, ``attachment`` == ``session_attachment``).
 3. **revision** - when both sides carry a revision they must be equal.  A revision 3 hit does
    not stand in for a revision 2 declaration; the entry is then ``failed`` with
-   ``revision_mismatch`` instead of quietly claiming the older revision was read.
+   ``revision_mismatch`` instead of quietly claiming the older revision was read.  A
+   declaration that pins a revision is not covered by a hit that names none either: the
+   entry is ``failed`` with ``revision_unverified`` rather than credited on assumption.
 4. **body evidence** - the hit must carry an actual body (``excerpt`` / ``snippet`` /
    ``text`` / ``content`` / ``quote``).  This is a hard requirement (WO-INT-01
    Mandatory #3): a citation reference, a document id or a chunk id alone is **never**
    evidence, so a hit carrying only ``citation_ref``/``citation_id`` is ``failed`` with
-   ``evidence_body_missing`` and can never reach ``covered``.
+   ``evidence_body_missing`` and can never reach ``covered``.  A citation reference that
+   happens to equal an identity string is likewise only an address - WP-01 removed the
+   early return that used to accept it in place of the four checks above.
 """
 from __future__ import annotations
 
@@ -266,15 +273,22 @@ class WorkflowEvidenceTracker:
 
     @staticmethod
     def _match(declared: Mapping[str, Any], hit: Mapping[str, Any]) -> Optional[str]:
-        """``None`` when the hit covers the declaration, else the reason it does not."""
+        """``None`` when the hit covers the declaration, else the reason it does not.
+
+        Every verdict runs the same four checks (identity, source type, revision, body).  A
+        declaration that names a document id is matched on that id only; the name/path and
+        the declared ``citation_ref`` are fallbacks for a declaration that names no id, and
+        they are still subject to the type, revision and body checks below.
+        """
         identifier, title, citation_ref = (
             declared.get("document_id"), declared.get("name"), declared.get("citation_ref"),
         )
         identities = list(hit.get("identities") or ())
-        if citation_ref and citation_ref in identities:
-            return None
-        candidates = [candidate for candidate in (identifier, title) if candidate]
-        identity_hit = any(identity == candidate for identity in identities for candidate in candidates)
+        if identifier:
+            identity_hit = identifier in identities
+        else:
+            candidates = [candidate for candidate in (title, citation_ref) if candidate]
+            identity_hit = any(identity == candidate for identity in identities for candidate in candidates)
         if not identity_hit:
             return "identity_mismatch"
         declared_type = declared.get("source_type")
@@ -283,6 +297,10 @@ class WorkflowEvidenceTracker:
             return "source_type_mismatch"
         declared_revision = declared.get("revision")
         hit_revision = hit.get("revision")
+        if declared_revision is not None and hit_revision is None:
+            # A pinned revision cannot be proven by a hit that names none: crediting it would
+            # repeat the same-filename/different-revision mistake from the other side.
+            return "revision_unverified"
         if declared_revision is not None and hit_revision is not None and declared_revision != hit_revision:
             return "revision_mismatch"
         # WO-INT-01 Mandatory #3: a citation reference is an address, not evidence.  Without

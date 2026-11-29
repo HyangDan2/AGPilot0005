@@ -36,6 +36,8 @@ __all__ = [
     "SERVICE_AGTOOLS",
     "CAPABILITY_SERVICE",
     "SERVICE_PROVIDED_CAPABILITIES",
+    "SERVICE_IDENTITY_HEADERS",
+    "SCOPE_OVERRIDE_KEYS",
     "CAPABILITY_MANIFEST_PATH",
     "OfficeAdapterError",
     "OfficeAdapterUnavailable",
@@ -88,6 +90,56 @@ SERVICE_PROVIDED_CAPABILITIES: Dict[str, frozenset] = {
 
 #: The manifest route both services publish (``r3-office/v1``).
 CAPABILITY_MANIFEST_PATH: str = "/api/v1/r3/office/capabilities"
+
+#: Per-service identity vocabulary and credential header (WP-01).
+#:
+#: The two services are authenticated by different code and read a different header set:
+#:
+#: * AGCore (``app/core/auth.py:resolve_caller_scope``) authenticates a machine call with
+#:   ``X-Service-Token`` (a credential-scope secret) and reads the delegation from
+#:   ``X-HD2Lab-*``; it ignores ``Authorization``.
+#: * AGTools (``app/core/auth.py:get_current_caller``) accepts ``Authorization`` or
+#:   ``X-Service-Token`` and reads attribution from ``X-Owner-Id`` / ``X-Tenant-Id`` /
+#:   ``X-Access-Scope`` - and silently falls back to ``default_user``/``default_tenant``
+#:   when they are absent.  Its R3 office router (``app/api/v1/r3_office.py``,
+#:   ``caller_context``) additionally honours ``X-HD2Lab-User``/``X-HD2Lab-Tenant``, so both
+#:   spellings name the same verified caller and both are sent.
+#:
+#: Sending one service's header vocabulary to the other therefore loses the identity: an
+#: AGTools call without ``X-Owner-Id`` runs as ``default_user`` in ``default_tenant`` even
+#: though the verified scope said otherwise.  Every call now renders the profile of the
+#: service that owns the capability, with that service's own credential.
+SERVICE_IDENTITY_HEADERS: Dict[str, Dict[str, Tuple[str, ...]]] = {
+    SERVICE_AGCORE: {
+        "tenant": ("X-HD2Lab-Tenant",),
+        "owner": ("X-HD2Lab-User",),
+        "service": ("X-HD2Lab-Service",),
+        "workspace": ("X-HD2Lab-Workspace",),
+        "conversation": ("X-HD2Lab-Conversation",),
+        "access_scope": (),
+        "credential": ("X-Service-Token",),
+    },
+    SERVICE_AGTOOLS: {
+        "tenant": ("X-Tenant-Id", "X-HD2Lab-Tenant"),
+        "owner": ("X-Owner-Id", "X-HD2Lab-User"),
+        "service": (),
+        "workspace": (),
+        "conversation": (),
+        "access_scope": ("X-Access-Scope",),
+        "credential": ("X-Service-Token",),
+    },
+}
+
+#: Body keys that would restate the authenticated scope.  A plan step, a tool argument or any
+#: other model-produced parameter may not carry them: the server-side ``ExecutionScope`` is
+#: the only source of attribution (WP-01).  ``workspace_id``/``document_id`` and friends are
+#: capability parameters, not identity, and stay allowed.
+SCOPE_OVERRIDE_KEYS: frozenset = frozenset({
+    "tenant_id", "owner_id", "service_id", "role", "access_scope", "access_token",
+    "token", "credentials", "credential", "authorization", "scope", "call_scope",
+    "adapter_scope", "extra_headers", "headers", "x-hd2lab-tenant", "x-hd2lab-user",
+    "x-hd2lab-service", "x-hd2lab-role", "x-service-token", "x-tenant-id", "x-owner-id",
+})
 
 #: Capabilities the AGTools runtime (AGPilot0006 `98113bc`, `app/r3_capabilities.py`
 #: ``SHARED_CAPABILITY_INTERFACE``) actually provides.  Everything else is served by the
@@ -159,10 +211,14 @@ class OfficeAvailability(BaseModel):
 class AdapterCallScope:
     """Identity propagated to the R2.1 runtime on every capability call (FIX-08/FIX-02).
 
-    The credential is carried as a token that is only rendered into an ``Authorization``
-    header; it never appears in a trajectory, a log line or a repr.  ``workspace_id`` and
+    The credential is carried as a token that is only rendered into an authentication header;
+    it never appears in a trajectory, a log line or a repr.  ``workspace_id`` and
     ``conversation_id`` are the *verified* attribution of the run: a workspace capability
     may only be called for that workspace, never for an id chosen by the step body.
+
+    WP-01: the verified identity headers this scope renders always win.  ``extra_headers`` is
+    for non-identity transport extras only; an entry that would restate or override an
+    identity/credential header is dropped, so a caller cannot re-label the run.
     """
 
     tenant_id: str
@@ -212,8 +268,22 @@ class AdapterCallScope:
             headers["X-HD2Lab-Conversation"] = self.conversation_id
         if self.access_token:
             headers["Authorization"] = f"Bearer {self.access_token}"
-        headers.update({str(k): str(v) for k, v in (self.extra_headers or {}).items()})
+        # WP-01: verified identity/credential headers are never restated by extras.  A
+        # transport extra may add a correlation id, never a different owner or token.
+        for key, value in (self.extra_headers or {}).items():
+            if str(key).strip().lower() in _RESERVED_SCOPE_HEADERS:
+                continue
+            headers[str(key)] = str(value)
         return headers
+
+
+#: Header names that carry identity or a credential; ``extra_headers`` may not set them.
+_RESERVED_SCOPE_HEADERS = frozenset({
+    "authorization", "x-service-token", "x-trusted-proxy-secret", "cookie",
+    "x-hd2lab-tenant", "x-hd2lab-user", "x-hd2lab-service", "x-hd2lab-role",
+    "x-hd2lab-workspace", "x-hd2lab-conversation", "x-tenant-id", "x-owner-id",
+    "x-access-scope",
+})
 
 
 #: Set for the duration of one ``invoke`` so the concrete call carries the caller's scope
@@ -339,6 +409,25 @@ class OfficeCapabilityAdapter(ABC):
         self._verify_workspace(workspace_id, call_scope)
 
     # -- generic dispatch --------------------------------------------------------------
+    @staticmethod
+    def _guard_payload(capability: str, payload: Mapping[str, Any]) -> None:
+        """Refuse a payload that tries to restate the authenticated scope (WP-01).
+
+        The server-side ``ExecutionScope`` is the only identity a capability call may carry.
+        A plan step body or model-produced argument that names a tenant, owner, service,
+        role, token or header is rejected instead of being forwarded, so neither the request
+        body nor a model's generated arguments can change who the call runs as.
+        """
+        offenders = sorted(
+            str(key) for key in (payload or {})
+            if str(key).strip().lower().replace("-", "_") in SCOPE_OVERRIDE_KEYS
+            or str(key).strip().lower() in SCOPE_OVERRIDE_KEYS
+        )
+        if offenders:
+            raise OfficeAdapterError(
+                "scope_override_rejected", f"{capability}: {', '.join(offenders)}",
+            )
+
     async def invoke(
         self,
         capability: str,
@@ -354,6 +443,7 @@ class OfficeCapabilityAdapter(ABC):
         """
         if capability not in self.capabilities:
             raise OfficeAdapterError("unknown_capability", capability)
+        self._guard_payload(capability, params or {})
         self.authorize_call(capability, params or {}, call_scope)
         availability = self.availability(capability)
         if not availability.available:
@@ -644,6 +734,11 @@ class RuntimeOfficeAdapter(OfficeCapabilityAdapter):
     #: R2.1 knowledge contract version this adapter speaks (``docs/r21/DOCUMENT_KNOWLEDGE_CONTRACT.md``).
     KNOWLEDGE_CONTRACT: ClassVar[str] = "dk/v1"
 
+    #: Access scope an AGTools call runs under.  AGCore derives the role from its credential
+    #: scope; AGTools takes it from the request, so the integration states the narrowest one
+    #: (read/write of the caller's own tenant) instead of leaving AGTools on its default.
+    AGTOOLS_ACCESS_SCOPE: ClassVar[str] = "read_write"
+
     #: AGPilot0006 `98113bc` provides ``workspace.rag.search`` as **document-scoped**
     #: ``POST /api/v1/documents/{doc_id}/search`` (``r3-capability/v1`` manifest, tool
     #: ``document.search``).  A deployment that points the runtime adapter at AGTools must
@@ -659,6 +754,7 @@ class RuntimeOfficeAdapter(OfficeCapabilityAdapter):
         base_url: Optional[str] = None,
         *,
         service_roots: Optional[Mapping[str, str]] = None,
+        service_tokens: Optional[Mapping[str, Any]] = None,
         timeout_seconds: float = 30.0,
         max_retries: int = 2,
         transport: Optional[HttpTransport] = None,
@@ -694,6 +790,23 @@ class RuntimeOfficeAdapter(OfficeCapabilityAdapter):
         self._transport = transport or self._http_transport
         self._auth_header = auth_header
         self._token_provider = token_provider
+        #: Per-service credentials (WO-INT-01/WP-01).  AGCore and AGTools are separate
+        #: services with separate secrets; a token may be a string or a provider callable
+        #: (so a rotated/expiring credential is re-read on every call).
+        self._service_tokens: Dict[str, Callable[[], Optional[str]]] = {}
+        for service, source in dict(service_tokens or {}).items():
+            name = str(service or "").strip().lower()
+            if not name:
+                continue
+            if callable(source):
+                self._service_tokens[name] = source
+            else:
+                fixed = str(source or "")
+
+                def _fixed(value: str = fixed) -> Optional[str]:
+                    return value
+
+                self._service_tokens[name] = _fixed
         self.calls: List[Dict[str, Any]] = []
         if provided_capabilities is not None:
             declared = frozenset(provided_capabilities)
@@ -898,9 +1011,13 @@ class RuntimeOfficeAdapter(OfficeCapabilityAdapter):
                 url = f"{root}{CAPABILITY_MANIFEST_PATH}"
                 try:
                     status, body = await asyncio.wait_for(
-                        self._transport("GET", url, self._headers(), {}, self.timeout_seconds),
+                        self._transport("GET", url, self._headers(service=service), {}, self.timeout_seconds),
                         timeout=self.timeout_seconds + 1,
                     )
+                except OfficeAdapterError as exc:
+                    # No live credential for this service: fail closed and say why.
+                    report["errors"][service] = exc.code
+                    continue
                 except Exception as exc:  # noqa: BLE001 - an unreachable manifest is not a capability
                     report["errors"][service] = type(exc).__name__
                     continue
@@ -939,12 +1056,86 @@ class RuntimeOfficeAdapter(OfficeCapabilityAdapter):
         report["applied"] = sorted(self.provided_capabilities)
         return report
 
-    def _scope_headers(self) -> Dict[str, str]:
+    def _credential_for(self, service: Optional[str]) -> Optional[str]:
+        """The credential of the service that owns the call (WP-01, fail-closed).
+
+        Once the deployment declares per-service credentials, every owning service must have
+        a live one: a missing, expired or revoked credential (the provider answers ``None`` /
+        empty, or raises) stops the call here.  The adapter never sends that call
+        unauthenticated and never borrows the other service's credential.
+        """
+        provider = self._service_tokens.get(str(service or "").strip().lower())
+        if provider is not None:
+            try:
+                token = provider()
+            except OfficeAdapterError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - an unreadable credential store is a refusal
+                raise OfficeAdapterError(
+                    "credential_unavailable", f"{service}: {type(exc).__name__}",
+                ) from exc
+            token = str(token or "").strip()
+            if not token:
+                raise OfficeAdapterError("credential_missing", f"{service}: no live credential")
+            return token
+        if self._service_tokens:
+            # Credentials are configured for this deployment, so a service without one is a
+            # configuration defect, not a reason to call it anonymously - unless the
+            # deployment authenticates that half on another path (a global auth_header, e.g.
+            # the trusted-proxy secret, or a legacy token_provider).
+            if self._auth_header is not None or self._token_provider is not None:
+                return None
+            raise OfficeAdapterError("credential_missing", f"{service}: no credential configured")
+        return None
+
+    def _identity_headers(self, scope: AdapterCallScope, service: Optional[str]) -> Dict[str, str]:
+        """Render the verified scope in the vocabulary of the service being called."""
+        profile = SERVICE_IDENTITY_HEADERS.get(str(service or "").strip().lower())
+        if profile is None:
+            # A single legacy root keeps the pre-integration AGCore-shaped headers.
+            return dict(scope.headers())
+        headers: Dict[str, str] = {}
+        for name in profile["tenant"]:
+            headers[name] = scope.tenant_id
+        for name in profile["owner"]:
+            headers[name] = scope.owner_id
+        if scope.service_id:
+            for name in profile["service"]:
+                headers[name] = scope.service_id
+        if scope.workspace_id:
+            for name in profile["workspace"]:
+                headers[name] = scope.workspace_id
+        if scope.conversation_id:
+            for name in profile["conversation"]:
+                headers[name] = scope.conversation_id
+        for name in profile["access_scope"]:
+            headers[name] = self.AGTOOLS_ACCESS_SCOPE
+        return headers
+
+    def _scope_headers(
+        self, capability: Optional[str] = None, service: Optional[str] = None,
+    ) -> Dict[str, str]:
+        """Identity + the owning service's credential, in that service's own vocabulary."""
+        own = service or (self.service_for(capability) if capability else None)
         scope = current_adapter_scope.get()
-        if scope is None:
-            return {}
-        headers = scope.headers()
-        if self._token_provider is not None and "Authorization" not in headers:
+        headers: Dict[str, str] = {}
+        if scope is not None:
+            headers.update(self._identity_headers(scope, own))
+            if scope.access_token:
+                headers["Authorization"] = f"Bearer {scope.access_token}"
+            for key, value in (scope.extra_headers or {}).items():
+                if str(key).strip().lower() in _RESERVED_SCOPE_HEADERS:
+                    continue
+                headers[str(key)] = str(value)
+        credential = self._credential_for(own)
+        if credential is not None:
+            profile = SERVICE_IDENTITY_HEADERS.get(str(own or "").strip().lower())
+            if profile is not None:
+                for name in profile["credential"]:
+                    headers[name] = credential
+            else:
+                headers.setdefault("Authorization", f"Bearer {credential}")
+        elif self._token_provider is not None and "Authorization" not in headers:
             token = self._token_provider()
             if token:
                 headers["Authorization"] = f"Bearer {token}"
@@ -965,13 +1156,16 @@ class RuntimeOfficeAdapter(OfficeCapabilityAdapter):
                 body = {"raw_status": response.status_code}
             return response.status_code, body
 
-    def _headers(self) -> Dict[str, str]:
+    def _headers(self, capability: Optional[str] = None, service: Optional[str] = None) -> Dict[str, str]:
         headers = {"content-type": "application/json", "accept": "application/json"}
         if self._auth_header is not None:
-            headers.update({str(k): str(v) for k, v in (self._auth_header() or {}).items()})
+            headers.update({
+                str(k): str(v) for k, v in (self._auth_header() or {}).items()
+                if str(k).strip().lower() not in _RESERVED_SCOPE_HEADERS
+            })
         # FIX-08: the caller's verified scope travels with the request.  It is never
         # derived from the step parameters, so a plan cannot widen its own authority.
-        headers.update(self._scope_headers())
+        headers.update(self._scope_headers(capability, service))
         return headers
 
     def _is_knowledge_route(self, capability: str) -> bool:
@@ -1064,6 +1258,7 @@ class RuntimeOfficeAdapter(OfficeCapabilityAdapter):
         url = self._render_url(capability, payload)
         if url is None:
             raise OfficeAdapterError("unknown_capability", capability)
+        self._guard_payload(capability, payload)
         # Direct capability methods are the same outbound contract as ``invoke``: a
         # workspace call that did not pass through the dispatch boundary still has to
         # prove its scope (FIX-02).
@@ -1078,15 +1273,25 @@ class RuntimeOfficeAdapter(OfficeCapabilityAdapter):
         for attempt in range(attempts):
             try:
                 status, response = await asyncio.wait_for(
-                    self._transport("POST", url, self._headers(), body, self.timeout_seconds),
+                    self._transport("POST", url, self._headers(capability), body, self.timeout_seconds),
                     timeout=self.timeout_seconds + 1,
                 )
             except asyncio.TimeoutError:
                 last_error_code, last_error_detail = "timeout", capability
+            except OfficeAdapterError:
+                # A credential that cannot be rendered (missing/expired/unavailable) is a
+                # fail-closed refusal, not a transport failure: keep its own code.
+                raise
             except Exception as exc:  # noqa: BLE001 - transport failures degrade, never crash the workflow
                 last_error_code = "transport_error"
                 last_error_detail = f"{capability} ({type(exc).__name__})"
             else:
+                if status in (401, 403):
+                    # Fail closed: a missing/expired/revoked credential or a revoked access
+                    # policy is not retried and is never answered by another service.
+                    raise OfficeAdapterError(
+                        "credential_rejected", f"{capability} status={status}",
+                    )
                 if status >= 500:
                     last_error_code, last_error_detail = "upstream_unavailable", f"{capability} status={status}"
                 elif status >= 400:
@@ -1161,9 +1366,12 @@ class RuntimeOfficeAdapter(OfficeCapabilityAdapter):
         for service, root in sorted(roots.items()):
             try:
                 status, _ = await asyncio.wait_for(
-                    self._transport("GET", f"{root}/health", self._headers(), {}, self.timeout_seconds),
+                    self._transport("GET", f"{root}/health", self._headers(service=service), {}, self.timeout_seconds),
                     timeout=self.timeout_seconds + 1,
                 )
+            except OfficeAdapterError as exc:  # a missing credential is reported, not hidden
+                failed[service] = exc.code
+                continue
             except Exception as exc:  # noqa: BLE001
                 failed[service] = type(exc).__name__
                 continue
@@ -1194,6 +1402,7 @@ def get_office_adapter(
     documents: Optional[Mapping[str, str]] = None,
     base_url: Optional[str] = None,
     service_roots: Optional[Mapping[str, str]] = None,
+    service_tokens: Optional[Mapping[str, Any]] = None,
     transport: Optional[HttpTransport] = None,
     token_provider: Optional[Callable[[], Optional[str]]] = None,
     provided_capabilities: Optional[Sequence[str]] = None,
@@ -1201,6 +1410,8 @@ def get_office_adapter(
     """Factory used by the runtime wiring; mock is rejected in production.
 
     ``service_roots`` (WO-INT-01) is the dual-root form: ``{"agcore": ..., "agtools": ...}``.
+    ``service_tokens`` (WP-01) is the matching per-service credential map: each root is
+    called with its own secret, never with the other service's.
     ``base_url`` remains the single-root form for a pre-integration deployment.
     """
     normalized = (kind or "mock").strip().lower()
@@ -1214,6 +1425,7 @@ def get_office_adapter(
         adapter = RuntimeOfficeAdapter(
             base_url, transport=transport, token_provider=token_provider,
             provided_capabilities=provided_capabilities, service_roots=service_roots,
+            service_tokens=service_tokens,
         )
     else:
         raise OfficeAdapterError("unknown_adapter", kind)

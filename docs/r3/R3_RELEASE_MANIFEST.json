@@ -1,7 +1,7 @@
 {
-  "manifest_version": "wo-int-01/v1",
-  "work_order": "WO-INT-01 — Unified Engine Final Integration",
-  "generated_at": "2026-11-29T10:05:00+09:00",
+  "manifest_version": "wo-int-02-wp01/v1",
+  "work_order": "WO-INT-01 — Unified Engine Final Integration (WP-01 residual closure applied)",
+  "generated_at": "2026-11-29T15:45:00+09:00",
   "integration_branch": "integration/r3-handoff-candidate",
   "main_merged": false,
   "production_deployed": false,
@@ -12,9 +12,14 @@
       "code_closure_sha": "bf5315809b7412f6bc4772c5abe62c129d009878",
       "short_sha": "bf53158",
       "merged_r21_sha": "8fbc0fd",
-      "contracts": ["r3-workflow/v1", "r3-office/v1", "dk/v1"],
+      "contracts": [
+        "r3-workflow/v1",
+        "r3-office/v1",
+        "dk/v1"
+      ],
       "verification": {
-        "full_suite": "869 passed, 1 skipped, 1 pre-existing failed (test_add_02), 0 xfailed"
+        "full_suite": "896 passed, 1 skipped, 0 failed, 0 xfailed",
+        "wp01": "evidence citation_ref short-circuit removed; per-service office credentials/identity profiles; test_add_02 fixture corrected"
       }
     },
     "AGTools": {
@@ -24,11 +29,17 @@
       "short_sha": "9509899",
       "base_r21_sha": "ec158fe",
       "merged_r3_sha": "98113bc",
-      "contracts": ["r3-capability/v1", "r3-office/v1", "dk/v1", "agtools.dk_error/v1"],
+      "contracts": [
+        "r3-capability/v1",
+        "r3-office/v1",
+        "dk/v1",
+        "agtools.dk_error/v1"
+      ],
       "verification": {
         "r3_capabilities": "21 passed (38 capabilities)",
         "office_vision": "6 + 11 passed",
-        "full_suite": "138 passed, 2 pre-existing failed (test_root_page, test_search_engine)"
+        "full_suite": "141 passed, 0 failed",
+        "wp01": "test_root_page assertion updated to the AGTools console; web-search provider double signature fixed; cache no longer bypasses the public rate limit"
       }
     },
     "Gateway": {
@@ -38,10 +49,13 @@
       "short_sha": "9932d82",
       "base_r21_sha": "f1d3b12",
       "merged_r3_sha": "e317130",
-      "contracts": ["r3-gateway/v1"],
+      "contracts": [
+        "r3-gateway/v1"
+      ],
       "verification": {
         "auth_capabilities_embedding_vision": "67 passed",
-        "full_suite": "79 passed, 3 skipped"
+        "full_suite": "83 passed, 2 skipped (deployment-only Server-HQ ops scripts)",
+        "wp01": "socket_mode.py tests run against the in-repo module; AIGW_DEPLOYMENT_SCRIPTS runs the ops-script tests against Server-HQ/scripts (6 passed)"
       }
     },
     "HD2AI": {
@@ -50,7 +64,10 @@
       "code_closure_sha": "b77f2947de2d279c3934cb5f198589fdced7c790",
       "short_sha": "b77f294",
       "merged_r21_sha": "0ab0163",
-      "contracts": ["r3-workflow/v1", "dk/v1"],
+      "contracts": [
+        "r3-workflow/v1",
+        "dk/v1"
+      ],
       "verification": {
         "hd2ai_admin": "tsc -b exit 0, vite build exit 0, 170/170 passed",
         "hd2ai_beta": "tsc -b exit 0 (0 errors), vite build exit 0, 14/14 passed"
@@ -62,5 +79,6 @@
     "bwrap live sandbox execution (container lacks user namespaces; protected_overlap() & fail-closed verified)",
     "Live Chromium 390px browser E2E against live AGCore/Gateway/LLM",
     "Production auth, CSRF, and real model API calls"
-  ]
+  ],
+  "dependency_lock": "docs/r3/DEPENDENCY_LOCK.txt in AGPilot0005 / AGPilot0006 / AGPilot0010"
 }

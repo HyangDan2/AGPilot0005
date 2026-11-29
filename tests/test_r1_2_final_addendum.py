@@ -191,6 +191,10 @@ async def test_add_02_durable_analysis_real_orchestrator_create_resume_and_no_le
     monkeypatch.setattr(settings, "AGTOOLS_ENABLED", True)
     monkeypatch.setattr(settings, "AGTOOLS_TOKEN", "valid-agtools-token-add02")
     monkeypatch.setattr(settings, "AGTOOLS_TENANT", "default_tenant")
+    # WP-01: the durable path is behind the per-service allowlist
+    # (``is_durable_analysis_enabled_for_service``).  Without it ``AnalysisServices.create``
+    # falls back to the legacy service, which is exactly what this test says must not happen.
+    monkeypatch.setenv("AGCORE_DURABLE_ANALYSIS_SERVICES", "hd2ai-beta")
 
     captured_headers: List[Dict[str, str]] = []
 
@@ -237,7 +241,9 @@ async def test_add_02_durable_analysis_real_orchestrator_create_resume_and_no_le
             )
 
     class _DummyNoop:
-        pass
+        async def create(self, *args, **kwargs):
+            # The legacy path is not part of this contract: reaching it is the failure.
+            raise AssertionError("legacy_analysis_fallback_used")
 
     orchestrator = TaskOrchestrator(repo, http_adapter, _DummyPlanner(), _DummyNoop(), _DummyNoop(), time.time)
     svc = AnalysisServices(legacy=_DummyNoop(), orchestrator=orchestrator, store=store)

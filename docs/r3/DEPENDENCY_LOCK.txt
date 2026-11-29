@@ -1,0 +1,104 @@
+AGPilot0005 — Python dependency lock (WO-INT-02 / WP-01)
+==============================================================================
+
+repository : AGPilot0005 — AGCore — R3 workflow engine, knowledge/RAG, workspace, API
+branch     : integration/r3-handoff-candidate
+generated  : 2026-11-29T15:39:31+09:00 (Asia/Seoul)
+interpreter: Python 3.12.16
+source     : /workspace/.venv-r2canvas/bin/python -m pip freeze
+
+Purpose
+-------
+This is the exact environment every WP-01 verdict in this repository was produced in
+(unit/contract test run, evidence-coverage and office-adapter authentication checks).
+Pinning the whole environment — transitive packages included — is what makes a failing
+test reproducible instead of a rumour: the same command on the same list must give the
+same result.
+
+Verification result in this environment
+--------------------------------------
+python -m pytest -q     -> 896 passed, 1 skipped (cross-repo AGTools conformance), 0 failed
+
+Repository-declared direct dependencies
+--------------------------------------
+  fastapi            0.162.2        API/ASGI
+  uvicorn            0.54.0         server
+  pydantic           2.14.3         contracts
+  httpx              0.28.1         runtime office adapter transport
+  langgraph          1.2.20         workflow execution graph
+  langchain-core     1.7.6          R2.1 knowledge engine
+  pytest             9.2.0          tests
+  pytest-asyncio     1.4.1.post1    async tests
+
+`requirements.txt` in this repository pins the declared set; this file records what the
+WP-01 verification actually ran on.
+
+Full environment (pip freeze)
+----------------------------
+annotated-doc==0.0.5
+annotated-types==0.8.0
+anyio==4.16.0
+certifi==2026.10.23
+charset-normalizer==3.5.2
+click==8.5.1
+distro==1.9.0
+et_xmlfile==2.0.0
+fastapi==0.162.2
+flatbuffers==25.12.19
+h11==0.16.0
+httpcore==1.0.9
+httpcore2==2.16.0
+httpx==0.28.1
+httpx2==2.16.0
+idna==3.20
+iniconfig==2.3.1
+jsonpatch==1.44
+jsonpointer==3.10
+langchain-core==1.7.6
+langchain-protocol==0.0.21
+langgraph==1.2.20
+langgraph-checkpoint==4.3.1
+langgraph-prebuilt==1.1.1
+langgraph-sdk==0.4.14
+langsmith==0.14.17
+lxml==6.2.0
+networkx==3.7
+numpy==2.5.5
+onnxruntime==1.32.0
+openpyxl==3.1.5
+opentelemetry-api==1.45.2
+orjson==3.13.0
+ormsgpack==1.13.0
+packaging==26.3
+pillow==13.0.0
+pluggy==1.7.0
+protobuf==7.36.2
+psutil==7.2.2
+pydantic==2.14.3
+pydantic_core==2.50.4
+Pygments==2.21.0
+pymupdf==2.2
+pymupdf4llm==2.2
+pymupdf_layout==2.2
+pytest==9.2.0
+pytest-asyncio==1.4.1.post1
+python-docx==1.2.0
+python-multipart==0.0.34
+python-pptx==1.0.2
+PyYAML==6.0.3
+requests==2.34.2
+requests-toolbelt==1.0.0
+sniffio==1.3.1
+starlette==1.10.0
+tabulate==0.10.0
+tenacity==9.2.1
+truststore==0.10.5
+typing-inspection==0.4.5
+typing_extensions==4.16.0
+urllib3==2.8.0
+uuid_utils==0.19.0
+uvicorn==0.54.0
+websockets==17.4
+xlsxwriter==3.3.4
+xxhash==4.0.2
+zstandard==0.25.0
