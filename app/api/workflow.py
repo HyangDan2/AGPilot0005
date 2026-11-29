@@ -150,6 +150,9 @@ class MCPServerBody(BaseModel):
     allow_private_network: bool = False
     # FIX-02: extra read-only resource roots for a sandboxed stdio child (never a host root).
     resource_roots: List[str] = Field(default_factory=list)
+    # FIX-05: the (absolute) directory the child runs in.  Bound read-write into the
+    # sandbox, so a protected path is refused at registration.
+    working_dir: Optional[str] = None
 
 
 # --------------------------------------------------------------------------------------
@@ -887,6 +890,7 @@ async def register_mcp_server(
             command_allowlist=tuple(body.command_allowlist),
             allow_private_network=body.allow_private_network,
             resource_roots=tuple(body.resource_roots),
+            working_dir=body.working_dir,
         )
         runtime.mcp.register_server(config)
     except MCPRegistrationError as exc:

@@ -269,6 +269,11 @@ class WorkflowRunResult(BaseModel):
     # them as uncovered (``complete=False``) instead of dropping the contract silently.
     sources: List[Dict[str, Any]] = Field(default_factory=list)
     evidence_coverage: Dict[str, Any] = Field(default_factory=dict)
+    # -- FIX-05: the *partial* projection of the run, carried by every surface (REST, SSE,
+    # checkpoint) so a client never has to infer it from a second endpoint.
+    partial: bool = False
+    partial_reasons: Dict[str, str] = Field(default_factory=dict)
+    missing_references: List[str] = Field(default_factory=list)
 
 
 # --------------------------------------------------------------------------------------
@@ -485,6 +490,34 @@ class _RunContext:
     def elapsed_ms(self) -> float:
         return (time.perf_counter() - self.started_at) * 1000
 
+    def partial_state(self) -> Dict[str, Any]:
+        """The one partial/evidence projection every surface serialises (FIX-05).
+
+        ``partial`` is true exactly when a run that declared sources finished without
+        covering all of them; the report, the SSE terminal frame, the REST snapshot and the
+        checkpoint all read this method, so they cannot drift apart.  Nothing is invented:
+        with no declaration the coverage is empty and ``partial`` is false.
+        """
+        coverage = dict(self.trajectory.metadata.get("evidence_coverage") or {})
+        declared = [dict(item) for item in (self.trajectory.metadata.get("declared_sources") or [])
+                    if isinstance(item, Mapping)]
+        requested = int(coverage.get("declared") or coverage.get("requested") or len(declared) or 0)
+        incomplete = (
+            bool(coverage)
+            and coverage.get("complete") is False
+            and requested > 0
+            # ``partial`` describes a *finished* run; a running or failed run is neither
+            # complete nor partial, and must not be reported as one.
+            and str(self.status) in ("completed", "partial")
+        )
+        return {
+            "partial": incomplete,
+            "partial_reasons": dict(coverage.get("reasons") or {}) if incomplete else {},
+            "missing_references": list(coverage.get("missing_references") or []) if incomplete else [],
+            "evidence_coverage": coverage,
+            "sources": declared,
+        }
+
     async def emit_event(self, event: str, data: Optional[Mapping[str, Any]] = None) -> None:
         payload_data = dict(data or {})
         # FIX-05: every event is journaled even when nobody is streaming it, so a later
@@ -532,6 +565,10 @@ class _RunContext:
                 "capabilities": list(self.request.capabilities),
                 "pending_approval": self.trajectory.metadata.get("pending_approval"),
                 "recovery": self.recovery or self.trajectory.metadata.get("recovery"),
+                # FIX-05: the evidence/partial projection is durable with the checkpoint,
+                # so a restore (or another process reading the row) sees the same state as
+                # the response did - not only the trajectory blob.
+                **self.partial_state(),
             },
         )
 
@@ -1566,10 +1603,16 @@ class _RunContext:
             status = "cancelled"
             self.error = self.error or {"code": "workflow_cancelled", "message": "run cancelled by caller"}
         if status == "completed":
+            evidence = self.partial_state()
             await self.emit_event(
                 "workflow.completed",
                 {"steps": len(self.completed_steps), "artifacts": len(self.artifacts),
-                 "duration_ms": round(self.elapsed_ms(), 3)},
+                 "duration_ms": round(self.elapsed_ms(), 3),
+                 # FIX-05: the terminal frame carries the same partial/evidence projection
+                 # as the REST snapshot, so a streaming client learns the run was partial
+                 # without asking again.
+                 **evidence,
+                 "terminal_status": "partial" if evidence["partial"] else status},
             )
         elif status == "failed":
             await self.emit_event("workflow.failed", {"error": self.error or {}})
@@ -1620,8 +1663,8 @@ class _RunContext:
             token_usage=self.trajectory.token_usage.model_dump(),
             duration_ms=round(self.elapsed_ms(), 3),
             trajectory=self.trajectory.to_dict(),
-            sources=list(self.trajectory.metadata.get("declared_sources") or []),
-            evidence_coverage=dict(self.trajectory.metadata.get("evidence_coverage") or {}),
+            # sources / evidence_coverage / partial / partial_reasons / missing_references
+            **self.partial_state(),
         )
 
 
@@ -2166,6 +2209,7 @@ class WorkflowRuntime:
 
     def get(self, run_id: str, *, context: Optional[ExecutionContext] = None) -> Dict[str, Any]:
         checkpoint = self.store.load(run_id, context=context)
+        state = self._checkpoint_state(checkpoint)
         return {
             "checkpoint": checkpoint.public_view(),
             "trajectory": self.store.load_trajectory(run_id) or {},
@@ -2175,6 +2219,34 @@ class WorkflowRuntime:
                  "status": "completed" if step.get("step_id") in checkpoint.completed_steps else "pending"}
                 for step in (checkpoint.plan or {}).get("steps") or ()
             ],
+            # FIX-05: identical partial/evidence keys on the snapshot surface.
+            **state,
+        }
+
+    def _checkpoint_state(self, checkpoint: WorkflowCheckpoint) -> Dict[str, Any]:
+        """Rebuild the partial/evidence projection of a stored run (FIX-05).
+
+        The checkpoint's own metadata is authoritative (it was written from the live run);
+        the trajectory is the fallback for a row written before this field existed.  A
+        restored run therefore reports exactly what the original response did.
+        """
+        metadata = dict(checkpoint.metadata or {})
+        trajectory_metadata = dict((self.store.load_trajectory(checkpoint.run_id) or {}).get("metadata") or {})
+        coverage = dict(metadata.get("evidence_coverage") or trajectory_metadata.get("evidence_coverage") or {})
+        declared = list(metadata.get("sources") or trajectory_metadata.get("declared_sources") or [])
+        requested = int(coverage.get("declared") or coverage.get("requested") or len(declared) or 0)
+        partial = bool(
+            coverage and coverage.get("complete") is False and requested > 0
+            and str(checkpoint.status) in ("completed", "partial")
+        )
+        return {
+            "partial": partial,
+            "partial_reasons": dict(metadata.get("partial_reasons") or coverage.get("reasons") or {}) if partial else {},
+            "missing_references": (
+                list(metadata.get("missing_references") or coverage.get("missing_references") or []) if partial else []
+            ),
+            "evidence_coverage": coverage,
+            "sources": declared,
         }
 
     # -- execution --------------------------------------------------------------------
@@ -2228,6 +2300,7 @@ class WorkflowRuntime:
         )
         plan_payload = checkpoint.plan or {}
         plan = ExecutionPlan.model_validate(plan_payload) if plan_payload.get("plan_id") else None
+        state = self._checkpoint_state(checkpoint)
         return WorkflowRunResult(
             run_id=checkpoint.run_id,
             status=checkpoint.status,
@@ -2240,4 +2313,11 @@ class WorkflowRuntime:
             failures=list(checkpoint.failures),
             token_usage=trajectory.token_usage.model_dump(),
             trajectory=trajectory.to_dict(),
+            # FIX-05: a run replayed from its checkpoint keeps its partial/evidence state
+            # instead of collapsing to a bare ``completed``.
+            sources=state["sources"],
+            evidence_coverage=state["evidence_coverage"],
+            partial=state["partial"],
+            partial_reasons=state["partial_reasons"],
+            missing_references=state["missing_references"],
         )

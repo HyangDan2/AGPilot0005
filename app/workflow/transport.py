@@ -300,12 +300,16 @@ class StdioMCPClient:
                 argv[0], allowlist=self._command_allowlist or None,
                 trusted_dirs=self._trusted_bin_dirs,
             )
-            workdir = validate_workdir(self._cwd, root=self._workdir_root)
+            workdir = validate_workdir(
+                self._cwd, root=self._workdir_root, protected=self._protected_paths,
+            )
         except MCPSecurityError as exc:
             raise MCPTransportError(exc.code, str(exc)) from exc
         if workdir is None:
             try:
-                workdir = create_sandbox_workdir(root=self._workdir_root)
+                workdir = create_sandbox_workdir(
+                    root=self._workdir_root, protected=self._protected_paths,
+                )
                 self._owns_workdir = True
             except (MCPSecurityError, OSError) as exc:
                 raise MCPTransportError("mcp_workdir_unavailable", str(exc)) from exc

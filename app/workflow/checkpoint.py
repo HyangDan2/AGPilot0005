@@ -144,6 +144,7 @@ class WorkflowCheckpoint(BaseModel):
         return WorkflowCheckpoint(**data)
 
     def public_view(self) -> Dict[str, Any]:
+        metadata = dict(self.metadata or {})
         return {
             "run_id": self.run_id,
             "status": self.status,
@@ -157,6 +158,14 @@ class WorkflowCheckpoint(BaseModel):
             "replans": self.replans,
             "created_at": self.created_at.isoformat(),
             "updated_at": self.updated_at.isoformat(),
+            # FIX-05: the partial/evidence projection is restored *from the checkpoint*, so
+            # a resumed or re-read run reports what the original response did instead of
+            # losing its declared sources and their coverage.
+            "sources": list(metadata.get("sources") or []),
+            "evidence_coverage": dict(metadata.get("evidence_coverage") or {}),
+            "partial": bool(metadata.get("partial")),
+            "partial_reasons": dict(metadata.get("partial_reasons") or {}),
+            "missing_references": list(metadata.get("missing_references") or []),
         }
 
 

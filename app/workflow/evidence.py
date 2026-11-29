@@ -18,8 +18,21 @@ contract:
   R3-only branch the same JSON shape is produced directly and the difference is recorded in
   ``contract_source`` - a caller can always tell which contract answered.
 
-Nothing here fabricates evidence: a declared source is only covered by a hit whose document
-identity matches it (id, file id, name or citation reference).
+Nothing here fabricates evidence (FIX-05).  A declared source is covered only by a hit that
+agrees with it on **all** of the following:
+
+1. **document identity** - the hit's document id / file id / path / name equals the declared
+   id or name *exactly*.  There is no substring or fuzzy match: a hit for
+   ``policy-2024`` no longer credits a declaration for ``policy-2024-draft``.
+2. **source type** - when the hit names one (``namespace`` / ``source_type`` / ``kind``) it
+   must be the same kind as the declaration after normalisation
+   (``workspace`` == ``workspace_file``, ``attachment`` == ``session_attachment``).
+3. **revision** - when both sides carry a revision they must be equal.  A revision 3 hit does
+   not stand in for a revision 2 declaration; the entry is then ``failed`` with
+   ``revision_mismatch`` instead of quietly claiming the older revision was read.
+4. **body evidence** - the hit must carry an actual body (``excerpt`` / ``snippet`` / ``text``
+   / ``content`` / ``quote``) or a citation reference.  A hit whose body is empty is
+   ``failed`` with ``evidence_body_missing``: an identifier alone is not evidence.
 """
 from __future__ import annotations
 
@@ -32,6 +45,29 @@ R21_CONTRACT_SOURCE = "app.knowledge.references(dk/v1)"
 #: Field names a declared source may use for its document identity.
 _ID_FIELDS = ("id", "file_id", "document_id", "doc_id", "fileId")
 _TITLE_FIELDS = ("title", "name", "path", "filename")
+#: Fields that may carry the body of a hit (any one non-empty is real evidence).
+_BODY_FIELDS = ("excerpt", "snippet", "text", "content", "quote")
+#: Fields that identify the *document* a hit belongs to (never ``hit_id``/``chunk_id``).
+_HIT_ID_FIELDS = (
+    "document_id", "documentId", "doc_id", "file_id", "fileId", "path", "name", "title", "id",
+)
+_HIT_NAMESPACE_FIELDS = ("namespace", "source_type", "sourceType", "kind")
+_HIT_REVISION_FIELDS = ("revision", "document_revision", "doc_revision", "version")
+_HIT_CITATION_FIELDS = ("citation_ref", "citation_id")
+
+#: ``workspace`` (dk/v1 namespace) and ``workspace_file`` (R3/08B kind) are one family; so are
+#: ``attachment`` and ``session_attachment``.  ``agtools`` documents are managed uploads that
+#: the workspace family declares as ``workspace_file``.
+_SOURCE_TYPE_ALIASES = {
+    "workspace": "workspace_file",
+    "workspace_file": "workspace_file",
+    "workspacefile": "workspace_file",
+    "agtools": "workspace_file",
+    "session_attachment": "session_attachment",
+    "sessionattachment": "session_attachment",
+    "attachment": "session_attachment",
+}
+_CONTRACT_SOURCE_TYPES = frozenset({"workspace_file", "session_attachment"})
 
 
 def _first(mapping: Mapping[str, Any], fields: Sequence[str]) -> Optional[str]:
@@ -42,44 +78,126 @@ def _first(mapping: Mapping[str, Any], fields: Sequence[str]) -> Optional[str]:
     return None
 
 
-def _declared_identity(source: Mapping[str, Any]) -> Tuple[Optional[str], Optional[str], Optional[str]]:
-    return (
-        _first(source, _ID_FIELDS),
-        _first(source, _TITLE_FIELDS),
-        str(source.get("citation_ref") or "") or None,
-    )
+def _text(value: Any) -> str:
+    return "" if value is None else str(value).strip()
+
+
+def _nested(mapping: Mapping[str, Any], keys: Sequence[str]) -> List[Mapping[str, Any]]:
+    found: List[Mapping[str, Any]] = []
+    for key in keys:
+        value = mapping.get(key)
+        if isinstance(value, Mapping):
+            found.append(value)
+            metadata = value.get("metadata")
+            if isinstance(metadata, Mapping):
+                found.append(metadata)
+    return found
+
+
+def _normalized_type(value: Any) -> Optional[str]:
+    text = _text(value).lower()
+    if not text:
+        return None
+    return _SOURCE_TYPE_ALIASES.get(text, text)
+
+
+def _as_revision(value: Any) -> Optional[int]:
+    if value in (None, ""):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _declared_reference(source: Mapping[str, Any]) -> Dict[str, Any]:
+    identifier = _first(source, _ID_FIELDS) or ""
+    return {
+        "source_type": _normalized_type(_first(source, ("kind", "source_type", "namespace"))),
+        "document_id": identifier,
+        "name": _first(source, _TITLE_FIELDS) or "",
+        "revision": _as_revision(source.get("revision")),
+        "citation_ref": str(source.get("citation_ref") or "") or None,
+    }
 
 
 def _hit_identities(hit: Mapping[str, Any]) -> List[str]:
+    """Every exact identity string a hit offers for its *document* (never its chunk)."""
     values: List[str] = []
-    for field in (
-        "document_id", "documentId", "file_id", "fileId", "id", "chunk_id",
-        "path", "name", "title", "citation_ref", "citation_id",
-    ):
+    for field in _HIT_ID_FIELDS:
         value = hit.get(field)
         if value not in (None, ""):
             values.append(str(value))
-    for nested_key in ("document", "citation", "reference"):
-        nested = hit.get(nested_key)
-        if isinstance(nested, Mapping):
-            for field in ("document_id", "file_id", "name", "path", "citation_id", "citation_ref"):
-                value = nested.get(field)
-                if value not in (None, ""):
-                    values.append(str(value))
+    for nested in _nested(hit, ("document", "reference")):
+        for field in ("document_id", "file_id", "name", "path"):
+            value = nested.get(field)
+            if value not in (None, ""):
+                values.append(str(value))
     return values
 
 
-def _hit_matches(declared: Tuple[Optional[str], Optional[str], Optional[str]], hit: Mapping[str, Any]) -> bool:
-    identifier, title, citation_ref = declared
-    identities = _hit_identities(hit)
-    for identity in identities:
-        if identifier and (identity == identifier or identifier in identity):
-            return True
-        if title and identity == title:
-            return True
-        if citation_ref and identity == citation_ref:
-            return True
-    return False
+def _hit_reference(hit: Mapping[str, Any]) -> Dict[str, Any]:
+    """The hit's own identity/type/revision/body, resolved the same way the report is."""
+    nested = _nested(hit, ("document", "reference"))
+    document_id = _first(hit, ("document_id", "documentId", "doc_id", "file_id", "fileId"))
+    if not document_id:
+        for item in nested:
+            document_id = _first(item, ("document_id", "file_id"))
+            if document_id:
+                break
+    source_type = None
+    for field in _HIT_NAMESPACE_FIELDS:
+        source_type = _normalized_type(hit.get(field))
+        if source_type:
+            break
+    revision = None
+    for field in _HIT_REVISION_FIELDS:
+        revision = _as_revision(hit.get(field))
+        if revision is not None:
+            break
+    if revision is None:
+        for item in nested:
+            for field in _HIT_REVISION_FIELDS:
+                revision = _as_revision(item.get(field))
+                if revision is not None:
+                    break
+            if revision is not None:
+                break
+    if source_type is None:
+        for item in nested:
+            for field in _HIT_NAMESPACE_FIELDS:
+                source_type = _normalized_type(item.get(field))
+                if source_type:
+                    break
+            if source_type:
+                break
+    citation_ref = _first(hit, _HIT_CITATION_FIELDS)
+    if not citation_ref:
+        for item in _nested(hit, ("citation",)):
+            citation_ref = _first(item, _HIT_CITATION_FIELDS)
+            if citation_ref:
+                break
+    body = ""
+    for field in _BODY_FIELDS:
+        body = _text(hit.get(field))
+        if body:
+            break
+    if not body:
+        for item in nested + _nested(hit, ("citation",)):
+            for field in _BODY_FIELDS:
+                body = _text(item.get(field))
+                if body:
+                    break
+            if body:
+                break
+    return {
+        "source_type": source_type,
+        "document_id": document_id,
+        "revision": revision,
+        "citation_ref": citation_ref,
+        "body": body,
+        "identities": _hit_identities(hit),
+    }
 
 
 class WorkflowEvidenceTracker:
@@ -90,6 +208,7 @@ class WorkflowEvidenceTracker:
         self.entries: List[Dict[str, Any]] = [
             {
                 "reference": dict(source),
+                "resolved": _declared_reference(source),
                 "status": "missing",
                 "reads": 0,
                 "search_calls": 0,
@@ -106,25 +225,74 @@ class WorkflowEvidenceTracker:
     def observe_search(self, output: Any, *, step_id: Optional[str] = None) -> None:
         """Record one RAG step's result (a mapping with ``hits``/``results``)."""
         self.searches += 1
-        hits = self._hits(output)
+        hits = [(_hit_reference(hit), hit) for hit in self._hits(output)]
         if not self.entries:
             return
         for entry in self.entries:
-            declared = _declared_identity(entry["reference"])
-            matched = [hit for hit in hits if _hit_matches(declared, hit)]
+            matched: List[Tuple[Dict[str, Any], Mapping[str, Any]]] = []
+            rejected: Optional[str] = None
+            for resolved, hit in hits:
+                verdict = self._match(entry["resolved"], resolved)
+                if verdict is None:
+                    matched.append((resolved, hit))
+                elif verdict != "identity_mismatch" and rejected is None:
+                    # The identity agreed but the type/revision/body did not: that is a
+                    # failure worth reporting, not a silent miss.
+                    rejected = verdict
             if not matched:
+                if rejected is not None:
+                    self._reject(entry, rejected)
                 continue
             entry["search_calls"] += 1
             entry["reads"] = max(int(entry["reads"]), len(matched))
             entry["status"] = "covered"
             entry["missing_reason"] = None
-            for hit in matched:
+            entry["last_error_code"] = None
+            for resolved, hit in matched:
                 chunk = hit.get("chunk_id") or hit.get("hit_id")
                 if chunk and str(chunk) not in entry["chunks"]:
                     entry["chunks"].append(str(chunk))
-                ref = hit.get("citation_ref")
-                if ref and str(ref) not in entry["citation_refs"]:
-                    entry["citation_refs"].append(str(ref))
+                for ref in (resolved.get("citation_ref"), hit.get("citation_ref")):
+                    if ref and str(ref) not in entry["citation_refs"]:
+                        entry["citation_refs"].append(str(ref))
+                if entry["resolved"].get("revision") is None and resolved.get("revision") is not None:
+                    # Adopt the revision actually read when the declaration named none.
+                    entry["resolved"]["revision"] = resolved["revision"]
+                if not entry["resolved"].get("document_id") and resolved.get("document_id"):
+                    # A declaration that named only a file has to report the id it matched.
+                    entry["resolved"]["document_id"] = resolved["document_id"]
+
+    @staticmethod
+    def _match(declared: Mapping[str, Any], hit: Mapping[str, Any]) -> Optional[str]:
+        """``None`` when the hit covers the declaration, else the reason it does not."""
+        identifier, title, citation_ref = (
+            declared.get("document_id"), declared.get("name"), declared.get("citation_ref"),
+        )
+        identities = list(hit.get("identities") or ())
+        if citation_ref and citation_ref in identities:
+            return None
+        candidates = [candidate for candidate in (identifier, title) if candidate]
+        identity_hit = any(identity == candidate for identity in identities for candidate in candidates)
+        if not identity_hit:
+            return "identity_mismatch"
+        declared_type = declared.get("source_type")
+        hit_type = hit.get("source_type")
+        if declared_type and hit_type and declared_type != hit_type:
+            return "source_type_mismatch"
+        declared_revision = declared.get("revision")
+        hit_revision = hit.get("revision")
+        if declared_revision is not None and hit_revision is not None and declared_revision != hit_revision:
+            return "revision_mismatch"
+        if not hit.get("body") and not hit.get("citation_ref"):
+            return "evidence_body_missing"
+        return None
+
+    def _reject(self, entry: Dict[str, Any], reason: str) -> None:
+        if entry["status"] == "covered":
+            return
+        entry["status"] = "failed"
+        entry["last_error_code"] = str(reason)
+        entry["missing_reason"] = str(reason)
 
     def fail_source(self, source_index: int, code: str) -> None:
         if 0 <= source_index < len(self.entries):
@@ -200,22 +368,32 @@ class WorkflowEvidenceTracker:
 
     @staticmethod
     def _key(entry: Mapping[str, Any]) -> str:
+        resolved = entry.get("resolved") or {}
         reference = entry.get("reference") or {}
-        identifier = _first(reference, _ID_FIELDS) or "?"
-        title = _first(reference, _TITLE_FIELDS) or ""
-        return f"{identifier}:{title}" if title else str(identifier)
+        identifier = resolved.get("document_id") or _first(reference, _ID_FIELDS) or "?"
+        resolved_type = str(resolved.get("source_type") or "workspace_file")
+        if resolved_type not in _CONTRACT_SOURCE_TYPES:
+            resolved_type = "workspace_file"
+        revision = resolved.get("revision")
+        return f"{resolved_type}:{identifier}@{int(revision) if revision is not None else 1}"
 
     def _entry_payload(self, entry: Mapping[str, Any]) -> Dict[str, Any]:
-        reference = dict(entry.get("reference") or {})
-        identifier = _first(reference, _ID_FIELDS) or ""
-        citation_ref = str(reference.get("citation_ref") or "") or (
-            f"{reference.get('kind') or 'workspace_file'}:{identifier}@1" if identifier else ""
-        )
+        resolved = dict(entry.get("resolved") or _declared_reference(entry.get("reference") or {}))
+        identifier = str(resolved.get("document_id") or "")
+        source_type = str(resolved.get("source_type") or "workspace_file")
+        if source_type not in _CONTRACT_SOURCE_TYPES:
+            source_type = "workspace_file"
+        revision = resolved.get("revision")
+        revision = int(revision) if revision is not None else 1
+        citation_ref = str(resolved.get("citation_ref") or "")
+        if not citation_ref and identifier:
+            citation_ref = f"{source_type}:{identifier}@{revision}"
         return {
             "reference": {
-                "source_type": str(reference.get("kind") or "workspace_file"),
+                "source_type": source_type,
                 "document_id": identifier,
-                "name": _first(reference, _TITLE_FIELDS) or "",
+                "name": str(resolved.get("name") or ""),
+                "revision": revision,
                 "citation_ref": citation_ref,
             },
             "status": entry.get("status"),
@@ -248,6 +426,7 @@ class WorkflowEvidenceTracker:
                     source_type=reference.get("source_type") or "workspace_file",
                     document_id=str(reference.get("document_id") or "unknown")[:128],
                     name=str(reference.get("name") or "")[:512],
+                    revision=int(reference.get("revision") or 0),
                     citation_ref=str(reference.get("citation_ref") or "")[:320],
                 )
                 entries.append(EvidenceEntry(

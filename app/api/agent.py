@@ -2,7 +2,7 @@
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
-from typing import Any, List, Literal, Optional
+from typing import Any, List, Literal, Mapping, Optional
 from starlette.concurrency import run_in_threadpool
 from app.adapters.document import document_adapter
 from app.api.conversations import resolve_run_binding
@@ -63,7 +63,8 @@ async def _create_workflow_run(req: AgentRunRequest, scope):
         raise HTTPException(exc.http_status, exc.code) from exc
     status = AGENT_STATUS_MAP.get(result.status, "running")
     coverage = dict(getattr(result, "evidence_coverage", {}) or {})
-    if status == "completed" and coverage and coverage.get("complete") is False and coverage.get("declared"):
+    partial = bool(getattr(result, "partial", False))
+    if status == "completed" and (partial or (coverage and coverage.get("complete") is False and coverage.get("declared"))):
         # HOTFIX-08B (4e12f7a): a run whose declared sources were not all covered is
         # reported as ``partial`` rather than as a full completion.
         status = "partial"
@@ -77,6 +78,10 @@ async def _create_workflow_run(req: AgentRunRequest, scope):
         "created_at": time.time(),
         "sources": list(getattr(result, "sources", []) or []),
         "evidence_coverage": coverage,
+        # FIX-05: the same partial projection the workflow snapshot and SSE frame carry.
+        "partial": partial,
+        "partial_reasons": dict(getattr(result, "partial_reasons", {}) or {}),
+        "missing_references": list(getattr(result, "missing_references", []) or []),
         "workflow": result.model_dump(mode="json"),
     }
     if result.status == "awaiting_approval":
@@ -339,7 +344,14 @@ def _sources_from_references(state: Any) -> List[Any]:
     if resolution is None:
         return list(getattr(state, "sources", []) or [])
     projected: List[Any] = []
-    for reference in list(getattr(resolution, "requested", []) or []):
+    # FIX-05: R2.1 names the field ``requested_refs``; reading a non-existent ``requested``
+    # made every 08B client see an empty ``sources`` list after the integration merge.
+    requested = list(
+        getattr(resolution, "requested_refs", None)
+        or getattr(resolution, "requested", None)
+        or ()
+    )
+    for reference in requested:
         available = str(getattr(reference, "availability", "")) == "available"
         projected.append(SourceResult(
             kind=str(getattr(getattr(reference, "source_type", ""), "value", reference.source_type)),
@@ -349,6 +361,38 @@ def _sources_from_references(state: Any) -> List[Any]:
             reason=None if available else str(getattr(reference, "availability", "missing")),
         ))
     return projected
+
+def _declared_source_view(sources: Any) -> List[Any]:
+    """Project declared workflow sources onto the agent ``sources`` contract (FIX-05).
+
+    The workflow keeps a declaration exactly as the client sent it; the agent schema is the
+    08B source view, so the declaration is projected field by field instead of being passed
+    through raw (a declaration may use ``source_type``/``name`` or carry no ``status``).
+    Nothing is invented: a source is ``available`` unless the declaration said otherwise --
+    what the run actually covered is reported by ``evidence_coverage``.
+    """
+    from app.schemas.agent import SourceResult
+
+    projected: List[Any] = []
+    for item in sources or ():
+        if isinstance(item, SourceResult):
+            projected.append(item)
+            continue
+        if not isinstance(item, Mapping):
+            continue
+        raw_kind = str(item.get("kind") or item.get("source_type") or "workspace_file").strip().lower()
+        kind = "session_attachment" if raw_kind in ("session_attachment", "attachment") else "workspace_file"
+        identifier = str(item.get("id") or item.get("file_id") or item.get("document_id") or "")
+        status = "missing" if str(item.get("status") or "").lower() == "missing" else "available"
+        projected.append(SourceResult.model_construct(
+            kind=kind,
+            id=identifier,
+            title=str(item.get("title") or item.get("name") or identifier),
+            status=status,
+            reason=item.get("reason"),
+        ))
+    return projected
+
 
 def _workflow_run_response(run_id: str, request: Request, scope) -> AgentRunResponse:
     """FIX-04: surface an R3 workflow run through the agent status contract."""
@@ -362,8 +406,9 @@ def _workflow_run_response(run_id: str, request: Request, scope) -> AgentRunResp
     trajectory = payload.get("trajectory") or {}
     checkpoint_view = payload.get("checkpoint") or {}
     status = AGENT_STATUS_MAP.get(str(checkpoint_view.get("status")), "running")
-    coverage = (trajectory.get("metadata") or {}).get("evidence_coverage") or {}
-    if status == "completed" and coverage.get("complete") is False and coverage.get("declared"):
+    coverage = dict(payload.get("evidence_coverage") or (trajectory.get("metadata") or {}).get("evidence_coverage") or {})
+    partial = bool(payload.get("partial"))
+    if status == "completed" and (partial or (coverage and coverage.get("complete") is False and coverage.get("declared"))):
         status = "partial"
     return AgentRunResponse(
         run_id=run_id,
@@ -375,10 +420,16 @@ def _workflow_run_response(run_id: str, request: Request, scope) -> AgentRunResp
              "completed_steps": checkpoint_view.get("completed_steps")},
             ensure_ascii=False,
         ),
+        # FIX-05: REST ``/agent/runs/{id}`` carries the same declared sources as the POST.
+        sources=_declared_source_view(payload.get("sources")),
+        evidence_coverage=coverage,
+        partial_reasons=dict(payload.get("partial_reasons") or {}),
+        missing_references=list(payload.get("missing_references") or []),
         usage={
             "steps": len(checkpoint_view.get("completed_steps") or []),
             "plan_version": checkpoint_view.get("plan_version"),
             "replans": checkpoint_view.get("replans"),
+            "partial": partial,
         },
         created_at=checkpoint.created_at.timestamp(),
         error=({"code": str(trajectory.get("status_reason") or ""), "message": str(trajectory.get("status_reason") or "")}

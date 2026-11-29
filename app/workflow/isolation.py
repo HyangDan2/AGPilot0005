@@ -67,6 +67,9 @@ __all__ = [
     "build_sandboxed_argv",
     "sandbox_read_paths",
     "protected_paths",
+    "protected_overlap",
+    "assert_not_protected",
+    "validate_resource_root",
     "create_sandbox_workdir",
     "validate_workdir",
     "stdio_allowed_without_sandbox",
@@ -613,19 +616,85 @@ def protected_paths() -> Tuple[str, ...]:
     return tuple(cleaned)
 
 
+def protected_overlap(path: str, protected: Optional[Iterable[str]] = None) -> Optional[str]:
+    """How ``path`` overlaps a protected root, or ``None`` when it is disjoint (FIX-05).
+
+    An exact/prefix test alone only catches a declared path *inside* a protected tree.  A
+    declared root that is an **ancestor** of one (the repository root, ``/``, a bind of the
+    whole home directory) exposes the protected tree just as well through a parent mount,
+    and a symlink does the same while its spelling looks harmless.  Every declared path is
+    therefore resolved with :func:`os.path.realpath` first and then compared in both
+    directions:
+
+    * ``"protected"`` - the path *is* a protected root;
+    * ``"descendant"`` - the path lies inside a protected root;
+    * ``"ancestor"``   - a protected root lies inside the path (a parent mount);
+    * ``None``         - disjoint, safe to expose.
+    """
+    real = os.path.realpath(str(path or "")) if str(path or "").strip() else ""
+    if not real:
+        return None
+    roots = tuple(protected) if protected is not None else protected_paths()
+    for item in roots:
+        base = os.path.realpath(str(item or "")) if str(item or "").strip() else ""
+        if not base:
+            continue
+        if real == base:
+            return "protected"
+        if real.startswith(base.rstrip(os.sep) + os.sep):
+            return "descendant"
+        if base.startswith(real.rstrip(os.sep) + os.sep):
+            return "ancestor"
+    return None
+
+
+def assert_not_protected(
+    path: str,
+    protected: Optional[Iterable[str]] = None,
+    *,
+    allow_ancestor: bool = False,
+) -> str:
+    """Refuse a path that overlaps a protected root (``mcp_resource_path_forbidden``).
+
+    Returns the real (symlink-resolved) path so a caller binds exactly what was checked.
+    """
+    real = os.path.realpath(os.path.expanduser(str(path or "")))
+    overlap = protected_overlap(real, protected)
+    if overlap is None or (overlap == "ancestor" and allow_ancestor):
+        return real
+    raise MCPSecurityError("mcp_resource_path_forbidden", f"{real[:180]} ({overlap})")
+
+
+def validate_resource_root(path: str, *, protected: Optional[Iterable[str]] = None) -> str:
+    """A declared ``resource_roots`` entry must be absolute and disjoint from protection.
+
+    Used at server-registration time, so it also works for a directory an operator has not
+    created yet: the protected comparison is on the resolved absolute path, and the
+    existence of a declared root is re-checked when the sandbox is built.
+    """
+    text = str(path or "").strip()
+    if not text:
+        raise MCPSecurityError("mcp_resource_path_missing", "")
+    if not os.path.isabs(os.path.expanduser(text)):
+        raise MCPSecurityError("mcp_resource_path_relative_forbidden", text[:180])
+    return assert_not_protected(text, protected)
+
+
 def sandbox_read_paths(
     executable: str,
     *,
     extra_read: Iterable[str] = (),
     protected: Optional[Iterable[str]] = None,
 ) -> Tuple[str, ...]:
-    """The minimal set of host paths a sandboxed stdio child may read (FIX-02).
+    """The minimal set of host paths a sandboxed stdio child may read (FIX-02/FIX-05).
 
     Only the launcher's own directory, the shared library/runtime directories and a short
     list of system configuration *files* are exposed.  An explicitly declared resource
-    root is honoured only when it exists and does not resolve into a protected path; a
-    declaration that does is refused (``mcp_resource_path_forbidden``) instead of being
-    silently included.
+    root is honoured only when it exists and neither *is*, *contains* nor is *contained by* a
+    protected path (after symlink resolution); a declaration that does is refused
+    (``mcp_resource_path_forbidden``) instead of being silently included, so a parent
+    directory can no longer be mounted to reach ``data/*.db``, credentials or another
+    workspace underneath it.
     """
     blocked = tuple(protected) if protected is not None else protected_paths()
     candidates: List[str] = []
@@ -640,8 +709,7 @@ def sandbox_read_paths(
         real = os.path.realpath(os.path.expanduser(text))
         if not os.path.exists(real):
             raise MCPSecurityError("mcp_resource_path_missing", real[:200])
-        if _under_dirs(real, blocked):
-            raise MCPSecurityError("mcp_resource_path_forbidden", real[:200])
+        assert_not_protected(real, blocked)
         candidates.append(real)
     exposed: List[str] = []
     for item in candidates:
@@ -770,8 +838,8 @@ def build_sandboxed_argv(
         )
     work = os.path.realpath(workdir)
     blocked = tuple(protected) if protected is not None else protected_paths()
-    if _under_dirs(work, blocked):  # pragma: no cover - the caller's choice of root
-        raise MCPSecurityError("mcp_workdir_outside_root", work[:200])
+    if protected_overlap(work, blocked) is not None:  # pragma: no cover - the caller's root
+        raise MCPSecurityError("mcp_resource_path_forbidden", work[:200])
     exposed = sandbox_read_paths(executable, extra_read=read_only_paths, protected=blocked)
     if capability.mechanism == "bwrap":
         bwrap = _which("bwrap")
@@ -811,8 +879,20 @@ def build_sandboxed_argv(
     )
 
 
-def validate_workdir(path: Optional[str], *, root: Optional[str] = None) -> Optional[str]:
-    """An explicitly configured working directory must be absolute and inside ``root``."""
+def validate_workdir(
+    path: Optional[str],
+    *,
+    root: Optional[str] = None,
+    protected: Optional[Iterable[str]] = None,
+) -> Optional[str]:
+    """An explicitly configured working directory must be absolute, inside ``root`` and
+    disjoint from every protected path (FIX-05).
+
+    The working directory is bound read-write into the sandbox, so a declaration that names
+    a protected root, a directory inside one, or a parent of one (which would carry
+    ``data/*.db`` / credentials / other workspaces along with it) is refused with
+    ``mcp_resource_path_forbidden``.  Symlinks are resolved before the comparison.
+    """
     if not path:
         return None
     if not os.path.isabs(path):
@@ -820,17 +900,32 @@ def validate_workdir(path: Optional[str], *, root: Optional[str] = None) -> Opti
     real = os.path.realpath(path)
     if root and not _under_dirs(real, [os.path.realpath(root)]):
         raise MCPSecurityError("mcp_workdir_outside_root", real[:200])
+    assert_not_protected(real, protected)
     if not os.path.isdir(real):
         raise MCPSecurityError("mcp_workdir_not_a_directory", real[:200])
     return real
 
 
-def create_sandbox_workdir(*, root: Optional[str] = None, prefix: str = "mcp-") -> str:
-    """Create a private per-server working directory (0700) for the child process."""
+def create_sandbox_workdir(
+    *,
+    root: Optional[str] = None,
+    prefix: str = "mcp-",
+    protected: Optional[Iterable[str]] = None,
+) -> str:
+    """Create a private per-server working directory (0700) for the child process.
+
+    A root that *is* a protected path or lies inside one is refused: the private directory
+    would be created in the middle of checkpoints, databases or user documents.
+    """
     base = os.path.realpath(root) if root else None
     if base is not None and not os.path.isdir(base):
         raise MCPSecurityError("mcp_workdir_root_missing", base[:200])
-    return tempfile.mkdtemp(prefix=prefix, dir=base)
+    if base is not None:
+        overlap = protected_overlap(base, protected)
+        if overlap in ("protected", "descendant"):
+            raise MCPSecurityError("mcp_resource_path_forbidden", f"{base[:180]} ({overlap})")
+    created = tempfile.mkdtemp(prefix=prefix, dir=base)
+    return assert_not_protected(created, protected, allow_ancestor=True)
 
 
 def resolve_pinned_address(

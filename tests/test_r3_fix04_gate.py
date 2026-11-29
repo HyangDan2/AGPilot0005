@@ -796,7 +796,11 @@ class TestFix04R21KnowledgeContract:
             {"kind": "workspace_file", "id": "wf_1", "title": "a.md"},
             {"kind": "session_attachment", "id": "att-2", "title": "b.pdf"},
         ])
-        tracker.observe_search({"hits": [{"document_id": "wf_1", "name": "a.md", "chunk_id": "wf_1#0"}]})
+        tracker.observe_search({"hits": [{
+            "document_id": "wf_1", "name": "a.md", "chunk_id": "wf_1#0",
+            # FIX-05: an identifier alone is not evidence - the hit carries its body.
+            "excerpt": "a.md body", "revision": 1,
+        }]})
         report = tracker.report()
         assert report["contract_version"] == "dk/v1"
         assert report["extension"] == "evidence-coverage"

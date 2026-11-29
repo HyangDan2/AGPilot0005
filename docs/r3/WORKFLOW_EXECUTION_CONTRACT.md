@@ -1564,3 +1564,175 @@ R2.1 `EvidenceCoverage` 검증 경로도 통합 브랜치에서 실제로 실행
 1건 hit → `status=partial, requested=2, covered=1, missing=1`, `contract_version=dk/v1`,
 `entries[0].reference.citation_ref=workspace_file:wf_1@1`. 이 검증은 R2.1 패키지가 없는 R3 단독
 브랜치에서는 skip된다.
+
+## 21. WO-R3-PREDEV-FIX-05 — Integration Closure (2026-11-29)
+
+`integration/r3-handoff-candidate`(base `470e17b`)에서 잔존 통합 항목 5건만 종결했다. 신규 기능은
+없고, R2.1 브랜치 직접 수정·`main` 병합·운영 배포는 하지 않았다(임시 worktree
+`worktrees/r3/agcore-fix05`, 원본 `worktrees/r3/AGPilot0005`는 무수정).
+
+### 21.0 신규/변경 파일
+
+| 파일 | 변경 |
+|---|---|
+| `app/workflow/isolation.py` | `protected_overlap`/`assert_not_protected`/`validate_resource_root` 추가. `sandbox_read_paths`가 선언 경로의 **상위·하위·동일·symlink** 겹침을 모두 거부. `validate_workdir`·`create_sandbox_workdir`에 동일 검사 |
+| `app/workflow/transport.py` | `validate_workdir(protected=…)`, `create_sandbox_workdir(protected=…)`로 보호 경로 전달 |
+| `app/workflow/mcp.py` | `MCPServerConfig.working_dir` 필드 추가(선언된 작업 디렉터리). 등록 시 `resource_roots`·`workdir_root`·`working_dir` 검증, `default_client_factory`가 `cwd=working_dir` 전달, `public_view().sandbox.working_dir` 노출 |
+| `app/workflow/evidence.py` | 항목별 커버리지를 **정확한 identity + source_type + revision + 실제 본문**으로 판정(아래 21.2) |
+| `app/workflow/runtime.py` | `WorkflowRunResult.partial/partial_reasons/missing_references`, `_RunContext.partial_state()`, 체크포인트 metadata에 투영 저장, `get()`·`_stored_result()`·`workflow.completed`가 같은 투영 사용 |
+| `app/workflow/checkpoint.py` | `public_view()`가 `sources`/`evidence_coverage`/`partial`/`partial_reasons`/`missing_references` 복원 |
+| `app/api/agent.py` | `_workflow_run_response`가 REST에서 `sources`/`evidence_coverage`/`partial_reasons`/`missing_references` 반환, `_create_workflow_run` 응답에 `partial` 추가, `_sources_from_references`의 `requested`→`requested_refs` 오기 교정, `_declared_source_view` 추가 |
+| `app/api/workflow.py` | `MCPServerBody.working_dir` → `MCPServerConfig` 전달 |
+| `tests/test_r3_fix05_closure.py` | 신규 22건(아래 21.7) |
+| `tests/test_r2_integration_cp05.py` | `xfail(strict)` 2건 제거(대체 계약 테스트로 이동) |
+| `tests/test_r3_fix04_gate.py` | `test_r21_validation_derives_the_coverage_counters`의 hit에 본문(`excerpt`) 추가 — 21.2의 본문 검증에 맞춘 픽스처 보강(검증 의도 불변) |
+
+### 21.1 FIX-05-1 Sandbox 보호 경로 상위·하위·symlink 검증
+
+기존 구현은 `_under_dirs(실경로, 보호목록)`만 봤다. 즉 **선언 경로가 보호 경로 안에 있을 때**만
+거부했고, 저장소 루트·`/`·홈 상위 디렉터리처럼 보호 경로를 **포함하는 상위 디렉터리**를
+`--ro-bind`하면 `data/*.db`·자격증명·타 워크스페이스가 그대로 노출됐다. 이제 모든 선언 경로는
+`realpath`로 symlink를 해소한 뒤 양방향으로 비교한다.
+
+| 판정 | 의미 | 결과 |
+|---|---|---|
+| `protected` | 경로가 보호 경로 그 자체 | `mcp_resource_path_forbidden` |
+| `descendant` | 보호 경로 내부 | `mcp_resource_path_forbidden` |
+| `ancestor` | 경로 내부에 보호 경로가 존재(상위 마운트) | `mcp_resource_path_forbidden` |
+| `None` | 무관 | 노출 허용 |
+
+- `resource_roots`: 샌드박스 argv 생성 시(`sandbox_read_paths`)와 **등록 시**(`MCPServerConfig`) 모두
+  검사한다. 등록 시에는 디렉터리 존재를 요구하지 않고(생성 전 선언 허용), 시작 시 존재를 재검증한다.
+- `working_dir`: 실제 자식 프로세스 cwd이며 샌드박스에 read-write로 바인딩되므로 같은 3방향 검사를
+  등록 시(`MCPServerConfig.working_dir`)·시작 시(`validate_workdir`) 두 번 한다. 상대 경로는
+  `mcp_workdir_relative_forbidden`으로 거부한다.
+- `workdir_root`: 개인 작업 디렉터리를 만드는 부모 경로이므로 **자기 자신이 보호 경로이거나 그
+  내부**일 때만 거부한다(그 안에 새 디렉터리를 만드는 것뿐 상위 마운트가 아니다 — 근거를 여기 남긴다).
+- symlink: 예) `share -> <repo>` 선언은 `realpath` 후 `ancestor`로 판정되어 거부된다.
+- 실제 샌드박스 자식은 여전히 최소 노출 목록(인터프리터 디렉터리, `/usr/lib*`, `/etc`의 짧은 파일
+  목록, 선언된 `resource_roots`, 개인 workdir)만 본다.
+
+### 21.2 FIX-05-2 Evidence Coverage — 정확한 Document ID / Source Type / Revision / 본문
+
+`WorkflowEvidenceTracker`가 hit를 선언 소스에 귀속시킬 때 다음 4가지를 모두 만족해야 `covered`다.
+(부분 일치는 채택하지 않는다 — `policy-2024-draft`가 `policy-2024` 선언을 채우지 않는다.)
+
+| 검사 | 규칙 | 불일치 시 |
+|---|---|---|
+| Document ID | hit의 `document_id`/`doc_id`/`file_id`/`path`/`name`/`document.*`와 선언의 `id`/`file_id`/`document_id`/`title`/`name`/`path` 중 **완전 일치**(substring 금지, `hit_id`/`chunk_id`는 신원이 아님) | `missing` |
+| Source Type | hit의 `namespace`/`source_type`/`kind`가 있으면 선언 `kind`와 일치해야 함. 정규화: `workspace`≡`workspace_file`, `attachment`≡`session_attachment`, `agtools`→`workspace_file` | `failed` + `source_type_mismatch` |
+| Revision | 양쪽에 revision이 있으면 동일해야 함 | `failed` + `revision_mismatch` |
+| 본문 근거 | `excerpt`/`snippet`/`text`/`content`/`quote` 중 비어있지 않거나 `citation_ref`/`citation_id` 존재 | `failed` + `evidence_body_missing` |
+
+- 보존: `entries[].reference`는 `source_type`/`document_id`/`name`/**`revision`**/`citation_ref`를 그대로
+  담고, 선언에 revision이 없으면 실제로 읽은 hit의 revision을 채택한다. `citation_ref`는
+  `<source_type>:<document_id>@<revision>`(R2.1 규약), `citation_refs`에 hit의 citation id를 모은다.
+- 보고: `missing_references`/`reasons`의 키도 같은 citation_ref 형태로 통일했다(REST 의 `partial_reasons`
+  키와 SSE·체크포인트가 같은 문자열을 쓴다).
+- `app/knowledge/references.py`의 `EvidenceCoverage`/`compute_coverage`/`DocumentReference`로 직렬화할 때
+  revision을 전달하므로, 계약 타입 경로에서도 revision 이 보존된다(문서 ID 형태가 R2.1 패턴과 맞지 않는
+  경로형 ID는 기존대로 fallback JSON — 동작 불변).
+- AGPilot0006 `dk/v1` `SearchResponse`(`document{namespace,document_id,revision}` + `excerpt` +
+  `citation.citation_id`)를 `RuntimeOfficeAdapter._unwrap_knowledge_search`가
+  `document_id/namespace/revision/snippet/citation_ref`로 매핑하므로 위 4검사가 그대로 성립한다(21.6에서 실측).
+
+### 21.3 FIX-05-3 Partial 상태 일관성 (REST / SSE / Checkpoint / UI)
+
+REST `POST /agent/workflows/runs`, `GET /agent/workflows/runs/{id}`, SSE `workflow.completed`,
+`GET /agent/runs/{id}`, 체크포인트 (`metadata` + `public_view()`)가 **같은 5개 키**를 같은 값으로 싣는다.
+
+| 키 | 값의 원천 |
+|---|---|
+| `partial` | `evidence_coverage.complete is False` 이고 요청 소스가 1건 이상이며 run이 `completed`일 때만 `true` |
+| `partial_reasons` | `evidence_coverage.reasons` (citation_ref → 사유) |
+| `missing_references` | `evidence_coverage.missing_references` |
+| `evidence_coverage` | R2.1 `EvidenceCoverage.for_report()` (또는 fallback JSON) |
+| `sources` | 선언된 `context.sources` (클라이언트가 보낸 그대로) |
+
+- 상태 어휘만 다르다: 워크플로 체크포인트는 `completed`(고정), SSE 터미널 프레임은
+  `status=completed` + `terminal_status=partial|completed`, 에이전트 뷰는 `status=partial`. 같은 run이
+  두 어휘로 다르게 보이지 않도록 `partial`/`partial_reasons`를 항상 함께 싣는다.
+- 저장: `_build_checkpoint`가 `partial_state()`를 `metadata`에 기록하고 `public_view()`가 그대로 복원한다.
+  다른 store 인스턴스(파일 백엔드)로 다시 읽어도, 완료된 run의 `/resume`(`_stored_result`)도 같은 값을 낸다.
+- 이전 누락 교정: `_workflow_run_response`는 `sources`/`evidence_coverage`/`partial_reasons`를 아예 싣지
+  않았고, `_stored_result`는 `sources`/`evidence_coverage`를 빈 값으로 되돌렸다. 둘 다 위 투영으로 통일.
+
+### 21.4 FIX-05-4 HOTFIX-08B XFAIL 2건 대체
+
+`tests/test_r2_integration_cp05.py`의 `xfail(strict)` 1개(파라미터 2케이스)를 제거하고, 동등한 **PASS**
+계약 테스트 2건을 `tests/test_r3_fix05_closure.py`에 두었다. `xfail` 잔존 0건.
+
+| 대체 테스트 | 보존/대체 내용 |
+|---|---|
+| `test_source_refs_bind_a_real_upload_and_cover_both_documents` | 실제로 업로드한 첨부를 `source_refs`(08B 클라이언트 필드)로 지정하면 conversation 바인딩을 통과해 두 문서가 모두 읽히고, `evidence_coverage`(covered=2, complete=true, `partial=false`, `missing_references=[]`)와 `sources`가 응답에 실린다(08B `sources` 기능 보존) |
+| `test_source_refs_keep_partial_reasons_and_refuse_an_unbound_attachment` | 근거를 못 찾은 선언 소스는 `partial` + `partial_reasons`(citation_ref 키)로 정직하게 보고되고 답변은 그대로 전달되며, 업로드되지 않은 첨부 id는 R2.1 규칙대로 422로 거부된다(08B의 무바인딩 수용 대체) |
+
+이 과정에서 `_sources_from_references`가 R2.1 필드명(`requested_refs`)이 아니라 존재하지 않는
+`requested`를 읽어 **08B `sources`가 항상 빈 배열**로 나가던 통합 회귀를 발견해 교정했다(21.0 표).
+
+### 21.5 FIX-05-5 R2.1 실제 Office/RAG Capability 연결 확인
+
+| 확인 항목 | 결과 |
+|---|---|
+| AGPilot0006 `98113bc` → `1dd46f2` | `1dd46f2`는 `docs/r21/MIGRATION_ROLLBACK.md`에 cross-service wire smoke(12/12) 증빙을 추가한 **문서 커밋**. `dk/v1` 라우트·스키마·`r3-capability/v1` 매니페스트 변경 없음 |
+| AGPilot0010 `0fde95d` → `e317130` | `e317130`은 `docs/R21_CAPABILITIES.md`에 snapshot baseline 상태를 기록한 **문서 커밋**. `r3-gateway/v1` 계약 변경 없음 |
+| `office_adapter.py` | `ENDPOINTS["workspace.rag.search"]="/api/v1/knowledge/search"`, `KNOWLEDGE_CONTRACT="dk/v1"`, `AGTOOLS_ENDPOINT_OVERRIDES`(문서 단위 `/{doc_id}/search`, 봉투 유지) 그대로 유효 |
+| `dk/v1` 요청 | `_knowledge_search_body()`가 만든 body가 `FederatedSearchRequest`로 **검증 통과**(query/mode/top_k/filters/workspace_id/conversation_id/sources, `capability` 봉투 없음) — 테스트로 고정 |
+| `dk/v1` 응답 | 실제 `SearchResponse.model_dump()`를 `_unwrap_knowledge_search`→`WorkflowEvidenceTracker`로 통과시켜 `document_id`·`revision`·`excerpt`·`citation_id`가 정확히 커버리지에 반영됨을 확인 |
+| `capability_scope.py` | `ScopedCapabilityIndex.office_capabilities()`가 어댑터가 실제 제공하는 capability만 노출(`workspace.rag.search` O, `office.xlsx.analyze` X → `capability_not_provided_by_runtime`) |
+
+### 21.6 필수 통합 시나리오
+
+`test_a_real_office_workflow_cites_evidence_and_gates_the_write` 1건이 아래를 연속으로 증명한다.
+
+1. 실제 `RuntimeOfficeAdapter`(dk/v1, mock transport)로 `workspace.rag.search` 실행 → `covered=1`,
+   `citation_ref=workspace_file:clm_001@2`, `partial=false`.
+2. `workspace.file.write` 단계가 `approval_required`로 `awaiting_approval`(202)에 멈추고 **호출은
+   발생하지 않음**(`/api/v1/workspace/files` 미호출).
+3. `/approve`(사람 principal) → 토큰으로 `/resume` → `completed`, 쓰기 1회 발생, 완료 후에도 같은
+   evidence 유지.
+4. 권한 격리: 다른 tenant/owner는 `authorize_run` 404, `runtime.get` `ScopeViolation`.
+
+### 21.7 검증 증빙 (2026-11-29, integration/r3-handoff-candidate)
+
+```
+$ /workspace/.venv-r2canvas/bin/python -m pytest \
+    tests/test_r3_engines.py tests/test_r3_workflow_acceptance.py \
+    tests/test_r3_fix01_hardening.py tests/test_r3_fix02_closure.py \
+    tests/test_r3_fix03_hardening.py tests/test_r3_fix04_gate.py \
+    tests/test_r3_fix05_closure.py -q
+346 passed
+
+$ /workspace/.venv-r2canvas/bin/python -m pytest \
+    tests/test_r2_integration_cp05.py tests/test_r21_unified_references.py \
+    tests/test_r21_knowledge_federation.py tests/test_r21_contract_conformance.py -q
+47 passed, 1 skipped        # CP05 17 passed, xfail 0
+
+$ /workspace/.venv-r2canvas/bin/python -m pytest -q
+800 passed, 1 skipped, 1 failed, 0 xfailed
+# 유일한 실패 = 선행 결함 test_r1_2_final_addendum::test_add_02 (bootstrap.py:41 _DummyNoop.create,
+#   5dbe010 이전부터 존재, R3 범위 밖 — §20.7과 동일)
+```
+
+FIX-05 항목 ↔ 테스트 (`tests/test_r3_fix05_closure.py`, 22건):
+
+| 항목 | 테스트 |
+|---|---|
+| 21.1 Sandbox 상위/하위/symlink | `TestFix05SandboxProtectedPaths` (7) — 상위 디렉터리·보호경로 자체·symlink·작업 디렉터리(2경로)·등록 시 resource_root·등록 시 working_dir(상대경로 포함)·정상 root 노출·transport cwd 거부 |
+| 21.2 Evidence 정확성 | `TestFix05EvidenceIdentity` (5) — exact identity·source_type·revision(불일치/일치 시 citation_ref)·본문 없음·citation_ref만 있는 경우 |
+| 21.3 Partial 일관성 | `TestFix05PartialConsistency` (3) — 5키 전 표면 일치(SSE 터미널 포함)·체크포인트 복원/`_stored_result`·완전 커버 시 partial=false |
+| 21.4 XFAIL 대체 | `test_source_refs_bind_…` (1), `test_source_refs_keep_partial_…` (1) |
+| 21.5 Office/RAG 연결 | `TestFix05OfficeRagIntegration` (4) — dk/v1 요청 검증·실제 응답→커버리지·capability 스코프·통합 시나리오 |
+
+### 21.8 남은 항목 (정직한 미완)
+
+1. **bwrap 실기동** — 이 컨테이너는 `confines_reads=false`라 read-confining 샌드박스 경로는 여전히
+   fail-closed 페인만 실측했다(§20.8-4 유지). 다만 선언 경로 검증(21.1)은 샌드박스 유무와 무관하게 실행된다.
+2. **저널 영속성** — `EventJournal`은 프로세스 메모리(§20.8-2 유지). 재시작 후 재연결은 410 → 스냅샷 폴백.
+3. **R2.1 운영 라우트 개통** — `/api/v1/knowledge/search`가 `AGCORE_KNOWLEDGE_ALLOWED_SERVICES`에
+   AGCore 서비스를 포함해야 실제 호출이 통과한다(배포 설정, §20.8-5 유지). 이번 실측은 계약·어댑터 경로까지다.
+4. **HD2AI Workflow UI(AGPilot0011)** — `partial`/`partial_reasons` 5키를 화면에 매핑하는 작업은 HD2AI
+   범위다(§18.9-2 유지). AGCore는 값만 계약대로 노출한다.
+5. **`agtools` namespace 해석** — 관리 업로드 문서(`namespace=agtools`)는 `workspace_file` 선언으로
+   커버한다고 정규화했다. 배포가 `agtools` 문서를 `session_attachment`로 선언하는 경우는 miss로
+   보고된다(fail-closed, 필요 시 후속 조정).

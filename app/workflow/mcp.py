@@ -33,8 +33,10 @@ from app.workflow.isolation import (
     MCPServerAccess,
     assert_server_access,
     mask_endpoint,
+    protected_overlap,
     validate_command,
     validate_endpoint,
+    validate_resource_root,
 )
 from app.workflow.registry import UnifiedToolRegistry, UnifiedToolSpec
 from app.workflow.safety import ExecutionContext, PromptInjectionGuard
@@ -147,6 +149,8 @@ class MCPServerConfig(BaseModel):
     trusted_bin_dirs: Tuple[str, ...] = ()
     #: FIX-02: extra host paths the sandboxed child may read (declared resource roots).
     resource_roots: Tuple[str, ...] = ()
+    #: FIX-05: the declared working directory of the child (absolute, never protected).
+    working_dir: Optional[str] = None
 
     @field_validator("server_id")
     @classmethod
@@ -215,6 +219,29 @@ class MCPServerConfig(BaseModel):
             raise ValueError(f"invalid_mcp_tool_policy: {','.join(sorted(unknown))}")
         if self.workdir_root is not None and not os.path.isabs(self.workdir_root):
             raise ValueError("mcp_workdir_root_must_be_absolute")
+        # FIX-05: a declared resource root (or a working-directory root) may not be, contain
+        # or live inside a protected path.  Refused at registration so a bad declaration
+        # never reaches the sandbox builder, where the same check runs a second time.
+        try:
+            for root in self.resource_roots:
+                if str(root or "").strip():
+                    validate_resource_root(root)
+            if self.workdir_root is not None:
+                real_root = os.path.realpath(os.path.expanduser(self.workdir_root))
+                overlap = protected_overlap(real_root)
+                if overlap in ("protected", "descendant"):
+                    raise MCPSecurityError(
+                        "mcp_resource_path_forbidden", f"{real_root[:180]} ({overlap})",
+                    )
+            if self.working_dir is not None:
+                if not os.path.isabs(os.path.expanduser(self.working_dir)):
+                    raise MCPSecurityError("mcp_workdir_relative_forbidden", self.working_dir[:160])
+                # The working directory is bound read-write, so a protected path (or one
+                # that contains a protected path) is refused here, before the sandbox is
+                # ever built.  The transport repeats the check on start.
+                validate_resource_root(self.working_dir)
+        except MCPSecurityError as exc:
+            raise ValueError(exc.code) from exc
         if self.allow_unsandboxed_stdio and not self._unsandboxed_allowed_here():
             # FIX-02: production never accepts an unsandboxed stdio opt-in, so a declaration
             # that carries one is refused at registration time (explicit refusal, not silence).
@@ -263,6 +290,7 @@ class MCPServerConfig(BaseModel):
                 "allow_unsandboxed_stdio": self.allow_unsandboxed_stdio,
                 "allow_network": self.sandbox_allow_network,
                 "resource_roots": list(self.resource_roots),
+                "working_dir": self.working_dir,
             },
         }
 
@@ -440,6 +468,7 @@ def default_client_factory(config: MCPServerConfig, secret: Optional[str]) -> MC
             allow_unsandboxed_stdio=config.allow_unsandboxed_stdio,
             allow_network=config.sandbox_allow_network,
             workdir_root=config.workdir_root,
+            cwd=config.working_dir,
             script_roots=config.script_roots,
             trusted_bin_dirs=config.trusted_bin_dirs or None,
             read_only_paths=config.resource_roots,
