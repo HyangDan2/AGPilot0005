@@ -1,19 +1,19 @@
-# WO-R3-PREDEV-FIX-05 Release Manifest (`integration/r3-handoff-candidate`)
+# WO-INT-01 Unified Engine Release Manifest (`integration/r3-handoff-candidate`)
 
-- **Work Order**: `WO-R3-PREDEV-FIX-05 — Integration Closure`
-- **Generated At**: `2026-11-29T09:05:00+09:00`
+- **Work Order**: `WO-INT-01 — Unified Engine Final Integration`
+- **Generated At**: `2026-11-29T10:05:00+09:00`
 - **Main Merge / Production Deploy**: **Forbidden (Not Executed)**
 
-## Compatible Repository SHAs
+## Compatible Repository SHAs (Single Runnable Candidate)
 
-| Component | Repository | Branch | Pinned SHA | Contracts | Verification |
+| Component | Repository | Branch | Pinned Code SHA | Contracts | Verification |
 | --- | --- | --- | --- | --- | --- |
-| **AGCore** | `HyangDan2/AGPilot0005` | `integration/r3-handoff-candidate` | `48eff00` (code closure) | `r3-workflow/v1`, `dk/v1` | R3 `346 passed`, CP05+R2.1 `47 passed / xfail 0`, Full `800 passed / 1 pre-existing failed` |
-| **AGTools** | `HyangDan2/AGPilot0006` | `feat/r3-workflow-extensibility` / `feat/r21-document-knowledge-engine` | `98113bc` / `1dd46f2` | `r3-capability/v1`, `dk/v1` | R3 capabilities `20 passed` |
-| **Gateway** | `HyangDan2/AGPilot0010` | `feat/r3-workflow-extensibility` / `feat/r21-document-knowledge-engine` | `e317130` / `0fde95d` | `r3-gateway/v1` | Existing `38 passed` |
-| **HD2AI** | `HyangDan2/AGPilot0011` | `integration/r3-handoff-candidate` | `f3d9049` (code closure) | `r3-workflow/v1`, `dk/v1` | `hd2ai-admin` `tsc -b` / `vite build` / `170/170`; `hd2ai-beta` `tsc -b` (0 errors) / `vite build` / `14/14` |
+| **AGCore** | `HyangDan2/AGPilot0005` | `integration/r3-handoff-candidate` | `bf53158` | `r3-workflow/v1`, `r3-office/v1`, `dk/v1` | Full `869 passed, 1 skipped, 1 pre-existing failed (test_add_02), 0 xfailed` |
+| **AGTools** | `HyangDan2/AGPilot0006` | `integration/r3-handoff-candidate` | `9509899` | `r3-capability/v1`, `r3-office/v1`, `dk/v1` | R3 capabilities `21 passed (38 specs)`, Full `138 passed, 2 pre-existing failed` |
+| **Gateway** | `HyangDan2/AGPilot0010` | `integration/r3-handoff-candidate` | `9932d82` | `r3-gateway/v1` | Auth/Embedding/Vision/Capabilities `67 passed`, Full `79 passed, 3 skipped` |
+| **HD2AI** | `HyangDan2/AGPilot0011` | `integration/r3-handoff-candidate` | `b77f294` | `r3-workflow/v1`, `dk/v1` | `hd2ai-admin` `170/170`, `hd2ai-beta` `tsc -b` (0 errors) / `14/14` |
 
-## Unverified (Requires Target/Staging Environment)
-1. `bwrap` live sandbox execution (container `confines_reads=false`; fail-closed path & `protected_overlap()` verified).
-2. Live Chromium 390px browser E2E against live AGCore, Gateway, and real LLM models.
-3. Production auth/CSRF and `AGCORE_KNOWLEDGE_ALLOWED_SERVICES` deployment configuration.
+## Unverified (Requires Staging / Target Environment)
+1. Live multi-process AGCore ↔ AGTools ↔ Gateway HTTP smoke with `python-docx`/`openpyxl`/`python-pptx` installed.
+2. `bwrap` live sandbox execution in a namespace-capable host.
+3. Live Chromium 390px E2E + production auth/CSRF + real LLM/Embedding/Vision model calls.
