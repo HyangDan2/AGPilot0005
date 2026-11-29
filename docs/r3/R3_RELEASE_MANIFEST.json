@@ -1,0 +1,64 @@
+{
+  "manifest_version": "r3-fix05-closure/v1",
+  "work_order": "WO-R3-PREDEV-FIX-05",
+  "generated_at": "2026-11-29T09:05:00+09:00",
+  "integration_branch": "integration/r3-handoff-candidate",
+  "main_merged": false,
+  "production_deployed": false,
+  "repositories": {
+    "AGCore": {
+      "repo": "HyangDan2/AGPilot0005",
+      "branch": "integration/r3-handoff-candidate",
+      "code_closure_sha": "48eff00",
+      "base_r3_branch": "feat/r3-workflow-extensibility@b344d85",
+      "base_r21_branch": "feat/r21-document-knowledge-engine@60a163f",
+      "base_08b_branch": "codex/r2-hotfix08b@4e12f7a",
+      "contracts": ["r3-workflow/v1", "dk/v1"],
+      "verification": {
+        "r3_suite": "346 passed",
+        "cp05_r21": "47 passed, 1 skipped (xfail 0)",
+        "full_suite": "800 passed, 1 skipped, 1 pre-existing failed (test_add_02)"
+      }
+    },
+    "AGTools": {
+      "repo": "HyangDan2/AGPilot0006",
+      "r3_branch": "feat/r3-workflow-extensibility",
+      "r3_sha": "98113bc",
+      "r21_branch": "feat/r21-document-knowledge-engine",
+      "r21_sha": "1dd46f2",
+      "contracts": ["r3-capability/v1", "dk/v1"],
+      "verification": {
+        "r3_capabilities": "20 passed"
+      }
+    },
+    "Gateway": {
+      "repo": "HyangDan2/AGPilot0010",
+      "r3_branch": "feat/r3-workflow-extensibility",
+      "r3_sha": "e317130",
+      "r21_branch": "feat/r21-document-knowledge-engine",
+      "r21_sha": "0fde95d",
+      "contracts": ["r3-gateway/v1"],
+      "verification": {
+        "existing_suite": "38 passed (20 pre-existing failed)"
+      }
+    },
+    "HD2AI": {
+      "repo": "HyangDan2/AGPilot0011",
+      "branch": "integration/r3-handoff-candidate",
+      "code_closure_sha": "f3d9049",
+      "base_r3_branch": "feat/r3-workflow-extensibility@caa3784",
+      "base_r21_branch": "feat/r21-document-knowledge-engine@50d78e6",
+      "base_08b_branch": "codex/r2-hotfix08b@5949941",
+      "contracts": ["r3-workflow/v1", "dk/v1"],
+      "verification": {
+        "hd2ai_admin": "tsc -b exit 0, vite build exit 0, 170/170 passed",
+        "hd2ai_beta": "tsc -b exit 0 (0 errors, 8 pre-existing fixed), vite build exit 0, 14/14 passed"
+      }
+    }
+  },
+  "unverified_in_container": [
+    "bwrap live sandbox execution (container lacks user namespaces; fail-closed verified)",
+    "Live Chromium 390px browser E2E against live AGCore/Gateway/LLM",
+    "Production auth, CSRF, and AGCORE_KNOWLEDGE_ALLOWED_SERVICES deployment config"
+  ]
+}
