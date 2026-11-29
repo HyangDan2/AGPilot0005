@@ -70,6 +70,7 @@ __all__ = [
     "protected_overlap",
     "assert_not_protected",
     "validate_resource_root",
+    "validate_allowed_root",
     "create_sandbox_workdir",
     "validate_workdir",
     "stdio_allowed_without_sandbox",
@@ -416,14 +417,32 @@ def resolve_executable(
 _PATH_ESCAPE = re.compile(r"(^|/)\.\.(/|$)")
 
 
-def validate_exec_arguments(argv: Sequence[str], *, script_roots: Iterable[str] = ()) -> None:
-    """Refuse inline-code flags and path-escaping arguments (FIX-04).
+def validate_exec_arguments(
+    argv: Sequence[str],
+    *,
+    script_roots: Iterable[str] = (),
+    protected: Optional[Iterable[str]] = None,
+) -> None:
+    """Refuse inline-code flags, path-escaping arguments and protected-path arguments.
 
     Beyond ``-c`` / ``-e`` / ``--eval`` style inline execution this refuses an argument that
     walks out of its directory (``../``), uses a home shortcut (``~``), carries control
     characters, or names an existing script outside the declared ``script_roots``.
+
+    WO-INT-01 Mandatory #4 also covers the two *path* allowlists an MCP declaration carries:
+
+    * the declared ``script_roots`` themselves are checked with :func:`protected_overlap`,
+      so a root that is, contains or lives inside a protected tree (the repository root, a
+      parent mount, a symlink to one) is refused instead of authorising scripts there;
+    * an **argument** that names an absolute path (``/x/y`` or ``--config=/x/y``) is resolved
+      and refused when it overlaps a protected path - a declared argument is a declaration to
+      read that file, and ``data/*.db``, credentials or another workspace must not be named.
     """
-    roots = [os.path.realpath(str(item)) for item in script_roots if str(item).strip()]
+    roots: List[str] = []
+    for item in script_roots:
+        if not str(item or "").strip():
+            continue
+        roots.append(validate_allowed_root(item, role="script_roots"))
     for argument in argv:
         text = str(argument or "").strip()
         if "\x00" in text or "\n" in text or "\r" in text:
@@ -432,6 +451,14 @@ def validate_exec_arguments(argv: Sequence[str], *, script_roots: Iterable[str] 
             raise MCPSecurityError("mcp_command_path_escape", text[:120])
         if _PATH_ESCAPE.search(text):
             raise MCPSecurityError("mcp_command_path_escape", text[:120])
+        candidate_value = text.split("=", 1)[-1] if text.startswith("-") else text
+        if candidate_value and os.path.isabs(candidate_value):
+            overlap = protected_overlap(candidate_value, protected)
+            if overlap is not None:
+                raise MCPSecurityError(
+                    "mcp_command_path_forbidden",
+                    f"{os.path.realpath(candidate_value)[:160]} ({overlap})",
+                )
         if not text.startswith("-") and roots:
             candidate = text.split("=", 1)[-1]
             if os.path.exists(candidate):
@@ -457,6 +484,7 @@ def validate_command(
     check_executable: bool = True,
     trusted_dirs: Optional[Iterable[str]] = None,
     script_roots: Iterable[str] = (),
+    protected: Optional[Iterable[str]] = None,
 ) -> str:
     """Validate a stdio command: trusted launcher only, no shell, no inline code.
 
@@ -479,7 +507,7 @@ def validate_command(
     trusted = {str(item).strip().lower() for item in (allowlist or DEFAULT_COMMAND_ALLOWLIST) if str(item).strip()}
     if launcher not in trusted:
         raise MCPSecurityError("mcp_command_not_allowlisted", launcher)
-    validate_exec_arguments(argv[1:], script_roots=script_roots)
+    validate_exec_arguments(argv[1:], script_roots=script_roots, protected=protected)
     for denied in extra_env_denied:
         if not str(denied).strip():
             raise MCPSecurityError("mcp_command_env_denied_invalid")
@@ -680,6 +708,38 @@ def validate_resource_root(path: str, *, protected: Optional[Iterable[str]] = No
     return assert_not_protected(text, protected)
 
 
+def validate_allowed_root(
+    path: str,
+    *,
+    role: str = "allowed_paths",
+    protected: Optional[Iterable[str]] = None,
+) -> str:
+    """Any other *declared* path allowlist entry (WO-INT-01 Mandatory #4).
+
+    ``resource_roots``, ``working_dir`` and ``workdir_root`` were already checked; an MCP
+    declaration carries more allowlists that grant a child process access to a directory:
+
+    * ``script_roots`` - arguments may name a script only inside these;
+    * ``trusted_bin_dirs`` - the launcher is resolved here;
+    * an API-discovered ``allowed_paths`` list, which is the same shape.
+
+    Every one of them goes through the same rule as a resource root: absolute, and disjoint
+    from every protected path in **both** directions (the path itself, inside one, or a parent
+    that carries one).  ``role`` names the list in the error, so a refusal says which
+    declaration granted the path.  Returns the real (symlink-resolved) path.
+    """
+    text = str(path or "").strip()
+    if not text:
+        raise MCPSecurityError("mcp_allowed_path_missing", role)
+    if not os.path.isabs(os.path.expanduser(text)):
+        raise MCPSecurityError("mcp_allowed_path_relative_forbidden", f"{role}: {text[:160]}")
+    real = os.path.realpath(os.path.expanduser(text))
+    overlap = protected_overlap(real, protected)
+    if overlap is not None:
+        raise MCPSecurityError("mcp_resource_path_forbidden", f"{role}: {real[:160]} ({overlap})")
+    return real
+
+
 def sandbox_read_paths(
     executable: str,
     *,
@@ -716,7 +776,11 @@ def sandbox_read_paths(
         real = os.path.realpath(item)
         if real in exposed or not os.path.exists(real):
             continue
-        if _under_dirs(real, blocked):
+        # WO-INT-01 Mandatory #4: the final allowlist is filtered in both directions, so a
+        # candidate that *is*, lives inside, or is a parent of a protected root never
+        # reaches the sandbox argv.  Declared roots were already refused (above); this also
+        # covers the launcher directory and the fixed system list.
+        if _under_dirs(real, blocked) or protected_overlap(real, blocked) is not None:
             continue
         exposed.append(real)
     return tuple(exposed)

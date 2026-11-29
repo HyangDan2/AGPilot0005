@@ -32,6 +32,11 @@ from pydantic import BaseModel, ConfigDict, Field
 __all__ = [
     "OFFICE_CAPABILITIES",
     "AGTOOLS_PROVIDED_CAPABILITIES",
+    "SERVICE_AGCORE",
+    "SERVICE_AGTOOLS",
+    "CAPABILITY_SERVICE",
+    "SERVICE_PROVIDED_CAPABILITIES",
+    "CAPABILITY_MANIFEST_PATH",
     "OfficeAdapterError",
     "OfficeAdapterUnavailable",
     "OfficeHealth",
@@ -55,10 +60,43 @@ OFFICE_CAPABILITIES: Tuple[str, ...] = (
     "workspace.file.write",
 )
 
+#: Capability owners (WO-INT-01).  Two of the five capabilities are AGCore's and three are
+#: AGTools': a single HTTP root cannot serve both, because each service owns different state
+#: and different identity rules.  ``CAPABILITIES`` is therefore split by owner and the runtime
+#: adapter routes every capability to the service that really provides it.
+SERVICE_AGCORE: str = "agcore"
+SERVICE_AGTOOLS: str = "agtools"
+
+CAPABILITY_SERVICE: Dict[str, str] = {
+    "workspace.rag.search": SERVICE_AGCORE,
+    "workspace.file.write": SERVICE_AGCORE,
+    "office.xlsx.analyze": SERVICE_AGTOOLS,
+    "office.docx.compare": SERVICE_AGTOOLS,
+    "office.pptx.generate": SERVICE_AGTOOLS,
+}
+
+#: What each service declares in its own ``GET /api/v1/r3/office/capabilities`` manifest
+#: (AGCORE: ``app/knowledge/r3_bridge.py``, AGTools: ``app/api/v1/r3_office.py``).  A service is
+#: only trusted for its own half: a root that advertised the other service's capability is
+#: ignored, never routed there.
+SERVICE_PROVIDED_CAPABILITIES: Dict[str, frozenset] = {
+    SERVICE_AGCORE: frozenset({"workspace.rag.search", "workspace.file.write"}),
+    SERVICE_AGTOOLS: frozenset({
+        "office.xlsx.analyze", "office.docx.compare", "office.pptx.generate",
+    }),
+}
+
+#: The manifest route both services publish (``r3-office/v1``).
+CAPABILITY_MANIFEST_PATH: str = "/api/v1/r3/office/capabilities"
+
 #: Capabilities the AGTools runtime (AGPilot0006 `98113bc`, `app/r3_capabilities.py`
 #: ``SHARED_CAPABILITY_INTERFACE``) actually provides.  Everything else is served by the
 #: Mock adapter during pre-development only; a live runtime must report ``unavailable``
 #: for it instead of answering with fabricated data (FIX-08).
+#:
+#: Kept as the **legacy single-root** default: an adapter constructed with ``base_url`` only
+#: (no ``service_roots``) keeps exactly the FIX-08 answer, because one root cannot be both
+#: services.  A dual-root adapter derives its set from :data:`SERVICE_PROVIDED_CAPABILITIES`.
 AGTOOLS_PROVIDED_CAPABILITIES: frozenset = frozenset({"workspace.rag.search"})
 
 _PRODUCTION_ENVS = frozenset({"production", "prod", "live"})
@@ -563,11 +601,28 @@ HttpTransport = Callable[[str, str, Dict[str, str], Dict[str, Any], float], Awai
 
 
 class RuntimeOfficeAdapter(OfficeCapabilityAdapter):
-    """HTTP adapter for the real AGTools (R2.1) runtime.
+    """HTTP adapter for the real AGCore/AGTools runtime — one root per owning service.
 
-    Endpoint paths mirror the AGTools routes described by the WP-07 capability manifest
-    (``app/r3_capabilities.py`` in AGPilot0006); confirm them against that manifest
-    before enabling the adapter in a live environment.  The transport is injectable so
+    WO-INT-01: the five capabilities have two owners, and the two are separate services with
+    separate state.  ``service_roots`` names the root of each and every call is routed to the
+    service that owns the capability (``CAPABILITY_SERVICE``):
+
+    * ``workspace.rag.search``  → AGCore ``POST /api/v1/knowledge/search`` (``dk/v1``)
+    * ``workspace.file.write``  → AGCore ``POST /api/v1/workspace/files`` (``r3-office/v1``)
+    * ``office.xlsx.analyze``   → AGTools ``POST /api/v1/xlsx/analyze``
+    * ``office.docx.compare``   → AGTools ``POST /api/v1/docx/compare``
+    * ``office.pptx.generate``  → AGTools ``POST /api/v1/pptx/generate``
+
+    The caller's verified scope travels on every request (``X-HD2Lab-User``,
+    ``X-HD2Lab-Tenant`` and friends), never derived from the step body.  A capability whose
+    owning root is not configured is reported ``unavailable`` (``service_root_not_configured``)
+    instead of being sent to the other service; :meth:`discover_capabilities` can additionally
+    confirm the set against each service's ``GET /api/v1/r3/office/capabilities`` manifest
+    (fail-closed: only a capability the owning service declares as provided is adopted).
+
+    A single ``base_url`` (no ``service_roots``) keeps the pre-integration behaviour for
+    existing deployments and tests: it is one legacy root, and ``provided_capabilities``
+    defaults to :data:`AGTOOLS_PROVIDED_CAPABILITIES`.  The transport is injectable so
     contract tests can run without a server.
     """
 
@@ -601,8 +656,9 @@ class RuntimeOfficeAdapter(OfficeCapabilityAdapter):
 
     def __init__(
         self,
-        base_url: str,
+        base_url: Optional[str] = None,
         *,
+        service_roots: Optional[Mapping[str, str]] = None,
         timeout_seconds: float = 30.0,
         max_retries: int = 2,
         transport: Optional[HttpTransport] = None,
@@ -613,23 +669,88 @@ class RuntimeOfficeAdapter(OfficeCapabilityAdapter):
         workspace_verifier: Optional[Callable[[str, AdapterCallScope], None]] = None,
         endpoint_overrides: Optional[Mapping[str, str]] = None,
     ) -> None:
+        roots: Dict[str, str] = {}
+        for service, url in dict(service_roots or {}).items():
+            name = str(service or "").strip().lower()
+            cleaned = str(url or "").strip().rstrip("/")
+            if not cleaned:
+                continue
+            if not cleaned.startswith(("http://", "https://")):
+                raise OfficeAdapterError("invalid_base_url", f"{name}: {cleaned[:60]}")
+            roots[name] = cleaned
         base = (base_url or "").strip().rstrip("/")
-        if not base.startswith(("http://", "https://")):
+        if base and not base.startswith(("http://", "https://")):
             raise OfficeAdapterError("invalid_base_url")
+        if not base and not roots:
+            raise OfficeAdapterError("base_url_required")
         self.base_url = base
+        #: Explicit per-service roots.  When present they are authoritative: a capability
+        #: whose owner has no root here is unavailable, never re-routed to another service.
+        self.service_roots: Dict[str, str] = roots
+        #: True when only ``base_url`` was given (pre-integration single root).
+        self.legacy_single_root: bool = bool(base) and not roots
         self.timeout_seconds = float(timeout_seconds)
         self.max_retries = max(0, int(max_retries))
         self._transport = transport or self._http_transport
         self._auth_header = auth_header
         self._token_provider = token_provider
         self.calls: List[Dict[str, Any]] = []
-        self.provided_capabilities: frozenset = frozenset(
-            provided_capabilities if provided_capabilities is not None else AGTOOLS_PROVIDED_CAPABILITIES
-        )
+        if provided_capabilities is not None:
+            declared = frozenset(provided_capabilities)
+        elif roots:
+            declared = frozenset().union(*(
+                SERVICE_PROVIDED_CAPABILITIES.get(service, frozenset()) for service in roots
+            ))
+            declared = frozenset(capability for capability in declared if capability in OFFICE_CAPABILITIES)
+        else:
+            declared = AGTOOLS_PROVIDED_CAPABILITIES
+        self.provided_capabilities: frozenset = declared
         self._workspace_enabled = workspace_enabled
         self._workspace_verifier = workspace_verifier or self._verify_via_r2_workspace
         self.endpoint_overrides: Dict[str, str] = {
             str(key): str(value) for key, value in (endpoint_overrides or {}).items()
+        }
+
+    # -- routing -----------------------------------------------------------------------
+    @staticmethod
+    def service_for(capability: str) -> Optional[str]:
+        """The service that owns a capability (``None`` for an unknown id)."""
+        return CAPABILITY_SERVICE.get(str(capability or "").strip())
+
+    def root_for(self, capability: str) -> Optional[str]:
+        """The HTTP root a capability is sent to, or ``None`` when it is not configured.
+
+        With explicit ``service_roots`` there is no cross-service fallback: sending an AGTools
+        Office call to the AGCore root (or the reverse) is the integration defect this split
+        closes, so a missing owner root is answered as *not configured*.
+        """
+        if self.service_roots:
+            service = self.service_for(capability)
+            return self.service_roots.get(service) if service else None
+        return self.base_url or None
+
+    def service_root_report(self) -> Dict[str, Any]:
+        """Which root serves which capability (diagnostics; no credential is rendered)."""
+        return {
+            "contract": "r3-office/v1",
+            "mode": "service_roots" if self.service_roots else "legacy_single_root",
+            "services": {
+                service: {
+                    "root": url,
+                    "capabilities": sorted(
+                        capability for capability, owner in CAPABILITY_SERVICE.items() if owner == service
+                    ),
+                }
+                for service, url in sorted(self.service_roots.items())
+            },
+            "capabilities": {
+                capability: {
+                    "service": self.service_for(capability),
+                    "root": self.root_for(capability),
+                    "endpoint": self.endpoint_for(capability),
+                }
+                for capability in self.capabilities
+            },
         }
 
     def endpoint_for(self, capability: str) -> Optional[str]:
@@ -640,6 +761,12 @@ class RuntimeOfficeAdapter(OfficeCapabilityAdapter):
         endpoint = self.endpoint_for(capability)
         if endpoint is None:
             return None
+        root = self.root_for(capability)
+        if root is None:
+            raise OfficeAdapterError(
+                "service_root_not_configured",
+                f"{capability}: service={self.service_for(capability) or 'unknown'}",
+            )
         values: Dict[str, str] = {}
         for token in {part.split("}")[0] for part in endpoint.split("{")[1:]}:
             token = token.strip()
@@ -647,7 +774,7 @@ class RuntimeOfficeAdapter(OfficeCapabilityAdapter):
             if not value:
                 raise OfficeAdapterError("missing_parameter", f"{capability}: {token}")
             values[token] = quote(str(value), safe="")
-        return f"{self.base_url}{endpoint.format(**values)}"
+        return f"{root}{endpoint.format(**values)}"
 
     @staticmethod
     def _verify_via_r2_workspace(workspace_id: str, scope: AdapterCallScope) -> None:
@@ -684,21 +811,133 @@ class RuntimeOfficeAdapter(OfficeCapabilityAdapter):
 
     # -- availability ------------------------------------------------------------------
     def availability(self, capability: Optional[str] = None) -> OfficeAvailability:
-        """Report the AGTools capability matrix (FIX-08): not-provided is *unavailable*.
+        """Report the capability matrix (FIX-08 + WO-INT-01).
 
-        AGPilot0006 `98113bc` provides document-level RAG only; spreadsheet analysis,
-        document comparison, deck generation and managed-workspace writes are ``not_provided``
-        by the R2.1 runtime.  Those capabilities are never silently answered by the Mock
-        adapter on a runtime path.
+        ``unavailable`` is an answer, not an error: a capability is available only when (a)
+        the deployment declares it provided *and* (b) the root of the service that owns it is
+        configured.  It is never silently answered by the Mock adapter on a runtime path, and
+        it is never routed to the other service.
         """
         if capability is None:
             return OfficeAvailability(capability="*", status="available", adapter=self.name)
-        if capability in self.provided_capabilities:
-            return OfficeAvailability(capability=capability, status="available", adapter=self.name)
-        return OfficeAvailability(
-            capability=capability, status="unavailable", adapter=self.name,
-            detail="capability_not_provided_by_runtime",
-        )
+        service = self.service_for(capability)
+        # A missing owner root is a configuration error and is named as such; otherwise a
+        # capability the deployment does not declare is ``not provided`` by the runtime.
+        if self.root_for(capability) is None:
+            return OfficeAvailability(
+                capability=capability, status="unavailable", adapter=self.name,
+                detail=f"service_root_not_configured:{service or 'unknown'}",
+            )
+        if capability not in self.provided_capabilities:
+            return OfficeAvailability(
+                capability=capability, status="unavailable", adapter=self.name,
+                detail="capability_not_provided_by_runtime",
+            )
+        return OfficeAvailability(capability=capability, status="available", adapter=self.name)
+
+    def availability_report(self) -> Dict[str, Dict[str, Any]]:
+        """Per-capability availability plus the owning service and its endpoint."""
+        report: Dict[str, Dict[str, Any]] = {}
+        for capability in self.capabilities:
+            entry = self.availability(capability).model_dump()
+            entry["service"] = self.service_for(capability)
+            entry["endpoint"] = self.endpoint_for(capability)
+            report[capability] = entry
+        return report
+
+    # -- manifest discovery (WO-INT-01 Mandatory #2) -------------------------------------
+    def _manifest_roots(self) -> Dict[str, str]:
+        """One manifest request per distinct root, labelled by the service that owns it."""
+        if self.service_roots:
+            return dict(self.service_roots)
+        return {"runtime": self.base_url} if self.base_url else {}
+
+    @staticmethod
+    def _provided_from_manifest(body: Any) -> Optional[frozenset]:
+        """The ``provided`` capability ids of an ``r3-office/v1`` manifest, or ``None``."""
+        if not isinstance(body, Mapping):
+            return None
+        items = body.get("capabilities")
+        if not isinstance(items, list):
+            return None
+        provided: set = set()
+        for item in items:
+            if not isinstance(item, Mapping):
+                continue
+            capability = str(item.get("capability") or "").strip()
+            status = str(item.get("status") or "provided").strip().lower()
+            if capability and status == "provided":
+                provided.add(capability)
+        return frozenset(provided)
+
+    async def discover_capabilities(self, *, call_scope: Optional[AdapterCallScope] = None) -> Dict[str, Any]:
+        """Ask every configured service what it really serves (``r3-office/v1`` manifest).
+
+        Read-only and non-mutating: it reports what was answered and never widens what the
+        adapter may run.  ``call_scope`` is the verified caller the manifest request is made
+        for (both services authenticate the manifest); without it the request carries no
+        identity and a service that requires one answers ``401``, which is reported as an
+        error rather than treated as "no capabilities".  Use :meth:`refresh_capabilities`
+        to adopt the confirmed set.
+        """
+        report: Dict[str, Any] = {
+            "contract": "r3-office/v1",
+            "manifest": CAPABILITY_MANIFEST_PATH,
+            "service_roots": dict(self.service_roots),
+            "mode": "service_roots" if self.service_roots else "legacy_single_root",
+            "services": {},
+            "provided": [],
+            "elsewhere": [],
+            "errors": {},
+        }
+        provided: set = set()
+        elsewhere: set = set()
+        token = current_adapter_scope.set(call_scope) if call_scope is not None else None
+        try:
+            for service, root in sorted(self._manifest_roots().items()):
+                url = f"{root}{CAPABILITY_MANIFEST_PATH}"
+                try:
+                    status, body = await asyncio.wait_for(
+                        self._transport("GET", url, self._headers(), {}, self.timeout_seconds),
+                        timeout=self.timeout_seconds + 1,
+                    )
+                except Exception as exc:  # noqa: BLE001 - an unreachable manifest is not a capability
+                    report["errors"][service] = type(exc).__name__
+                    continue
+                if status >= 400:
+                    report["errors"][service] = f"http_{status}"
+                    continue
+                declared = self._provided_from_manifest(body)
+                if declared is None:
+                    report["errors"][service] = "invalid_manifest"
+                    continue
+                # Fail closed: a service may only claim the capability it actually owns.
+                owned = SERVICE_PROVIDED_CAPABILITIES.get(service, declared) & declared
+                foreign = sorted(declared - owned)
+                report["services"][service] = {
+                    "root": root,
+                    "declared": sorted(declared),
+                    "accepted": sorted(owned),
+                    "ignored": foreign,
+                }
+                provided |= owned
+                if isinstance(body, Mapping):
+                    for item in body.get("elsewhere") or ():
+                        if isinstance(item, Mapping) and item.get("capability"):
+                            elsewhere.add(str(item["capability"]))
+        finally:
+            if token is not None:
+                current_adapter_scope.reset(token)
+        report["provided"] = sorted(provided)
+        report["elsewhere"] = sorted(elsewhere)
+        return report
+
+    async def refresh_capabilities(self, *, call_scope: Optional[AdapterCallScope] = None) -> Dict[str, Any]:
+        """Adopt only the capabilities every owning service confirmed as provided."""
+        report = await self.discover_capabilities(call_scope=call_scope)
+        self.provided_capabilities = frozenset(report["provided"])
+        report["applied"] = sorted(self.provided_capabilities)
+        return report
 
     def _scope_headers(self) -> Dict[str, str]:
         scope = current_adapter_scope.get()
@@ -915,16 +1154,30 @@ class RuntimeOfficeAdapter(OfficeCapabilityAdapter):
         })
 
     async def health(self) -> OfficeHealth:
-        try:
-            status, response = await asyncio.wait_for(
-                self._transport("GET", f"{self.base_url}/health", self._headers(), {}, self.timeout_seconds),
-                timeout=self.timeout_seconds + 1,
-            )
-        except Exception as exc:  # noqa: BLE001
-            return OfficeHealth(adapter=self.name, status="degraded", capabilities=self.capabilities,
-                                detail=type(exc).__name__)
-        state = "ok" if status < 400 else "degraded"
-        return OfficeHealth(adapter=self.name, status=state, capabilities=self.capabilities, detail=f"http_{status}")
+        """Health of every configured service root (a single root keeps the old answer)."""
+        roots = self._manifest_roots()
+        states: Dict[str, int] = {}
+        failed: Dict[str, str] = {}
+        for service, root in sorted(roots.items()):
+            try:
+                status, _ = await asyncio.wait_for(
+                    self._transport("GET", f"{root}/health", self._headers(), {}, self.timeout_seconds),
+                    timeout=self.timeout_seconds + 1,
+                )
+            except Exception as exc:  # noqa: BLE001
+                failed[service] = type(exc).__name__
+                continue
+            if status >= 400:
+                failed[service] = f"http_{status}"
+            states[service] = status
+        if not states or failed:
+            detail = ",".join(f"{service}:{reason}" for service, reason in sorted(failed.items())
+                              ) or "no_service_root"
+            return OfficeHealth(adapter=self.name, status="degraded",
+                                capabilities=self.capabilities, detail=detail[:200])
+        detail = ",".join(f"{service}:http_{status}" for service, status in sorted(states.items()))
+        return OfficeHealth(adapter=self.name, status="ok", capabilities=self.capabilities,
+                            detail=detail[:200])
 
 
 def assert_adapter_allowed(adapter: OfficeCapabilityAdapter, *, environment: Optional[str]) -> None:
@@ -940,22 +1193,27 @@ def get_office_adapter(
     environment: Optional[str] = None,
     documents: Optional[Mapping[str, str]] = None,
     base_url: Optional[str] = None,
+    service_roots: Optional[Mapping[str, str]] = None,
     transport: Optional[HttpTransport] = None,
     token_provider: Optional[Callable[[], Optional[str]]] = None,
     provided_capabilities: Optional[Sequence[str]] = None,
 ) -> OfficeCapabilityAdapter:
-    """Factory used by the runtime wiring; mock is rejected in production."""
+    """Factory used by the runtime wiring; mock is rejected in production.
+
+    ``service_roots`` (WO-INT-01) is the dual-root form: ``{"agcore": ..., "agtools": ...}``.
+    ``base_url`` remains the single-root form for a pre-integration deployment.
+    """
     normalized = (kind or "mock").strip().lower()
     if normalized == "mock":
         adapter: OfficeCapabilityAdapter = MockOfficeAdapter(
             documents=documents, environment=environment,
         )
     elif normalized == "runtime":
-        if not base_url:
+        if not base_url and not service_roots:
             raise OfficeAdapterError("base_url_required")
         adapter = RuntimeOfficeAdapter(
             base_url, transport=transport, token_provider=token_provider,
-            provided_capabilities=provided_capabilities,
+            provided_capabilities=provided_capabilities, service_roots=service_roots,
         )
     else:
         raise OfficeAdapterError("unknown_adapter", kind)

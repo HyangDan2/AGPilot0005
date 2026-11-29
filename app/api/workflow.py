@@ -158,6 +158,24 @@ class MCPServerBody(BaseModel):
 # --------------------------------------------------------------------------------------
 # Service
 # --------------------------------------------------------------------------------------
+def _office_service_roots() -> Dict[str, str]:
+    """Per-service HTTP roots for the R3 office adapter (WO-INT-01).
+
+    ``AGCORE_R3_OFFICE_AGCORE_URL`` and ``AGCORE_R3_OFFICE_AGTOOLS_URL`` name the root of each
+    owning service.  When neither is set the legacy single root (``AGCORE_AGTOOLS_BASE_URL``)
+    is used unchanged, so an existing deployment keeps its FIX-08 behaviour.
+    """
+    roots: Dict[str, str] = {}
+    for service, env_key in (
+        ("agcore", "AGCORE_R3_OFFICE_AGCORE_URL"),
+        ("agtools", "AGCORE_R3_OFFICE_AGTOOLS_URL"),
+    ):
+        value = (os.environ.get(env_key) or "").strip()
+        if value:
+            roots[service] = value
+    return roots
+
+
 def _default_office_adapter() -> Any:
     """The office adapter chosen by ``AGCORE_R3_OFFICE_ADAPTER`` (``mock`` | ``runtime``).
 
@@ -166,11 +184,13 @@ def _default_office_adapter() -> Any:
     evidence instead of a silent mock result.
     """
     kind = (os.environ.get("AGCORE_R3_OFFICE_ADAPTER") or "mock").strip().lower()
+    service_roots = _office_service_roots()
     try:
         return get_office_adapter(
             kind,
             environment=settings.ENVIRONMENT,
             base_url=(os.environ.get("AGCORE_AGTOOLS_BASE_URL") or "").strip() or None,
+            service_roots=service_roots or None,
         )
     except OfficeAdapterError:
         return None

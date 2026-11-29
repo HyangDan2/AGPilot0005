@@ -30,9 +30,11 @@ agrees with it on **all** of the following:
 3. **revision** - when both sides carry a revision they must be equal.  A revision 3 hit does
    not stand in for a revision 2 declaration; the entry is then ``failed`` with
    ``revision_mismatch`` instead of quietly claiming the older revision was read.
-4. **body evidence** - the hit must carry an actual body (``excerpt`` / ``snippet`` / ``text``
-   / ``content`` / ``quote``) or a citation reference.  A hit whose body is empty is
-   ``failed`` with ``evidence_body_missing``: an identifier alone is not evidence.
+4. **body evidence** - the hit must carry an actual body (``excerpt`` / ``snippet`` /
+   ``text`` / ``content`` / ``quote``).  This is a hard requirement (WO-INT-01
+   Mandatory #3): a citation reference, a document id or a chunk id alone is **never**
+   evidence, so a hit carrying only ``citation_ref``/``citation_id`` is ``failed`` with
+   ``evidence_body_missing`` and can never reach ``covered``.
 """
 from __future__ import annotations
 
@@ -283,7 +285,10 @@ class WorkflowEvidenceTracker:
         hit_revision = hit.get("revision")
         if declared_revision is not None and hit_revision is not None and declared_revision != hit_revision:
             return "revision_mismatch"
-        if not hit.get("body") and not hit.get("citation_ref"):
+        # WO-INT-01 Mandatory #3: a citation reference is an address, not evidence.  Without
+        # an actual body the hit can never be ``covered``; the source is blocked with
+        # ``evidence_body_missing`` instead of being reported as read.
+        if not hit.get("body"):
             return "evidence_body_missing"
         return None
 

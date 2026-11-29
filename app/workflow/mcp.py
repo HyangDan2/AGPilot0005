@@ -34,6 +34,7 @@ from app.workflow.isolation import (
     assert_server_access,
     mask_endpoint,
     protected_overlap,
+    validate_allowed_root,
     validate_command,
     validate_endpoint,
     validate_resource_root,
@@ -226,6 +227,17 @@ class MCPServerConfig(BaseModel):
             for root in self.resource_roots:
                 if str(root or "").strip():
                     validate_resource_root(root)
+            # WO-INT-01 Mandatory #4: the other two directory allowlists of a stdio
+            # declaration are checked exactly like a resource root.  ``script_roots``
+            # authorise script arguments and ``trusted_bin_dirs`` choose the launcher; a root
+            # that is, contains or lives inside a protected path would hand the child the
+            # repository, ``data/*.db``, credentials or another workspace.
+            for root in self.script_roots:
+                if str(root or "").strip():
+                    validate_allowed_root(root, role="script_roots")
+            for directory in self.trusted_bin_dirs:
+                if str(directory or "").strip():
+                    validate_allowed_root(directory, role="trusted_bin_dirs")
             if self.workdir_root is not None:
                 real_root = os.path.realpath(os.path.expanduser(self.workdir_root))
                 overlap = protected_overlap(real_root)

@@ -45,6 +45,7 @@ from app.workflow.isolation import (
     sanitize_child_env,
     stdio_allowed_without_sandbox,
     unsandboxed_stdio_forbidden_in_production,
+    validate_allowed_root,
     validate_exec_arguments,
     validate_workdir,
 )
@@ -295,7 +296,12 @@ class StdioMCPClient:
                     " (set allow_unsandboxed_stdio for tests)",
                 )
         try:
-            validate_exec_arguments(argv[1:], script_roots=self._script_roots)
+            validate_exec_arguments(argv[1:], script_roots=self._script_roots,
+                                    protected=self._protected_paths)
+            # WO-INT-01 Mandatory #4: the declared launcher directories are an allowed path
+            # list too; a directory that overlaps a protected root never gets used.
+            for directory in self._trusted_bin_dirs or ():
+                validate_allowed_root(directory, role="trusted_bin_dirs", protected=self._protected_paths)
             executable = resolve_executable(
                 argv[0], allowlist=self._command_allowlist or None,
                 trusted_dirs=self._trusted_bin_dirs,

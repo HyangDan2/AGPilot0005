@@ -1622,7 +1622,7 @@ R2.1 `EvidenceCoverage` 검증 경로도 통합 브랜치에서 실제로 실행
 | Document ID | hit의 `document_id`/`doc_id`/`file_id`/`path`/`name`/`document.*`와 선언의 `id`/`file_id`/`document_id`/`title`/`name`/`path` 중 **완전 일치**(substring 금지, `hit_id`/`chunk_id`는 신원이 아님) | `missing` |
 | Source Type | hit의 `namespace`/`source_type`/`kind`가 있으면 선언 `kind`와 일치해야 함. 정규화: `workspace`≡`workspace_file`, `attachment`≡`session_attachment`, `agtools`→`workspace_file` | `failed` + `source_type_mismatch` |
 | Revision | 양쪽에 revision이 있으면 동일해야 함 | `failed` + `revision_mismatch` |
-| 본문 근거 | `excerpt`/`snippet`/`text`/`content`/`quote` 중 비어있지 않거나 `citation_ref`/`citation_id` 존재 | `failed` + `evidence_body_missing` |
+| 본문 근거 | `excerpt`/`snippet`/`text`/`content`/`quote` 중 비어있지 않거나 `citation_ref`/`citation_id` 존재 **(§22.3에서 강화: `citation_ref` 단독은 근거가 아니다)** | `failed` + `evidence_body_missing` |
 
 - 보존: `entries[].reference`는 `source_type`/`document_id`/`name`/**`revision`**/`citation_ref`를 그대로
   담고, 선언에 revision이 없으면 실제로 읽은 hit의 revision을 채택한다. `citation_ref`는
@@ -1736,3 +1736,187 @@ FIX-05 항목 ↔ 테스트 (`tests/test_r3_fix05_closure.py`, 22건):
 5. **`agtools` namespace 해석** — 관리 업로드 문서(`namespace=agtools`)는 `workspace_file` 선언으로
    커버한다고 정규화했다. 배포가 `agtools` 문서를 `session_attachment`로 선언하는 경우는 miss로
    보고된다(fail-closed, 필요 시 후속 조정).
+
+## 22. WO-INT-01 — Unified Engine Final Integration (2026-11-29)
+
+`integration/r3-handoff-candidate`(base `333cc6b`)에서 AGCore(`AGPilot0005`) 쪽 통합 6개
+필수 항목을 종결했다. 신규 기능 개발·`main` 병합·운영 배포는 하지 않았고, 임시 worktree
+`worktrees/r3/agcore-int01`에서만 작업했다(원본 `worktrees/r3/AGPilot0005`는 무수정).
+
+### 22.0 신규/변경 파일
+
+| 파일 | 변경 |
+|---|---|
+| `app/workflow/office_adapter.py` | `service_roots`(이중 루트) 추가, `CAPABILITY_SERVICE`/`SERVICE_PROVIDED_CAPABILITIES`/`CAPABILITY_MANIFEST_PATH` 신설, `root_for()`·`service_root_report()`·`discover_capabilities()`·`refresh_capabilities()` 추가, `availability()`가 소유 서비스 루트 유무를 구분, `health()`가 서비스별 확인. `base_url` 단일 루트는 FIX-08 동작 그대로 보존 |
+| `app/api/workflow.py` | `_office_service_roots()`(env `AGCORE_R3_OFFICE_AGCORE_URL`·`AGCORE_R3_OFFICE_AGTOOLS_URL`) → `get_office_adapter(service_roots=…)` |
+| `app/workflow/evidence.py` | hit 본문(`excerpt`/`snippet`/`text`/`content`/`quote`)이 없으면 `evidence_body_missing`으로 **항상** 차단. `citation_ref` 단독으로는 `covered`가 될 수 없음 |
+| `app/workflow/isolation.py` | `validate_allowed_root()` 신설, `validate_exec_arguments()`가 `script_roots` 자체와 **인자 경로**(`/x/y`, `--key=/x/y`)를 `protected_overlap`으로 검사, `validate_command(protected=…)`, `sandbox_read_paths()` 최종 허용목록을 양방향 필터 |
+| `app/workflow/mcp.py` | 등록 시 `script_roots`·`trusted_bin_dirs`도 `validate_allowed_root`로 검증 |
+| `app/workflow/transport.py` | 시작 시 선언된 `trusted_bin_dirs` 검증, `validate_exec_arguments(protected=…)` 전달 |
+| `tests/test_r3_int01_office_integration.py` | 신규 10건 — 실 FastAPI 라우트 + 이중 루트 라우팅/매니페스트 discovery/승인 게이트/근거 인용/partial/권한 격리/장애 |
+| `tests/test_r3_int01_sandbox_paths.py` | 신규 29건 — 허용 경로 전수(허용목록 7종 × 보호경로 3방향) |
+| `tests/test_r21_gateway_contract.py` | 신규 8건 — AGPilot0010 `f1d3b12` 계약 대조 |
+| `tests/fixtures/gateway_knowledge_payload.json` | AGPilot0010 `capabilities.build_snapshot()`+`knowledge_payload()`를 **실행**해 생성한 페이로드(교차 저장소 계약 고정) |
+| `tests/test_r3_fix05_closure.py` | `test_a_citation_reference_alone_counts_as_a_body` → `…_is_never_evidence`(22.3 규칙으로 교체) |
+
+### 22.1 Mandatory #1 — 최신 R2.1 교정본 통합
+
+`origin/feat/r21-document-knowledge-engine`(`8fbc0fd`)을 `integration/r3-handoff-candidate`에
+`--no-ff`로 병합(merge `6f43f48`). **충돌 0건**, 자동 병합(`ort`)으로 R3/FIX-05 구현과 공존.
+
+| 항목 | 결과 |
+|---|---|
+| 신규 파일 | `app/knowledge/r3_bridge.py`(AGCORE `POST /api/v1/workspace/files`, `GET /api/v1/r3/office/capabilities`), `docs/r21/FIX01_FIX04_FIX06_AGCore.md`, R2.1 테스트 3종 |
+| 변경 파일 | `app/workspace/embedding.py`(실 Gateway 임베딩), `app/knowledge/{providers,service}.py`, `app/main.py`(라우터 1줄), `app/workspace/{config,indexer}.py` |
+| R3 회귀 | 병합 직후 전체 스위트 `822 passed, 1 skipped, 1 failed` — 실패 1건은 `333cc6b`에서도 동일하게 실패하는 선행 결함(`test_r1_2_final_addendum::test_add_02`, §20.7/§21.7과 동일) |
+| 이전 병합 대비 | `e27daf9`에서 병합했던 `60a163f` 이후 R2.1 커밋 1건(`8fbc0fd`)만 추가되었고, 그 커밋이 `r3_bridge`·`embedding`·`indexer`를 추가/수정한다 |
+
+### 22.2 Mandatory #2·#6 — 이중 서비스 라우팅과 실 연동 통합 테스트
+
+한 개의 HTTP 루트로는 두 서비스를 섬길 수 없다(상태·신원 규칙이 다르다). 어댑터는 역량별
+**소유 서비스**로 라우팅한다.
+
+| Capability | 소유 | 실제 라우트 | 계약 |
+|---|---|---|---|
+| `workspace.rag.search` | AGCore | `POST /api/v1/knowledge/search` | `dk/v1` |
+| `workspace.file.write` | AGCore | `POST /api/v1/workspace/files` | `r3-office/v1` |
+| `office.xlsx.analyze` | AGTools | `POST /api/v1/xlsx/analyze` | `r3-office/v1` |
+| `office.docx.compare` | AGTools | `POST /api/v1/docx/compare` | `r3-office/v1` |
+| `office.pptx.generate` | AGTools | `POST /api/v1/pptx/generate` | `r3-office/v1` |
+
+- **신원**: 모든 요청에 `AdapterCallScope.headers()`의 `X-HD2Lab-User`/`X-HD2Lab-Tenant`
+  (+ `-Service`/`-Workspace`/`-Conversation`, 선택적 `Authorization`)가 실린다. 스텝 본문에서
+  파생되지 않는다. AGCore `/api/v1/workspace/files`·`/api/v1/knowledge/search`는
+  `resolve_caller_scope()`가 같은 헤더를 읽고, AGTools `caller_context()`의 `X-HD2Lab-*`
+  별칭도 같은 이름이다.
+- **교차 라우팅 금지**: 소유 서비스 루트가 설정되지 않으면 다른 루트로 보내지 않고
+  `available=false` + `detail="service_root_not_configured:<service>"`, 호출 시
+  `OfficeAdapterUnavailable("capability_unavailable")`. 단일 `base_url`만 준 (구)배포는
+  FIX-08 동작(`AGTOOLS_PROVIDED_CAPABILITIES`)을 그대로 유지한다.
+- **매니페스트 확인**: `discover_capabilities(call_scope=…)`가 각 루트의
+  `GET /api/v1/r3/office/capabilities`를 읽어 `provided`/`elsewhere`를 대조한다. 소유권이
+  다른 역량을 광고하는 루트는 `ignored`로 버리고, `refresh_capabilities()`는 확인된 교집합만
+  채택한다(fail-closed). 인증이 필요한 매니페스트이므로 호출자 scope를 함께 넘긴다.
+- **워크스페이스 검증**: `workspace.*` 호출은 여전히 AGCore `WorkspaceManager.ensure_open()`으로
+  소유·테넌트·서비스 격리를 확인한 뒤에만 나간다(`service_isolation` 포함).
+
+통합 테스트(10건)는 AGCore 쪽을 **실제 FastAPI 라우트**(`app.knowledge.api` + `app.knowledge.r3_bridge`)로
+`httpx.ASGITransport`를 통해 호출하고, 실제 `WorkspaceRuntime`/인덱서를 쓴다. AGTools 쪽은
+`AGPilot0006 ec158fe app/api/v1/r3_office.py`의 경로·`{"capability","params"}` 봉투·capability echo·
+신원 헤더 별칭·신원 기반 소유권을 그대로 재현한 와이어 더블로 검증한다(구현측 증빙은 AGTools
+저장소 자체 스위트가 소유).
+
+| 증명 | 테스트 |
+|---|---|
+| 역량별 소유 루트/엔드포인트 | `test_every_capability_is_routed_to_the_service_that_owns_it` |
+| 소유 루트 없음 → 우회 없이 unavailable | `test_a_missing_owner_root_is_unavailable_and_never_cross_routed` |
+| 매니페스트 사칭 무시 / 실매니페스트 대조 | `test_a_service_may_not_claim_the_other_service_capability`, `test_discovery_confirms_the_real_manifests` |
+| 실 AGCore 라우트에 쓰기(리비전·409·실 저장) | `test_workspace_write_lands_in_a_real_workspace_revision` |
+| 실 `dk/v1` 검색 hit의 본문/리비전/인용 | `test_search_returns_the_real_dk_v1_hit_with_a_body` |
+| 워크스페이스 귀속 거부(어댑터+라우트) | `test_a_foreign_workspace_is_refused_by_the_adapter_and_by_the_route` |
+| 5단계 Office 워크플로: 승인 게이트 2회·근거 인용·partial=false·권한 격리 | `test_the_workflow_is_gated_cited_and_isolated` |
+| 미확보 선언 소스 → partial (REST/agent 뷰 동일) | `test_a_declared_source_without_evidence_makes_the_run_partial` |
+| AGTools 503 → `upstream_unavailable`로 단계 실패(가짜 결과 없음) | `test_a_service_outage_fails_the_step_instead_of_inventing_a_result` |
+
+### 22.3 Mandatory #3 — 본문 근거 없는 Evidence Coverage 차단
+
+`WorkflowEvidenceTracker._match()`의 마지막 판정을 **본문 필수**로 바꿨다.
+
+```
+before: if not hit["body"] and not hit["citation_ref"]:  → evidence_body_missing
+after:  if not hit["body"]:                              → evidence_body_missing   (항상)
+```
+
+- `citation_ref`/`citation_id`는 **주소**일 뿐 근거가 아니다. 주소만 있는 hit는 이제
+  `failed` + `evidence_body_missing`이며 `complete=false`, `partial=true`,
+  `missing_references=[<source_type>:<id>@<rev>]`, `reasons[key]="evidence_body_missing"`로 보고된다.
+- 신원(document_id)은 맞고 본문만 없는 경우도 동일하다. 즉 `covered`를 만들려면 신원·타입·
+  리비전·**본문** 네 조건을 모두 만족해야 한다.
+- 동작 변경에 따라 FIX-05의 완화 테스트 1건을 `test_a_citation_reference_alone_is_never_evidence`
+  로 교체했다(같은 hit에 `excerpt`가 있으면 `covered` + `citation_refs` 보존도 함께 고정).
+
+### 22.4 Mandatory #4 — 샌드박스 허용 경로 전수 점검
+
+FIX-05가 `resource_roots`/`working_dir`/`workdir_root`를 닫았지만, MCP 선언이 자식 프로세스에
+넘기는 허용 경로는 그 셋이 전부가 아니었다. 다음을 전부 `protected_overlap()`(자기 자신·
+내부·**상위**, symlink 해소 후 양방향)으로 검사한다.
+
+| 허용 경로 | 적용 지점 | 위반 코드 |
+|---|---|---|
+| `resource_roots` | 등록 시 `MCPServerConfig`, 샌드박스 생성 시 `sandbox_read_paths` | `mcp_resource_path_forbidden` |
+| `working_dir` | 등록 시 + 시작 시 `validate_workdir` | `mcp_resource_path_forbidden` |
+| `workdir_root` | 등록 시(`protected`/`descendant`만 거부 — 새 하위 디렉터리만 바인딩), `create_sandbox_workdir` | `mcp_resource_path_forbidden` |
+| **`script_roots`** (신규) | `validate_allowed_root(role="script_roots")` — 등록 시 `MCPServerConfig`, 매 시작 `validate_exec_arguments` | `mcp_resource_path_forbidden` / `mcp_allowed_path_relative_forbidden` |
+| **`trusted_bin_dirs`** (신규) | `validate_allowed_root(role="trusted_bin_dirs")` — 등록 시, `StdioMCPClient` 시작 시 | 동일 |
+| **MCP args 경로 인자** (신규) | `validate_exec_arguments` — 절대경로 인자 및 `--key=/abs/path` | `mcp_command_path_forbidden` |
+| **`sandbox_read_paths` 최종 목록** (신규) | 후보(실행기 디렉터리·시스템 목록·선언 root) 전부 양방향 필터 | 해당 후보 제외(선언 root는 위에서 거부) |
+
+`working_dir`은 read-write 바인딩이므로 상위까지 거부하고, `workdir_root`는 그 안에 새
+디렉터리를 만드는 것뿐이므로 자기 자신/내부만 거부한다는 근거는 §21.1과 동일하게 유지한다.
+전용 테스트 `tests/test_r3_int01_sandbox_paths.py` 29건이 허용목록별로 보호경로 3방향
+(`protected`/`descendant`/`ancestor`)과 symlink, 상대경로, 정상 경로를 각각 확인한다.
+
+### 22.5 Mandatory #5 — Gateway 인증·Embedding/Vision 계약 확인
+
+AGPilot0010(`f1d3b12`, `a763ffb`)과 AGCore R2.1 클라이언트를 코드 수준에서 대조하고, Gateway의
+`capabilities.py`를 **실제 실행**해 만든 페이로드를 픽스처로 고정했다.
+
+| 계약 | Gateway (`AGPilot0010`) | AGCore (`app/workspace/embedding.py`) | 일치 |
+|---|---|---|---|
+| 모델 결정 | `knowledge_payload()["embedding_models"] = snapshot["embedding"]["models"]`(모델 id 문자열 목록) | `select_embedding_model()`이 첫 항목 채택, 하드코딩 없음 | O |
+| 인증 | `caller(request, route)`: `Authorization: Bearer <route token>` (hmac 비교) | `embedding_gateway_token` → `Bearer` | O |
+| 라우트 | `POST /internal/{route}/embeddings` | `{base}/internal/{route}/embeddings` | O |
+| 요청 | `{"input":[…], "model": <선택>}` | `{"model": model_id, "input": […]}` | O |
+| 배치 상한 | `MAX_TEXTS = 64` | `GATEWAY_MAX_BATCH = 64` | O |
+| 응답 | `{"embeddings":[[…]], "dimensions": n, "usage":…}` | `_vectors_from_payload()`가 `embeddings`/`data[]` 모두 처리, `dimensions`가 index key 결정 | O |
+| 실패 | 422/429/403 (EngineError) | `gateway_rate_limited`(429) / `gateway_http_<n>`, **재시도 없음**, 하이브리드는 keyword로 degrade + 사유 노출 | O |
+| chat/status/limits | `/internal/{route}/chat/completions`·`/status`·`/limits` | `app/gateway/client.py` 동일 경로·Bearer | O |
+| Vision | Gateway가 vision 모델(`payload["model"]`, `vision` capability)을 정하고 AGTools가 호출 | AGCore는 vision 클라이언트를 두지 않음(위임) — 모델명을 만들어내지 않음 | O(위임) |
+
+`tests/test_r21_gateway_contract.py` 8건이 위 표의 AGCore 쪽을 고정하고,
+`tests/fixtures/gateway_knowledge_payload.json`의 `_source`/`_how`에 출처(커밋·함수)를 남겼다.
+
+### 22.6 Mandatory #7 — 기존 R2/R3 기능 보존 및 검증 증빙
+
+```
+$ /workspace/.venv-r2canvas/bin/python -m pytest -q tests/test_r3_int01_office_integration.py \
+    tests/test_r3_int01_sandbox_paths.py tests/test_r21_gateway_contract.py
+47 passed
+
+$ /workspace/.venv-r2canvas/bin/python -m pytest -q \
+    tests/test_r3_engines.py tests/test_r3_workflow_acceptance.py tests/test_r3_fix01_hardening.py \
+    tests/test_r3_fix02_closure.py tests/test_r3_fix03_hardening.py tests/test_r3_fix04_gate.py \
+    tests/test_r3_fix05_closure.py
+346 passed
+
+$ /workspace/.venv-r2canvas/bin/python -m pytest -q \
+    tests/test_r2_integration_cp05.py tests/test_r21_unified_references.py \
+    tests/test_r21_knowledge_federation.py tests/test_r21_contract_conformance.py \
+    tests/test_r21_embedding_hybrid.py tests/test_r21_knowledge_isolation.py \
+    tests/test_r21_r3_office_bridge.py
+69 passed, 1 skipped
+
+$ /workspace/.venv-r2canvas/bin/python -m pytest -q          # 전체
+869 passed, 1 skipped, 1 failed, 0 xfailed
+# 유일한 실패 = 선행 결함 test_r1_2_final_addendum::test_add_02 (bootstrap.py:41 _DummyNoop.create,
+#   333cc6b 에서도 동일하게 실패 — R3 범위 밖, §20.7/§21.7과 동일). xfail 0건 유지.
+```
+
+### 22.7 남은 항목 (정직한 미완)
+
+1. **AGTools 실프로세스 미기동** — 이 컨테이너의 Python 환경(`.venv-r2canvas`)에
+   `python-docx`/`openpyxl`/`python-pptx`가 없어 AGTools 앱을 띄울 수 없다. AGTools 쪽은
+   `ec158fe`의 라우트/봉투/헤더/소유권을 재현한 와이어 더블로 검증했고, **구현측 실측은
+   AGTools 저장소의 자체 스위트 소유**다. 실서비스 간 스모크는 두 서비스를 함께 띄울 수 있는
+   배포 환경에서 재확인이 필요하다.
+2. **배포 설정** — 실호출에는 `AGCORE_R3_OFFICE_ADAPTER=runtime`,
+   `AGCORE_R3_OFFICE_AGCORE_URL`, `AGCORE_R3_OFFICE_AGTOOLS_URL`(또는 구 단일 루트
+   `AGCORE_AGTOOLS_BASE_URL`), 그리고 AGCore의 `AGCORE_KNOWLEDGE_ALLOWED_SERVICES`/
+   `AGCORE_WORKSPACE_ALLOWED_SERVICES`에 호출 서비스 포함이 필요하다(§20.8-5 유지).
+3. **bwrap 실기동** — 이 컨테이너는 read-confining 샌드박스 경로를 실측할 수 없어(§20.8-4),
+   경로 검증 로직만 실행 검증했다.
+4. **저널 영속성** — `EventJournal`은 여전히 프로세스 메모리(§20.8-2 유지).
+5. **HD2AI Workflow UI(AGPilot0011)** — `partial`/`partial_reasons` 5키 화면 매핑은 HD2AI 범위.
+6. **`app/workflow/rules.py`의 `workspace_root`** — 요청 `context.workspace_root`로 규칙 파일을
+   읽는 경로가 남아 있다(이번 WO 지정 범위 `isolation.py`/`transport.py`/`mcp.py` 밖). 샌드박스/
+   MCP 경로가 아니므로 손대지 않았고, 후속 WO에서 `protected_overlap` 적용 여부를 결정해야 한다.

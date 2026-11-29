@@ -278,14 +278,41 @@ class TestFix05EvidenceIdentity:
         assert entry["last_error_code"] == "evidence_body_missing"
         assert tracker.report()["complete"] is False
 
-    def test_a_citation_reference_alone_counts_as_a_body(self):
+    def test_a_citation_reference_alone_is_never_evidence(self):
+        """WO-INT-01 Mandatory #3: an address is not a body.
+
+        FIX-05 accepted ``citation_ref`` in place of an excerpt; that let a hit with no text
+        at all complete the coverage and turn a partial run into a complete one.  The
+        reference is now only an address: without ``excerpt``/``snippet``/``text``/
+        ``content``/``quote`` the source is blocked with ``evidence_body_missing``.
+        """
+
         tracker = WorkflowEvidenceTracker([
             {"kind": "workspace_file", "id": "doc_1", "title": "a.pdf"},
         ])
         tracker.observe_search({"hits": [{
             "document_id": "doc_1", "citation_ref": "workspace_file:doc_1@1#p1",
+            "citation_id": "cit_doc_1_1",
         }]})
-        assert tracker.report()["covered"] == 1
+        report = tracker.report()
+        assert report["covered"] == 0
+        assert report["failed"] == 1
+        assert report["complete"] is False
+        entry = report["entries"][0]
+        assert entry["status"] == "failed"
+        assert entry["last_error_code"] == "evidence_body_missing"
+        assert report["missing_references"] == ["workspace_file:doc_1@1"]
+
+        # The same hit with a real body is evidence, and the citation is still recorded.
+        with_body = WorkflowEvidenceTracker([
+            {"kind": "workspace_file", "id": "doc_1", "title": "a.pdf"},
+        ])
+        with_body.observe_search({"hits": [{
+            "document_id": "doc_1", "citation_ref": "workspace_file:doc_1@1#p1",
+            "citation_id": "cit_doc_1_1", "excerpt": "the actual paragraph",
+        }]})
+        assert with_body.report()["covered"] == 1
+        assert "workspace_file:doc_1@1#p1" in with_body.report()["entries"][0]["citation_refs"]
 
 
 # ======================================================================================
