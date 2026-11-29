@@ -76,6 +76,21 @@ class ProviderSearchResult:
     duplicates_removed: int = 0
 
 
+def _scope_owner(scope: Any) -> Optional[str]:
+    """The verified owner of a caller scope, or ``None`` when the scope carries none."""
+
+    for attribute in ("owner_id", "owner"):
+        value = getattr(scope, attribute, None)
+        if value not in (None, ""):
+            return str(value)
+    getter = getattr(scope, "get", None)
+    if callable(getter):
+        value = getter("owner_id")
+        if value not in (None, ""):
+            return str(value)
+    return None
+
+
 def _hash(text: str) -> str:
     return "sha256:" + hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
 
@@ -314,8 +329,18 @@ class AgtoolsProvider:
         self._failure: Optional[str] = None
 
     # ------------------------------------------------------------------ plumbing
-    def _headers(self, tenant: Optional[str] = None) -> Dict[str, str]:
+    def _headers(self, tenant: Optional[str] = None, owner: Optional[str] = None) -> Dict[str, str]:
+        """AGTools identity headers.
+
+        ``X-Owner-Id`` is the verified caller owner, not the upstream default.  AGTools stores
+        every document with ``(owner_id, tenant_id)`` and filters both on read/search; a call
+        that names only the tenant is answered as the literal ``default_user`` and therefore
+        cannot see the caller's own documents (QP-03 finding, WP-03 §5.1/§5.2).
+        """
+
         headers = {"X-Tenant-Id": tenant or self.tenant, "Accept": "application/json"}
+        if owner:
+            headers["X-Owner-Id"] = owner
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         return headers
@@ -327,16 +352,17 @@ class AgtoolsProvider:
         *,
         json: Optional[Dict[str, Any]] = None,
         tenant: Optional[str] = None,
+        owner: Optional[str] = None,
     ) -> Dict[str, Any]:
         url = f"{self.base_url}{path}"
         try:
             if self._client is not None:
-                response = self._client.request(method, url, json=json, headers=self._headers(tenant))
+                response = self._client.request(method, url, json=json, headers=self._headers(tenant, owner))
             else:
                 with httpx.Client(
                     timeout=self.timeout, transport=self._transport, trust_env=False
                 ) as client:
-                    response = client.request(method, url, json=json, headers=self._headers(tenant))
+                    response = client.request(method, url, json=json, headers=self._headers(tenant, owner))
         except httpx.HTTPError as exc:
             self._failure = type(exc).__name__
             raise KnowledgeError(
@@ -390,10 +416,15 @@ class AgtoolsProvider:
         request: SearchRequest,
         *,
         tenant: Optional[str] = None,
+        owner: Optional[str] = None,
         namespace: DocumentNamespace = DocumentNamespace.AGTOOLS,
     ) -> ProviderSearchResult:
+        # ``request`` may be a ``FederatedSearchRequest`` (workspace_id/conversation_id/
+        # sources/file_ids).  AGTools' ``dk/v1`` SearchRequest is strict about unknown keys,
+        # so the federated envelope is not forwarded: only the fields both contracts share.
+        body = request.model_dump(mode="json", by_alias=True, include=set(SearchRequest.model_fields))
         payload = self._request(
-            "POST", "/knowledge/search", json=request.model_dump(mode="json", by_alias=True), tenant=tenant
+            "POST", "/knowledge/search", json=body, tenant=tenant, owner=owner
         )
         response = SearchResponse.model_validate(payload)
         hits: List[SearchHit] = []
@@ -417,9 +448,15 @@ class AgtoolsProvider:
             duplicates_removed=response.duplicates_removed,
         )
 
-    def read(self, request: ReadRequest, *, tenant: Optional[str] = None) -> ReadResponse:
+    def read(
+        self, request: ReadRequest, *, tenant: Optional[str] = None, owner: Optional[str] = None
+    ) -> ReadResponse:
         payload = self._request(
-            "POST", "/knowledge/read", json=request.model_dump(mode="json", by_alias=True), tenant=tenant
+            "POST",
+            "/knowledge/read",
+            json=request.model_dump(mode="json", by_alias=True),
+            tenant=tenant,
+            owner=owner,
         )
         return ReadResponse.model_validate(payload)
 
@@ -503,11 +540,16 @@ class SessionAttachmentProvider(AgtoolsProvider):
         self, scope: ScopeLike, conversation_id: str, request: SearchRequest
     ) -> ProviderSearchResult:
         tenant = self.tenant_for(scope, conversation_id)
-        return self.search(request, tenant=tenant, namespace=DocumentNamespace.SESSION_ATTACHMENT)
+        return self.search(
+            request,
+            tenant=tenant,
+            owner=_scope_owner(scope),
+            namespace=DocumentNamespace.SESSION_ATTACHMENT,
+        )
 
     def read_for_conversation(self, scope: ScopeLike, conversation_id: str, request: ReadRequest) -> ReadResponse:
         tenant = self.tenant_for(scope, conversation_id)
-        response = self.read(request, tenant=tenant)
+        response = self.read(request, tenant=tenant, owner=_scope_owner(scope))
         return response.model_copy(
             update={
                 "document": response.document.model_copy(

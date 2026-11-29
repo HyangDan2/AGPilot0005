@@ -1920,3 +1920,20 @@ $ /workspace/.venv-r2canvas/bin/python -m pytest -q          # 전체
 6. **`app/workflow/rules.py`의 `workspace_root`** — 요청 `context.workspace_root`로 규칙 파일을
    읽는 경로가 남아 있다(이번 WO 지정 범위 `isolation.py`/`transport.py`/`mcp.py` 밖). 샌드박스/
    MCP 경로가 아니므로 손대지 않았고, 후속 WO에서 `protected_overlap` 적용 여부를 결정해야 한다.
+
+---
+
+# 21. WO-INT-02 WP-02~04 실프로세스 자격 검증 반영 (2026-11-29)
+
+> 전체 결과·증빙·잔존 결함은 **`docs/r3/qualification/WP02_04_LIVE_QUALIFICATION.md`**에 있다.
+> 아래는 본 계약 문서를 바꾸는 AGCore 측 변경만 정리한다(3-프로세스 Gateway+AGTools+AGCore 실 HTTP 검증에서 발견).
+
+| # | 계약 영향 | 변경 |
+|---|---|---|
+| 21.1 | §17.6 승인 응답 | `WorkflowRunResult.pending_approval`에 `target`, `args_hash`, `reason`을 포함한다(이전에는 체크포인트에만 기록되고 응답에서 누락). Office 쓰기 단계는 `title`을 승인 대상으로 노출한다. |
+| 21.2 | §10.1 artifacts | `store_artifacts`가 `artifact_id`뿐 아니라 **Office가 실제 생성한 `document_id`**(`checksum`, `name`)도 artifact로 수집한다. `kind`는 capability 두 번째 세그먼트(예: `pptx`). |
+| 21.3 | R2.1 federation 정합 | `AgtoolsProvider`는 `FederatedSearchRequest` 전체가 아니라 **`dk/v1` `SearchRequest` 공통 필드만** 전송한다(AGTools `_Strict` 422 방지). |
+| 21.4 | 신원 전파 | AGCore→AGTools 호출은 `X-Tenant-Id`와 함께 **검증된 `X-Owner-Id`**를 보낸다. 테넌트만 보내면 AGTools가 `default_user`로 판정해 호출자 문서를 조용히 놓친다. |
+
+검증: `tests/test_wo_int_02_wp02_04_qualification.py` · `tests/test_wo_int_02_wp03_document_engines.py` ·
+`tests/test_wo_int_02_wp04_workflows.py` (83건) + 전체 회귀 `977 passed, 1 skipped, 2 xfailed`.

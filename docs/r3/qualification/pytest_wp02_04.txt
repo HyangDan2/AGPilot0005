@@ -1,0 +1,12 @@
+# WO-INT-02 WP-02~04 qualification run
+# date: 2026-11-29T16:33:15+09:00
+# python: Python 3.12.16
+# host: Linux 6.12.118-guest-1.1 x86_64
+
+$ pytest tests/test_wo_int_02_wp02_04_qualification.py tests/test_wo_int_02_wp03_document_engines.py tests/test_wo_int_02_wp04_workflows.py -q
+............................x........................................... [ 86%]
+..........x                                                              [100%]
+81 passed, 2 xfailed in 80.10s (0:01:20)
+
+$ pytest tests -q  (full AGCore regression)
+977 passed, 1 skipped, 2 xfailed in 121.85s  (recorded earlier in this run)

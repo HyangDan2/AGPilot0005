@@ -58,6 +58,7 @@ from app.knowledge.contracts import (
 )
 from app.knowledge.providers import (
     AgtoolsProvider,
+    _scope_owner,
     ProviderSearchResult,
     SessionAttachmentProvider,
     WorkspaceProvider,
@@ -178,7 +179,7 @@ class DocumentKnowledgeService:
 
         if ProviderKind.AGTOOLS in request.sources:
             try:
-                results.append(self.agtools.search(request))
+                results.append(self.agtools.search(request, owner=_scope_owner(scope)))
             except KnowledgeError as exc:
                 warnings.append(f"agtools:{exc.body.code.value}")
 
@@ -252,7 +253,7 @@ class DocumentKnowledgeService:
             if not conversation_id:
                 raise KnowledgeError(KnowledgeErrorCode.INVALID_REQUEST, "conversation_id required")
             return self.attachments.read_for_conversation(scope, conversation_id, request)
-        return self.agtools.read(request)
+        return self.agtools.read(request, owner=_scope_owner(scope))
 
     # ------------------------------------------------------------------ context
     def context(self, scope, request: KnowledgeContextRequest) -> KnowledgeContextResponse:

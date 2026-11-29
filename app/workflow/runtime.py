@@ -175,7 +175,12 @@ def _is_ambiguous_failure(exc: Optional[BaseException], code: str) -> bool:
         return True
     return isinstance(exc, AMBIGUOUS_EXCEPTIONS)
 #: Parameter names used to describe *what* an approval is for (in that order).
-_APPROVAL_TARGET_PARAMS = ("path", "target_path", "id", "uri", "url", "name", "key", "recipient")
+_APPROVAL_TARGET_PARAMS = (
+    "path", "target_path", "id", "uri", "url", "name", "key", "recipient",
+    # an Office write names the artifact it creates by title (WP-04 finding: a deck gate
+    # showed no target at all, so the approver could not see what would be produced)
+    "title",
+)
 _COMPARISON_RE = re.compile(r"^\s*(\$[^\s]+)\s*(==|!=|>=|<=|>|<)\s*(.+?)\s*$")
 
 
@@ -1571,13 +1576,22 @@ class _RunContext:
                         bytes=value.get("bytes"), produced_by_step=step.step_id,
                     )
                 )
-            elif value.get("artifact_id"):
+            elif value.get("artifact_id") or value.get("document_id"):
+                # An Office capability answers with the document it really wrote
+                # (`document_id`, `checksum`, `name`).  That file is a run artifact exactly like
+                # a workspace write: leaving it out hid every generated deck from the run
+                # snapshot, the trajectory and the SSE terminal frame (WP-04 finding).
                 self.artifacts.append(
                     ArtifactRecord(
-                        artifact_id=str(value.get("artifact_id")),
-                        kind=step.capability.split(".")[1] if "." in step.capability else "artifact",
-                        path=value.get("path"), sha256=value.get("checksum"),
-                        bytes=value.get("estimated_bytes"), produced_by_step=step.step_id,
+                        artifact_id=str(value.get("artifact_id") or value.get("document_id")),
+                        kind=(
+                            step.capability.split(".")[1]
+                            if "." in step.capability else "artifact"
+                        ),
+                        path=value.get("path") or value.get("name"),
+                        sha256=value.get("checksum"),
+                        bytes=value.get("estimated_bytes") or value.get("size_bytes"),
+                        produced_by_step=step.step_id,
                     )
                 )
         for artifact in self.artifacts:
@@ -1640,6 +1654,12 @@ class _RunContext:
                 "approval_id": self.pending_approval_id,
                 "step_id": pending_info.get("step_id"),
                 "capability": pending_info.get("capability"),
+                # FIX-06 contract (§17.6): the approver must see *what* will change and the
+                # exact arguments the approval binds to.  Both were recorded in the checkpoint
+                # but dropped from the response (WP-04 finding).
+                "target": pending_info.get("target"),
+                "args_hash": pending_info.get("args_hash"),
+                "reason": pending_info.get("reason"),
             }
         return WorkflowRunResult(
             run_id=self.run_id,
