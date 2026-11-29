@@ -138,6 +138,8 @@ class DocumentKnowledgeService:
     def search(self, scope, request: FederatedSearchRequest) -> SearchResponse:
         results: List[ProviderSearchResult] = []
         warnings: List[str] = []
+        denied: List[str] = []
+        requested_sources = [source.value for source in request.sources]
 
         if ProviderKind.WORKSPACE in request.sources and request.workspace_id:
             try:
@@ -151,6 +153,12 @@ class DocumentKnowledgeService:
                 )
             except KnowledgeError as exc:
                 warnings.append(f"workspace:{exc.body.code.value}")
+                if exc.body.code in (KnowledgeErrorCode.PERMISSION_DENIED, KnowledgeErrorCode.DOCUMENT_NOT_FOUND):
+                    denied.append("workspace")
+                    if len(requested_sources) == 1:
+                        # The only requested provider refused: report it, do not answer with an
+                        # empty 200 that reads as "nothing matched" (FIX-04).
+                        raise
             except Exception as exc:  # workspace failure surfaces as a provider gap, not a 500
                 warnings.append(f"workspace:{type(exc).__name__}")
 
@@ -161,6 +169,10 @@ class DocumentKnowledgeService:
                 )
             except KnowledgeError as exc:
                 warnings.append(f"session_attachment:{exc.body.code.value}")
+                if exc.body.code in (KnowledgeErrorCode.PERMISSION_DENIED, KnowledgeErrorCode.DOCUMENT_NOT_FOUND):
+                    denied.append("session_attachment")
+                    if len(requested_sources) == 1:
+                        raise
             except ValueError as exc:
                 warnings.append(f"session_attachment:{str(exc)[:60]}")
 
@@ -209,6 +221,14 @@ class DocumentKnowledgeService:
         if namespace is DocumentNamespace.WORKSPACE:
             if not workspace_id:
                 raise KnowledgeError(KnowledgeErrorCode.INVALID_REQUEST, "workspace_id required")
+            try:
+                self.runtime.manager.ensure_open(workspace_id, scope)
+            except KnowledgeError:
+                raise
+            except Exception as exc:
+                from app.knowledge.providers import workspace_failure_to_knowledge
+
+                raise workspace_failure_to_knowledge(exc, workspace_id) from exc
             record = self.runtime.store.get_file(workspace_id, request.document_id)
             if record is None:
                 raise KnowledgeError(

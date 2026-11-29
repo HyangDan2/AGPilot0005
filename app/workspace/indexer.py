@@ -1,7 +1,9 @@
 """Document indexing: queue, lifecycle states, revision guards and recovery."""
 from __future__ import annotations
 
+import array as _array
 import hashlib
+import math as _math
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
@@ -313,22 +315,23 @@ class WorkspaceIndexer:
             return None
         if not getattr(embedder, "available", False):
             return "embedding_unavailable"
-        index_key = getattr(embedder, "index_key", None) or f"{embedder.model_id}:{embedder.dimension}"
-        dim = int(embedder.dimension)
-        import array as _array
-        import math as _math
-
         try:
             texts = [row["content"] for row in rows]
             vectors: List[List[float]] = []
             batch_size = max(1, int(getattr(embedder, "batch_size", 32)))
             for start in range(0, len(texts), batch_size):
                 vectors.extend(embedder.embed_documents(texts[start : start + batch_size]))
+            # A provider may learn its dimension from the first response (the Gateway reports it),
+            # so the index key and dimension are taken after embedding rather than before.
+            index_key = getattr(embedder, "index_key", None) or f"{embedder.model_id}:{embedder.dimension}"
+            dim = int(getattr(embedder, "dimension", 0) or 0)
             if len(vectors) != len(rows):
                 return "embedding_dimension_mismatch"
             prepared = []
             for row, vector in zip(rows, vectors):
                 vals = [float(v) for v in vector]
+                if not dim:
+                    dim = len(vals)
                 if len(vals) != dim:
                     return "embedding_dimension_mismatch"
                 norm = _math.sqrt(sum(v * v for v in vals))
