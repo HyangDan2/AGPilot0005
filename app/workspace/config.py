@@ -123,6 +123,18 @@ class WorkspaceSettings:
     embedding_api_key: str = field(default_factory=lambda: _env("EMBEDDING_API_KEY", ""))
     embedding_remote_model: str = field(default_factory=lambda: _env("EMBEDDING_REMOTE_MODEL", "text-embedding-3-small"))
     embedding_auto_index: bool = field(default_factory=lambda: _env_bool("EMBEDDING_AUTO_INDEX", True))
+    # R21 FIX-01: the AI Gateway is a first-class embedding path (`/internal/{route}/embeddings`).
+    # The model is never written here; it comes from the Gateway capability snapshot.
+    embedding_gateway_url: str = field(
+        default_factory=lambda: _env("EMBEDDING_GATEWAY_URL", os.environ.get("AGCORE_GATEWAY_URL", ""))
+    )
+    embedding_gateway_route: str = field(
+        default_factory=lambda: _env("EMBEDDING_GATEWAY_ROUTE", os.environ.get("AGCORE_GATEWAY_ROUTE", "hd2ai-admin"))
+    )
+    embedding_gateway_token: str = field(
+        default_factory=lambda: _env("EMBEDDING_GATEWAY_TOKEN", os.environ.get("AGCORE_GATEWAY_TOKEN", ""))
+    )
+    embedding_capability_file: str = field(default_factory=lambda: _env("EMBEDDING_CAPABILITY_FILE", ""))
 
     # Retrieval / context
     search_default_top_k: int = field(default_factory=lambda: _env_int("SEARCH_DEFAULT_TOP_K", 8))

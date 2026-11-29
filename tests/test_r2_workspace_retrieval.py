@@ -157,13 +157,25 @@ def test_remote_provider_openai_and_ollama_shapes(tmp_path):
     assert ollama.embed_documents(["한 문서"]) == [[1.0, 0.0, 0.0]]
 
 
-def test_gateway_embedding_endpoint_is_not_assumed(tmp_path):
+def test_gateway_embedding_fails_closed_without_configuration(tmp_path):
+    """R21 FIX-01: the Gateway embeddings route is real, but it is never assumed.
+
+    Without an endpoint, a route token and a capability-declared model the provider is
+    unavailable and refuses to embed, so the retriever degrades to keyword explicitly.
+    """
+
     settings = WorkspaceSettings.for_testing(tmp_path)
-    assert GATEWAY_EMBEDDING_ENDPOINT_VERIFIED is False
+    assert GATEWAY_EMBEDDING_ENDPOINT_VERIFIED is True
     gateway = GatewayEmbeddingProvider(settings)
     assert gateway.available is False
+    assert gateway.unavailable_reason == "gateway_url_not_configured"
     with pytest.raises(Exception):
         gateway.embed_documents(["x"])
+    # A URL alone is not enough: the route token and the capability model are both required.
+    settings.embedding_gateway_url = "http://gateway.local"
+    assert GatewayEmbeddingProvider(settings).unavailable_reason == "gateway_token_not_configured"
+    settings.embedding_gateway_token = "token"
+    assert GatewayEmbeddingProvider(settings).unavailable_reason == "embedding_capability_absent"
 
 
 def test_build_embedder_modes(tmp_path):

@@ -80,6 +80,39 @@ def _hash(text: str) -> str:
     return "sha256:" + hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
 
 
+def workspace_failure_to_knowledge(exc: Exception, workspace_id: str = "") -> KnowledgeError:
+    """Map a workspace domain failure onto the dk/v1 error table (FIX-04).
+
+    A foreign, missing or closed workspace must never look like an empty search: the caller
+    gets a permission/not-found answer with the same status the workspace API uses.
+    """
+
+    error = getattr(exc, "error", None)
+    code = getattr(error, "code", None)
+    value = getattr(code, "value", str(code or ""))
+    status = int(getattr(exc, "status_code", 0) or 0)
+    if status == 403 or value in {"forbidden", "capability_denied", "read_only_workspace"}:
+        return KnowledgeError(
+            KnowledgeErrorCode.PERMISSION_DENIED,
+            "workspace access denied",
+            detail={"workspace_id": workspace_id, "reason": value},
+        )
+    if status == 404 or value.endswith("_not_found") or value in {"workspace_closed"}:
+        return KnowledgeError(
+            KnowledgeErrorCode.DOCUMENT_NOT_FOUND,
+            "workspace not available",
+            detail={"workspace_id": workspace_id, "reason": value},
+        )
+    if value == "embedding_unavailable":
+        return KnowledgeError(KnowledgeErrorCode.DEGRADED_SEARCH, "embedding unavailable", detail={"reason": value})
+    return KnowledgeError(
+        KnowledgeErrorCode.INVALID_REQUEST if status < 500 else KnowledgeErrorCode.PROVIDER_UNAVAILABLE,
+        str(getattr(error, "message", "workspace request failed"))[:200],
+        detail={"workspace_id": workspace_id, "reason": value},
+        retryable=status >= 500,
+    )
+
+
 def _excerpt(text: str, query: str, limit: int = 320) -> str:
     lowered = text.lower()
     positions = [lowered.find(term.lower()) for term in query.split() if term.strip()]
@@ -108,7 +141,12 @@ class WorkspaceProvider:
         file_ids: Optional[Sequence[str]] = None,
     ) -> ProviderSearchResult:
         self.runtime.manager.check_workspace_access(workspace_id, scope)
-        self.runtime.manager.ensure_open(workspace_id, scope)
+        try:
+            self.runtime.manager.ensure_open(workspace_id, scope)
+        except KnowledgeError:
+            raise
+        except Exception as exc:  # WorkspaceFailure and friends
+            raise workspace_failure_to_knowledge(exc, workspace_id) from exc
         filters = request.filters
         mime_types = list(filters.mime_types)
         for family in filters.families:

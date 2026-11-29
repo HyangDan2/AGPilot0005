@@ -1,9 +1,15 @@
 """Model-agnostic embedding providers.
 
-Verification note (CP-W03): the AGCore AI Gateway client (`app/gateway/client.py`) exposes chat
-completion routes only — there is **no** embedding endpoint to reuse. The gateway adapter below
-therefore reports itself unavailable instead of pretending to work, and the engine runs either
-the offline local provider or a configured remote embedding API.
+R21 FIX-01: three real paths plus the offline baseline.
+
+* :class:`GatewayEmbeddingProvider` — the AI Gateway's ``POST /internal/{route}/embeddings``
+  surface.  The model is **not** configured here: it is read from the Gateway capability
+  snapshot (``GET /admin/ai-gateway/api/capabilities?format=knowledge`` exported to a file by
+  ``capability_cli.py``), so no model name is hard-coded in AGCore.
+* :class:`RemoteEmbeddingProvider` — OpenAI-compatible (``/v1/embeddings``) or Ollama
+  (``/api/embed``) endpoint.
+* :class:`LocalHashEmbeddingProvider` — offline signed feature hashing used when neither is
+  configured.
 
 Providers are never mixed: the vector index key is `{model_id}:{dimension}`, so a model or
 dimension change starts a separate index instead of reusing incompatible vectors.
@@ -11,10 +17,13 @@ dimension change starts a separate index instead of reusing incompatible vectors
 from __future__ import annotations
 
 import hashlib
+import json
 import math
+import os
 import re
 import threading
-from typing import Any, List, Optional, Protocol, Sequence
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Protocol, Sequence, Tuple
 
 import httpx
 
@@ -22,7 +31,8 @@ from app.workspace.config import WorkspaceSettings
 
 _HANGUL = r"\uac00-\ud7a3"
 _TOKEN_RE = re.compile(rf"[0-9A-Za-z{_HANGUL}]+(?:[._-][0-9A-Za-z{_HANGUL}]+)*")
-GATEWAY_EMBEDDING_ENDPOINT_VERIFIED = False
+GATEWAY_EMBEDDING_ENDPOINT_VERIFIED = True
+GATEWAY_MAX_BATCH = 64
 
 
 class EmbeddingUnavailable(RuntimeError):
@@ -203,30 +213,164 @@ class RemoteEmbeddingProvider:
         return vectors[0]
 
 
-class GatewayEmbeddingProvider:
-    """Placeholder adapter for a future AI Gateway embedding route.
+def load_embedding_capability(path: Optional[str] = None) -> Dict[str, Any]:
+    """Read the Gateway capability snapshot that names the embedding models.
 
-    The gateway has no embedding endpoint today (`GATEWAY_EMBEDDING_ENDPOINT_VERIFIED = False`),
-    so this provider fails closed instead of silently degrading quality.
+    Accepts either the ``?format=knowledge`` payload (``embedding_models``) or the full
+    snapshot (``models[]`` with an ``embedding`` capability).  The Gateway decides the
+    model; AGCore only reads it.
+    """
+    candidate = path or os.environ.get("AGCORE_WORKSPACE_EMBEDDING_CAPABILITY_FILE") or ""
+    if not candidate:
+        return {}
+    file_path = Path(candidate)
+    try:
+        return json.loads(file_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def select_embedding_model(capability: Dict[str, Any]) -> Tuple[Optional[str], str]:
+    """Pick the first embedding model the Gateway declares. Never a hard-coded name."""
+
+    if not isinstance(capability, dict):
+        return None, "capability_missing"
+    declared = capability.get("embedding_models")
+    if isinstance(declared, list) and declared:
+        first = declared[0]
+        if isinstance(first, dict):
+            return str(first.get("id") or first.get("model") or ""), "gateway:embedding_models"
+        if isinstance(first, str) and first:
+            return first, "gateway:embedding_models"
+    models = capability.get("models")
+    if isinstance(models, list):
+        for model in models:
+            if not isinstance(model, dict):
+                continue
+            caps = [str(item).lower() for item in model.get("capabilities", [])]
+            if "embedding" in caps or model.get("embedding") is True:
+                return str(model.get("id") or model.get("name") or ""), "gateway:models"
+    return None, "embedding_capability_absent"
+
+
+class GatewayEmbeddingProvider:
+    """AI Gateway embedding path (``dk/v1`` FIX-01).
+
+    ``available`` is a cheap configuration fact (endpoint + route token + capability model),
+    not a network probe: a search must not pay a round trip to learn it is degraded.  A real
+    call failure raises :class:`EmbeddingUnavailable`, which the retriever turns into an
+    explicit keyword fallback (``embedding_failed``).
     """
 
     provider_name = "gateway"
-    model_id = "gateway-embedding"
-    dimension = 0
-    batch_size = 1
-    max_input_tokens = 0
-    timeout = 0.0
-    available = False
-    index_key = "gateway-embedding:0"
 
-    def __init__(self, settings: WorkspaceSettings) -> None:
-        self.settings = settings
+    def __init__(
+        self,
+        settings: WorkspaceSettings,
+        *,
+        client: Optional[httpx.Client] = None,
+        capability: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        self.base_url = (settings.embedding_gateway_url or "").strip().rstrip("/")
+        self.route = (settings.embedding_gateway_route or "hd2ai-admin").strip()
+        self.token = settings.embedding_gateway_token or ""
+        self.batch_size = max(1, min(int(settings.embedding_batch_size), GATEWAY_MAX_BATCH))
+        self.max_input_tokens = int(settings.embedding_max_input_tokens)
+        self.timeout = float(settings.embedding_timeout_seconds)
+        self.capability = capability if capability is not None else load_embedding_capability(
+            settings.embedding_capability_file or None
+        )
+        model, source = select_embedding_model(self.capability)
+        self.model_id = model or ""
+        self.capability_source = source
+        self.dimension = int(settings.embedding_dimension)
+        self._client = client
+        self.unavailable_reason = self._why_unavailable()
+        self.available = self.unavailable_reason is None
+        self.index_key = f"{self.model_id}:{self.dimension}"
+
+    def _why_unavailable(self) -> Optional[str]:
+        if not self.base_url:
+            return "gateway_url_not_configured"
+        if not self.token:
+            return "gateway_token_not_configured"
+        if not self.model_id:
+            return self.capability_source
+        return None
+
+    def _endpoint(self) -> str:
+        return f"{self.base_url}/internal/{self.route}/embeddings"
+
+    def _post(self, client: httpx.Client, texts: Sequence[str]) -> Tuple[List[List[float]], Optional[int]]:
+        response = client.post(
+            self._endpoint(),
+            json={"model": self.model_id, "input": list(texts)},
+            headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"},
+        )
+        if response.status_code >= 400:
+            # Never silently retry a rate limit; the caller degrades with a visible reason.
+            raise EmbeddingUnavailable(
+                "gateway_rate_limited" if response.status_code == 429 else f"gateway_http_{response.status_code}"
+            )
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise EmbeddingUnavailable("gateway_non_json") from exc
+        vectors = _vectors_from_payload(payload)
+        if len(vectors) != len(texts):
+            raise EmbeddingUnavailable("gateway_count_mismatch")
+        dimensions = payload.get("dimensions")
+        return vectors, dimensions if isinstance(dimensions, int) and dimensions > 0 else (
+            len(vectors[0]) if vectors else None
+        )
 
     def embed_documents(self, texts: Sequence[str]) -> List[List[float]]:
-        raise EmbeddingUnavailable("gateway_embedding_endpoint_not_available")
+        if not self.available:
+            raise EmbeddingUnavailable(self.unavailable_reason or "gateway_unavailable")
+        client, owned = (self._client, False) if self._client is not None else (
+            httpx.Client(timeout=self.timeout, trust_env=False), True
+        )
+        vectors: List[List[float]] = []
+        try:
+            for start in range(0, len(texts), self.batch_size):
+                batch = [text[: self.max_input_tokens * 4] for text in texts[start : start + self.batch_size]]
+                if not batch:
+                    continue
+                batch_vectors, dimensions = self._post(client, batch)
+                if dimensions and dimensions != self.dimension:
+                    # The model owns its dimension; the index key follows it.
+                    self.dimension = dimensions
+                    self.index_key = f"{self.model_id}:{dimensions}"
+                vectors.extend(_l2(vector) for vector in batch_vectors)
+        finally:
+            if owned:
+                client.close()
+        return vectors
 
     def embed_query(self, text: str) -> List[float]:
-        raise EmbeddingUnavailable("gateway_embedding_endpoint_not_available")
+        vectors = self.embed_documents([text])
+        if not vectors:
+            raise EmbeddingUnavailable("empty_embedding")
+        return vectors[0]
+
+
+def _vectors_from_payload(payload: Any) -> List[List[float]]:
+    """Both provider shapes the Gateway normalises: ``embeddings`` and ``data[]``."""
+
+    if not isinstance(payload, dict):
+        raise EmbeddingUnavailable("gateway_invalid_payload")
+    raw = payload.get("embeddings")
+    if isinstance(raw, list):
+        return [[float(value) for value in vector] for vector in raw if isinstance(vector, list)]
+    items = payload.get("data")
+    if isinstance(items, list):
+        ordered = sorted(items, key=lambda item: item.get("index", 0) if isinstance(item, dict) else 0)
+        return [
+            [float(value) for value in item["embedding"]]
+            for item in ordered
+            if isinstance(item, dict) and isinstance(item.get("embedding"), list)
+        ]
+    raise EmbeddingUnavailable("gateway_invalid_payload")
 
 
 def build_embedder(settings: WorkspaceSettings) -> EmbeddingProvider:
@@ -237,7 +381,11 @@ def build_embedder(settings: WorkspaceSettings) -> EmbeddingProvider:
         return RemoteEmbeddingProvider(settings)
     if mode == "gateway":
         return GatewayEmbeddingProvider(settings)
-    # auto: a configured remote endpoint wins, otherwise the offline local provider
+    # auto: an explicitly configured remote endpoint wins, then the Gateway capability path,
+    # then the offline local provider.
     if (settings.embedding_url or "").strip():
         return RemoteEmbeddingProvider(settings)
+    gateway = GatewayEmbeddingProvider(settings)
+    if gateway.available:
+        return gateway
     return LocalHashEmbeddingProvider(settings)
