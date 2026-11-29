@@ -1,0 +1,13 @@
+....................................................................xx.. [ 49%]
+.......x...................x......x.....x..............................X [ 98%]
+..                                                                       [100%]
+=================================== XPASSES ====================================
+=========================== short test summary info ============================
+XFAIL tests/test_wo_int_02_wp05_extensibility.py::test_qp11_plain_user_cannot_register_an_mcp_server - QP-11: a non-admin proxy user registers MCP servers outside production
+XFAIL tests/test_wo_int_02_wp05_extensibility.py::test_qp12_another_owner_cannot_delete_my_mcp_server - QP-12: MCP server deletion is not owner/tenant scoped
+XFAIL tests/test_wo_int_02_wp06_security_integrity.py::TestWp06Isolation::test_qp15_session_attachment_is_searchable_in_its_own_conversation - QP-15: a session attachment is parsed but never indexed for federated search (0 hits in its own conversation)
+XFAIL tests/test_wo_int_02_wp06_security_integrity.py::TestWp06FilePathSecurity::test_document_prompt_injection_is_neutralised - QP-13: workspace document text reaches prompts without an untrusted-data boundary
+XFAIL tests/test_wo_int_02_wp06_security_integrity.py::TestWp06AtomicWriteAndConflicts::test_qp14_concurrent_losers_receive_a_typed_conflict - QP-14 (timing-dependent): a lost concurrent upload can answer HTTP 500 (unhandled sqlite3.IntegrityError) instead of revision_conflict
+XFAIL tests/test_wo_int_02_wp06_security_integrity.py::TestWp06FailureRecovery::test_qp17_corrupt_checkpoint_answers_a_typed_error - QP-17: a corrupt checkpoint answers a bare HTTP 500 instead of a typed error envelope
+XPASS tests/test_wo_int_02_wp07_stability.py::TestWp07Runtime::test_qp16_concurrent_writes_into_the_same_new_folder - QP-16 (timing-dependent): concurrent writes that implicitly create the same folder answer HTTP 500 (unhandled sqlite3.IntegrityError on uq_file_name)
+139 passed, 6 xfailed, 1 xpassed in 76.44s (0:01:16)

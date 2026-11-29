@@ -1,0 +1,136 @@
+{
+ "environment": {
+  "generated_at": "2026-11-29T17:26:16+0900",
+  "platform": "Linux-6.12.118-guest-1.1-x86_64-with-glibc2.41",
+  "machine": "x86_64",
+  "cpu_count": 2,
+  "python": "3.12.16",
+  "processes": {
+   "gateway": {
+    "pid": 1026,
+    "port": 60095,
+    "rss_kb": 59472
+   },
+   "agtools": {
+    "pid": 1027,
+    "port": 38789,
+    "rss_kb": 134784
+   },
+   "agcore": {
+    "pid": 1169,
+    "port": 60815,
+    "rss_kb": 108220
+   }
+  },
+  "gateway_policy_schema": 7
+ },
+ "samples": {
+  "concurrent_users": [
+   {
+    "users": 6,
+    "wall_seconds": 0.341,
+    "p50_seconds": 0.29,
+    "p95_seconds": 0.34,
+    "at": "17:26:43"
+   }
+  ],
+  "gateway_latency_ms": [
+   {
+    "non_stream": {
+     "n": 15,
+     "p50": 26.4,
+     "p95": 33.71,
+     "mean": 25.92,
+     "max": 38.27
+    },
+    "stream": {
+     "n": 15,
+     "p50": 22.14,
+     "p95": 32.87,
+     "mean": 24.13,
+     "max": 34.09
+    },
+    "at": "17:26:45"
+   }
+  ],
+  "rss_cpu": [
+   {
+    "rss_kb_before": {
+     "gateway": 64660,
+     "agtools": 134784,
+     "agcore": 109416
+    },
+    "rss_kb_after": {
+     "gateway": 64660,
+     "agtools": 134784,
+     "agcore": 111112
+    },
+    "rss_delta_kb": {
+     "gateway": 0,
+     "agtools": 0,
+     "agcore": 1696
+    },
+    "peak_rss_kb": {
+     "gateway": 64660,
+     "agtools": 137704,
+     "agcore": 111112
+    },
+    "cpu_seconds_delta": {
+     "gateway": 0.11,
+     "agtools": 0.0,
+     "agcore": 0.47
+    },
+    "threads": {
+     "gateway": 1,
+     "agtools": 4,
+     "agcore": 9
+    },
+    "requests": 11,
+    "at": "17:26:46"
+   }
+  ],
+  "large_file": [
+   {
+    "bytes": 5107779,
+    "index_seconds": 5.47,
+    "rss_delta_kb": 46300,
+    "chunks": null,
+    "at": "17:26:51"
+   }
+  ],
+  "sqlite_concurrency": [
+   {
+    "writers": 8,
+    "readers": 4,
+    "seconds": 0.166,
+    "statuses": [
+     200,
+     200,
+     200,
+     200,
+     200,
+     200,
+     200,
+     200,
+     200,
+     200,
+     200,
+     200
+    ],
+    "at": "17:26:58"
+   }
+  ],
+  "long_run": [
+   {
+    "runs": 10,
+    "seconds": 1.89,
+    "checkpoint_statuses": [
+     "awaiting_approval",
+     "completed",
+     "failed"
+    ],
+    "at": "17:27:00"
+   }
+  ]
+ }
+}

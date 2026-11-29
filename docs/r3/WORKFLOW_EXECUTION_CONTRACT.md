@@ -1937,3 +1937,47 @@ $ /workspace/.venv-r2canvas/bin/python -m pytest -q          # 전체
 
 검증: `tests/test_wo_int_02_wp02_04_qualification.py` · `tests/test_wo_int_02_wp03_document_engines.py` ·
 `tests/test_wo_int_02_wp04_workflows.py` (83건) + 전체 회귀 `977 passed, 1 skipped, 2 xfailed`.
+
+---
+
+# 22. WO-INT-02 WP-05~07 확장성·보안·안정성 자격 검증 반영 (2026-11-29)
+
+> 전체 결과·실측 수치·미검증 항목은 **`docs/r3/qualification/WP05_07_SECURITY_STABILITY_REPORT.md`**,
+> 실행 로그는 `docs/r3/qualification/pytest_wp05_07.txt`, 실측 원본은 `docs/r3/qualification/wp0507_metrics.json`에 있다.
+> 기준 형상: AGCore `09b70be` · AGTools `11cd1e6` · Gateway `97e248b` (Gateway+AGTools+AGCore 실프로세스, provider만 stand-in).
+
+## 22.1 계약 확인(변경 없음) — 이번 라운드에서 실측으로 확정된 조항
+
+| 조항 | 확정 내용 |
+|---|---|
+| §7 Skills | discovery는 summary만(본문·참조 미로드), `load_skill` 1회 로드 후 캐시. skill grant는 호출자 보유 능력의 부분집합이며 grant 밖 tool은 `capability_not_in_skill_grant`. 참조 문서는 스킬 디렉터리 밖으로 나갈 수 없다. |
+| §8 Rules | 4계층(System>Product>Workspace>Session) 해석, 보호 카테고리(auth/security/approval/data_isolation)는 하향 불가·차단 기록(`rule_conflicts_blocked`). deny>allow, 규칙 강제 승인은 `awaiting_approval`로 실제 실행을 멈춘다. DAG 예산은 `max_tool_calls_exceeded`, 규칙 예산은 Omni tool 루프에서 `rule_tool_budget_exceeded`. |
+| §9 Hooks | 11개 이벤트, fail_closed는 이벤트·단계를 중단하고 fail_open은 실패를 기록하고 계속한다. shell/command 훅은 등록 단계에서 거부. event_id dedupe·재귀 차단·훅별 timeout 유효. |
+| §11 MCP | 세션 수립(`Mcp-Session-Id`)·SSE 응답·`DELETE` 종료·재연결, allowlist 밖 tool 차단, 미승인 파괴적 tool은 승인 요구, 서버 스코프(tenant/owner/service)는 호출·조회 모두에 적용. 자격증명은 `credential_ref`로만 참조되고 자식 프로세스 환경에 서비스 비밀이 없다. DNS는 검증된 IP로 고정되고 3xx는 이탈 시도로 거부된다. |
+| §12 Sandbox | **샌드박스가 없는 호스트에서는 stdio MCP를 실행하지 않는다**(프로세스 생성 전 `mcp_sandbox_unavailable`). production은 선언·전송 2중으로 unsandboxed opt-in을 거부한다. |
+| §13 Data Integrity | Workspace 쓰기는 tmp→fsync→replace로 원자적이며, 리비전/콘텐츠 해시 불일치는 `revision_conflict`/`content_conflict`로 거부하고 원본 리비전을 보존한다. |
+| §17 Gateway | Chat/SSE/Tool/Embedding/Vision/라우팅/한도/타임아웃/페이오버/인증 실패/중간 절단/컨텍스트·출력 한도/토큰 계측이 계약대로 동작함을 실프로세스로 측정(p50 26.4 ms 비스트림 / 22.1 ms 스트림, n=15, 로컬 stand-in). |
+
+## 22.2 계약 위반 상태로 확인된 결함 (수정은 소유 저장소 후속 WO)
+
+| ID | 계약 영향 | 현상 |
+|---|---|---|
+| QP-11 | §11 관리자 경계 | 비운영 배포에서 reverse proxy 인증 일반 사용자(role=user)가 MCP 서버 등록/삭제 가능(`auth_source=dev_local` 라벨 → `require_mcp_admin` 통과). production은 403. |
+| QP-12 | §11 테넌트 격리 | MCP 서버 삭제가 owner/tenant 스코프를 무시(타 owner admin이 200으로 삭제). 목록/호출은 스코프 적용. |
+| QP-13 | §10.1/§16 신뢰 경계 | 워크스페이스 문서 본문이 프롬프트·컨텍스트로 갈 때 untrusted 표식이 없다(MCP 결과에만 guard 적용). |
+| QP-14 | §13 원자성·오류 계약 | 동시 업로드 경합의 패자가 typed `revision_conflict` 대신 **HTTP 500**(`IntegrityError`). 데이터 손상은 없음(유니크 제약). |
+| QP-15 | §14 RAG | 세션 첨부가 파싱만 되고 knowledge 인덱스에 없어 `sources=["session_attachment"]` 검색이 자기 대화에서도 0건. |
+| QP-16 | §13/§22.1 원자성 | 같은 신규 폴더를 동시에 만드는 병렬 쓰기가 `create_folder` check-then-insert 경합으로 500(`uq_file_name`). |
+| QP-17 | §17.6/§13 오류 계약 | 손상 체크포인트 조회가 `{detail:{code}}` 형식이 아닌 bare 500. |
+| QP-18 | §17 장애 표면화 | 개발 기본값 `AGCORE_ALLOW_MOCK_FALLBACK=true`에서 Gateway 오류가 고정 인사말로 대체되어 `completed`로 보고됨(production 강제 차단). 본 자격 스택은 `false`로 측정. |
+
+## 22.3 판정
+
+| 게이트 | 판정 |
+|---|---|
+| WP-05 Unified Extensibility | **PASS** (QP-11·QP-12는 MCP 관리 표면 한정 CONDITIONAL) |
+| WP-06 Security & Data Integrity | **CONDITIONAL** (QP-13 P1, QP-14/15/17 P2) |
+| WP-07 Gateway & Runtime Stability | **PASS** (실측: p50/p95·RSS·CPU·동시성·재시작·취소) |
+
+검증: `tests/test_wo_int_02_wp05_extensibility.py` · `tests/test_wo_int_02_wp06_security_integrity.py` ·
+`tests/test_wo_int_02_wp07_stability.py` (139 passed, 6 xfailed, 1 xpassed) + 전체 회귀 `1116 passed, 1 skipped, 8 xfailed`.
