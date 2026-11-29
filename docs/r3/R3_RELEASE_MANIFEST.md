@@ -9,12 +9,13 @@
 ## Compatible Repository SHAs (Single Runnable Candidate)
 
 아래 SHA는 **WP-10 검증을 그 커밋에서 직접 실행**한 값이다(§WP-10.3 실행 증빙). `AGPilot0005`만
-WP-10 커밋이 이 매니페스트 위에 얹히므로 기준 SHA(`37c9c26`)와 WP-10 커밋을 함께 적는다.
+기준 SHA(`37c9c26`)와 WP-10 커밋(`9b74080`)을 함께 적는다. 이 매니페스트를 SHA로 확정하는 커밋은
+`9b74080` 위에 얹히며, 고정 SHA 필드만 바꾼다(브랜치 팁 = 그 갱신 커밋).
 WP-01 라운드의 SHA·검증 내역은 §WP-01(이력)에 그대로 남긴다.
 
 | Component | Repository | Branch | Pinned SHA | Contracts | Verification (WP-10) |
 | --- | --- | --- | --- | --- | --- |
-| **AGCore** | `HyangDan2/AGPilot0005` | `integration/r3-handoff-candidate` | `37c9c26` + **WP-10 commit** | `r3-workflow/v1`, `r3-office/v1`, `dk/v1` | 전체 `1125 passed, 1 xfailed, 0 failed, 0 skipped` / WP-02~04 `83 passed` / WP-05~07 `145 passed, 1 xfailed` / `dk/v1` 교차 대조 `13 passed` |
+| **AGCore** | `HyangDan2/AGPilot0005` | `integration/r3-handoff-candidate` | `37c9c26` + **WP-10** `9b74080` | `r3-workflow/v1`, `r3-office/v1`, `dk/v1` | 전체 `1125 passed, 1 xfailed, 0 failed, 0 skipped` / WP-02~04 `83 passed` / WP-05~07 `145 passed, 1 xfailed` / `dk/v1` 교차 대조 `13 passed` |
 | **AGTools** | `HyangDan2/AGPilot0006` | `integration/r3-handoff-candidate` | `fd12642` | `r3-capability/v1`, `r3-office/v1`, `dk/v1`, `agtools.dk_error/v1` | 전체 `147 passed, 0 failed` (QP-06·QP-07 교정 포함) |
 | **Gateway** | `HyangDan2/AGPilot0010` | `integration/r3-handoff-candidate` | `97e248b` | `r3-gateway/v1` | 전체 `83 passed, 2 skipped`(skip = Server-HQ 배포 스크립트 2종), `0 failed` |
 | **HD2AI** | `HyangDan2/AGPilot0011` | `integration/r3-handoff-candidate` | `1624ca8` | `r3-workflow/v1`, `dk/v1` | `hd2ai-admin` `tsc -b`+`vite build` exit 0, `187/187` · `hd2ai-beta` exit 0, `18/18` |

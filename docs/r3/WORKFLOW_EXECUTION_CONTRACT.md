@@ -1989,7 +1989,7 @@ $ /workspace/.venv-r2canvas/bin/python -m pytest -q          # 전체
 > 상세: **`docs/r3/qualification/WP10_CODEX_HANDOFF_AND_RELEASE_GATE.md`**,
 > 릴리스 형상: `docs/r3/R3_RELEASE_MANIFEST.{json,md}`, 실행 로그: `docs/r3/qualification/pytest_wp10_final.txt`,
 > 실측 원본: `docs/r3/qualification/wp10_metrics.json`.
-> 기준 형상: AGCore `37c9c26` + WP-10 커밋 · AGTools `fd12642` · Gateway `97e248b` · HD2AI `1624ca8`.
+> 기준 형상: AGCore `37c9c26` + WP-10 커밋 `9b74080` · AGTools `fd12642` · Gateway `97e248b` · HD2AI `1624ca8`.
 
 ## 23.1 계약 변경 (additive)
 

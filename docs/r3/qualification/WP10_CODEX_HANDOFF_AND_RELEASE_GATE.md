@@ -260,7 +260,7 @@ HTTP 홉·SQLite·파일시스템·PDF/Office 엔진은 전부 실제 실행이�
 | 6 | G7·G8 재측정(실브라우저 390px, 실 모델, `bwrap`, ARM64/Windows) | §7.1 조건 1~4 |
 | 7 | `office.*` 실라우트 개통 및 R3 Evidence 실수집 | 이전 라운드 §19.12·FIX-05 항목, 이번 라운드 범위 밖 |
 | 8 | `EventJournal` 내구성(KI-06) — 재시작 후 `Last-Event-ID` 재생 | 현재 인메모리, 재시작 시 `410 event_replay_expired` 후 스냅샷 복원 |
-| 9 | 매니페스트의 `wp10_commit` 값을 이 커밋 SHA로 확정 | §9 참조(문서와 커밋 SHA의 자기참조 방지) |
+| 9 | `integration/r3-handoff-candidate`를 `main`에 병합할 때 매니페스트의 `wp10_commit`(`9b74080`)과 갱신 커밋을 함께 확인 | §9 참조(문서와 커밋 SHA의 자기참조 방지) |
 
 ---
 
@@ -270,7 +270,7 @@ HTTP 홉·SQLite·파일시스템·PDF/Office 엔진은 전부 실제 실행이�
 
 | 저장소 | 브랜치 | 핀 SHA | 비고 |
 |---|---|---|---|
-| `AGPilot0005` (AGCore) | `integration/r3-handoff-candidate` | `37c9c26` + **WP-10 커밋** | 이 문서와 매니페스트가 WP-10 커밋에 포함된다. 후속 커밋이 매니페스트의 `wp10_commit`을 확정 |
+| `AGPilot0005` (AGCore) | `integration/r3-handoff-candidate` | `37c9c26` + **WP-10 `9b74080`** | 이 문서·매니페스트·테스트가 `9b74080`에 포함된다. 매니페스트 갱신 커밋(`wp10_commit` 필드 확정)이 그 위에 얹히며, 그 커밋이 브랜치 팁이다 |
 | `AGPilot0006` (AGTools) | `integration/r3-handoff-candidate` | `fd12642` | QP-06·QP-07 교정 |
 | `AGPilot0010` (Gateway) | `integration/r3-handoff-candidate` | `97e248b` | |
 | `AGPilot0011` (HD2AI) | `integration/r3-handoff-candidate` | `1624ca8` | WP-08·WP-09 문서 포함 |

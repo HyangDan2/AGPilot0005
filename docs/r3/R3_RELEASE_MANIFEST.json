@@ -29,7 +29,7 @@
       "branch": "integration/r3-handoff-candidate",
       "base_sha": "37c9c26c85a3cfeae1d7af074be1e7679c7dab24",
       "short_sha": "37c9c26",
-      "wp10_commit": "this commit (docs/r3/R3_RELEASE_MANIFEST.json is part of it; pinned by the follow-up manifest commit)",
+      "wp10_commit": "9b740808c0b3a9f096ef1af111c5a4c458164374",
       "contracts": [
         "r3-workflow/v1",
         "r3-office/v1",
@@ -42,7 +42,9 @@
         "dk_v1_cross_repo_conformance": "13 passed (AGCore <-> AGTools @ fd12642)",
         "xfail_remaining": "QP-15 only (session attachment not indexed for federated search)",
         "wp10": "QP-06/07/11/12/13/14/17 corrected (QP-16 closed as a consequence); harness no longer depends on removed qual-live-* worktrees"
-      }
+      },
+      "wp10_commit_short": "9b74080",
+      "wp10_commit_note": "9b74080 carries the WP-10 code, tests and documents. This manifest-update commit sits on top of it and changes only the pinned SHA fields; the branch tip is that follow-up commit."
     },
     "AGTools": {
       "repo": "HyangDan2/AGPilot0006",
