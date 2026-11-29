@@ -189,11 +189,6 @@ class TestWp03Pdf:
         assert len(first["nodes"]) < 80
         assert first["stats"]["chars"] <= 1500 * 2
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="P2 defect (AGPilot0006 pdf_engine.read_pdf): next_cursor is emitted but request.cursor "
-        "is never consumed, so a large PDF cannot be read past the first window.",
-    )
     def test_large_pdf_continuation_honours_the_cursor(self, docs):
         pages = [
             f"Page {number}: long boiler inspection log line {number} with pressure reading {number} bar."

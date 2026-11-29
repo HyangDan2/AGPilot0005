@@ -1169,13 +1169,13 @@ class TestWp05McpOnTheProductSurface:
         assert deleted.status_code == 200
 
 
-    def test_a_verified_proxy_user_is_labelled_dev_local_outside_production(self, monkeypatch):
-        """Root cause of QP-11: the non-production proxy path claims ``auth_source=dev_local``.
+    def test_a_verified_proxy_user_is_labelled_trusted_proxy_outside_production(self, monkeypatch):
+        """QP-11 root cause, now closed: a proxy caller is ``trusted_proxy`` in every environment.
 
-        :func:`require_mcp_admin` trusts ``dev_local`` as a local operator, so in **any**
-        non-production deployment every reverse-proxy authenticated user passes the MCP
-        administrator gate.  Production is not affected (the same call is labelled
-        ``trusted_proxy`` there).
+        :func:`require_mcp_admin` trusts only ``dev_local`` (the in-process TestClient / a
+        developer process with no auth gate) as a local operator.  Before the fix the
+        non-production proxy path claimed ``dev_local``, so in **any** non-production
+        deployment every reverse-proxy authenticated user passed the MCP administrator gate.
         """
         from starlette.requests import Request
         from app.config import settings
@@ -1200,9 +1200,28 @@ class TestWp05McpOnTheProductSurface:
                            "query_string": b"", "client": ("127.0.0.1", 50000), "server": ("127.0.0.1", 80)})
         scope = resolve_caller_scope(request)
         assert scope.role == "user"
-        assert scope.auth_source == "dev_local"
-        require_mcp_admin(scope)  # no exception: the gate accepted the user as an operator
+        assert scope.auth_source == "trusted_proxy"
+        with pytest.raises(ScopeViolation):
+            require_mcp_admin(scope)
 
+        # The same proxy caller with the administrator role is still allowed to manage MCP.
+        admin_headers = [
+            (b"x-hd2lab-user", OWNER.encode()),
+            (b"x-hd2lab-service", SERVICE.encode()),
+            (b"x-hd2lab-tenant", TENANT.encode()),
+            (b"x-hd2lab-role", b"admin"),
+            (b"x-hd2lab-admin-tenants", TENANT.encode()),
+            (b"x-hd2lab-admin-services", SERVICE.encode()),
+            (b"x-trusted-proxy-secret", b"shared-proxy-secret"),
+        ]
+        admin_request = Request({"type": "http", "method": "POST", "path": "/", "headers": admin_headers,
+                                 "query_string": b"", "client": ("127.0.0.1", 50000), "server": ("127.0.0.1", 80)})
+        admin_scope = resolve_caller_scope(admin_request)
+        assert admin_scope.auth_source == "trusted_proxy"
+        require_mcp_admin(admin_scope)
+
+        # The local ASGI TestClient (no proxy, no auth gates) stays the developer operator.
+        # (before that, production must still refuse the proxied user)
         monkeypatch.setattr(settings, "ENVIRONMENT", "production")
         request = Request({"type": "http", "method": "POST", "path": "/", "headers": raw_headers,
                            "query_string": b"", "client": ("127.0.0.1", 50000), "server": ("127.0.0.1", 80)})
@@ -1210,6 +1229,18 @@ class TestWp05McpOnTheProductSurface:
         assert scope.auth_source == "trusted_proxy"
         with pytest.raises(ScopeViolation):
             require_mcp_admin(scope)
+
+        monkeypatch.setattr(settings, "ENVIRONMENT", "development")
+        monkeypatch.setattr(settings, "TRUSTED_PROXY_SECRET", "")
+        monkeypatch.setattr(settings, "CREDENTIAL_SCOPES_JSON", "")
+        monkeypatch.setattr(settings, "CREDENTIAL_SECRETS_JSON", "")
+        local_request = Request({"type": "http", "method": "POST", "path": "/", "headers": [
+            (b"x-hd2lab-user", OWNER.encode()),
+            (b"x-hd2lab-role", b"user"),
+        ], "query_string": b"", "client": ("testclient", 50000), "server": ("testserver", 80)})
+        local_scope = resolve_caller_scope(local_request)
+        assert local_scope.auth_source == "dev_local"
+        require_mcp_admin(local_scope)
 
     def test_protected_resource_root_is_refused_by_the_api(self, stack):
         response = httpx.post(
@@ -1230,9 +1261,8 @@ class TestWp05McpOnTheProductSurface:
 
 
 # =======================================================================================
-# Known defects found by this qualification (strict xfail: the suite fails when fixed)
+# Previously known defects, now closed (WP-10): plain PASS, no xfail
 # =======================================================================================
-@pytest.mark.xfail(strict=True, reason="QP-11: a non-admin proxy user registers MCP servers outside production")
 def test_qp11_plain_user_cannot_register_an_mcp_server(stack, http_mcp):
     url, _state = http_mcp
     response = httpx.post(
@@ -1252,7 +1282,6 @@ def test_qp11_plain_user_cannot_register_an_mcp_server(stack, http_mcp):
     assert response.json()["detail"]["code"] == "mcp_admin_required"
 
 
-@pytest.mark.xfail(strict=True, reason="QP-12: MCP server deletion is not owner/tenant scoped")
 def test_qp12_another_owner_cannot_delete_my_mcp_server(stack, http_mcp):
     url, _state = http_mcp
     created = httpx.post(

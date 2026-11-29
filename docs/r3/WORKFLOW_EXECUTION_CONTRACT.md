@@ -1981,3 +1981,55 @@ $ /workspace/.venv-r2canvas/bin/python -m pytest -q          # 전체
 
 검증: `tests/test_wo_int_02_wp05_extensibility.py` · `tests/test_wo_int_02_wp06_security_integrity.py` ·
 `tests/test_wo_int_02_wp07_stability.py` (139 passed, 6 xfailed, 1 xpassed) + 전체 회귀 `1116 passed, 1 skipped, 8 xfailed`.
+
+---
+
+# 23. WO-INT-02 WP-10 — 최종 회귀·잔존 결함 종결·릴리스 게이트 (2026-11-29)
+
+> 상세: **`docs/r3/qualification/WP10_CODEX_HANDOFF_AND_RELEASE_GATE.md`**,
+> 릴리스 형상: `docs/r3/R3_RELEASE_MANIFEST.{json,md}`, 실행 로그: `docs/r3/qualification/pytest_wp10_final.txt`,
+> 실측 원본: `docs/r3/qualification/wp10_metrics.json`.
+> 기준 형상: AGCore `37c9c26` + WP-10 커밋 · AGTools `fd12642` · Gateway `97e248b` · HD2AI `1624ca8`.
+
+## 23.1 계약 변경 (additive)
+
+| 조항 | 변경 | 근거 |
+|---|---|---|
+| §11 MCP 관리 표면 | **reverse proxy 경유 호출자는 운영·비운영 모두 `auth_source="trusted_proxy"`** — `dev_local`은 in-process ASGI TestClient 전용. 관리 게이트 위반은 `403 mcp_admin_required` 봉투로 응답(이전에는 `ScopeViolation`이 500으로 샜다). 서버 **삭제**도 등록과 같은 스코프 검사(tenant+owner+service/shared)를 통과해야 하며, 범위 밖은 존재 여부를 숨기는 `404 mcp_server_not_found` | QP-11·QP-12 |
+| §10.1/§16 신뢰 경계 | 워크스페이스 `/context` 응답의 각 문서 블록은 `<<<UNTRUSTED_DATA source="workspace:<file>" trust="untrusted">>>` … `<<<END_UNTRUSTED_DATA>>>` 경계 안에 들어가고, 응답에 `excerpts[]`(블록별 `untrusted=true`, `trust`, `injection_suspected`, `injection_matches`)와 `untrusted_data=true`가 추가된다. knowledge federated context도 같은 경계를 쓴다(와이어 필드 추가 없음) | QP-13 |
+| §13 원자성·오류 계약 | 워크스페이스 파일 쓰기의 **리비전 조회→blob→메타데이터**가 워크스페이스 임계구역 하나에서 일어나고, 유니크 제약으로 판명되는 경합은 `409 revision_conflict`(expected/current) / `409 file_exists`(동시 생성)로 변환된다. HTTP 500은 없다 | QP-14·QP-16 |
+| §17.6/§13 오류 계약 | 손상 체크포인트 payload는 **`422 {detail:{code:"checkpoint_corrupted", retryable:false, context:{run_id, recovery:"restore_from_backup_or_abandon_run"}}}`**. 원본 바이트는 수정하지 않는다(운영자 조사용). `exists()`는 "행은 존재"로 True 유지 | QP-17 |
+| §11 오류표 | `403 mcp_admin_required`, `404 mcp_server_not_found`(스코프 밖), `422 checkpoint_corrupted`, `409 revision_conflict`/`file_exists`(동시 쓰기)를 계약 코드로 명시 | — |
+
+## 23.2 결함 종결 상태 (WP-10 시점)
+
+| ID | 심각도 | 상태 | 확인 |
+|---|---|---|---|
+| QP-06 | P1 | **CLOSED** (AGTools `fd12642`) | xfail → PASS |
+| QP-07 | P2 | **CLOSED** (AGTools `fd12642`) | xfail → PASS |
+| QP-11 | P1 | **CLOSED** | 등록 403, production/비production 동일 |
+| QP-12 | P2 | **CLOSED** | 타 owner admin 삭제 404 |
+| QP-13 | P1 | **CLOSED** | `UNTRUSTED_DATA` 경계 + `excerpts[].untrusted` |
+| QP-14 | P2 | **CLOSED** | 8동시×3라운드 전원 < 500 |
+| QP-16 | P2 | **CLOSED** (QP-14 임계구역의 부수 효과) | 8동시 폴더 생성 200 |
+| QP-17 | P2 | **CLOSED** | 422 구조화 봉투 |
+| QP-15 | P2 | **OPEN** — AGTools 세션 첨부 knowledge 인제스트 필요 | strict xfail 1건 |
+| QP-18 | P2(개발) | **OPEN** — mock 폴백 기본값 정책 결정 필요 | 운영은 코드 강제 차단 |
+
+## 23.3 WP-10 판정
+
+| 게이트 | 판정 |
+|---|---|
+| WP-05 Unified Extensibility | **PASS** (QP-11·QP-12 종결로 CONDITIONAL 해제) |
+| WP-06 Security & Data Integrity | **PASS** (QP-13·14·17 종결, 기능 결함 QP-15만 잔존) |
+| WP-07 Gateway & Runtime Stability | **PASS (실측)** (QP-14·QP-16 종결) |
+| G7 실브라우저 E2E · G8 운영 형상 | **NOT TESTED** (환경 제약, 인수 문서 §7.1) |
+
+**Release Readiness: CONDITIONAL** — 코드·계약·회귀는 통과. 실브라우저 390px E2E, 실 외부 모델,
+`bwrap` 실샌드박스, ARM64/Windows는 이 컨테이너에서 실행할 수 없어 미검증으로 남긴다.
+
+검증: AGCore 전체 `1125 passed, 1 xfailed, 0 skipped` (204.57s) · AGTools `147 passed` ·
+Gateway `83 passed, 2 skipped` · HD2AI admin `187/187`·beta `18/18`(둘 다 `tsc -b`/`vite build` exit 0).
+교차 대조: `tests/test_r21_contract_conformance.py` `13 passed` (`dk/v1` AGCore↔AGTools, `QUAL_AGTOOLS_ROOT`
+해석으로 이번 라운드부터 실제 실행). 하네스: 삭제된 `qual-live-*`/`qual-gw-07` 경로 의존 제거 —
+env 미설정 시 `FileNotFoundError`가 아니라 필요한 리비전과 생성 명령을 담은 skip.

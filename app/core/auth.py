@@ -103,6 +103,9 @@ class ExecutionScope:
     service_id: str
     role: str
     authenticated: bool
+    #: Where the identity came from.  ``trusted_proxy`` is the reverse-proxy path in **every**
+    #: environment (production or not); ``dev_local`` is reserved for the in-process ASGI
+    #: TestClient / a developer's own process.  See QP-11 (WP-10).
     auth_source: str  # "credential_scope:<id>" | "trusted_proxy" | "dev_local" | "unauthenticated"
     allowed_tenants: Optional[FrozenSet[str]] = None
     allowed_services: Optional[FrozenSet[str]] = None
@@ -312,6 +315,8 @@ def resolve_caller_scope(request: Request) -> ExecutionScope:
     - Invalid X-Service-Token NEVER falls back to Trusted Proxy or dev_local (ADD-01).
     - Request headers alone CANNOT expand admin_tenants or admin_services (ADD-01).
     - No implicit wildcard for regular admins (ADD-01).
+    - QP-11: a verified reverse-proxy caller is ``auth_source="trusted_proxy"`` in every
+      environment.  ``dev_local`` is only the in-process ASGI TestClient branch.
     """
     is_prod = settings.ENVIRONMENT.lower() == "production"
     has_cred_scopes = bool((settings.CREDENTIAL_SCOPES_JSON or "").strip())
@@ -383,7 +388,13 @@ def resolve_caller_scope(request: Request) -> ExecutionScope:
             service_id=resolved_service,
             role=role,
             authenticated=True,
-            auth_source="dev_local",
+            # WP-10 / QP-11: a request that arrives through the reverse proxy is a proxy
+            # principal wherever the process runs.  Labelling it ``dev_local`` outside
+            # production let every proxy-authenticated ``role=user`` pass the MCP
+            # administrator gate (:func:`app.workflow.isolation.require_mcp_admin`), which
+            # is a privilege escalation in staging/development.  Only the ASGI TestClient
+            # branch below is the local operator.
+            auth_source="trusted_proxy",
             allowed_tenants=allowed_t,
             allowed_services=allowed_s,
             principal_kind="user",

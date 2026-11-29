@@ -298,25 +298,29 @@ class WorkflowCheckpointStore:
             self._conn.commit()
 
     def _read(self, run_id: str) -> Optional[Dict[str, Any]]:
-        with self._lock:
-            if self.backend == "memory":
-                return self._memory.get(run_id)
-            if self.backend == "file":
-                assert self._file_root is not None
-                target = self._file_root / f"{run_id}.json"
-                if not target.is_file():
+        try:
+            with self._lock:
+                if self.backend == "memory":
+                    return self._memory.get(run_id)
+                if self.backend == "file":
+                    assert self._file_root is not None
+                    target = self._file_root / f"{run_id}.json"
+                    if not target.is_file():
+                        return None
+                    return json.loads(target.read_text(encoding="utf-8"))
+                assert self._conn is not None
+                row = self._conn.execute(
+                    "SELECT payload, trajectory FROM workflow_checkpoints WHERE run_id = ?", (run_id,)
+                ).fetchone()
+                if row is None:
                     return None
-                return json.loads(target.read_text(encoding="utf-8"))
-            assert self._conn is not None
-            row = self._conn.execute(
-                "SELECT payload, trajectory FROM workflow_checkpoints WHERE run_id = ?", (run_id,)
-            ).fetchone()
-            if row is None:
-                return None
-            return {
-                "checkpoint": _decode(row[0]),
-                "trajectory": _decode(row[1]) if row[1] else None,
-            }
+                return {
+                    "checkpoint": _decode(row[0]),
+                    "trajectory": _decode(row[1]) if row[1] else None,
+                }
+        except json.JSONDecodeError as exc:
+            # QP-17: an undecodable row is corruption, not a missing run.
+            raise CheckpointError("checkpoint_corrupted", f"{run_id}: json") from exc
 
     # -- public API --------------------------------------------------------------------
     def save(
@@ -348,10 +352,25 @@ class WorkflowCheckpointStore:
         return checkpoint
 
     def load_raw(self, run_id: str) -> Optional[WorkflowCheckpoint]:
+        """Load one checkpoint without a scope check.
+
+        QP-17: a stored payload that no longer decodes (bit rot, a partial restore, a hand
+        edit) raises ``CheckpointError("checkpoint_corrupted")`` instead of letting
+        ``json.JSONDecodeError`` / a pydantic ``ValidationError`` escape as a bare 500.  The
+        API layer turns that into the typed ``{detail:{code,…}}`` envelope.
+        """
         record = self._read(run_id)
         if record is None:
             return None
-        return WorkflowCheckpoint.model_validate(record.get("checkpoint") or {})
+        payload = record.get("checkpoint")
+        if not isinstance(payload, dict):
+            raise CheckpointError("checkpoint_corrupted", f"{run_id}: payload_not_an_object")
+        try:
+            return WorkflowCheckpoint.model_validate(payload)
+        except (TypeError, ValueError) as exc:  # json/pydantic problems alike
+            raise CheckpointError(
+                "checkpoint_corrupted", f"{run_id}: {type(exc).__name__}"
+            ) from exc
 
     def load_trajectory(self, run_id: str) -> Optional[Dict[str, Any]]:
         record = self._read(run_id)
@@ -370,7 +389,11 @@ class WorkflowCheckpointStore:
         return assert_scope_access(context, checkpoint.scope, require=require)
 
     def exists(self, run_id: str) -> bool:
-        return self._read(run_id) is not None
+        try:
+            return self._read(run_id) is not None
+        except CheckpointError:
+            # The row is there, its payload is just unreadable (QP-17): still "exists".
+            return True
 
     # -- FIX-02: durable run lease & atomic status transitions --------------------------
     def claim_run(

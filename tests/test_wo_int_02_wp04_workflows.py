@@ -1086,12 +1086,6 @@ class TestRunIsolation:
 
 
 class TestDocumentNamingDefect:
-    @pytest.mark.xfail(
-        strict=True,
-        reason="P1 defect (AGPilot0006 knowledge download): a non-ASCII document name makes "
-        "GET /knowledge/documents/{id}/content return 500 (latin-1 header encoding of "
-        "Content-Disposition), so Korean-named artifacts cannot be downloaded.",
-    )
     def test_korean_named_document_can_be_downloaded(self, live_stack):
         created = _agtools_upload(
             live_stack,

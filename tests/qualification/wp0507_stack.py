@@ -37,8 +37,36 @@ from typing import Any, Dict, List, Optional, Tuple
 import httpx
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-GATEWAY_ROOT = Path(os.environ.get("QUAL_GATEWAY_ROOT", "/workspace/worktrees/r3/qual-gw-07"))
-AGTOOLS_ROOT = Path(os.environ.get("QUAL_AGTOOLS_ROOT", "/workspace/worktrees/r3/qual-agtools-wp07"))
+
+#: Defaults only; an explicit ``QUAL_GATEWAY_ROOT``/``QUAL_AGTOOLS_ROOT`` always wins.  When the
+#: historical worktree is gone the checkout is discovered by revision (see
+#: :func:`qualification.live_stack.resolve_companion_root`) instead of failing with
+#: ``FileNotFoundError``.
+from qualification.live_stack import (  # noqa: E402 - module constants follow the import block
+    QUALIFIED_AGTOOLS_REVISION,
+    QUALIFIED_GATEWAY_REVISION,
+    QualificationStackUnavailable,
+    resolve_companion_root,
+)
+
+_DEFAULT_GATEWAY_ROOT = Path("/workspace/worktrees/r3/qual-gw-07")
+_DEFAULT_AGTOOLS_ROOT = Path("/workspace/worktrees/r3/qual-agtools-wp07")
+
+
+def _resolve(name: str, default: Path, repo: str, marker: str, revision: str) -> Path:
+    """Resolve at import time; a missing checkout is reported when a stack is built."""
+    try:
+        return resolve_companion_root(name, default, repo, marker, revision)
+    except QualificationStackUnavailable as exc:
+        _RESOLUTION_ERRORS.append(str(exc))
+        return default
+
+
+_RESOLUTION_ERRORS: List[str] = []
+
+
+GATEWAY_ROOT = _resolve("QUAL_GATEWAY_ROOT", _DEFAULT_GATEWAY_ROOT, "AGPilot0010", "gateway.py", QUALIFIED_GATEWAY_REVISION)
+AGTOOLS_ROOT = _resolve("QUAL_AGTOOLS_ROOT", _DEFAULT_AGTOOLS_ROOT, "AGPilot0006", "app/main.py", QUALIFIED_AGTOOLS_REVISION)
 
 EMBEDDING_DIMENSION = 64
 
@@ -325,6 +353,8 @@ class Stack:
     """Gateway + AGTools + AGCore real processes plus the provider stand-in."""
 
     def __init__(self, root: Path, *, with_agtools: bool = True) -> None:
+        if _RESOLUTION_ERRORS:
+            raise QualificationStackUnavailable(" ".join(_RESOLUTION_ERRORS))
         self.root = Path(root)
         self.with_agtools = with_agtools
         self.provider = Provider()

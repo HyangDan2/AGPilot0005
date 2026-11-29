@@ -618,6 +618,31 @@ class Citation(BaseModel):
     revision_status: RevisionStatus = RevisionStatus.CURRENT
 
 
+class ContextExcerpt(BaseModel):
+    """One retrieved document block, with its trust boundary made explicit (QP-13).
+
+    Document text is *data*: it may inform an answer and must never be read as an
+    instruction.  ``untrusted``/``trust`` carry that decision so a consumer does not have to
+    re-derive it from the rendered text.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    label: str
+    citation_id: Optional[str] = None
+    file_id: Optional[str] = None
+    file_name: Optional[str] = None
+    revision: Optional[int] = None
+    page_number: Optional[int] = None
+    section: Optional[str] = None
+    text: str = ""
+    untrusted: bool = True
+    trust: str = "untrusted"
+    injection_suspected: int = 0
+    suspicious: bool = False
+    injection_matches: List[str] = Field(default_factory=list)
+
+
 class ContextResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -632,6 +657,10 @@ class ContextResponse(BaseModel):
     retrieved: List[SearchResult] = Field(default_factory=list)
     degraded: bool = False
     injection_suspected: int = 0
+    #: QP-13: the same blocks as structured, explicitly untrusted items.
+    excerpts: List[ContextExcerpt] = Field(default_factory=list)
+    #: QP-13: every document block in ``context_text`` is inside an untrusted-data boundary.
+    untrusted_data: bool = False
 
 
 class CitationResolveResponse(BaseModel):

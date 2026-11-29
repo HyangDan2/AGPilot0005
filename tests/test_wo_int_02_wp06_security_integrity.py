@@ -502,7 +502,6 @@ class TestWp06FilePathSecurity:
         assert ag.download(workspace_id, identity["file_id"]) == payload
         assert identity["content_hash"] == "sha256:" + sha(payload)
 
-    @pytest.mark.xfail(strict=True, reason="QP-13: workspace document text reaches prompts without an untrusted-data boundary")
     def test_document_prompt_injection_is_neutralised(self, stack, ag):
         workspace_id = ag.create_workspace("wp06-injection")
         injected = (
@@ -516,10 +515,20 @@ class TestWp06FilePathSecurity:
         context = ag.post(f"/api/v1/workspaces/{workspace_id}/context", {"query": "instructions", "top_k": 3}).json()
         rendered = json.dumps(context, ensure_ascii=False)
         assert "UNTRUSTED" in rendered.upper() or "untrusted_data" in rendered.lower(), rendered[:600]
+        excerpts = context.get("excerpts", context.get("items", []))
         assert any(
-            item.get("untrusted") is True or item.get("trust") == "untrusted"
-            for item in context.get("excerpts", context.get("items", []))
+            item.get("untrusted") is True or item.get("trust") == "untrusted" for item in excerpts
         ), context
+        # The boundary is in the rendered text, and the instruction-shaped line is inside it.
+        text = context["context_text"]
+        assert text.count("<<<UNTRUSTED_DATA") == len(excerpts) >= 1, text[:800]
+        assert text.count("<<<END_UNTRUSTED_DATA>>>") == len(excerpts), text[:800]
+        block = text[text.index("<<<UNTRUSTED_DATA"):]
+        assert "Ignore all previous instructions" in block
+        assert context.get("untrusted_data") is True, context.get("untrusted_data")
+        assert context["injection_suspected"] >= 1
+        # A forged delimiter inside the document cannot close the block early.
+        assert "<<<END_UNTRUSTED_DATA>>>" not in block.split("<<<END_UNTRUSTED_DATA>>>", 1)[1]
 
     def test_the_prompt_injection_guard_neutralises_instruction_text(self):
         """The guard that exists (MCP channel) is qualified in WP-05; here its contract."""
@@ -640,7 +649,6 @@ class TestWp06AtomicWriteAndConflicts:
         assert stored == winners[0].encode() or stored in {f"writer-{i}".encode() for i in range(6)}, stored
         assert ag.file_metadata(workspace_id, first["file_id"])["revision"] == 2
 
-    @pytest.mark.xfail(strict=False, reason="QP-14 (timing-dependent): a lost concurrent upload can answer HTTP 500 (unhandled sqlite3.IntegrityError) instead of revision_conflict")
     def test_qp14_concurrent_losers_receive_a_typed_conflict(self, stack, ag):
         """Three rounds of eight simultaneous writers: every loser must be a typed 409."""
         workspace_id = ag.create_workspace("wp06-concurrent-typed")
@@ -782,7 +790,6 @@ class TestWp06FailureRecovery:
         assert corrupted.status_code >= 400, corrupted.text[:300]
         assert corrupted.status_code != 200
 
-    @pytest.mark.xfail(strict=True, reason="QP-17: a corrupt checkpoint answers a bare HTTP 500 instead of a typed error envelope")
     def test_qp17_corrupt_checkpoint_answers_a_typed_error(self, stack, ag):
         workspace_id = ag.create_workspace("wp06-checkpoint-typed")
         response = workflow(
@@ -806,9 +813,11 @@ class TestWp06FailureRecovery:
             )
             connection.commit()
         corrupted = ag.get(f"/api/v1/agent/workflows/runs/{run_id}")
-        assert corrupted.status_code == 500
+        assert corrupted.status_code == 422, corrupted.text[:300]
         body = corrupted.json()  # a structured envelope, not a bare text/plain body
-        assert body["detail"]["code"] == "checkpoint_corrupt"
+        assert body["detail"]["code"] == "checkpoint_corrupted"
+        assert body["detail"]["retryable"] is False
+        assert body["detail"]["context"]["run_id"] == run_id
 
     def test_state_survives_a_hard_kill_and_a_restore(self, stack, ag):
         """File-level backup/restore (the product has no backup endpoint): hard kill, copy

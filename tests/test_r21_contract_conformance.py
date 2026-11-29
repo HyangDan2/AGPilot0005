@@ -84,6 +84,14 @@ def _agtools_contract_path() -> Path | None:
     candidate = os.environ.get("AGTOOLS_CONTRACT_PATH")
     if candidate and Path(candidate).exists():
         return Path(candidate)
+    # WP-10: the AGTools checkout the qualification run actually uses (a worktree, possibly at
+    # a newer revision) - without this the cross-repo conformance silently skipped.
+    for env_var in ("QUAL_AGTOOLS_ROOT",):
+        root = (os.environ.get(env_var) or "").strip()
+        if root:
+            path = Path(root) / "app" / "knowledge" / "contracts.py"
+            if path.exists():
+                return path
     for base in (Path("/workspace/worktrees"), Path("/workspace/repos")):
         path = base / "r21-AGPilot0006" / "app" / "knowledge" / "contracts.py"
         if path.exists():

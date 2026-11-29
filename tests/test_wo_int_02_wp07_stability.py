@@ -425,7 +425,12 @@ class TestWp07GatewayFailureModes:
         messages = [{"role": "user", "content": "가" * 4000}]
         import sys as _sys
 
-        _sys.path.insert(0, "/workspace/worktrees/r3/qual-gw-07")
+        # The engine under test lives in the resolved Gateway checkout (QP-10 harness fix:
+        # no hard-coded worktree path, so a relocated/cleaned worktree cannot fail the suite).
+        from tests.qualification.wp0507_stack import GATEWAY_ROOT
+
+        gateway_root = str(GATEWAY_ROOT)
+        _sys.path.insert(0, gateway_root)
         try:
             from engine import EngineError as _EngineError, budget as _budget
 
@@ -433,7 +438,7 @@ class TestWp07GatewayFailureModes:
                 _budget(messages, "hd2ai-admin", cfg)
             assert excinfo.value.code == "context_exceeded"
         finally:
-            _sys.path.remove("/workspace/worktrees/r3/qual-gw-07")
+            _sys.path.remove(gateway_root)
 
     def test_token_usage_is_accounted_in_the_usage_store(self, stack, provider):
         before = usage_totals(stack)
@@ -734,8 +739,8 @@ class TestWp07Runtime:
         assert sum(1 for item in listing if item["name"].startswith("concurrent-")) == 8
         measurement.record("sqlite_concurrency", writers=8, readers=4, seconds=elapsed, statuses=statuses)
 
-    @pytest.mark.xfail(strict=False, reason="QP-16 (timing-dependent): concurrent writes that implicitly create the same folder answer HTTP 500 (unhandled sqlite3.IntegrityError on uq_file_name)")
     def test_qp16_concurrent_writes_into_the_same_new_folder(self, stack, ag):
+        """QP-16, closed by the WP-10 workspace write critical section (see QP-14)."""
         workspace_id = ag.create_workspace("wp07-folder-race")
         statuses: List[int] = []
         barrier = threading.Barrier(8)

@@ -1,13 +1,17 @@
-# WO-INT-01 Deployment & Rollback Procedure (`integration/r3-handoff-candidate`)
+# WO-INT-02 Deployment & Rollback Procedure (`integration/r3-handoff-candidate`)
+
+> **WP-10 갱신(2026-11-29)**: 핀 SHA를 최종 후보로 교체했다. 이전 값(`9932d82` Gateway,
+> `9509899` AGTools, `bf53158` AGCore, `b77f294` HD2AI)은 §3 롤백 대상으로만 남긴다.
+> 근거: `docs/r3/R3_RELEASE_MANIFEST.md`, `docs/r3/qualification/WP10_CODEX_HANDOFF_AND_RELEASE_GATE.md`.
 
 ## 1. Deployment Order (Staging / Codex Integration)
 Deploy in dependency order from pinned `integration/r3-handoff-candidate` SHAs:
-1. **Gateway (`HyangDan2/AGPilot0010` @ `9932d82`)**
+1. **Gateway (`HyangDan2/AGPilot0010` @ `97e248b`)**
    - Verify `GET /v1/capabilities` exposes `embedding_models` and auth middleware is active.
-2. **AGTools (`HyangDan2/AGPilot0006` @ `9509899`)**
+2. **AGTools (`HyangDan2/AGPilot0006` @ `fd12642`)**
    - Ensure `python-docx`, `openpyxl`, `python-pptx`, `python-multipart` are installed.
    - Verify `GET /api/v1/r3/office/capabilities` returns `office.xlsx.analyze`, `office.docx.compare`, `office.pptx.generate` as `provided`.
-3. **AGCore (`HyangDan2/AGPilot0005` @ `bf53158`)**
+3. **AGCore (`HyangDan2/AGPilot0005` @ `37c9c26` + WP-10 commit)**
    - Set required environment variables:
      - `AGCORE_R3_OFFICE_ADAPTER=runtime`
      - `AGCORE_R3_OFFICE_AGCORE_URL=<AGCore service root>`
@@ -17,7 +21,7 @@ Deploy in dependency order from pinned `integration/r3-handoff-candidate` SHAs:
      - `AGCORE_KNOWLEDGE_ALLOWED_SERVICES=<comma-separated caller services>`
      - `AGCORE_WORKSPACE_ALLOWED_SERVICES=<comma-separated caller services>`
    - Verify `GET /api/v1/r3/office/capabilities` and `POST /api/v1/workspace/files`.
-4. **HD2AI (`HyangDan2/AGPilot0011` @ `b77f294`)**
+4. **HD2AI (`HyangDan2/AGPilot0011` @ `1624ca8`)**
    - Build `hd2ai-admin` and `hd2ai-beta` (`tsc -b && vite build`).
    - Route `/admin/agcore/api/v1/*` to AGCore.
 

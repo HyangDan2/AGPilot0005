@@ -1,34 +1,54 @@
 {
-  "manifest_version": "wo-int-02-wp01/v1",
-  "work_order": "WO-INT-01 — Unified Engine Final Integration (WP-01 residual closure applied)",
-  "generated_at": "2026-11-29T15:45:00+09:00",
+  "manifest_version": "wo-int-02-wp10/v1",
+  "work_order": "WO-INT-02 — Unified Engine Qualification & Release Readiness (WP-10 final regression & release gate)",
+  "generated_at": "2026-11-29T18:00:00+09:00",
   "integration_branch": "integration/r3-handoff-candidate",
   "main_merged": false,
   "production_deployed": false,
+  "release_readiness": "CONDITIONAL",
+  "release_gate": {
+    "document": "docs/r3/qualification/WP10_CODEX_HANDOFF_AND_RELEASE_GATE.md",
+    "G1_automated_regression": "PASS",
+    "G2_security_boundaries": "PASS",
+    "G3_data_integrity_and_error_contract": "PASS",
+    "G4_contract_freeze_cross_repo": "PASS",
+    "G5_real_environment_three_process": "PASS",
+    "G6_reproducibility": "PASS",
+    "G7_browser_e2e_390px": "NOT TESTED",
+    "G8_production_environment": "NOT TESTED",
+    "conditions": [
+      "Chromium 390px/320px live E2E (approval card click -> resume, theme toggle, offline banner) not executed: container lacks 13 Chromium shared libraries",
+      "Real external LLM/Embedding/Vision provider not measurable: qualification uses a local OpenAI-compatible stand-in, so latency/usage/quality exclude model inference time",
+      "bwrap read-confining sandbox not executed: container has no user namespaces; only the fail-closed 'no sandbox -> no stdio process' path is verified",
+      "ARM64 (Raspberry Pi) / Windows runners absent: build & boot not executed there"
+    ]
+  },
   "repositories": {
     "AGCore": {
       "repo": "HyangDan2/AGPilot0005",
       "branch": "integration/r3-handoff-candidate",
-      "code_closure_sha": "bf5315809b7412f6bc4772c5abe62c129d009878",
-      "short_sha": "bf53158",
-      "merged_r21_sha": "8fbc0fd",
+      "base_sha": "37c9c26c85a3cfeae1d7af074be1e7679c7dab24",
+      "short_sha": "37c9c26",
+      "wp10_commit": "this commit (docs/r3/R3_RELEASE_MANIFEST.json is part of it; pinned by the follow-up manifest commit)",
       "contracts": [
         "r3-workflow/v1",
         "r3-office/v1",
         "dk/v1"
       ],
       "verification": {
-        "full_suite": "896 passed, 1 skipped, 0 failed, 0 xfailed",
-        "wp01": "evidence citation_ref short-circuit removed; per-service office credentials/identity profiles; test_add_02 fixture corrected"
+        "full_suite": "1125 passed, 1 xfailed, 0 failed, 0 skipped (204.57s) — docs/r3/qualification/pytest_wp10_final.txt",
+        "wp02_04": "83 passed, 0 xfailed",
+        "wp05_07": "145 passed, 1 xfailed (QP-15)",
+        "dk_v1_cross_repo_conformance": "13 passed (AGCore <-> AGTools @ fd12642)",
+        "xfail_remaining": "QP-15 only (session attachment not indexed for federated search)",
+        "wp10": "QP-06/07/11/12/13/14/17 corrected (QP-16 closed as a consequence); harness no longer depends on removed qual-live-* worktrees"
       }
     },
     "AGTools": {
       "repo": "HyangDan2/AGPilot0006",
       "branch": "integration/r3-handoff-candidate",
-      "code_closure_sha": "95098994abdbe4d4e75121d411c178582247dc2b",
-      "short_sha": "9509899",
-      "base_r21_sha": "ec158fe",
-      "merged_r3_sha": "98113bc",
+      "code_closure_sha": "fd12642dfe07942d82ed085afb2d0e7c176b6d8c",
+      "short_sha": "fd12642",
       "contracts": [
         "r3-capability/v1",
         "r3-office/v1",
@@ -36,49 +56,89 @@
         "agtools.dk_error/v1"
       ],
       "verification": {
-        "r3_capabilities": "21 passed (38 capabilities)",
-        "office_vision": "6 + 11 passed",
-        "full_suite": "141 passed, 0 failed",
-        "wp01": "test_root_page assertion updated to the AGTools console; web-search provider double signature fixed; cache no longer bypasses the public rate limit"
+        "full_suite": "147 passed, 0 failed (18.54s)",
+        "qp06": "non-ASCII download name served (Content-Disposition) — PASS",
+        "qp07": "read_pdf honours request.cursor — PASS"
       }
     },
     "Gateway": {
       "repo": "HyangDan2/AGPilot0010",
       "branch": "integration/r3-handoff-candidate",
-      "code_closure_sha": "9932d821b14e4fd2a09afce909517168dda9e9aa",
-      "short_sha": "9932d82",
-      "base_r21_sha": "f1d3b12",
-      "merged_r3_sha": "e317130",
+      "code_closure_sha": "97e248b7b0c16ef4457397f652a73d5303f62684",
+      "short_sha": "97e248b",
       "contracts": [
         "r3-gateway/v1"
       ],
       "verification": {
-        "auth_capabilities_embedding_vision": "67 passed",
-        "full_suite": "83 passed, 2 skipped (deployment-only Server-HQ ops scripts)",
-        "wp01": "socket_mode.py tests run against the in-repo module; AIGW_DEPLOYMENT_SCRIPTS runs the ops-script tests against Server-HQ/scripts (6 passed)"
+        "full_suite": "83 passed, 2 skipped (deployment-only Server-HQ ops scripts), 0 failed"
       }
     },
     "HD2AI": {
       "repo": "HyangDan2/AGPilot0011",
       "branch": "integration/r3-handoff-candidate",
-      "code_closure_sha": "b77f2947de2d279c3934cb5f198589fdced7c790",
-      "short_sha": "b77f294",
-      "merged_r21_sha": "0ab0163",
+      "code_closure_sha": "1624ca83382187ac9b2f99804e3d11f317f2a4c0",
+      "short_sha": "1624ca8",
       "contracts": [
         "r3-workflow/v1",
         "dk/v1"
       ],
       "verification": {
-        "hd2ai_admin": "tsc -b exit 0, vite build exit 0, 170/170 passed",
-        "hd2ai_beta": "tsc -b exit 0 (0 errors), vite build exit 0, 14/14 passed"
+        "hd2ai_admin": "tsc -b exit 0, vite build exit 0, 187/187 passed",
+        "hd2ai_beta": "tsc -b exit 0, vite build exit 0, 18/18 passed",
+        "wp08_wp09": "product-state qualification (7601bfe) and platform matrix / known issues / proxy-CSRF / backup-rollback docs (f01c01f, 4833112, 1624ca8)",
+        "branch_note": "feat/r3-workflow-extensibility is at caa3784 and is NOT an ancestor line of 1624ca8; integration direction is a Codex decision"
       }
     }
   },
-  "unverified_in_container": [
-    "AGTools live FastAPI process end-to-end against AGCore (missing python-docx/openpyxl/python-pptx in container venv; wire-double verified)",
-    "bwrap live sandbox execution (container lacks user namespaces; protected_overlap() & fail-closed verified)",
-    "Live Chromium 390px browser E2E against live AGCore/Gateway/LLM",
-    "Production auth, CSRF, and real model API calls"
+  "closed_defects": [
+    "QP-06 (P1, AGTools) — Korean-named document download 500 (Content-Disposition latin-1)",
+    "QP-07 (P2, AGTools) — read_pdf ignored request.cursor",
+    "QP-11 (P1, AGCore) — non-production proxy user could manage MCP servers (auth_source labelled dev_local); the gate also answered a bare 500, now 403 mcp_admin_required",
+    "QP-12 (P2, AGCore) — MCP server deletion was not owner/tenant scoped (now accessible_servers(context) -> 404 outside scope)",
+    "QP-13 (P1, AGCore) — workspace document text reached prompts without an untrusted-data boundary (now UNTRUSTED_DATA wrapped + excerpts[].untrusted)",
+    "QP-14 (P2, AGCore) — concurrent upload loser answered HTTP 500 (now workspace critical section + typed 409 revision_conflict)",
+    "QP-17 (P2, AGCore) — corrupt checkpoint answered a bare 500 (now 422 checkpoint_corrupted envelope)",
+    "QP-16 (P2, AGCore) — concurrent implicit folder creation answered 500 (closed by the QP-14 critical section)"
   ],
-  "dependency_lock": "docs/r3/DEPENDENCY_LOCK.txt in AGPilot0005 / AGPilot0006 / AGPilot0010"
+  "open_defects": [
+    "QP-15 (P2, AGTools) — session attachments are parsed but never indexed for federated search (0 hits in their own conversation)",
+    "QP-18 (P2, AGCore, development-only) — AGCORE_ALLOW_MOCK_FALLBACK=true replaces Gateway failures with a canned completion (production is hard-blocked in code)",
+    "KI-01..KI-10 (P2/P3, HD2AI) — see HyangDan2/AGPilot0011 docs/r3/KNOWN_ISSUES_AND_LIMITATIONS.md"
+  ],
+  "unverified_in_container": [
+    "Live Chromium 390px/320px browser E2E (13 Chromium shared libraries absent; JS suites cover state projection only)",
+    "Real external LLM/Embedding/Vision provider (local stand-in; model latency, cost and quality unmeasured)",
+    "bwrap read-confining sandbox execution (no user namespaces; only the fail-closed gate is verified)",
+    "Linux ARM64 (Raspberry Pi) and Windows build/boot",
+    "Production auth/CSRF through the real Nginx admin proxy and Server-HQ ops scripts",
+    "Multi-worker lease contention and multi-worker recovery (single worker in container)"
+  ],
+  "dependency_lock": "docs/r3/DEPENDENCY_LOCK.txt in AGPilot0005 / AGPilot0006 / AGPilot0010",
+  "evidence": {
+    "final_regression_log": "docs/r3/qualification/pytest_wp10_final.txt",
+    "measurements": "docs/r3/qualification/wp10_metrics.json",
+    "handoff_and_gate": "docs/r3/qualification/WP10_CODEX_HANDOFF_AND_RELEASE_GATE.md",
+    "wp02_04_report": "docs/r3/qualification/WP02_04_LIVE_QUALIFICATION.md",
+    "wp05_07_report": "docs/r3/qualification/WP05_07_SECURITY_STABILITY_REPORT.md",
+    "contract": "docs/r3/WORKFLOW_EXECUTION_CONTRACT.md (§23)"
+  },
+  "previous_rounds": {
+    "wo_int_01_wp01": {
+      "document": "docs/r3/R3_RELEASE_MANIFEST.md (WP-01 절, 이력으로 보존)",
+      "measured_shas": {
+        "AGCore": "bf53158",
+        "AGTools": "9509899",
+        "Gateway": "9932d82",
+        "HD2AI": "b77f294"
+      },
+      "note": "WP-01 라운드의 measured SHAs이며 현재 후보가 아니다. 현재 후보는 repositories 절을 따른다."
+    },
+    "wo_int_02_wp02_07": {
+      "documents": [
+        "docs/r3/qualification/WP02_04_LIVE_QUALIFICATION.md",
+        "docs/r3/qualification/WP05_07_SECURITY_STABILITY_REPORT.md"
+      ],
+      "note": "WP-10에서 xfail 표시만 갱신(PASS 전환). 보고서 수치·판정 본문은 그 라운드 기록 그대로."
+    }
+  }
 }

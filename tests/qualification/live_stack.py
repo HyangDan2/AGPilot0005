@@ -42,6 +42,81 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_AGTOOLS_ROOT = Path("/workspace/worktrees/r3/qual-live-agtools")
 DEFAULT_GATEWAY_ROOT = Path("/workspace/worktrees/r3/qual-live-gateway")
 
+#: Where a checkout of each companion repository normally lives in this workspace.  A stale
+#: default path used to make `pytest` die with ``FileNotFoundError`` during fixture setup when
+#: the work order's temporary worktrees had already been cleaned up.  Resolution is now
+#: explicit: the environment variable, then the historical default, then a live clone under
+#: /workspace/repos, then the r3 worktrees; when none of them is a checkout, the fixture
+#: skips with instructions instead of failing the run.
+REPO_SEARCH_ROOTS = (
+    Path("/workspace/repos"),
+    Path("/workspace/worktrees/r3"),
+)
+
+
+def _looks_like_checkout(path: Path, marker: str) -> bool:
+    try:
+        return (path / marker).exists()
+    except OSError:
+        return False
+
+
+def _git_head(path: Path) -> Optional[str]:
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(path), "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        return (completed.stdout or "").strip() or None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+class QualificationStackUnavailable(RuntimeError):
+    """The real three-process qualification cannot run here (never a bare FileNotFoundError)."""
+
+
+#: The companion revisions this qualification was written and qualified against.
+QUALIFIED_AGTOOLS_REVISION = "fd12642"
+QUALIFIED_GATEWAY_REVISION = "97e248b"
+
+
+def resolve_companion_root(
+    env_var: str, default_path: Path, repo_name: str, marker: str, revision: str
+) -> Path:
+    """Find a usable checkout of a companion repository at the qualified revision.
+
+    An explicitly set environment variable always wins (the operator says which checkout the
+    run should use).  A discovered path is only accepted when its ``HEAD`` is the revision
+    this suite was qualified against - otherwise the suite would silently test different code
+    and report someone else's defects.
+    """
+    explicit = (os.environ.get(env_var) or "").strip()
+    if explicit:
+        candidate = Path(explicit)
+        if not _looks_like_checkout(candidate, marker):
+            raise QualificationStackUnavailable(
+                f"{env_var}={explicit} is not a {repo_name} checkout (missing {marker})."
+            )
+        return candidate
+
+    discovered: List[tuple[Path, Optional[str]]] = []
+    for candidate in [default_path, *[base / repo_name for base in REPO_SEARCH_ROOTS]]:
+        if not _looks_like_checkout(candidate, marker):
+            continue
+        head = _git_head(candidate)
+        if head and head.startswith(revision):
+            return candidate
+        discovered.append((candidate, head))
+
+    seen = ", ".join(f"{path}@{head or 'unknown'}" for path, head in discovered) or "none"
+    raise QualificationStackUnavailable(
+        f"No {repo_name} checkout at {revision} was found (searched: {env_var}, {default_path}, "
+        f"{', '.join(str(base / repo_name) for base in REPO_SEARCH_ROOTS)}; found: {seen}). "
+        f"Create one with `git -C /workspace/repos/{repo_name} worktree add /tmp/{repo_name} "
+        f"--detach {revision}` and set {env_var} to it, or run without the live stack suites."
+    )
+
 EMBEDDING_DIMENSION = 64
 
 #: One shared secret for every "browser behind nginx" call in the suite (the trusted proxy
@@ -251,8 +326,18 @@ class LiveStack:
     def __init__(self, root: Path, *, agtools_root: Optional[Path] = None, gateway_root: Optional[Path] = None):
         self.root = Path(root)
         self.agcore_root = REPO_ROOT
-        self.agtools_root = Path(agtools_root or os.environ.get("QUAL_AGTOOLS_ROOT") or DEFAULT_AGTOOLS_ROOT)
-        self.gateway_root = Path(gateway_root or os.environ.get("QUAL_GATEWAY_ROOT") or DEFAULT_GATEWAY_ROOT)
+        self.agtools_root = Path(
+            agtools_root
+            or resolve_companion_root(
+                "QUAL_AGTOOLS_ROOT", DEFAULT_AGTOOLS_ROOT, "AGPilot0006", "app/main.py", QUALIFIED_AGTOOLS_REVISION
+            )
+        )
+        self.gateway_root = Path(
+            gateway_root
+            or resolve_companion_root(
+                "QUAL_GATEWAY_ROOT", DEFAULT_GATEWAY_ROOT, "AGPilot0010", "gateway.py", QUALIFIED_GATEWAY_REVISION
+            )
+        )
         self.provider = FakeProvider()
         self.ports: Dict[str, int] = {}
         self.processes: Dict[str, subprocess.Popen] = {}

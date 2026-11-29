@@ -1172,10 +1172,13 @@ def require_mcp_admin(scope: Any, *, environment: Optional[str] = None) -> None:
     managing MCP servers is what grants everyone else new tools, so the credential must be
     administrative wherever the process runs.
 
-    The single exception is the local operator credential (``auth_source="dev_local"``:
-    loopback TestClient, or a developer who started the process), and only outside
-    production.  A delegated ``credential_scope`` principal - the shape a real client
-    presents - must always carry the ``admin``/``admiral`` role.
+    The single exception is the local operator credential (``auth_source="dev_local"``: the
+    in-process ASGI TestClient, or a developer's process that runs with no auth gate
+    configured), and only outside production.  A reverse-proxy request is labelled
+    ``trusted_proxy`` in every environment — production or not (QP-11) — so a proxied
+    ``role=user`` never reaches this gate's exception.  A delegated ``credential_scope``
+    principal - the shape a real client presents - must always carry the
+    ``admin``/``admiral`` role.
     """
     from app.config import settings
 

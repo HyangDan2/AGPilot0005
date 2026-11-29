@@ -9,6 +9,7 @@ import mimetypes
 import os
 import re
 import secrets
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -1135,6 +1136,38 @@ class WorkspaceManager:
             raise WorkspaceFailure(WorkspaceErrorCode.UNSUPPORTED_MEDIA_TYPE, name=clean)
         self._folder_exists(workspace_id, parent_id)
 
+        # WP-10 / QP-14: the revision lookup, the blob write and the metadata row are one
+        # critical section per workspace.  Two concurrent overwrites used to read the same
+        # ``existing.revision``, both compute ``revision + 1`` and the loser died on the
+        # ``(file_id, revision)`` unique constraint with an unhandled ``IntegrityError``
+        # (HTTP 500).  Serialising them makes the loser see the new revision and answer a
+        # typed ``409 revision_conflict``.
+        with self.sync_service.workspace_lock(workspace_id):
+            return self._upload_file_locked(
+                workspace_id,
+                workspace,
+                scope,
+                clean,
+                chunks,
+                parent_id=parent_id,
+                overwrite=overwrite,
+                expected_revision=expected_revision,
+                mime_type=mime_type,
+            )
+
+    def _upload_file_locked(
+        self,
+        workspace_id: str,
+        workspace: Dict[str, Any],
+        scope: ScopeView,
+        clean: str,
+        chunks: Iterable[bytes],
+        *,
+        parent_id: Optional[str],
+        overwrite: bool,
+        expected_revision: Optional[int],
+        mime_type: Optional[str],
+    ) -> FileIdentity:
         existing = self.store.find_file_by_name(workspace_id, parent_id, clean)
         if existing is not None and existing["kind"] == FileKind.FOLDER.value:
             raise WorkspaceFailure(WorkspaceErrorCode.FILE_EXISTS, name=clean)
@@ -1201,34 +1234,52 @@ class WorkspaceManager:
             "created_at": stamp,
         }
         if existing is None:
-            self.store.insert_file(
-                {
-                    "file_id": file_id,
-                    "workspace_id": workspace_id,
-                    "parent_id": parent_id,
-                    "kind": FileKind.FILE.value,
-                    "name": clean,
-                    "mime_type": resolved_mime,
-                    "size_bytes": size,
-                    "content_hash": content_hash,
-                    "revision": revision,
-                    "index_status": IndexState.PENDING.value,
-                    "index_error": None,
-                    "index_updated_at": stamp,
-                    "created_at": stamp,
-                    "updated_at": stamp,
-                    "deleted_at": None,
-                }
-            )
+            try:
+                self.store.insert_file(
+                    {
+                        "file_id": file_id,
+                        "workspace_id": workspace_id,
+                        "parent_id": parent_id,
+                        "kind": FileKind.FILE.value,
+                        "name": clean,
+                        "mime_type": resolved_mime,
+                        "size_bytes": size,
+                        "content_hash": content_hash,
+                        "revision": revision,
+                        "index_status": IndexState.PENDING.value,
+                        "index_error": None,
+                        "index_updated_at": stamp,
+                        "created_at": stamp,
+                        "updated_at": stamp,
+                        "deleted_at": None,
+                    }
+                )
+            except sqlite3.IntegrityError as exc:
+                # A concurrent writer claimed this name first (QP-16): typed conflict.
+                self.storage.delete_file(tenant, workspace_id, file_id)
+                raise WorkspaceFailure(
+                    WorkspaceErrorCode.FILE_EXISTS, name=clean, reason="concurrent_write"
+                ) from exc
             try:
                 self.store.add_revision(revision_record)
+            except sqlite3.IntegrityError as exc:
+                # metadata must never outlive a failed revision row
+                self.store.hard_delete_file(file_id)
+                self.storage.delete_file(tenant, workspace_id, file_id)
+                # A concurrent writer created the same (workspace, parent, name) first
+                # (QP-16): the loser sees a typed conflict, never a bare 500.
+                raise WorkspaceFailure(
+                    WorkspaceErrorCode.FILE_EXISTS, name=clean, reason="concurrent_write"
+                ) from exc
             except Exception:
                 # metadata must never outlive a failed revision row
                 self.store.hard_delete_file(file_id)
                 raise
             self._emit(workspace_id, file_id, "file.created", revision)
         else:
-            self.store.add_revision(revision_record)
+            self._add_revision_or_conflict(
+                workspace_id, file_id, revision_record, expected_revision=expected_revision
+            )
             # A new revision invalidates the running index job before any worker can write.
             self.store.cancel_jobs_for_file(file_id, stamp, reason="file_changed")
             self.store.delete_chunks(file_id)
@@ -1251,6 +1302,32 @@ class WorkspaceManager:
         self._prune_revisions(tenant, workspace_id, file_id)
         self._notify_file(workspace_id, file_id)
         return self.get_file_metadata(workspace_id, file_id, scope)
+
+    def _add_revision_or_conflict(
+        self,
+        workspace_id: str,
+        file_id: str,
+        record: Dict[str, Any],
+        *,
+        expected_revision: Optional[int] = None,
+    ) -> None:
+        """Insert a revision row, answering a lost race as a typed conflict (QP-14).
+
+        The workspace lock already serialises writers inside this process; this is the last
+        line of defence for a multi-worker deployment, where the unique constraint
+        ``(file_id, revision)`` is what actually detects the loser.  Data is never damaged by
+        the race - the constraint protects it - but the client must learn it can retry.
+        """
+        try:
+            self.store.add_revision(record)
+        except sqlite3.IntegrityError as exc:
+            current = self.store.get_file(workspace_id, file_id) or {}
+            raise WorkspaceFailure(
+                WorkspaceErrorCode.REVISION_CONFLICT,
+                expected_revision=expected_revision,
+                current_revision=current.get("revision"),
+                reason="concurrent_write",
+            ) from exc
 
     def _prune_revisions(
         self, tenant_id: str, workspace_id: str, file_id: str, *, origin: str = "blob"

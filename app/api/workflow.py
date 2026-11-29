@@ -31,7 +31,12 @@ from app.core.auth import ExecutionScope, require_admin_caller, require_authenti
 from app.schemas.events import SSEEvent
 from app.workflow import build_workflow_stack
 from app.workflow.capability_scope import ScopedCapabilityIndex
-from app.workflow.checkpoint import WorkflowCheckpoint, WorkflowCheckpointStore, default_checkpoint_path
+from app.workflow.checkpoint import (
+    CheckpointError,
+    WorkflowCheckpoint,
+    WorkflowCheckpointStore,
+    default_checkpoint_path,
+)
 from app.workflow.events_journal import EVENT_REPLAY_EXPIRED, EventReplayExpired
 from app.workflow.isolation import require_mcp_admin
 from app.workflow.ledger import default_ledger_path
@@ -73,6 +78,36 @@ def _http(status_code: int, code: str, message: str, **context: Any) -> HTTPExce
         status_code=status_code,
         detail={"code": code, "message": message, "retryable": False, "context": context},
     )
+
+
+def _require_mcp_admin(scope: ExecutionScope) -> None:
+    """MCP management gate, answered as the contract's 403 envelope (WP-10 / QP-11).
+
+    ``require_mcp_admin`` raises :class:`ScopeViolation`; letting it escape an endpoint would
+    become a bare 500, so every management route maps it to ``403 mcp_admin_required`` here.
+    """
+    try:
+        require_mcp_admin(scope)
+    except ScopeViolation as exc:
+        raise _http(403, exc.code, str(exc)) from exc
+
+
+def _load_run_checkpoint(store: WorkflowCheckpointStore, run_id: str) -> Optional[WorkflowCheckpoint]:
+    """Read one checkpoint, mapping an unreadable payload to the typed envelope (QP-17).
+
+    A row whose ``payload`` no longer decodes is neither a missing run (404) nor a server
+    crash (bare 500): it is ``422 checkpoint_corrupted`` so a recovery UI can branch on the
+    code and the original bytes stay untouched for an operator to inspect.
+    """
+    try:
+        return store.load_raw(run_id)
+    except CheckpointError as exc:
+        if exc.code == "checkpoint_corrupted":
+            raise _http(
+                422, "checkpoint_corrupted", f"checkpoint of {run_id} cannot be read",
+                run_id=run_id, recovery="restore_from_backup_or_abandon_run",
+            ) from exc
+        raise
 
 
 # --------------------------------------------------------------------------------------
@@ -303,7 +338,7 @@ class WorkflowService:
         return resolved
 
     def authorize_run(self, run_id: str, scope: ExecutionScope) -> WorkflowCheckpoint:
-        checkpoint = self.runtime.store.load_raw(run_id)
+        checkpoint = _load_run_checkpoint(self.runtime.store, run_id)
         if checkpoint is None:
             raise _http(404, "workflow_run_not_found", f"no workflow run {run_id}")
         stored = checkpoint.scope or {}
@@ -806,7 +841,7 @@ async def replay_run_events(
                     entry = await asyncio.wait_for(queue.get(), timeout=min(15.0, remaining))
                 except asyncio.TimeoutError:
                     yield ": heartbeat\n\n"
-                    stored = service.runtime.store.load_raw(run_id)
+                    stored = _load_run_checkpoint(service.runtime.store, run_id)
                     if stored is not None and stored.is_terminal:
                         # The run ended without a terminal event reaching the journal -
                         # say so instead of holding the connection open forever.
@@ -904,7 +939,7 @@ async def register_mcp_server(
     scope: ExecutionScope = Depends(require_authenticated_caller),
 ) -> JSONResponse:
     """Register (and optionally connect) an MCP server — administrator only (FIX-07)."""
-    require_mcp_admin(scope)
+    _require_mcp_admin(scope)
     service = _service()
     runtime = service.runtime
     if runtime.mcp is None:
@@ -985,13 +1020,21 @@ async def delete_mcp_server(
     server_id: str,
     scope: ExecutionScope = Depends(require_authenticated_caller),
 ) -> JSONResponse:
-    """Remove a server and close its transport — administrator only (FIX-07)."""
-    require_mcp_admin(scope)
+    """Remove a server and close its transport — administrator only (FIX-07).
+
+    WP-10 / QP-12: the administrator role alone is not enough to remove *any* server.  The
+    target must be one this caller can see (tenant + owner + service scope, or shared), so
+    an administrator of one owner cannot delete another owner's registration.  A server
+    outside the caller's scope answers 404 ``mcp_server_not_found`` — the same answer as a
+    server that does not exist, so the endpoint cannot be used to probe for it.
+    """
+    _require_mcp_admin(scope)
     service = _service()
     runtime = service.runtime
     if runtime.mcp is None:
         raise _http(503, "mcp_unavailable", "MCP manager is not configured")
-    if server_id not in runtime.mcp.servers():
+    context = service.execution_context(scope, WorkflowRunRequest(context={}))
+    if server_id not in runtime.mcp.accessible_servers(context):
         raise _http(404, "mcp_server_not_found", server_id)
     await runtime.mcp.close(server_id)
     specs = [

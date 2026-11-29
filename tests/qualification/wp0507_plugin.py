@@ -5,13 +5,16 @@ from __future__ import annotations
 import pytest
 
 from qualification.helpers import Agcore
-from qualification.wp0507_stack import Stack
+from qualification.wp0507_stack import QualificationStackUnavailable, Stack
 
 
 @pytest.fixture(scope="session")
 def stack(tmp_path_factory):
     root = tmp_path_factory.mktemp("wp0507_live")
-    live = Stack(root)
+    try:
+        live = Stack(root)
+    except QualificationStackUnavailable as exc:
+        pytest.skip(str(exc))
     live.start()
     try:
         yield live
