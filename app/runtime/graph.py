@@ -7,6 +7,7 @@ from app.runtime.state import AgentState
 from app.runtime.public_grounding import public_outline_calls, public_section_calls, public_chunk_calls, public_grounded_messages
 from app.schemas.gateway import GatewayMessage, ToolCall, ToolDefinition, ToolFunctionDefinition
 from app.tools.dispatcher import dispatcher
+from app.schemas.agent import ToolExecutionTrace
 from app.tools.registry import registry
 from app.adapters.document import document_owner_id, tool_token_budget
 from app.core.auth import current_run_workspace_binding
@@ -448,6 +449,9 @@ async def tool_node(
     approvals_token = current_run_approvals.set(frozenset(state.approvals or ()))
     conv_token = current_run_conversation_id.set(state.conversation_id)
     workspace_token = current_run_workspace_binding.set(state.workspace_binding)
+    # WO-UAT-01 WP-05: no identical retry of a failed call, no detour around a denial.
+    from app.runtime.recovery import screen as _screen_calls
+    calls, refused_calls = _screen_calls(state.traces, calls)
     try:
         results = await dispatcher.execute_batch(
             calls=calls,
@@ -500,6 +504,21 @@ async def tool_node(
         )
         if on_tool_event:
             await on_tool_event("completed", res, state.step_count)
+
+    for refused in refused_calls:
+        call = refused["call"]
+        try:
+            refused_args = json.loads(call.function.arguments) if isinstance(call.function.arguments, str) else dict(call.function.arguments or {})
+        except (TypeError, ValueError):
+            refused_args = {}
+        new_traces.append(ToolExecutionTrace(
+            step=state.step_count, tool_name=call.function.name, tool_call_id=call.id, arguments=refused_args,
+            status="failed", duration_ms=0, error_code=refused["code"], error_message=refused["payload"]["message"],
+        ))
+        new_messages.append(GatewayMessage(
+            role="tool", content=json.dumps(refused["payload"], ensure_ascii=False),
+            tool_call_id=call.id, name=call.function.name,
+        ))
 
     # R1-FIX-01.12: Record explicit rejected tool messages for any pending calls excluded from ValidatedAction
     for rej in unapproved_calls:
