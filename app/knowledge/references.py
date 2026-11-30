@@ -75,6 +75,8 @@ class _Strict(BaseModel):
 class ReferenceSourceType(str, Enum):
     WORKSPACE_FILE = "workspace_file"
     SESSION_ATTACHMENT = "session_attachment"
+    #: A document uploaded straight to AGTools (durable document analysis inputs).
+    AGTOOLS_DOCUMENT = "agtools_document"
 
 
 class AnalysisTarget(str, Enum):

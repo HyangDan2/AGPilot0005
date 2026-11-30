@@ -13,6 +13,9 @@ from .presentation import AnswerPresenter
 from .draft_stream import DraftStreamRenderer
 
 
+from app.runtime.tasks.coverage import analysis_evidence
+
+
 class TaskOrchestrator:
     def __init__(self, repository, documents, planner, writer, verifier, clock,
                  max_chunks=1000, max_models=500, max_seconds=7200, max_document_calls=5000,
@@ -78,7 +81,8 @@ class TaskOrchestrator:
                 'citations': self.presenter.citations(task), 'error_code': task.error_code,
                 'created_at': task.created_at, 'updated_at': task.updated_at,
                 'coverage_scope': task.plan.scope if task.plan else None,
-                'verified_groups': len(task.verified_groups)}
+                'verified_groups': len(task.verified_groups),
+                **analysis_evidence(task)}
 
     def get(self, job_id, owner, service):
         task = self.repository.load(job_id)
