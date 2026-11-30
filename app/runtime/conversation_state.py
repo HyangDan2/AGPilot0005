@@ -49,6 +49,10 @@ _CONTINUATION_WORDS = re.compile(
 _SUFFIX = re.compile(r"(해\s*줘|해주세요|해요|할게|해|줘|요|주세요)$")
 
 
+CONTINUE_MARKER = "사용자 메시지는 직전에 제안한 작업의 계속입니다."
+REREAD_MARKER = "이어 읽던 파일이 바뀌었습니다."
+
+
 def is_continuation(message: str) -> bool:
     """Short follow-ups such as 계속, ㅇㅇ, 다음 페이지, 나머지 항목도, ㅇㅇ 계속해줘."""
     text = (message or "").strip()
@@ -138,7 +142,7 @@ def revalidate(state: Dict[str, Any], *, workspace_id: Optional[str], resolve_fi
         if revision != doc.get("revision") or content_hash != doc.get("content_hash"):
             notes.append(f"stale_reference: {doc.get('name') or doc['file_id']} changed; read it again from the start")
             doc = {**doc, "revision": revision, "content_hash": content_hash, "next_cursor": None,
-                   "last_range": None, "stale": True}
+                   "last_range": None, "next_pages": None, "stale": True}
         kept.append(doc)
     pending = state.get("pending")
     if pending and pending.get("file_id") not in {d["file_id"] for d in kept if not d.get("stale")}:
@@ -155,22 +159,33 @@ def context_message(state: Dict[str, Any], notes: List[str], user_message: str) 
     for doc in documents:
         position = "처음부터 다시 읽어야 함" if doc.get("stale") else (
             f"마지막 범위 {json.dumps(doc.get('last_range'), ensure_ascii=False)}, "
-            + ("이어 읽기 가능 next_cursor=" + doc["next_cursor"] if doc.get("next_cursor") else "끝까지 읽음")
+            + ("이어 읽기 가능 next_cursor=" + doc["next_cursor"] if doc.get("next_cursor")
+               else f"다음 미독 페이지 {doc['next_pages']}" if doc.get("next_pages") else "끝까지 읽음")
         )
         lines.append(f"- {doc.get('name')} (file_id={doc['file_id']}, rev {doc.get('revision')}): {position}")
     lines.extend(f"- 주의: {note}" for note in notes)
     pending = state.get("pending")
     if is_continuation(user_message):
         if pending:
+            where = (f"cursor={pending['cursor']}" if pending.get("cursor")
+                     else f"page_range={pending.get('page_range')}")
             lines.append(
-                "사용자 메시지는 직전에 제안한 작업의 계속입니다. 파일을 다시 찾지 말고 "
+                CONTINUE_MARKER + " 파일을 다시 찾지 말고 "
                 f"workspace_read_file(workspace_id={state.get('workspace_id')}, file_id={pending['file_id']}, "
-                f"cursor={pending['cursor']})로 다음 범위를 읽고, 이미 다룬 부분은 반복하지 마세요."
+                f"{where})로 다음 범위를 읽고, 이미 다룬 부분은 반복하지 마세요."
+            )
+        elif [d for d in documents if d.get("stale")]:
+            changed = [d for d in documents if d.get("stale")][-1]
+            lines.append(
+                f"{REREAD_MARKER} 이전 읽기 위치는 쓸 수 없습니다. workspace_read_file(workspace_id={state.get('workspace_id')}, "
+                f"file_id={changed['file_id']})로 바뀐 파일을 처음부터 다시 읽고, 파일이 바뀌었다는 사실을 먼저 알리세요."
             )
         elif len([d for d in documents if d.get("next_cursor")]) > 1:
             lines.append("이어 읽을 수 있는 문서가 여러 개입니다. 어느 문서를 계속할지 사용자에게 먼저 확인하세요.")
         else:
             lines.append("이어갈 작업이 명확하지 않으면 무엇을 계속할지 사용자에게 확인하세요.")
+    if is_continuation(user_message):
+        lines.append("문서 내용은 이번 실행에서 도구로 읽은 결과만 답하세요. 읽지 않은 페이지의 내용을 짐작해 쓰지 마세요.")
     lines.append("파일 삭제·덮어쓰기·외부 실행은 이 상태와 무관하게 별도 승인이 필요합니다.")
     return "\n".join(lines)
 
@@ -191,6 +206,16 @@ def _tool_results(messages) -> List[Dict[str, Any]]:
     return out
 
 
+def _next_pages(result: Dict[str, Any]) -> Optional[str]:
+    """A page-range read that ended before the last page leaves the next page unread."""
+    rng, total = result.get("range") or {}, result.get("total") or {}
+    try:
+        end, pages = int(rng.get("end")), int(total.get("pages"))
+    except (TypeError, ValueError):
+        return None
+    return str(end + 1) if rng.get("unit") == "pages" and end < pages else None
+
+
 def update_after_run(state: Dict[str, Any], *, workspace_id: Optional[str], messages, final_answer: str) -> Dict[str, Any]:
     state = dict(state or {"workspace_id": workspace_id, "documents": [], "pending": None})
     state["workspace_id"] = workspace_id
@@ -202,16 +227,19 @@ def update_after_run(state: Dict[str, Any], *, workspace_id: Optional[str], mess
             "file_id": result["file_id"], "name": result.get("name"), "revision": result.get("revision"),
             "content_hash": result.get("content_hash"), "last_range": result.get("range"),
             "reader_mode": result.get("reader_mode"), "next_cursor": result.get("next_cursor"), "stale": False,
+            "next_pages": None if result.get("next_cursor") else _next_pages(result),
         }
         documents[doc["file_id"]] = doc
         if doc["file_id"] in order:
             order.remove(doc["file_id"])
         order.append(doc["file_id"])
-        last_with_more = doc if doc["next_cursor"] else (None if last_with_more and last_with_more["file_id"] == doc["file_id"] else last_with_more)
+        more = doc["next_cursor"] or doc["next_pages"]
+        last_with_more = doc if more else (None if last_with_more and last_with_more["file_id"] == doc["file_id"] else last_with_more)
     state["documents"] = [documents[f] for f in order][-MAX_DOCUMENTS:]
     if last_with_more:
         state["pending"] = {"kind": "continue_reading", "file_id": last_with_more["file_id"],
-                            "cursor": last_with_more["next_cursor"], "offered_at": time.time(),
+                            "cursor": last_with_more["next_cursor"], "page_range": last_with_more.get("next_pages"),
+                            "offered_at": time.time(),
                             "answer_offered": bool(re.search(r"(계속|나머지|이어서|더 볼까|진행할까)", final_answer or ""))}
         state["task_state"] = "in_progress"
     elif _tool_results(messages):

@@ -160,7 +160,8 @@ TOOL_MANIFEST: Dict[str, Any] = {
             "description": (
                 "파일 원본을 토큰 예산 안에서 읽습니다. PDF·DOCX·PPTX·XLSX는 색인이 없어도 원본을 직접 파싱합니다. "
                 "page_range로 PDF 페이지를, start_chunk로 색인 청크를 지정합니다. has_more가 true이면 "
-                "next_cursor를 그대로 넘겨 이어 읽습니다(검색 결과는 문서 전체를 읽었다는 뜻이 아닙니다). (읽기 전용)"
+                "next_cursor를 그대로 넘겨 이어 읽습니다(검색 결과는 문서 전체를 읽었다는 뜻이 아닙니다). "
+                "페이지 본문·수치·요약은 이 도구로 먼저 읽습니다. (읽기 전용)"
             ),
             "input_schema": _schema(
                 {
@@ -199,7 +200,8 @@ TOOL_MANIFEST: Dict[str, Any] = {
             "name": "workspace_view_page",
             "purpose": "inspect",
             "description": (
-                "PDF의 한 페이지(또는 이미지 파일)를 렌더링해 Vision으로 확인합니다. 그림·표·도형·스캔 페이지용입니다. "
+                "PDF의 한 페이지(또는 이미지 파일)를 렌더링해 Vision으로 확인합니다. 그림·도형·스캔 페이지처럼 "
+                "workspace_read_file로 텍스트를 얻을 수 없는 내용에만 씁니다. 본문 읽기·요약에는 쓰지 마세요. "
                 "region=[x0,y0,x1,y1](0~1 비율)로 일부만 볼 수 있습니다. Vision을 쓸 수 없으면 vision_unavailable을 "
                 "반환하며, 그때는 그림 내용을 추측해 설명하지 마세요. (읽기 전용)"
             ),

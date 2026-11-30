@@ -232,7 +232,10 @@ async def model_node(
     label_options = {'on_model_label': capture_label} if isinstance(client, AIGatewayClient) else {}
     allow_tools = (not disable_tools) and (not public_grounding) and state.tool_call_count < state.max_tool_calls
     call_tools = tools if allow_tools else None
-    call_choice = ("required" if first_document_step else "auto") if allow_tools else "none"
+    # A continuation the user accepted is answered from a fresh read, never from memory: a live model
+    # otherwise wrote the "next page" from its earlier answers (WO-UAT-01 live UAT-02).
+    first_continuation_step = bool(state.continuation_required) and state.tool_call_count == 0
+    call_choice = ("required" if first_document_step or first_continuation_step else "auto") if allow_tools else "none"
     effective_effort = reasoning_effort_override if reasoning_effort_override is not None else state.reasoning_effort
 
     import inspect

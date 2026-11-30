@@ -488,11 +488,16 @@ class AgentRunner:
                 tenant_id, owner_id, service_id, (req.conversation_id or "").strip() or None,
                 workspace_id, caller_scope, req.message,
             )
-            if continuity_line:
-                messages.append(GatewayMessage(role="system", content=continuity_line))
             for message in req.history:
                 if message.get("role") in ("user", "assistant"):
                     messages.append(GatewayMessage(role=message["role"], content=message.get("content", "")))
+            # After the history, next to the new message: placed before it, a live model followed the
+            # pattern of its own earlier answers and invented the next page instead of reading it.
+            if continuity_line:
+                messages.append(GatewayMessage(role="system", content=continuity_line))
+            from app.runtime.conversation_state import CONTINUE_MARKER, REREAD_MARKER
+            continuation_required = bool(continuity_line) and (
+                CONTINUE_MARKER in continuity_line or REREAD_MARKER in continuity_line)
             messages.append(GatewayMessage(role="user", content=req.message))
 
             initial_state = AgentState(
@@ -520,6 +525,7 @@ class AgentRunner:
                 max_tool_calls=min(opts.max_tool_calls, get_runtime_config().max_tool_calls) if opts and opts.max_tool_calls else get_runtime_config().max_tool_calls,
                 stream=req.stream,
                 reasoning_effort=opts.reasoning_effort if opts else None,
+                continuation_required=continuation_required,
                 status="queued",
                 custom_client=custom_client,
             )

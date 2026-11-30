@@ -122,3 +122,68 @@ def test_runner_helpers_record_and_restore_against_the_real_workspace(tmp_path, 
         assert runner._conversation_continuity("default_tenant", "bob", "hd2ai-beta", "c1", ws, scope, "ㅇㅇ") is None
     finally:
         set_runtime(None)
+
+
+def page_read(file_id, end, total):
+    payload = {"status": "ok", "result": {"file_id": file_id, "name": "spec.pdf", "revision": 1,
+               "content_hash": "sha256:" + "a" * 64, "reader_mode": "direct_parse", "next_cursor": None,
+               "has_more": False, "range": {"unit": "pages", "start": end, "end": end}, "total": {"pages": total}}}
+    return GatewayMessage(role="tool", name="workspace_read_file", tool_call_id="t", content=json.dumps(payload))
+
+
+def test_live_uat02_page_by_page_read_continues_at_the_next_page():
+    """Found with the real model: page_range=1 finished its range, so there was no cursor and "ㅇㅇ"
+    produced invented page-2 content. The next unread page must become the pending position."""
+    state = cs.update_after_run({}, workspace_id="ws", messages=[page_read("f1", 1, 5)],
+                                final_answer="1페이지 요약입니다. 2페이지부터 계속 읽을까요?")
+    assert state["pending"]["page_range"] == "2" and state["pending"]["cursor"] is None
+    line = cs.context_message(state, [], "ㅇㅇ")
+    assert "file_id=f1, page_range=2" in line
+    assert "짐작해 쓰지 마세요" in line
+
+
+def test_last_page_read_leaves_nothing_pending():
+    state = cs.update_after_run({}, workspace_id="ws", messages=[page_read("f1", 5, 5)], final_answer="")
+    assert state["pending"] is None and state["documents"][0]["next_pages"] is None
+
+
+def test_a_changed_file_drops_the_page_position():
+    state = cs.update_after_run({}, workspace_id="ws", messages=[page_read("f1", 1, 5)], final_answer="")
+    state, notes = cs.revalidate(state, workspace_id="ws", resolve_file=lambda ws, f: (2, "sha256:" + "b" * 64))
+    assert state["pending"] is None and state["documents"][0]["next_pages"] is None and notes
+
+
+@pytest.mark.asyncio
+async def test_live_uat02_accepted_continuation_must_call_a_tool_first():
+    """Prompt guidance alone did not stop a live model from inventing the next page; the first model
+    call of an accepted continuation therefore requires a tool, and only that first call."""
+    from unittest.mock import AsyncMock
+
+    from app.runtime.graph import model_node
+    from app.runtime.state import AgentState
+
+    client = AsyncMock()
+    client.execute.return_value = ("done", [], "stop")
+    state = AgentState(run_id="r1", service_id="hd2ai-beta", continuation_required=True,
+                       messages=[GatewayMessage(role="user", content="ㅇㅇ")], custom_client=client)
+    await model_node(state)
+    assert client.execute.await_args.kwargs["tool_choice"] == "required"
+
+    state.tool_call_count = 1
+    await model_node(state)
+    assert client.execute.await_args.kwargs["tool_choice"] == "auto"
+
+    plain = AgentState(run_id="r2", service_id="hd2ai-beta",
+                       messages=[GatewayMessage(role="user", content="안녕")], custom_client=client)
+    await model_node(plain)
+    assert client.execute.await_args.kwargs["tool_choice"] == "auto"
+
+
+def test_live_uat07_continuing_a_changed_file_forces_a_fresh_read():
+    """Live UAT-07: after the file changed, "계속" lost its pending position and the model invented page 3.
+    A continuation over a changed file must say so and re-read it from the start."""
+    state = cs.update_after_run({}, workspace_id="ws", messages=[page_read("f1", 2, 5)], final_answer="")
+    state, notes = cs.revalidate(state, workspace_id="ws", resolve_file=lambda ws, f: (2, "sha256:" + "b" * 64))
+    line = cs.context_message(state, notes, "계속")
+    assert cs.REREAD_MARKER in line and "file_id=f1" in line and cs.CONTINUE_MARKER not in line
+    assert cs.REREAD_MARKER not in (cs.context_message(state, notes, "표 3을 새로 비교해 줘") or "")

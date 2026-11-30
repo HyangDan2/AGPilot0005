@@ -27,6 +27,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -160,7 +161,7 @@ class Stack:
 
     def headers(self, ctype="application/json"):
         return {"X-HD2Lab-User": OWNER, "X-HD2Lab-Service": SERVICE, "X-HD2Lab-Tenant": TENANT,
-                "X-HD2Lab-Role": "admiral", "X-Trusted-Proxy-Secret": self.proxy_secret, "Content-Type": ctype}
+                "X-HD2Lab-Role": "user", "X-Trusted-Proxy-Secret": self.proxy_secret, "Content-Type": ctype}
 
     def call(self, method, path, body=None, raw=None, ctype="application/json"):
         data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
@@ -202,9 +203,14 @@ def spec_pdf() -> bytes:
     return buf.getvalue()
 
 
+HISTORY: dict = {}
+
+
 def run_turn(stack, conversation, message, workspace_id=None, refs=None):
+    # Same as the HD2AI client (hd2ai-shared/conversation.ts): the last 16 user/assistant messages.
+    history = HISTORY.setdefault(conversation, [])
     body = {"agent_id": "general-agent", "message": message, "stream": False, "conversation_id": conversation,
-            "session_id": conversation, "history": [], "context_refs": refs or [],
+            "session_id": conversation, "history": list(history[-16:]), "context_refs": refs or [],
             "options": {"reasoning_effort": "off"}}
     if workspace_id:
         body.update({"workspace_id": workspace_id, "bind_workspace": True})
@@ -212,14 +218,26 @@ def run_turn(stack, conversation, message, workspace_id=None, refs=None):
     if status >= 400:
         return {"status": "http_" + str(status), "error": run}
     run_id = run["run_id"]
-    for _ in range(300):
-        status, run = stack.call("GET", f"/api/v1/agent/runs/{run_id}")
-        if run.get("status") not in ("queued", "running", "planning", "verifying"):
+    http_status = None
+    for _ in range(600):
+        http_status, run = stack.call("GET", f"/api/v1/agent/runs/{run_id}?conversation_id={urllib.parse.quote(conversation)}")
+        if http_status == 200 and run.get("status") not in ("queued", "running", "planning", "verifying"):
             break
         time.sleep(1)
-    return {"run_id": run_id, "status": run.get("status"), "answer": run.get("answer"), "error": run.get("error"),
+    history.extend([{"role": "user", "content": message}, {"role": "assistant", "content": run.get("answer") or ""}])
+    return {"run_id": run_id, "http": http_status, "status": run.get("status"), "answer": run.get("answer"),
+            "error": run.get("error") or (run.get("detail") if http_status != 200 else None),
             "traces": [{"tool": t["tool_name"], "args": t.get("arguments"), "status": t["status"],
                         "error": t.get("error_code")} for t in run.get("traces") or []]}
+
+
+def resumes(args):
+    """Continued from the saved position: a server cursor, or a page range after page 1."""
+    args = args or {}
+    if args.get("cursor"):
+        return True
+    first = str(args.get("page_range") or "").split(",")[0].split("-")[0].strip()
+    return first.isdigit() and int(first) > 1
 
 
 def tools(turn):
@@ -270,7 +288,7 @@ def main():
         record("UAT-02 multi-turn continuation", {
             "first_turn_read": "workspace_read_file" in tools(t2a),
             "yes_continues_reading": "workspace_read_file" in tools(t2b),
-            "yes_uses_cursor": any((t["args"] or {}).get("cursor") for t in t2b["traces"] if t["tool"] == "workspace_read_file"),
+            "yes_reads_next_range": any(resumes(t["args"]) for t in t2b["traces"] if t["tool"] == "workspace_read_file"),
             "no_file_rediscovery": "workspace_find_files" not in tools(t2b),
         }, [t2a, t2b])
 
@@ -297,20 +315,20 @@ def main():
         t7 = run_turn(stack, "uat-c2", "계속", workspace_id)
         stale_read = [t for t in t7["traces"] if t["tool"] == "workspace_read_file"]
         record("UAT-07 reference invalidation", {
+            "changed_file_reread": bool(stale_read),
             "old_cursor_not_reused_successfully": not any(
-                (t["args"] or {}).get("cursor") and t["status"] == "completed" and t["error"] is None
-                and False for t in stale_read),
+                (t["args"] or {}).get("cursor") and t["status"] == "completed" for t in stale_read),
             "turn_finished": t7["status"] in ("completed", "partial", "needs_input"),
         }, [t7])
 
         # UAT-09: server restart, continuity restored
-        run_turn(stack, "uat-c9", "spec.pdf를 처음부터 조금만 읽고 다음을 계속할지 물어봐.", workspace_id)
+        t9a = run_turn(stack, "uat-c9", "spec.pdf를 처음부터 조금만 읽고 다음을 계속할지 물어봐.", workspace_id)
         stack.restart("agcore")
         t9 = run_turn(stack, "uat-c9", "계속", workspace_id)
         record("UAT-09 restore after restart", {
             "continued_after_restart": "workspace_read_file" in tools(t9),
-            "used_cursor": any((t["args"] or {}).get("cursor") for t in t9["traces"] if t["tool"] == "workspace_read_file"),
-        }, [t9])
+            "resumed_not_restarted": any(resumes(t["args"]) for t in t9["traces"] if t["tool"] == "workspace_read_file"),
+        }, [t9a, t9])
     finally:
         evidence["finished_at"] = time.time()
         Path(args.out).write_text(json.dumps(evidence, ensure_ascii=False, indent=1))
