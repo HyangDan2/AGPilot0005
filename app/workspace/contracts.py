@@ -141,6 +141,11 @@ class WorkspaceErrorCode(str, Enum):
     PATCH_CONFLICT = "patch_conflict"
     SECTION_NOT_FOUND = "section_not_found"
     CAPABILITY_DENIED = "capability_denied"
+    # WO-UAT-01 WP-05: reader / navigation failures that had no canonical code yet.
+    TEXT_NOT_AVAILABLE = "text_not_available"
+    PARSER_FAILED = "parser_failed"
+    CURSOR_INVALID = "cursor_invalid"
+    STALE_REFERENCE = "stale_reference"
 
 
 ERROR_STATUS: Dict[WorkspaceErrorCode, int] = {
@@ -170,6 +175,10 @@ ERROR_STATUS: Dict[WorkspaceErrorCode, int] = {
     WorkspaceErrorCode.SECTION_NOT_FOUND: 404,
     WorkspaceErrorCode.CAPABILITY_DENIED: 403,
     WorkspaceErrorCode.FORBIDDEN: 403,
+    WorkspaceErrorCode.TEXT_NOT_AVAILABLE: 422,
+    WorkspaceErrorCode.PARSER_FAILED: 502,
+    WorkspaceErrorCode.CURSOR_INVALID: 400,
+    WorkspaceErrorCode.STALE_REFERENCE: 409,
 }
 
 

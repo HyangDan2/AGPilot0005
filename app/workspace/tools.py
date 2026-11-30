@@ -36,6 +36,7 @@ from app.workspace.contracts import (
 )
 from app.workspace.ingest import STRUCTURED_EXTENSIONS
 from app.workspace.manager import WorkspaceFailure, WorkspaceManager
+from app.workspace.reader import DocumentReader, ReaderError
 from app.workspace.retrieval import WorkspaceRetriever
 from app.workspace.textutil import estimate_tokens
 
@@ -155,16 +156,25 @@ TOOL_MANIFEST: Dict[str, Any] = {
         {
             "name": "workspace_read_file",
             "purpose": "inspect",
-            "description": "파일 본문을 토큰 예산 안에서 읽습니다. 리비전을 지정하면 과거 리비전을 읽습니다. (읽기 전용)",
+            "description": (
+                "파일 원본을 토큰 예산 안에서 읽습니다. PDF·DOCX·PPTX·XLSX는 색인이 없어도 원본을 직접 파싱합니다. "
+                "page_range로 PDF 페이지를, start_chunk로 색인 청크를 지정합니다. has_more가 true이면 "
+                "next_cursor를 그대로 넘겨 이어 읽습니다(검색 결과는 문서 전체를 읽었다는 뜻이 아닙니다). (읽기 전용)"
+            ),
             "input_schema": _schema(
                 {
                     "workspace_id": _WS,
                     "file_id": _FILE,
                     "path": _PATH,
                     "revision": {"type": "integer", "minimum": 1},
-                    "include_indexed_text": {"type": "boolean", "description": "바이너리 파일의 현재 리비전에 대해 색인된 본문을 읽습니다."},
+                    "mode": {"type": "string", "enum": ["auto", "raw_text", "indexed_chunks", "direct_parse"], "default": "auto"},
+                    "page_range": {"type": "string", "description": "PDF 물리 페이지(1부터). 예: 3, 3-5, 1,4-6"},
+                    "start_chunk": {"type": "integer", "minimum": 0},
+                    "max_chunks": {"type": "integer", "minimum": 1, "maximum": 50, "default": 8},
+                    "cursor": {"type": "string", "description": "이전 응답의 next_cursor"},
+                    "include_indexed_text": {"type": "boolean", "description": "(호환) mode=indexed_chunks와 같습니다."},
                     "max_tokens": {"type": "integer", "minimum": 64, "maximum": 32000},
-                    "offset_chars": {"type": "integer", "minimum": 0, "default": 0},
+                    "offset_chars": {"type": "integer", "minimum": 0, "default": 0, "description": "(호환) 텍스트 파일 문자 오프셋"},
                 },
                 ["workspace_id"],
             ),
@@ -175,6 +185,12 @@ TOOL_MANIFEST: Dict[str, Any] = {
                 "content_hash": {"type": "string"},
                 "text": {"type": "string"},
                 "truncated": {"type": "boolean"},
+                "reader_mode": {"type": "string"},
+                "has_more": {"type": "boolean"},
+                "next_cursor": {"type": ["string", "null"]},
+                "range": {"type": "object"},
+                "total": {"type": "object"},
+                "pages": {"type": "array", "items": {"type": "object"}},
             }},
             "side_effects": "none",
         },
@@ -463,11 +479,27 @@ class WorkspaceToolAdapter:
         retriever: WorkspaceRetriever,
         assembler: ContextAssembler,
         settings: Optional[Any] = None,
+        agtools: Optional[Any] = None,
     ) -> None:
         self.manager = manager
         self.retriever = retriever
         self.assembler = assembler
         self.settings = settings
+        self._agtools = agtools
+        self.reader = DocumentReader(manager.store, self._parse_inline)
+
+    def _parse_inline(self, *, name, mime_type, data, pages, cursor, max_chars):
+        """AGTools dk/v1 read-inline: parse the original bytes without storing or indexing them."""
+        from app.knowledge.contracts import ReadMode, ReadRequest
+        from app.knowledge.providers import AgtoolsProvider
+
+        if self._agtools is None:
+            self._agtools = AgtoolsProvider()
+        request = ReadRequest(
+            document_id="ws-inline-read", mode=ReadMode.PAGES if pages else ReadMode.FULL,
+            pages=pages, cursor=cursor, max_chars=max_chars,
+        )
+        return self._agtools.read_inline(name=name, mime_type=mime_type, data=data, request=request)
 
     # -- manifest ----------------------------------------------------------------
     @staticmethod
@@ -629,43 +661,19 @@ class WorkspaceToolAdapter:
             context.scope,
             revision=int(arguments["revision"]) if arguments.get("revision") else None,
         )
-        structured = (
-            PurePosixPath(identity.name).suffix.lower() in STRUCTURED_EXTENSIONS
-            or identity.mime_type in STRUCTURED_EXTENSIONS.values()
-        )
-        text = None if structured else content.text
-        if (
-            text is None and arguments.get("include_indexed_text")
-            and content.revision == identity.revision
-            and "sha256:" + hashlib.sha256(content.bytes).hexdigest() == content.content_hash
-        ):
-            chunks = self.manager.store.chunks_for_file(identity.file_id, revision=content.revision, limit=4)
-            text = "\n\n".join(
-                sanitize_document_text(chunk["content"])
-                for chunk in chunks
-                if chunk["workspace_id"] == workspace_id
-            ) or None
-        if text is None:
-            return {
-                "file_id": identity.file_id,
-                "path": relative_path_of(identity),
-                "name": identity.name,
-                "revision": content.revision,
-                "content_hash": content.content_hash,
-                "binary": True,
-                "text": "",
-                "truncated": False,
-            }
-        offset = max(0, int(arguments.get("offset_chars") or 0))
-        total_chars = len(text)
-        injection_hits = detect_injection(text)
-        text = text[offset:]
-        tokens = estimate_tokens(text)
-        clipped = tokens > max_tokens
-        truncated = structured or content.text is None or clipped
-        if clipped:
-            ratio = max_tokens / float(tokens)
-            text = text[: max(80, int(len(text) * ratio))].rstrip() + " …"
+        if arguments.get("include_indexed_text") and not arguments.get("mode"):
+            arguments = {**arguments, "mode": "indexed_chunks"}  # backward compatible flag
+        try:
+            result = self.reader.read(
+                identity=identity,
+                content=content,
+                workspace_id=workspace_id,
+                arguments=arguments,
+                max_tokens=max_tokens,
+                sanitize=sanitize_document_text,
+            )
+        except ReaderError as exc:
+            raise WorkspaceFailure(exc.code, exc.message, file_id=identity.file_id, **exc.context) from None
         return {
             "file_id": identity.file_id,
             "path": relative_path_of(identity),
@@ -674,11 +682,9 @@ class WorkspaceToolAdapter:
             "revision": content.revision,
             "revision_status": content.revision_status.value,
             "content_hash": content.content_hash,
-            "text": text,
-            "truncated": truncated,
-            "total_chars": total_chars,
-            "next_offset_chars": offset + len(text) if clipped else None,
-            "injection_suspected": injection_hits,
+            "index_status": getattr(identity.index_status, "value", identity.index_status),
+            **result,
+            "injection_suspected": detect_injection(result.get("text") or ""),
         }
 
     def _workspace_search_text(self, arguments: Dict[str, Any], context: ToolInvocationContext) -> Dict[str, Any]:
