@@ -85,6 +85,49 @@ def _reference_system_message(resolution: ReferenceResolution) -> str:
         )
     return " ".join(lines)
 
+
+def _conversation_continuity(tenant_id, owner_id, service_id, conversation_id, workspace_id, scope, message):
+    """Load, re-validate and render the conversation's task state (WP-04). Never raises."""
+    from app.runtime import conversation_state as cs
+
+    key = cs.scope_key(tenant_id, owner_id, service_id, conversation_id)
+    if key is None:
+        return None
+    try:
+        store = cs.store()
+        state = store.load(key)
+        if not state:
+            return None
+
+        def resolve(ws, file_id):
+            from app.workspace.runtime import get_runtime
+
+            identity = get_runtime().manager.get_file_metadata(ws, file_id, scope)
+            return identity.revision, identity.content_hash
+
+        state, notes = cs.revalidate(state, workspace_id=workspace_id, resolve_file=resolve)
+        store.save(key, state)
+        return cs.context_message(state, notes, message)
+    except Exception:  # continuity is an aid: a broken store must not fail the run
+        return None
+
+
+def _record_conversation_continuity(state) -> None:
+    from app.runtime import conversation_state as cs
+
+    key = cs.scope_key(state.tenant_id, state.owner_id, state.service_id, state.conversation_id)
+    if key is None:
+        return
+    try:
+        store = cs.store()
+        updated = cs.update_after_run(
+            store.load(key), workspace_id=state.workspace_id, messages=state.messages,
+            final_answer=state.final_answer or "",
+        )
+        store.save(key, updated)
+    except Exception:
+        pass
+
 class DocumentReferenceError(ValueError):
     pass
 
@@ -440,6 +483,13 @@ class AgentRunner:
                     total_input_budget_tokens=int(settings.CONTEXT_BUDGET_TOKENS),
                 )
             )
+            # WO-UAT-01 WP-04: server-side reading position and pending continuation, re-validated.
+            continuity_line = _conversation_continuity(
+                tenant_id, owner_id, service_id, (req.conversation_id or "").strip() or None,
+                workspace_id, caller_scope, req.message,
+            )
+            if continuity_line:
+                messages.append(GatewayMessage(role="system", content=continuity_line))
             for message in req.history:
                 if message.get("role") in ("user", "assistant"):
                     messages.append(GatewayMessage(role=message["role"], content=message.get("content", "")))
@@ -572,6 +622,7 @@ class AgentRunner:
                 return
             session.finished_at = time.time()
             if state.status in ("completed", "partial"):
+                _record_conversation_continuity(state)
                 session.fence.try_finalize(state.status)
                 coverage = state.evidence
                 terminal_payload = {
