@@ -697,7 +697,10 @@ class AgentRunner:
                 state.status = "failed"
                 empty_answer = isinstance(e, RuntimeError) and str(e) == "Public document answer was empty"
                 provider_status = re.match(r"Model Provider Error \((\d{3})\)", str(e))
-                state.error = {
+                from app.runtime.public_errors import public_error
+
+                normalized = public_error(e) if not (empty_answer or provider_status) else None
+                state.error = normalized or {
                     "code": "model_empty_response" if empty_answer else "internal_error",
                     "message": ("모델이 문서 답변을 반환하지 않았습니다." if empty_answer
                                 else f"Model Provider Error ({provider_status.group(1)})" if provider_status
