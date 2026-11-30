@@ -1172,6 +1172,14 @@ class WorkspaceStore:
                 ).fetchall()
             ]
 
+    def chunks_by_ids(self, chunk_ids: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+        if not chunk_ids:
+            return {}
+        marks = ",".join("?" for _ in chunk_ids)
+        with self.read() as conn:
+            rows = conn.execute(f"SELECT * FROM workspace_chunk WHERE chunk_id IN ({marks})", tuple(chunk_ids)).fetchall()
+        return {row["chunk_id"]: dict(row) for row in rows}
+
     def chunk_window(
         self, file_id: str, revision: int, start: int, limit: int
     ) -> Tuple[List[Dict[str, Any]], int]:

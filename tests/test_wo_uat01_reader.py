@@ -200,3 +200,50 @@ def test_unknown_mode_and_bad_page_range_are_invalid_request(env):
     file_id = _upload(manager, ws, "y.pdf")
     assert _read(tools, ws, file_id=file_id, mode="magic")["error"]["code"] == "invalid_request"
     assert _read(tools, ws, file_id=file_id, page_range="5-2")["error"]["code"] == "invalid_request"
+
+
+def _retrieval_tools(manager, settings_root):
+    from app.workspace.citations import CitationService
+    from app.workspace.context import ContextAssembler
+    from app.workspace.retrieval import WorkspaceRetriever
+
+    settings = manager.settings
+    embedder = LocalHashEmbeddingProvider(settings)
+    retriever = WorkspaceRetriever(manager.store, settings, embedder)
+    assembler = ContextAssembler(manager.store, settings, retriever, CitationService(manager.store))
+    return WorkspaceToolAdapter(manager, retriever, assembler, agtools=FakeAgtools())
+
+
+def test_uat04_search_hit_is_read_through_its_cursor_with_neighbours(env, tmp_path):
+    manager, _, ws, _, indexer = env
+    tools = _retrieval_tools(manager, tmp_path)
+    paragraphs = [f"일반 설명 단락 {i}" for i in range(6)]
+    paragraphs[3] = "평가 항목 안전성 기준: 누설 전류 0.5mA 이하"
+    file_id = _upload(manager, ws, "spec.md", "\n\n".join(paragraphs).encode())
+    indexer.run_pending(limit=10, workspace_id=ws)
+    ctx = ToolInvocationContext(scope=Scope(), context_budget=32000)
+
+    found = tools.invoke("workspace_retrieve", {"workspace_id": ws, "query": "안전성 기준 누설 전류",
+                                                "mode": "keyword", "file_id": file_id, "neighbor_chunks": 1}, ctx)
+    assert found["status"] == "ok", found
+    hit = found["result"]["retrieved"][0]
+    assert hit["chunk_index"] == 3 and hit["document_ref"].startswith(f"workspace:{file_id}@")
+    assert hit["citation_ref"] and hit["read_cursor"]
+    assert {n["chunk_index"] for n in hit["neighbor_chunks"]} == {2, 4}
+    assert found["result"]["coverage_note"] == "search_results_are_excerpts"
+
+    read = tools.invoke("workspace_read_file", {"workspace_id": ws, "file_id": file_id, "cursor": hit["read_cursor"]}, ctx)
+    result = read["result"]
+    assert result["reader_mode"] == "indexed_chunks"
+    assert result["chunks"][0]["chunk_index"] == 2 and "누설 전류" in result["text"]
+
+
+def test_search_with_no_hits_is_flagged_not_reported_as_absent_content(env, tmp_path):
+    manager, _, ws, _, indexer = env
+    tools = _retrieval_tools(manager, tmp_path)
+    _upload(manager, ws, "a.md", "전혀 관계없는 내용".encode())
+    indexer.run_pending(limit=10, workspace_id=ws)
+    out = tools.invoke("workspace_retrieve", {"workspace_id": ws, "query": "존재하지않는토큰xyz", "mode": "keyword"},
+                       ToolInvocationContext(scope=Scope(), context_budget=32000))
+    assert out["result"]["no_search_results"] is True
+    assert out["result"]["coverage_note"] == "search_results_are_excerpts"

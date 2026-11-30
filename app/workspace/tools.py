@@ -227,8 +227,11 @@ TOOL_MANIFEST: Dict[str, Any] = {
                     "mode": {"type": "string", "enum": ["keyword", "vector", "hybrid"], "default": "hybrid"},
                     "top_k": {"type": "integer", "minimum": 1, "maximum": 50, "default": 8},
                     "file_ids": {"type": "array", "items": {"type": "string"}},
+                    "file_id": {"type": "string", "description": "(호환) file_ids의 단일 값"},
                     "token_budget": {"type": "integer", "minimum": 64, "maximum": 131072},
                     "include_context": {"type": "boolean", "default": True},
+                    "neighbor_chunks": {"type": "integer", "minimum": 0, "maximum": 3, "default": 0,
+                                        "description": "상위 결과마다 앞뒤 청크를 함께 돌려줍니다."},
                 },
                 ["workspace_id", "query"],
             ),
@@ -768,12 +771,15 @@ class WorkspaceToolAdapter:
         budget = int(requested) if requested else None
         if context.context_budget:
             budget = min(budget or int(context.context_budget), int(context.context_budget))
+        file_ids = list(arguments.get("file_ids") or [])
+        if arguments.get("file_id") and arguments["file_id"] not in file_ids:
+            file_ids.append(arguments["file_id"])  # WP-03: one contract for file_id / file_ids
         response = self.assembler.build(
             workspace_id,
             query,
             top_k=int(arguments.get("top_k") or 8),
             token_budget=budget,
-            file_ids=arguments.get("file_ids"),
+            file_ids=file_ids or None,
             mode=mode,
         )
         include_context = bool(arguments.get("include_context", True))
@@ -782,7 +788,56 @@ class WorkspaceToolAdapter:
         payload["citations"] = payload.get("sources", [])
         if not include_context:
             payload["context_text"] = ""
+        neighbors = max(0, min(int(arguments.get("neighbor_chunks") or 0), 3))
+        payload["retrieved"] = self._locate_hits(workspace_id, context, payload.get("retrieved") or [], neighbors)
+        # A hit is a pointer into a document, never proof the document was read in full.
+        payload["coverage_note"] = "search_results_are_excerpts"
+        if not payload["retrieved"]:
+            payload["no_search_results"] = True
         return payload
+
+    def _locate_hits(self, workspace_id, context, hits, neighbors):
+        """WP-03: give every hit a locator the reader accepts as-is, plus optional neighbours."""
+        from app.workspace.reader import encode_cursor
+
+        rows = self.manager.store.chunks_by_ids([hit["chunk_id"] for hit in hits])
+        files: Dict[str, Any] = {}
+        located = []
+        for rank, hit in enumerate(hits):
+            row = rows.get(hit["chunk_id"])
+            if row is None or row["workspace_id"] != workspace_id:
+                located.append(hit)
+                continue
+            record = files.get(hit["file_id"])
+            if record is None:
+                record = files[hit["file_id"]] = self.manager.store.get_file(workspace_id, hit["file_id"]) or {}
+            index = int(row["chunk_index"])
+            current = record.get("revision") == row["file_revision"]
+            item = {
+                **hit,
+                "document_ref": f"workspace:{hit['file_id']}@{row['file_revision']}",
+                "chunk_index": index,
+                "char_range": [row.get("offset_start"), row.get("offset_end")],
+                "pdf_page_number": row.get("page_number"),
+                "citation_ref": row.get("citation_id"),
+                "revision_current": current,
+                # Pass straight to workspace_read_file as {"file_id", "cursor"}: reads from this chunk.
+                "read_cursor": encode_cursor(
+                    hit["file_id"], row["file_revision"], record.get("content_hash") or "",
+                    "indexed_chunks", {"chunk": max(0, index - neighbors)},
+                ) if current and record.get("content_hash") else None,
+            }
+            if neighbors and rank < 5:
+                window, _ = self.manager.store.chunk_window(
+                    hit["file_id"], row["file_revision"], max(0, index - neighbors), 2 * neighbors + 1
+                )
+                item["neighbor_chunks"] = [
+                    {"chunk_index": n["chunk_index"], "chunk_id": n["chunk_id"],
+                     "pdf_page_number": n.get("page_number"), "text": sanitize_document_text(n["content"])[:1200]}
+                    for n in window if n["chunk_index"] != index and n["workspace_id"] == workspace_id
+                ]
+            located.append(item)
+        return located
 
     # -- write tools --------------------------------------------------------------
     def _workspace_create_file(self, arguments: Dict[str, Any], context: ToolInvocationContext) -> Dict[str, Any]:
