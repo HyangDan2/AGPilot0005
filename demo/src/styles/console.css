@@ -168,7 +168,9 @@ body {
 /* Form Grid */
 .config-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  /* minmax(0, 1fr): a 1fr column's minimum is its content, so a mono input kept the column
+     wider than a 320px phone (WO-INT-03 UAT: mobile overflow). */
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 14px;
 }
 
@@ -176,6 +178,18 @@ body {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
+}
+
+.form-group > div {
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.form-input {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
 }
 
 .form-group.full-width {
@@ -513,7 +527,21 @@ body {
 /* Responsive */
 @media (max-width: 768px) {
   .config-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .mode-selector {
+    flex-wrap: wrap;
+  }
+  .radio-label {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  pre, code, .mono {
+    overflow-wrap: anywhere;
+  }
+  pre {
+    white-space: pre-wrap;
+    max-width: 100%;
   }
   .form-group.full-width {
     grid-column: span 1;
@@ -641,3 +669,23 @@ input[type="range"]::-moz-range-track {
   border-radius: 2px;
   background: var(--line-strong);
 }
+
+@media (max-width: 380px) {
+  .console-container {
+    padding-left: 12px;
+    padding-right: 12px;
+  }
+}
+
+/* WO-INT-03 UAT: failed steps are visibly failed; long names, arguments and answers never widen
+   the page past the viewport. */
+.step-item { min-width: 0; }
+.step-item > span { min-width: 0; overflow-wrap: anywhere; }
+.step-item.failed { color: var(--danger, #ef4444); }
+.response-container, .steps-list, .trace-details, .trace-card { min-width: 0; max-width: 100%; }
+.trace-top { display: flex; gap: 8px; justify-content: space-between; min-width: 0; }
+.trace-top > span:first-child { min-width: 0; overflow-wrap: anywhere; }
+.trace-json { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 100%; }
+.markdown-body { min-width: 0; overflow-wrap: anywhere; }
+.markdown-body pre { max-width: 100%; overflow-x: auto; }
+.markdown-body table { display: block; max-width: 100%; overflow-x: auto; }
