@@ -35,7 +35,8 @@ BASE_PATH = Path(__file__).resolve().parent.parent
 async def lifespan(_app: FastAPI):
     from app.config import validate_boot_configuration
     validate_boot_configuration()
-    await sync_contracts_from_gateway(gateway_client, [gateway_client.route, "hd2ai-admin", "hd2ai-public"])
+    # WO-INT-03: the HD2AI Admin route was retired; Beta and Public are the HD2AI routes.
+    await sync_contracts_from_gateway(gateway_client, list(dict.fromkeys([gateway_client.route, "hd2ai-beta", "hd2ai-public"])))
     await tool_policy.sync_all(registry)
     workspace = None
     try:
