@@ -130,6 +130,7 @@ def test_tool_manifest_defines_eleven_agent_tools_without_terminal():
         "workspace_find_files",
         "workspace_get_file_info",
         "workspace_read_file",
+        "workspace_view_page",
         "workspace_search_text",
         "workspace_retrieve",
         "workspace_create_file",
@@ -138,7 +139,7 @@ def test_tool_manifest_defines_eleven_agent_tools_without_terminal():
         "workspace_delete_file",
         "workspace_create_directory",
     ]
-    assert TOOL_MANIFEST["version"] == "r2-w/v1+a02"
+    assert TOOL_MANIFEST["version"] == "r2-w/v1+a02+uat01"
     for tool in TOOL_MANIFEST["tools"]:
         assert tool["input_schema"]["type"] == "object"
         assert tool["input_schema"]["additionalProperties"] is False
@@ -146,7 +147,7 @@ def test_tool_manifest_defines_eleven_agent_tools_without_terminal():
     write_tools = [t for t in TOOL_MANIFEST["tools"] if t["name"] in agent_module.WRITE_TOOLS]
     assert all(tool["side_effects"] == "none" for tool in read_tools)
     assert all(tool["side_effects"] != "none" for tool in write_tools)
-    assert len(read_tools) + len(write_tools) == 11
+    assert len(read_tools) + len(write_tools) == 12  # + workspace_view_page (WO-UAT-01)
     agent_module.assert_manifest_is_agent_only()
 
 

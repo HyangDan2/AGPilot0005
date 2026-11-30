@@ -146,6 +146,7 @@ class WorkspaceErrorCode(str, Enum):
     PARSER_FAILED = "parser_failed"
     CURSOR_INVALID = "cursor_invalid"
     STALE_REFERENCE = "stale_reference"
+    VISION_UNAVAILABLE = "vision_unavailable"
 
 
 ERROR_STATUS: Dict[WorkspaceErrorCode, int] = {
@@ -179,6 +180,7 @@ ERROR_STATUS: Dict[WorkspaceErrorCode, int] = {
     WorkspaceErrorCode.PARSER_FAILED: 502,
     WorkspaceErrorCode.CURSOR_INVALID: 400,
     WorkspaceErrorCode.STALE_REFERENCE: 409,
+    WorkspaceErrorCode.VISION_UNAVAILABLE: 503,
 }
 
 

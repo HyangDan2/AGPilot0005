@@ -507,6 +507,19 @@ class AgtoolsProvider:
             tenant=tenant,
         )
 
+    def vision_analyze_page(
+        self, *, name: str, mime_type: str, data: bytes, page: Optional[int], region, prompt: str,
+        tenant: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """WP-06: render one PDF page (or take one image), optionally crop, run vision. Not stored."""
+        return self._request(
+            "POST",
+            "/knowledge/vision/analyze-page",
+            json={"name": name, "mime_type": mime_type, "content_base64": base64.b64encode(data).decode("ascii"),
+                  "page": page, "region": region, "prompt": prompt},
+            tenant=tenant,
+        )
+
     def capability(self) -> ProviderCapability:
         try:
             manifest = self.manifest(refresh=True)

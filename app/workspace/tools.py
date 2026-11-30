@@ -40,13 +40,14 @@ from app.workspace.reader import DocumentReader, ReaderError
 from app.workspace.retrieval import WorkspaceRetriever
 from app.workspace.textutil import estimate_tokens
 
-TOOL_MANIFEST_VERSION = "r2-w/v1+a02"
+TOOL_MANIFEST_VERSION = "r2-w/v1+a02+uat01"  # WO-UAT-01: workspace_view_page
 
 READ_TOOLS = (
     "workspace_list_files",
     "workspace_find_files",
     "workspace_get_file_info",
     "workspace_read_file",
+    "workspace_view_page",
     "workspace_search_text",
     "workspace_retrieve",
 )
@@ -191,6 +192,30 @@ TOOL_MANIFEST: Dict[str, Any] = {
                 "range": {"type": "object"},
                 "total": {"type": "object"},
                 "pages": {"type": "array", "items": {"type": "object"}},
+            }},
+            "side_effects": "none",
+        },
+        {
+            "name": "workspace_view_page",
+            "purpose": "inspect",
+            "description": (
+                "PDF의 한 페이지(또는 이미지 파일)를 렌더링해 Vision으로 확인합니다. 그림·표·도형·스캔 페이지용입니다. "
+                "region=[x0,y0,x1,y1](0~1 비율)로 일부만 볼 수 있습니다. Vision을 쓸 수 없으면 vision_unavailable을 "
+                "반환하며, 그때는 그림 내용을 추측해 설명하지 마세요. (읽기 전용)"
+            ),
+            "input_schema": _schema(
+                {
+                    "workspace_id": _WS,
+                    "file_id": _FILE,
+                    "path": _PATH,
+                    "page": {"type": "integer", "minimum": 1, "description": "PDF 물리 페이지 번호(1부터)"},
+                    "region": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4},
+                    "question": {"type": "string", "maxLength": 2000},
+                },
+                ["workspace_id"],
+            ),
+            "output_schema": {"type": "object", "properties": {
+                "analysed": {"type": "boolean"}, "text": {"type": "string"}, "source": {"type": "object"},
             }},
             "side_effects": "none",
         },
@@ -688,6 +713,52 @@ class WorkspaceToolAdapter:
             "index_status": getattr(identity.index_status, "value", identity.index_status),
             **result,
             "injection_suspected": detect_injection(result.get("text") or ""),
+        }
+
+    def _workspace_view_page(self, arguments: Dict[str, Any], context: ToolInvocationContext) -> Dict[str, Any]:
+        from pathlib import PurePosixPath as _Path
+
+        from app.workspace.reader import IMAGES, PARSEABLE
+
+        workspace_id = self._require(arguments, "workspace_id")
+        identity = resolve_file(self.manager, workspace_id, context.scope,
+                                file_id=arguments.get("file_id"), path=arguments.get("path"))
+        content = self.manager.read_file(workspace_id, identity.file_id, context.scope)  # access check first
+        suffix = _Path(identity.name).suffix.lower()
+        if suffix == ".pdf":
+            mime = PARSEABLE[".pdf"]
+        elif suffix in IMAGES:
+            mime = IMAGES[suffix]
+        else:
+            raise WorkspaceFailure(WorkspaceErrorCode.UNSUPPORTED_MEDIA_TYPE, "vision reads PDF pages and image files")
+        if self._agtools is None:
+            from app.knowledge.providers import AgtoolsProvider
+
+            self._agtools = AgtoolsProvider()
+        try:
+            out = self._agtools.vision_analyze_page(
+                name=identity.name, mime_type=mime, data=content.bytes,
+                page=int(arguments["page"]) if arguments.get("page") else (1 if mime == PARSEABLE[".pdf"] else None),
+                region=arguments.get("region"), prompt=str(arguments.get("question") or ""),
+            )
+        except Exception as exc:  # AGTools unreachable or refused the input
+            code = getattr(getattr(getattr(exc, "body", None), "code", None), "value", "") or type(exc).__name__
+            if code in ("invalid_request", "unsupported_format"):
+                raise WorkspaceFailure(WorkspaceErrorCode.INVALID_REQUEST, str(exc)[:200]) from None
+            raise WorkspaceFailure(WorkspaceErrorCode.VISION_UNAVAILABLE,
+                                   "vision service unreachable; do not describe the image", retryable=True) from None
+        if not out.get("analysed"):
+            raise WorkspaceFailure(
+                WorkspaceErrorCode.VISION_UNAVAILABLE,
+                "the image was not analysed; say so and do not describe it",
+                reason=out.get("error") or "vision_unavailable", source=out.get("source") or {},
+            )
+        return {
+            "file_id": identity.file_id, "name": identity.name, "revision": content.revision,
+            "content_hash": content.content_hash, "analysed": True, "text": out.get("text") or "",
+            "engine": out.get("engine"), "model": out.get("model"),
+            # evidence: which document, revision and page (and region) the description is about
+            "source": {"document_ref": f"workspace:{identity.file_id}@{content.revision}", **(out.get("source") or {})},
         }
 
     def _workspace_search_text(self, arguments: Dict[str, Any], context: ToolInvocationContext) -> Dict[str, Any]:

@@ -247,3 +247,57 @@ def test_search_with_no_hits_is_flagged_not_reported_as_absent_content(env, tmp_
                        ToolInvocationContext(scope=Scope(), context_budget=32000))
     assert out["result"]["no_search_results"] is True
     assert out["result"]["coverage_note"] == "search_results_are_excerpts"
+
+
+class VisionAgtools(FakeAgtools):
+    def __init__(self, analysed=True):
+        super().__init__()
+        self.analysed, self.vision_calls = analysed, []
+
+    def vision_analyze_page(self, *, name, mime_type, data, page, region, prompt, tenant=None):
+        self.vision_calls.append((name, mime_type, page, region, prompt))
+        source = {"pdf_page_index": (page or 1) - 1, "pdf_page_number": page, "printed_page_label": LABELS.get(page)}
+        if not self.analysed:
+            return {"available": False, "analysed": False, "text": "", "error": "vision_unavailable", "source": source}
+        return {"available": True, "analysed": True, "text": "막대그래프: 2024년 매출 증가", "engine": "gateway",
+                "model": "vision", "source": source}
+
+
+def test_uat05_page_figure_is_analysed_with_document_and_page_evidence(env):
+    manager, _, ws, _, _ = env
+    vision = VisionAgtools()
+    tools = WorkspaceToolAdapter(manager, None, None, agtools=vision)
+    file_id = _upload(manager, ws, "report.pdf")
+    out = tools.invoke("workspace_view_page", {"workspace_id": ws, "file_id": file_id, "page": 3,
+                                               "region": [0, 0.5, 1, 1], "question": "그림을 설명해"},
+                       ToolInvocationContext(scope=Scope(), context_budget=32000))
+    assert out["status"] == "ok", out
+    result = out["result"]
+    assert result["analysed"] is True and "막대그래프" in result["text"]
+    assert result["source"]["document_ref"].startswith(f"workspace:{file_id}@")
+    assert result["source"]["pdf_page_number"] == 3 and result["source"]["printed_page_label"] == "1"
+    assert vision.vision_calls == [("report.pdf", "application/pdf", 3, [0, 0.5, 1, 1], "그림을 설명해")]
+
+
+def test_uat05_without_vision_the_tool_fails_explicitly(env):
+    manager, _, ws, _, _ = env
+    tools = WorkspaceToolAdapter(manager, None, None, agtools=VisionAgtools(analysed=False))
+    file_id = _upload(manager, ws, "scan.png", b"\x89PNG\r\n\x1a\nfake")
+    out = tools.invoke("workspace_view_page", {"workspace_id": ws, "file_id": file_id},
+                       ToolInvocationContext(scope=Scope(), context_budget=32000))
+    assert out["status"] == "error" and out["error"]["code"] == "vision_unavailable"
+    assert "do not describe" in out["error"]["message"]
+
+
+def test_vision_is_never_called_for_a_file_outside_the_callers_scope(env):
+    manager, _, ws, _, _ = env
+    vision = VisionAgtools()
+    tools = WorkspaceToolAdapter(manager, None, None, agtools=vision)
+    file_id = _upload(manager, ws, "private.pdf")
+
+    class Intruder(Scope):
+        owner_id = "mallory"
+
+    out = tools.invoke("workspace_view_page", {"workspace_id": ws, "file_id": file_id, "page": 1},
+                       ToolInvocationContext(scope=Intruder(), context_budget=32000))
+    assert out["status"] == "error" and vision.vision_calls == []
