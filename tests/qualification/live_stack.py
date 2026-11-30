@@ -576,6 +576,8 @@ class LiveStack:
                 "AGCORE_WORKSPACE_ENABLED": "true",
                 "AGCORE_WORKSPACE_DB_PATH": str(state / "workspace.db"),
                 "AGCORE_WORKSPACE_STORAGE_ROOT": str(state / "workspace-storage"),
+                # managed-folder workspaces must live in the stack's state, not the repo's data/
+                "AGCORE_WORKSPACE_ALLOWED_ROOTS": str(state / "workspace-roots"),
                 "AGCORE_WORKSPACE_EMBEDDING_PROVIDER": "gateway",
                 "AGCORE_WORKSPACE_EMBEDDING_CAPABILITY_FILE": str(capability_file),
                 "AGCORE_WORKSPACE_EMBEDDING_GATEWAY_URL": f"http://127.0.0.1:{self.ports['gateway']}",
