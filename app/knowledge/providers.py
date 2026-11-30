@@ -540,12 +540,18 @@ class SessionAttachmentProvider(AgtoolsProvider):
         self, scope: ScopeLike, conversation_id: str, request: SearchRequest
     ) -> ProviderSearchResult:
         tenant = self.tenant_for(scope, conversation_id)
-        return self.search(
+        result = self.search(
             request,
             tenant=tenant,
             owner=_scope_owner(scope),
             namespace=DocumentNamespace.SESSION_ATTACHMENT,
         )
+        # FIX-01: AGTools also returns owner-less shared documents to any caller. Only documents
+        # stamped with this conversation's attachment tenant are this conversation's attachments.
+        result.hits = [
+            hit for hit in result.hits if (hit.document.metadata or {}).get("tenant_id") == tenant
+        ]
+        return result
 
     def read_for_conversation(self, scope: ScopeLike, conversation_id: str, request: ReadRequest) -> ReadResponse:
         tenant = self.tenant_for(scope, conversation_id)

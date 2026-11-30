@@ -257,8 +257,8 @@ class TestWp06Isolation:
                          sources=["session_attachment"])
         assert leak["total_matches"] == 0, leak
 
-    @pytest.mark.xfail(strict=True, reason="QP-15: a session attachment is parsed but never indexed for federated search (0 hits in its own conversation)")
     def test_qp15_session_attachment_is_searchable_in_its_own_conversation(self, stack, ag):
+        """WO-INT-03 FIX-01 closed QP-15 (AGTools legacy-store bridge + strict tenant filter)."""
         from qualification.helpers import build_pdf
 
         workspace_id = ag.create_workspace("wp06-attachments-search")
