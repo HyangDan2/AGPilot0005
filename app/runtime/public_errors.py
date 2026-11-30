@@ -23,12 +23,12 @@ def public_error(exc: BaseException) -> Dict[str, str]:
         status = exc.response.status_code
         code, detail = "", ""
         try:
-            body = exc.response.json()
+            body = exc.response.json()  # httpx.ResponseNotRead if a stream body was never read
             if isinstance(body, dict):
                 code = str(body.get("code") or "")
                 raw = body.get("detail") if isinstance(body.get("detail"), str) else body.get("error")
                 detail = raw if isinstance(raw, str) else ""
-        except ValueError:
+        except Exception:  # unreadable or non-JSON body: fall back to the status
             pass
         code = code if _CODE.match(code or "") else f"http_{status}"
         message = detail.strip()[:300] if detail and "http://" not in detail and "https://" not in detail else ""

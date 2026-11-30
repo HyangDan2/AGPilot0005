@@ -25,3 +25,10 @@ def test_connection_and_unknown_errors_hide_details():
     assert public_error(httpx.ConnectError("refused 127.0.0.1:8080"))["code"] == "gateway_unreachable"
     unknown = public_error(RuntimeError("secret path /var/lib/hd2lab-agcore/x"))
     assert unknown["code"] == "internal_error" and "/var/lib" not in unknown["message"]
+
+
+def test_unread_stream_body_degrades_to_the_status_not_a_crash():
+    request = httpx.Request("POST", "http://127.0.0.1:1/internal/x/chat/completions")
+    response = httpx.Response(422, stream=httpx.ByteStream(b'{"code":"model_incompatible"}'), request=request)
+    error = public_error(httpx.HTTPStatusError("x", request=request, response=response))
+    assert error["code"] in ("gateway_http_422", "gateway_model_incompatible")
