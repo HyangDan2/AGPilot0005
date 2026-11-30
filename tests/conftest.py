@@ -50,6 +50,9 @@ def _isolate_test_environment() -> Path:
         "AGCORE_AGTOOLS_URL": unreachable + "/api/v1",
         "AGCORE_WORKSPACE_AGTOOLS_URL": unreachable + "/api/v1",
     }
+    # FIX-04 (QP-18): the product default is "no mock fallback". Unit tests that exercise the
+    # development fallback opt in explicitly here; qualification stacks set their own value.
+    os.environ.setdefault("AGCORE_ALLOW_MOCK_FALLBACK", "true")
     for name, value in pinned.items():
         current = os.environ.get(name, "")
         if not current or current.startswith(_PROD_PREFIXES) or ":8006" in current or ":8200" in current:

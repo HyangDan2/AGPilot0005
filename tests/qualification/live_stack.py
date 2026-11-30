@@ -557,6 +557,8 @@ class LiveStack:
             {
                 "PYTHONPATH": str(self.agcore_root),
                 "AGCORE_ENV": "development",
+                # Honest stack: a Gateway failure must surface, never a canned completion (QP-18).
+                "AGCORE_ALLOW_MOCK_FALLBACK": "false",
                 "AGCORE_HOST": "127.0.0.1",
                 "AGCORE_PORT": str(self.ports["agcore"]),
                 # model provider: through the real Gateway

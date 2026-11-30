@@ -61,7 +61,7 @@ class Settings(BaseModel):
     ALLOW_MOCK_FALLBACK: bool = (
         False
         if os.environ.get("AGCORE_ENV", "development").lower() == "production"
-        else os.environ.get("AGCORE_ALLOW_MOCK_FALLBACK", "true").lower() in ("true", "1", "yes")
+        else os.environ.get("AGCORE_ALLOW_MOCK_FALLBACK", "false").lower() in ("true", "1", "yes")
     )
 
     # AGPilot0006 (Document Intelligence) Service Integration — NO hardcoded default secret (FIX-203)
