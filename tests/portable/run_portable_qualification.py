@@ -97,6 +97,8 @@ class ScriptedProvider:
         if "C5" in text:
             return ("update_document", {"workspace_id": ws, "path": "sales.xlsx", "output_path": "sales-v2.xlsx",
                                         "operations": [{"op": "set_cell", "sheet": "분기매출", "cell": "C5", "value": 200}]})
+        if "scan.pdf" in text:
+            return ("read_file", {"workspace_id": ws, "path": "scan.pdf", "page_range": "2"})
         if "찾아" in text:
             return ("search_text", {"workspace_id": ws, "query": "처리량"})
         return None
@@ -126,6 +128,11 @@ class ScriptedProvider:
         if tool_results:
             result = str(tool_results[-1].get("content") or "")
             saved = '"saved": true' in result or '"saved":true' in result
+            try:  # quote the text a read returned rather than the envelope around it
+                text_field = (json.loads(result).get("result") or {}).get("text")
+                result = text_field if isinstance(text_field, str) and text_field.strip() else result
+            except (ValueError, AttributeError):
+                pass
             return {"content": ("요청한 작업을 완료했고 저장을 확인했습니다. " if saved else "도구 결과입니다. ") + result[:300]}
         return {"content": "PORTABLE_MODEL_ANSWER"}
 
@@ -281,7 +288,9 @@ class Stack:
                 "HD2_KNOWLEDGE_DIR": str(data / "knowledge"), "DOCUMENT_SERVICE_TOKEN": self.agtools_token,
                 "KNOWLEDGE_ENABLED": "true", "KNOWLEDGE_VISION_CAPABILITY_FILE": str(self.capability_file()),
                 "KNOWLEDGE_VISION_GATEWAY_URL": self.url("gateway"), "KNOWLEDGE_VISION_GATEWAY_ROUTE": ROUTE,
-                "KNOWLEDGE_VISION_GATEWAY_TOKEN": self.route_token}
+                "KNOWLEDGE_VISION_GATEWAY_TOKEN": self.route_token,
+                "KNOWLEDGE_OCR_ENABLED": "true" if self.args.ocr_languages else "false",
+                "KNOWLEDGE_OCR_LANGUAGES": self.args.ocr_languages or "eng"}
 
     def agcore_env(self) -> Dict[str, str]:
         s = self.state / "agcore"
@@ -310,7 +319,8 @@ class Stack:
                 "AGCORE_AGTOOLS_TENANT": TENANT, "AGCORE_CANVAS_DATA_DIR": str(s / "canvas"),
                 "AGCORE_TRAJECTORY_DB_PATH": str(s / "trajectory.db"), "AGCORE_ANALYSIS_DIR": str(s / "analysis"),
                 "AGCORE_TOOL_POLICY_FILE": str(s / "tool_policy.json"), "AGCORE_RUNTIME_CONFIG_PATH": str(s / "runtime_config.json"),
-                "AGCORE_CONVERSATION_STATE_DB": str(s / "conversation_state.db")}
+                "AGCORE_CONVERSATION_STATE_DB": str(s / "conversation_state.db"),
+                "AGCORE_OCR_AVAILABLE": "true" if self.args.ocr_languages else "false"}
 
     def spawn(self, name: str) -> float:
         cwd, env, app, health = {
@@ -387,6 +397,26 @@ def spec_pdf(throughput: str = "1,250") -> bytes:
     return doc.tobytes()
 
 
+def scanned_pdf() -> bytes:
+    """A synthetic scan: page 2 is an image only (200 dpi, rotated, blurred), no text layer."""
+    import pymupdf as fitz
+    from PIL import Image, ImageFilter
+
+    out = fitz.open()
+    out.new_page().insert_textbox(fitz.Rect(60, 80, 540, 300), "Cover page with a text layer.", fontsize=12)
+    src = fitz.open()
+    page = src.new_page()
+    page.insert_textbox(fitz.Rect(60, 80, 540, 500), "평가 항목 B 성능\n스캔 처리량은 분당 2,480건입니다.\nScanned throughput 2,480 per minute.",
+                        fontname="korea", fontsize=16)
+    image = Image.open(io.BytesIO(page.get_pixmap(dpi=200).tobytes("png"))).convert("L")
+    image = image.rotate(0.6, fillcolor=255).filter(ImageFilter.GaussianBlur(0.6))
+    buf = io.BytesIO()
+    image.save(buf, format="JPEG", quality=75)  # scanners produce JPEG pages
+    target = out.new_page()
+    target.insert_image(target.rect, stream=buf.getvalue())
+    return out.tobytes()
+
+
 def sales_xlsx() -> bytes:
     from openpyxl import Workbook
 
@@ -448,6 +478,7 @@ def main() -> int:
     parser.add_argument("--provider-model", default="")
     parser.add_argument("--provider-embed-model", default="")
     parser.add_argument("--provider-key-env", default="PORTABLE_PROVIDER_KEY", help="env var holding the BYOK key")
+    parser.add_argument("--ocr-languages", default="", help="enable OCR (tesseract) with these languages, e.g. kor+eng")
     args = parser.parse_args()
     for forbidden in ("/var/lib/hd2lab", "/run/hd2lab", "/etc/hd2lab"):
         assert not str(Path(args.state).resolve()).startswith(forbidden), "state must not be a production path"
@@ -589,6 +620,37 @@ def main() -> int:
                                                      for t in (t_docx, t_pptx, t_xlsx))
             record("P5 agent tools and Office artifacts over BYOK", office,
                    {"search": t_search, "docx": t_docx, "pptx": t_pptx, "xlsx": t_xlsx})
+
+        # P7 OCR: a scanned PDF is indexed from OCR text, found with its page, read by the agent.
+        if args.ocr_languages:
+            scan_bytes = scanned_pdf()
+            put_status, _ = stack.call("PUT", f"/api/v1/workspaces/{ws}/file", {"path": "scan.pdf", "content_base64": base64.b64encode(scan_bytes).decode()})
+            deadline = time.time() + 300
+            while time.time() < deadline:
+                _, state = stack.call("GET", f"/api/v1/workspaces/{ws}/index/status")
+                if not state.get("pending") and not state.get("indexing"):
+                    break
+                time.sleep(2)
+            scan = files(stack, ws).get("scan.pdf") or {}
+            _, found = stack.call("GET", f"/api/v1/workspaces/{ws}/search?q={urllib.parse.quote('2,480')}&mode=keyword&top_k=5")
+            hit = (found.get("results") or [{}])[0]
+            _, found_ko = stack.call("GET", f"/api/v1/workspaces/{ws}/search?q={urllib.parse.quote('스캔 처리량')}&mode=hybrid&top_k=5")
+            hit_ko = (found_ko.get("results") or [{}])[0]
+            ocr_checks = {
+                "scan_uploaded": put_status < 300,
+                "capability_ocr_available": (scan.get("capabilities") or {}).get("ocr") == "available",
+                "scan_text_indexed": (scan.get("capabilities") or {}).get("text_index") == "ready",
+                "keyword_hits_scanned_page_2": hit.get("file_name") == "scan.pdf" and hit.get("page_number") == 2,
+                "hybrid_korean_hits_page_2": hit_ko.get("file_name") == "scan.pdf" and hit_ko.get("page_number") == 2,
+            }
+            if stack.provider:
+                t_ocr = run_turn(stack, "p7-ocr", "scan.pdf 2페이지를 읽어 줘", ws)
+                ocr_checks["agent_read_completed"] = any(t["tool"] == "workspace_read_file" and t["status"] == "completed" for t in t_ocr["traces"])
+                ocr_checks["read_returns_ocr_text"] = "2,480" in (t_ocr.get("answer") or "")
+            else:
+                t_ocr = None
+            record("P7 OCR scanned document", ocr_checks, {"file": scan, "keyword": hit, "hybrid_ko": hit_ko, "turn": t_ocr,
+                                                         "languages": args.ocr_languages, "scan_bytes": len(scan_bytes)})
 
         # P6 restart: AGCore comes back on the same state and still serves the workspace.
         stack.stop_one("agcore")
