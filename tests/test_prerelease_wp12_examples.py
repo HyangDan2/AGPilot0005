@@ -85,6 +85,7 @@ def test_create_document_passes_the_template_to_the_engine():
     finally:
         current_document_examples.reset(token)
     assert captured["template_document_id"] == "doc_tpl"
+    assert captured["template_mode"] == "styles"
 
 
 @pytest.fixture()

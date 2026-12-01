@@ -122,6 +122,7 @@ class ArtifactLifecycle:
             template_id = template_for(rel)
             if template_id:
                 payload["template_document_id"] = template_id
+                payload["template_mode"] = "styles"  # the example's look, never its content
             created = self.engine.create_as(payload, tenant=tenant, owner=owner)
             doc_id = created["document"]["document_id"]
             data = self.engine.download(doc_id, tenant=tenant, owner=owner)
