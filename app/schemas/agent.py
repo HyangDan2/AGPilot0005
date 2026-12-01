@@ -9,6 +9,18 @@ class AgentRunOptions(BaseModel):
     temperature: Optional[float] = None
     timeout_seconds: Optional[float] = None
 
+class DocumentExample(BaseModel):
+    """WO-PRERELEASE-01 WP-12: one user document example applied to a generation request."""
+
+    model_config = {"extra": "forbid"}
+
+    format: Literal["docx", "xlsx", "pptx"]
+    name: str = Field(default="", max_length=200)
+    mode: Literal["style", "template"] = "style"
+    document_id: Optional[str] = Field(default=None, pattern=r"^[A-Za-z0-9_.:-]{1,128}$")
+    outline: str = Field(default="", max_length=6000)
+
+
 class SourceReference(BaseModel):
     model_config = {"extra": "forbid"}
 
@@ -40,6 +52,19 @@ class AgentRunRequest(BaseModel):
     # -- FIX-04: R3 workflow capability entered through the ordinary agent endpoint
     capabilities: List[str] = Field(default_factory=list, max_length=32)
     workflow: Dict[str, Any] = Field(default_factory=dict)
+    # -- WO-PRERELEASE-01 WP-12: at most one example per format, only for generation requests
+    document_examples: List[DocumentExample] = Field(default_factory=list, max_length=3)
+
+    @field_validator("document_examples")
+    @classmethod
+    def _one_example_per_format(cls, values: List[DocumentExample]) -> List[DocumentExample]:
+        formats = [example.format for example in values]
+        if len(formats) != len(set(formats)):
+            raise ValueError("one document example per format")
+        for example in values:
+            if example.mode == "template" and not example.document_id:
+                raise ValueError("a template example needs its stored document_id")
+        return values
 
     @field_validator("approvals")
     @classmethod

@@ -751,3 +751,9 @@ def agent_turn(
     # The same seven-field scope a chat request receives, so the client can render "what the model saw".
     payload["workspace_context"] = scope_context.model_dump(mode="json")
     return payload
+
+
+# WO-PRERELEASE-01 WP-09: structured preview and PDF export of a workspace file.
+from app.api.render import install_workspace_render_routes  # noqa: E402
+
+install_workspace_render_routes(router, get_scope, get_workspace_runtime, guarded)

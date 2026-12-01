@@ -111,19 +111,27 @@ class ArtifactLifecycle:
         self._guard_target(existing, rel, overwrite, confirm_overwrite)
         tenant, owner = self._identity(scope)
         doc_id = None
+        template_id = None
         try:
-            created = self.engine.create_as(
-                {"name": PurePosixPath(rel).name, "mime_type": mime, "blocks": blocks,
-                 "metadata": {"sheet_name": str(sheet_name)[:31]} if sheet_name and rel.lower().endswith(".xlsx") else {}},
-                tenant=tenant, owner=owner,
-            )
+            payload = {"name": PurePosixPath(rel).name, "mime_type": mime, "blocks": blocks,
+                       "metadata": {"sheet_name": str(sheet_name)[:31]} if sheet_name and rel.lower().endswith(".xlsx") else {}}
+            # WP-12: the user's template example for this format (if applied to the run) keeps its
+            # Office styles, theme and layouts; the engine checks the caller owns that document.
+            from app.knowledge.document_examples import template_for
+
+            template_id = template_for(rel)
+            if template_id:
+                payload["template_document_id"] = template_id
+            created = self.engine.create_as(payload, tenant=tenant, owner=owner)
             doc_id = created["document"]["document_id"]
             data = self.engine.download(doc_id, tenant=tenant, owner=owner)
             warnings = list(created.get("warnings") or [])
         finally:
             self._cleanup(doc_id, tenant, owner)
-        return self._save(workspace_id, scope, rel, mime, data, existing=existing, overwrite=bool(existing),
-                          extra={"operation": "create", "engine_warnings": warnings})
+        extra = {"operation": "create", "engine_warnings": warnings}
+        if template_id:
+            extra["template_document_id"] = template_id
+        return self._save(workspace_id, scope, rel, mime, data, existing=existing, overwrite=bool(existing), extra=extra)
 
     def update(self, workspace_id: str, scope, *, file_id: Optional[str], path: Optional[str],
                operations: List[Dict[str, Any]], expected_revision: Optional[int] = None,
