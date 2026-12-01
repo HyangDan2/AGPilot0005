@@ -39,9 +39,10 @@ def _isolate_test_environment() -> Path:
         runtime_config.write_bytes(seed.read_bytes())
     # Tool policy: an unwritable directory keeps the policy in memory only (save() hits OSError),
     # matching a host without a policy file; a shared on-disk file leaks state between tests.
-    policy_dir = root / "policy-readonly"
-    policy_dir.mkdir(exist_ok=True)
-    policy_dir.chmod(0o555)
+    # WO-R3.2: a regular file as the parent "directory" makes save() fail on every OS (chmod 0o555
+    # does not stop writes on Windows, where the policy then leaked between tests).
+    policy_dir = root / "policy-blocker"
+    policy_dir.write_text("not a directory", encoding="utf-8")
     unreachable = "http://127.0.0.1:9"  # discard port: never a production service
     pinned = {
         "AGCORE_RUNTIME_CONFIG_PATH": str(runtime_config),

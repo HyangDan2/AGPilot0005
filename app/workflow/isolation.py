@@ -146,6 +146,26 @@ _BLOCKED_NETWORKS = tuple(
 )
 
 _SHELL_METACHARS = re.compile(r"[;&|`$<>\n\r\\]")
+#: WO-R3.2: on Windows the backslash is the path separator, not an escape; cmd.exe's own
+#: metacharacters (``^``, ``%``) are refused instead.
+_SHELL_METACHARS_WINDOWS = re.compile(r"[;&|`$<>\n\r^%]")
+
+
+def split_command(target: str) -> List[str]:
+    """Split a declared stdio command the way this OS writes paths (WO-R3.2).
+
+    POSIX ``shlex`` treats ``C:\\Python\\python.exe`` as escapes and returned
+    ``C:Pythonpython.exe``; on Windows the command is split without escape processing and only
+    surrounding double quotes are removed.
+    """
+    if os.name != "nt":
+        return shlex.split(target)
+    parts = shlex.split(target, posix=False)
+    return [part[1:-1] if len(part) >= 2 and part[0] == part[-1] == '"' else part for part in parts]
+
+
+def shell_metacharacters(target: str) -> bool:
+    return bool((_SHELL_METACHARS_WINDOWS if os.name == "nt" else _SHELL_METACHARS).search(target))
 _ALLOWED_SCHEMES = ("http", "https")
 
 #: Interpreter flags that execute code supplied on the command line (or open an
@@ -410,9 +430,13 @@ def resolve_executable(
         resolved = os.path.realpath(declared)
     else:
         resolved = ""
+        names = [declared]
+        if os.name == "nt" and not os.path.splitext(declared)[1]:
+            names += [declared + ext for ext in (".exe", ".cmd", ".bat")]  # PATHEXT, fixed order
         for directory in dirs:
-            candidate = os.path.join(directory, declared)
-            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            candidate = next((os.path.join(directory, name) for name in names
+                              if os.path.isfile(os.path.join(directory, name))), "")
+            if candidate and os.access(candidate, os.X_OK):
                 resolved = os.path.realpath(candidate)
                 break
         if not resolved and search_path:
@@ -516,10 +540,10 @@ def validate_command(
     target = (command or "").strip()
     if not target:
         raise MCPSecurityError("mcp_command_required")
-    if _SHELL_METACHARS.search(target):
+    if shell_metacharacters(target):
         raise MCPSecurityError("mcp_command_shell_forbidden", target[:80])
     try:
-        argv = shlex.split(target)
+        argv = split_command(target)
     except ValueError as exc:
         raise MCPSecurityError("mcp_command_unparsable", str(exc)) from exc
     if not argv:

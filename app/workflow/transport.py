@@ -43,6 +43,7 @@ from app.workflow.isolation import (
     resolve_executable,
     resolve_pinned_address,
     sanitize_child_env,
+    split_command,
     stdio_allowed_without_sandbox,
     unsandboxed_stdio_forbidden_in_production,
     validate_allowed_root,
@@ -268,7 +269,7 @@ class StdioMCPClient:
     async def _ensure_process(self) -> asyncio.subprocess.Process:
         if self._process is not None and self._process.returncode is None:
             return self._process
-        argv = shlex.split(self.command)
+        argv = split_command(self.command)  # WO-R3.2: Windows paths
         if not argv:
             raise MCPTransportError("mcp_command_required")
         capability = self._sandbox or probe_sandbox()
