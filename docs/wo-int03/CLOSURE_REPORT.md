@@ -133,3 +133,47 @@ RC 코드의 AGCore/AGTools를 QA 상태 폴더에서 실행. 운영 Gateway·AG
 - Mac: 992 passed. 실패 29건은 macOS 전용으로 기준선과 같다.
 - 운영 AGCore 상태 파일(`tool_policy.json`, `runtime_config.json`, `trajectory.db`)의 mtime은 11-30 복구 시각 그대로다. `gateway.json`의 12-01 07:08 변경은 위 QA preset 확장이고, 백업이 있다.
 - AGCore 릴리스 산출물을 `AGPilot0005-ce79c08.tar.gz`로 다시 만들었다(SHA-256 `4818aaa4…0519`). 이전 `130dfb0` 산출물은 대체됐다.
+
+## 8. Beta 운영 배포 결과 (2026-12-01 08:18~09:40 KST)
+
+**백업**: `/var/backups/hd2lab/wo-int03-rc1-20261201T081818/` (root 0700, `MANIFEST.txt`에 파일별 SHA-256).
+산출물 6개의 SHA-256을 로컬과 Pi에서 모두 대조했다.
+
+| 단계 | 결과 |
+|---|---|
+| venv | `openpyxl 3.1.5` + 의존성 `et_xmlfile 2.0.0`만 추가. 기존 패키지 변경 없음(`pip freeze` 비교) |
+| AGCore | `/var/www/releases/agcore/wo-int03-rc1-ce79c08`, drop-in `90-wo-int03-rc1.conf` + `agcore-wo-int03-rc1.env`. 기본 Gateway Route·토큰을 `hd2ai-beta`로 전환(Admin 토큰 미사용 확인) |
+| AGTools | `/var/www/releases/agtools/wo-int03-rc1-efb25d1`, drop-in `90-wo-int03-rc1.conf` |
+| 도구 정책 | `beta-r2`에 `workspace_view_page` 추가, `service_bindings`에서 `hd2ai-admin` 제거 |
+| HD2AI | `2026.12.01.1`을 beta 채널에 지정(previous `2026.11.27.10`), 서빙 해시 `7099faf5…` 확인 |
+| Admin 제거 | nginx 4개 교체(`nginx -t` 통과), admin-auth·admin-shell 교체, SSO `hd2ai` 등록 해제. `/admin/hd2ai/` 308, Admin API·문서 410 |
+| Legacy Adapter | `hd2chatbot` disable, Admin Route drop-in 백업으로 이동 |
+| Gateway | `retire_route.py`: Route·Profile·Caller `hd2ai-admin`만 제거(rev 138→140). Beta로 복사할 값 없음(이미 동일 preset 체인). 다른 Route·Profile·Preset 불변. Admin 토큰 파일은 백업으로 이동 |
+| Vision | `hd2lab-ai-gateway-loopback.socket`(127.0.0.1:18210 → Gateway 소켓, `systemd-socket-proxyd`, DynamicUser) + AGTools drop-in `91-wo-int03-vision.conf`(Route `hd2ai-beta`, 토큰은 root 0600 env 파일) |
+| 잔류 QA 프로세스 | 11-30 pytest가 남긴 가짜 Gateway 2개(`pi`, `/home/pi/AGWS`)를 확인 후 종료. systemd QA 테스트벤치는 유지 |
+
+**배포 중 이슈(즉시 교정)**: `retire_route.py`가 저장하면서 `gateway.json`과 `gateway.previous.json`의 소유자를 root로 바꿨다. 같은 분 안에 `hd2lab-ai-gateway`로 되돌렸다. 도구 개선은 Backlog.
+
+**운영 실사용 검증 (Beta, SSO 세션, 실모델 `nemotron-3.5-super-vl`)**
+
+| 항목 | 결과 |
+|---|---|
+| 일반 대화 | 통과. 시간순 타임라인, 도구 호출 후 정확한 답 |
+| PDF 직접 읽기(UAT-01/03) | 통과. `workspace_read_file`로 3쪽을 읽음(Vision 아님). 수치와 인쇄 쪽 번호 "1" 정확 |
+| 멀티턴 "ㅇㅇ"(UAT-02) | 통과. 2쪽을 실제로 읽음("목차…", 인쇄 쪽 "ii"). 지어내기 없음 |
+| 검색→정독(UAT-04) | 조건부 통과. 수치와 출처(물리 4쪽, 인쇄 2쪽) 정확. `search_text`가 못 찾자 원본 직접 읽기로 답함 |
+| Office 읽기 | 통과. XLSX 달성률(Q3 106.7%, Q4 72% 미달), DOCX 결정사항, PPTX 슬라이드 정확 |
+| Office 생성 | 통과(다운로드). `docx.from_markdown`으로 DOCX 37KB 생성, 다운로드 정상 |
+| Vision | 통과. PDF 5쪽 그림과 PNG를 실제로 보고 색·막대 높이 순서(Q3>Q2>Q4>Q1) 정확 |
+| AGCore Console | 통과. Agent 모드 도구 2개 실행, 활성 도구 33, Route 목록에서 `hd2ai-admin` 사라짐, 320px 넘침 0 |
+| 로그 | 배포 이후 AGCore·AGTools·admin-auth·Gateway에 5xx·Traceback 0건 |
+
+**배포와 무관한 기존 장애**: Public `/HD2AI/`가 "기동 실패"를 표시한다. `/HD2AI/api/v1/status·readiness`가 연결하는 `hd2chatbot-public`이
+2026-11-26 12:18에 SIGTERM으로 멈춘 뒤 재기동되지 않았다(같은 502가 11-27~29, 12-01 06:06에도 기록됨). 이번 배포는 이 서비스와 Public 번들을 바꾸지 않았다.
+
+**Backlog 추가**
+1. 워크스페이스 색인기는 XLSX·이미지를 색인하지 않는다(`unsupported_media_type`, 배포 전과 동일). 탐색기에 FAILED로 보이지만 직접 읽기·Vision은 동작한다.
+2. DOCX 생성 결과는 다운로드 링크로 제공되고 워크스페이스에는 저장되지 않는데, 모델 답변은 "저장했다"고 말한다.
+3. 도구 선택 편차: 절대 경로를 먼저 보냈다가 상대 경로로 재시도, 이어 읽기 때 파일 재탐색, `docx.to_markdown` 오선택(404 후 복구), 색인 검색(`workspace_retrieve`) 대신 `search_text`.
+4. `retire_route.py` 저장 시 파일 소유권 보존.
+5. 릴리스에 포함된 `data/trajectory.db`(통합 브랜치에서 추적 중인 테스트 산출물, 운영에서는 미사용).
