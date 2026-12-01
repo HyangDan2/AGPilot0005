@@ -350,6 +350,15 @@ class ToolDispatcher:
                     result = await loop.run_in_executor(None, lambda: handler(**args))
 
             duration_ms = int((time.monotonic() - start_time) * 1000)
+            # WO-R3.1 WO-03: the workspace adapter reports failure as {"status": "error"|"approval_required",
+            # "error": {...}}; that is a failed call, not a completed one (live traces said "completed").
+            if isinstance(result, dict) and result.get("status") in ("error", "approval_required") and isinstance(result.get("error"), dict):
+                trace.status = "failed"
+                err = result["error"]
+                context = err.get("context") or {}
+                trace.error_code = str(context.get("reason") or err.get("code") or result["status"])
+                trace.error_message = str(context.get("message") or err.get("message") or "")[:500]
+                return DispatchResult(call_id, func_name, json.dumps(result, ensure_ascii=False), trace, is_error=True)
             if isinstance(result, dict) and result.get("error") is True:
                 trace.status = "failed"
                 trace.duration_ms = duration_ms

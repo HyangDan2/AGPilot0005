@@ -53,6 +53,19 @@ def _cell(value):
     return value
 
 
+def _normalize_operation(op: Dict[str, Any]) -> Dict[str, Any]:
+    """Accept {"kind": ...} for {"op": ...}: blocks use "kind", and a live model carried that over
+    to edit operations (R31-05), so every edit failed on a field name."""
+    if not isinstance(op, dict):
+        return op
+    if "op" not in op and "kind" in op:
+        op = {**{k: v for k, v in op.items() if k != "kind"}, "op": op["kind"]}
+    if "sheet" not in op and isinstance(op.get("cell"), str) and "!" in op["cell"]:
+        sheet, cell = op["cell"].rsplit("!", 1)  # "분기매출!C5"
+        op = {**op, "sheet": sheet.strip("'"), "cell": cell}
+    return op
+
+
 class ArtifactError(Exception):
     def __init__(self, code: str, message: str, **context: Any) -> None:
         super().__init__(message)
@@ -149,7 +162,8 @@ class ArtifactLifecycle:
             doc_id = uploaded["document"]["document_id"]
             revision = int(uploaded["document"].get("revision") or 0)
             response = self.engine.update_as(
-                doc_id, {"document_id": doc_id, "expected_revision": revision, "operations": operations},
+                doc_id, {"document_id": doc_id, "expected_revision": revision,
+                         "operations": [_normalize_operation(op) for op in operations]},
                 tenant=tenant, owner=owner,
             )
             skipped = list(response.get("skipped") or [])

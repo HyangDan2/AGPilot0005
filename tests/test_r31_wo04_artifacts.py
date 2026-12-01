@@ -198,3 +198,13 @@ def test_state_dir_drives_every_runtime_state_path(tmp_path):
     lines = out.stdout.split()
     assert out.returncode == 0, out.stderr
     assert all(line.startswith(str(tmp_path)) for line in lines), lines
+
+
+def test_edit_operations_written_with_kind_or_sheet_bang_cell_are_accepted(office):
+    """Live R31-05: the model sent {"kind": "set_cell", ...} three times and every edit failed."""
+    manager, tools, ws, _, _ = office
+    file_id = _upload(manager, ws, "sales.xlsx", _xlsx([["x", 1]]))
+    out = _call(tools, "workspace_update_document", workspace_id=ws, file_id=file_id, output_path="v2.xlsx",
+                operations=[{"kind": "set_cell", "cell": "Sheet1!B1", "value": 5}])
+    assert out["status"] == "ok", out
+    assert load_workbook(io.BytesIO(_bytes(manager, ws, out["result"]["file_id"])))["Sheet1"]["B1"].value == 5
