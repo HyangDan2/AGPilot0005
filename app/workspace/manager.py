@@ -252,6 +252,19 @@ class WorkspaceManager:
             content_origin=ContentOrigin(origin),
             relative_path=record.get("rel_path"),
             synced_at=record.get("synced_at"),
+            capabilities=self._capabilities(record),
+        )
+
+    def _capabilities(self, record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        if record.get("kind") != FileKind.FILE.value:
+            return None
+        from app.workspace.capabilities import file_capabilities
+        from app.workspace.ingest import _is_textual
+
+        return file_capabilities(
+            record["name"], record.get("mime_type"), record.get("index_status"), record.get("index_error"),
+            textual=_is_textual(record["name"], record.get("mime_type")),
+            embeddings_enabled=(self.settings.embedding_provider or "auto").strip().lower() not in ("none", "off", "disabled"),
         )
 
     def _emit(

@@ -51,6 +51,7 @@ _SUFFIX = re.compile(r"(해\s*줘|해주세요|해요|할게|해|줘|요|주세�
 
 CONTINUE_MARKER = "사용자 메시지는 직전에 제안한 작업의 계속입니다."
 REREAD_MARKER = "이어 읽던 파일이 바뀌었습니다."
+DONE_MARKER = "대화에서 읽던 문서는 이미 끝까지 읽었습니다."
 
 
 def is_continuation(message: str) -> bool:
@@ -179,6 +180,14 @@ def context_message(state: Dict[str, Any], notes: List[str], user_message: str) 
             lines.append(
                 f"{REREAD_MARKER} 이전 읽기 위치는 쓸 수 없습니다. workspace_read_file(workspace_id={state.get('workspace_id')}, "
                 f"file_id={changed['file_id']})로 바뀐 파일을 처음부터 다시 읽고, 파일이 바뀌었다는 사실을 먼저 알리세요."
+            )
+        elif documents and not [d for d in documents if d.get("next_cursor") or d.get("next_pages")]:
+            # WO-R3.1 live UAT-09: everything was already read; a model once answered "the rest"
+            # from memory. The run must look at the file again and say it was fully read.
+            names = ", ".join(str(d.get("name") or d["file_id"]) for d in documents[-3:])
+            lines.append(
+                f"{DONE_MARKER} ({names}) 남은 부분이 없다는 사실을 먼저 알리고, 필요한 내용은 "
+                "workspace_read_file로 다시 확인해 답하세요."
             )
         elif len([d for d in documents if d.get("next_cursor")]) > 1:
             lines.append("이어 읽을 수 있는 문서가 여러 개입니다. 어느 문서를 계속할지 사용자에게 먼저 확인하세요.")

@@ -28,6 +28,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Mapping, Optional
 
 import pytest
+
+from tests.conftest import SANDBOX_HOST
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -533,20 +535,29 @@ class TestFix02StdioIsolation:
             pid = int(session["pid"])
             child_pids = [int(item) for item in session["children"]]
             assert child_pids
-            assert client.pid == pid
+            if SANDBOX_HOST:
+                # Inside a PID namespace the server sees its own small pid, not the host pid:
+                # that difference is the process isolation itself (WO-R3.1 WO-07, Pi/bwrap).
+                assert pid != client.pid and pid < 100
+            else:
+                assert client.pid == pid
             # It runs from the resolved real path, not from whatever PATH said.
             assert client.resolved_command and os.path.realpath(client.resolved_command) == client.resolved_command
         finally:
             await client.close()
         assert client.returncode is not None
         # Closing killed the whole process group, including the server's own child.
+        # In a PID namespace the reported child pids are namespace-local (not host pids); the
+        # namespace's init is the host-visible process, and the kernel ends every process in the
+        # namespace when it exits.
+        watched = [client.pid] if SANDBOX_HOST else child_pids
         deadline = time.time() + 5
         while time.time() < deadline:
-            alive = [p for p in child_pids if _process_alive(p)]
+            alive = [p for p in watched if _process_alive(p)]
             if not alive:
                 break
             time.sleep(0.1)
-        assert [p for p in child_pids if _process_alive(p)] == []
+        assert [p for p in watched if _process_alive(p)] == []
 
 
 def _process_alive(pid: int) -> bool:

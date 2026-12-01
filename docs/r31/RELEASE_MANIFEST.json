@@ -1,0 +1,61 @@
+{
+  "release": "wo-r31-rc1",
+  "work_order": "WO-R3.1 Upstream Engine Hardening & Release Qualification",
+  "date": "2026-12-01",
+  "branch": "feature/wo-r31",
+  "repositories": {
+    "AGCore": {
+      "repo": "HyangDan2/AGPilot0005",
+      "base_production": "ce79c088ca443fb38dda099f54f2c809930e0e69",
+      "code_sha": "e64eaea0c176f0dd6e1c724f43a06ec7280b2ff1",
+      "artifact": "AGPilot0005-e64eaea.tar.gz",
+      "sha256": "591b48f5a3c5b150a81bcd3019e958879d4942afce8781e0dbd8a4bfc5dbcbc9",
+      "dependency_lock": "requirements.lock"
+    },
+    "AGTools": {
+      "repo": "HyangDan2/AGPilot0006",
+      "base_production": "efb25d1ec7ae24c4f3a8fd519f29da195597ca2a",
+      "code_sha": "a2c08910d2af261e2af53b2244b71a42c32a9e1f",
+      "artifact": "AGPilot0006-a2c0891.tar.gz",
+      "sha256": "8bf34bee3dfe958018ce50a376ad2cb344027d10220466a7218ec219c3ca9f6d",
+      "dependency_lock": "requirements.lock"
+    },
+    "Gateway": {
+      "repo": "HyangDan2/AGPilot0010",
+      "base_production": "3d06c727241d0d960e112a1c7330e3e0d25ba353",
+      "code_sha": "197a3ba0b0a935ccf3df79627be530bd01b764c6",
+      "artifact": "AGPilot0010-197a3ba.tar.gz",
+      "sha256": "681f19b9b44c992b26a9ebdc060fc5b8767208f17b156d779ccee1910c452793",
+      "dependency_lock": "requirements.lock"
+    },
+    "HD2AI": {
+      "repo": "HyangDan2/AGPilot0011",
+      "base_production": "4b58c32199f6bb4294ebb1e95d30935d4b41d582",
+      "code_sha": "c4a22f95b6b571b502d8698226aeaa44daa7705d",
+      "artifact": "AGPilot0011-c4a22f9.tar.gz",
+      "sha256": "efef55f025065f9ca72426eac2ec16608d9e73e443f5bb35e90a57714d20abce",
+      "dependency_lock": "package-lock.json"
+    }
+  },
+  "build": {
+    "method": "git archive --format=tar.gz --prefix=<repo>-<sha7>/ <sha>",
+    "reproducible": "rebuilt twice, identical SHA-256",
+    "excluded": "runtime databases, trajectory, credentials (0 entries, checked)"
+  },
+  "verification": {
+    "pi_regression": {
+      "AGCore": "1042 passed, 0 failed",
+      "AGTools": "168 passed",
+      "Gateway": "95 passed"
+    },
+    "mac_regression": {
+      "AGCore": "1020 passed, 23 failed (macOS-only)",
+      "AGTools": "168 passed",
+      "Gateway": "91 passed, 2 failed (macOS UDS)",
+      "HD2AI": "190/190, tsc clean"
+    },
+    "live_qualification": "8/8 PASS on the Pi QA route (docs/r31/evidence/r31-qualification.json)",
+    "live_uat01": "4 PASS, 2 CHECK (UAT-09 behaves correctly after the R3.1 fix; UAT-01 tool-choice variance), docs/r31/evidence/uat01-on-r31.json"
+  },
+  "note": "code_sha is the commit the artifacts were built from; this manifest and the report are in the following docs commit"
+}

@@ -11,6 +11,11 @@ _SUPPORTED_RUNTIME_ENGINES = {"", "langgraph_r1", "langgraph"}
 # AM-06: Legacy-only tuning env vars (currently none exist in AGCore; hook retained for one-time deprecation warning)
 _DEPRECATED_LEGACY_ENV_VARS: tuple[str, ...] = ()
 
+# WO-R3.1 WO-09: one storage root for runtime state. The default is the server deployment's
+# directory; a desktop or test assembly sets AGCORE_STATE_DIR instead of four separate paths.
+STATE_DIR = os.environ.get("AGCORE_STATE_DIR", "/var/lib/hd2lab-agcore")
+
+
 def gateway_token() -> str:
     token = os.environ.get("AGCORE_GATEWAY_TOKEN", "")
     if token:
@@ -74,7 +79,7 @@ class Settings(BaseModel):
 
     # Persistent, bounded full-document analysis (separate from general Agent limits).
     DURABLE_ANALYSIS_SERVICES: str = os.environ.get("AGCORE_DURABLE_ANALYSIS_SERVICES", "")
-    ANALYSIS_DIR: str = os.environ.get("AGCORE_ANALYSIS_DIR", "/var/lib/hd2lab-agcore/analysis")
+    ANALYSIS_DIR: str = os.environ.get("AGCORE_ANALYSIS_DIR", os.path.join(STATE_DIR, "analysis"))
     ANALYSIS_MAX_CHUNKS: int = int(os.environ.get("AGCORE_ANALYSIS_MAX_CHUNKS", "1000"))
     ANALYSIS_MAX_MODEL_CALLS: int = int(os.environ.get("AGCORE_ANALYSIS_MAX_MODEL_CALLS", "500"))
     ANALYSIS_MAX_SECONDS: int = int(os.environ.get("AGCORE_ANALYSIS_MAX_SECONDS", "7200"))
@@ -87,8 +92,8 @@ class Settings(BaseModel):
     RUNTIME_ENGINE: str = os.environ.get("AGCORE_RUNTIME_ENGINE", "langgraph_r1")  # "langgraph_r1" (legacy retired)
     TRAJECTORY_DB_PATH: str = os.environ.get(
         "AGCORE_TRAJECTORY_DB_PATH",
-        "/var/lib/hd2lab-agcore/trajectory.db"
-        if os.access("/var/lib/hd2lab-agcore", os.W_OK)
+        os.path.join(STATE_DIR, "trajectory.db")
+        if os.access(STATE_DIR, os.W_OK)
         else str(Path(__file__).resolve().parents[1] / "data" / "trajectory.db"),
     )
     TRAJECTORY_ENABLED: bool = os.environ.get("AGCORE_TRAJECTORY_ENABLED", "true").lower() in ("true", "1", "yes")

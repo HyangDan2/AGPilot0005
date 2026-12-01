@@ -263,6 +263,15 @@ class WorkspaceIndexer:
                 {"state": "READY", "chunks": len(chunk_rows), "embedding_error": embedding_error},
             )
         except ExtractionError as exc:
+            from app.workspace.capabilities import NOT_APPLICABLE_CODES
+
+            if exc.code in NOT_APPLICABLE_CODES:
+                # The file is fine; it just has no text to index (WO-R3.1 WO-01). Not FAILED.
+                skipped_at = self.clock()
+                if self.store.finish_job(job["job_id"], IndexState.SKIPPED.value, at=skipped_at, error_code=exc.code, error_detail=exc.detail):
+                    if self._mark_status(job, IndexState.SKIPPED, error=exc.code, at=skipped_at):
+                        self.manager._emit(workspace_id, file_id, "index.status_changed", revision, {"state": "SKIPPED", "code": exc.code})
+                return
             self._fail(job, exc.code, exc.detail or exc.code, retryable=exc.code in _RETRYABLE_CODES)
         except Exception as exc:  # pragma: no cover - defensive
             self._fail(job, "internal_error", str(exc)[:500], retryable=True)
@@ -408,6 +417,7 @@ class WorkspaceIndexer:
             failed=counts.get(IndexState.FAILED.value, 0),
             stale=counts.get(IndexState.STALE.value, 0),
             cancelled=counts.get(IndexState.CANCELLED.value, 0),
+            skipped=counts.get(IndexState.SKIPPED.value, 0),
             chunks_total=self.store.count_chunks(workspace_id),
             embedder=embedder_status,
             retrieval_modes=modes,

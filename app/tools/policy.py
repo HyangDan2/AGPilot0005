@@ -12,7 +12,10 @@ import httpx
 
 from app.config import settings
 
-POLICY_PATH = Path(os.environ.get("AGCORE_TOOL_POLICY_FILE", "/var/lib/hd2lab-agcore/tool_policy.json"))
+POLICY_PATH = Path(os.environ.get(
+    "AGCORE_TOOL_POLICY_FILE",
+    os.path.join(os.environ.get("AGCORE_STATE_DIR", "/var/lib/hd2lab-agcore"), "tool_policy.json"),
+))
 ALLOWED_HOSTS = {"127.0.0.1", "localhost"}
 VALID_ID = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 
@@ -46,6 +49,8 @@ BUILTIN_TOOLS = [
     "workspace_search_text",
     "workspace_retrieve",
     "workspace_create_file",
+    "workspace_create_document",
+    "workspace_update_document",
     "workspace_patch_file",
     "workspace_move_file",
     "workspace_delete_file",
@@ -61,6 +66,8 @@ WORKSPACE_TOOLS = {
     "workspace_search_text",
     "workspace_retrieve",
     "workspace_create_file",
+    "workspace_create_document",
+    "workspace_update_document",
     "workspace_patch_file",
     "workspace_move_file",
     "workspace_delete_file",
@@ -125,6 +132,8 @@ DEFAULT_POLICY: Dict[str, Any] = {
                 "workspace_search_text",
                 "workspace_retrieve",
                 "workspace_create_file",
+                "workspace_create_document",
+                "workspace_update_document",
                 "workspace_patch_file",
                 "workspace_move_file",
                 "workspace_delete_file",

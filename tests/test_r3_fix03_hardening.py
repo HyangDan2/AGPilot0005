@@ -23,6 +23,8 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 import pytest
 
+from tests.conftest import only_with_sandbox, only_without_sandbox
+
 from app.schemas.gateway import FunctionCall, ToolCall
 from app.tools.dispatcher import ToolDispatcher
 from app.workflow import (
@@ -458,6 +460,7 @@ class TestFix03ProcessIsolation:
         resolved = resolve_executable("python")
         assert os.path.isabs(resolved) and os.path.realpath(resolved) == resolved
 
+    @only_without_sandbox
     async def test_stdio_without_a_sandbox_is_refused_by_default(self):
         from app.workflow.transport import StdioMCPClient
 
@@ -467,6 +470,13 @@ class TestFix03ProcessIsolation:
         assert excinfo.value.code == "mcp_sandbox_unavailable"
         assert client.pid is None
 
+    @only_with_sandbox
+    def test_a_sandbox_host_reports_read_confinement(self):
+        capability = probe_sandbox(refresh=True)
+        assert capability.available is True and capability.confines_reads is True
+        assert capability.as_dict()["mechanism"] in ("bwrap", "unshare", "sandbox-exec")
+
+    @only_without_sandbox
     def test_the_host_reports_no_sandbox_here(self):
         capability = probe_sandbox(refresh=True)
         assert isinstance(capability, SandboxCapability)

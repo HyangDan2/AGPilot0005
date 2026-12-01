@@ -27,6 +27,7 @@ from app.workspace.contracts import (
     ContentOrigin,
     FileIdentity,
     FileKind,
+    IndexState,
     InvalidRelativePath,
     SearchMode,
     ScopeView,
@@ -40,7 +41,11 @@ from app.workspace.reader import DocumentReader, ReaderError
 from app.workspace.retrieval import WorkspaceRetriever
 from app.workspace.textutil import estimate_tokens
 
-TOOL_MANIFEST_VERSION = "r2-w/v1+a02+uat01"  # WO-UAT-01: workspace_view_page
+TOOL_MANIFEST_VERSION = "r2-w/v1+a02+uat01+r31"  # WO-R3.1: office artifact lifecycle
+
+_BINARY_DOCUMENT_SUFFIXES = frozenset({
+    ".docx", ".xlsx", ".pptx", ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".zip",
+})
 
 READ_TOOLS = (
     "workspace_list_files",
@@ -53,6 +58,8 @@ READ_TOOLS = (
 )
 WRITE_TOOLS = (
     "workspace_create_file",
+    "workspace_create_document",
+    "workspace_update_document",
     "workspace_patch_file",
     "workspace_move_file",
     "workspace_delete_file",
@@ -224,7 +231,7 @@ TOOL_MANIFEST: Dict[str, Any] = {
         {
             "name": "workspace_search_text",
             "purpose": "search",
-            "description": "정확한 문자열을 파일 본문에서 찾습니다(줄 번호 포함). 인덱스가 없어도 동작합니다. (읽기 전용)",
+            "description": "정확한 문자열을 파일 본문에서 찾습니다(줄 번호 포함). PDF·Office·시트는 색인된 텍스트에서 찾고 쪽·시트 위치를 붙입니다. 검색하지 못한 파일은 skipped_files로 알려 줍니다(결과 없음과 구분). (읽기 전용)",
             "input_schema": _schema(
                 {
                     "workspace_id": _WS,
@@ -292,6 +299,93 @@ TOOL_MANIFEST: Dict[str, Any] = {
                 "revision": {"type": "integer"},
                 "content_hash": {"type": "string"},
                 "created": {"type": "boolean"},
+            }},
+            "side_effects": "workspace_write",
+        },
+        {
+            "name": "workspace_create_document",
+            "purpose": "write",
+            "description": (
+                "새 DOCX·XLSX·PPTX 문서를 만들어 워크스페이스에 저장합니다(path 확장자로 형식 결정). 기존 파일을 바꾸거나 "
+                "수정본을 만들 때는 쓰지 말고 workspace_update_document를 쓰세요(시트·수식·서식 보존). 저장 후 다시 읽어 "
+                "해시가 같을 때만 saved=true를 반환합니다. saved가 true가 아니면 저장되지 않은 것입니다. "
+                "같은 경로의 기존 파일은 사용자 승인(overwrite+confirm_overwrite)이 필요합니다."
+            ),
+            "input_schema": _schema(
+                {
+                    "workspace_id": _WS,
+                    "path": _PATH,
+                    "blocks": {
+                        "type": "array", "minItems": 1, "maxItems": 500,
+                        "items": {"type": "object", "properties": {
+                            "kind": {"type": "string", "enum": ["heading", "paragraph", "bullets", "table", "page_break"]},
+                            "text": {"type": "string"},
+                            "level": {"type": "integer", "minimum": 1, "maximum": 9},
+                            "bullets": {"type": "array", "items": {"type": "string"}},
+                            "rows": {"type": "array", "items": {"type": "array"}},
+                            "header_rows": {"type": "integer", "minimum": 0, "maximum": 5},
+                        }, "required": ["kind"]},
+                        "description": (
+                            "XLSX: 모든 블록이 한 시트에 위에서부터 들어갑니다(heading은 굵은 제목 행, table은 셀). "
+                            "PPTX: level 1 heading마다 새 슬라이드. DOCX: 문서 순서 그대로."
+                        ),
+                    },
+                    "sheet_name": {"type": "string", "maxLength": 31, "description": "XLSX 시트 이름(기본 Sheet1)"},
+                    "overwrite": {"type": "boolean", "default": False},
+                    "confirm_overwrite": {"type": "boolean", "default": False},
+                },
+                ["workspace_id", "path", "blocks"],
+            ),
+            "output_schema": {"type": "object", "properties": {
+                "saved": {"type": "boolean"}, "file_id": {"type": "string"}, "revision": {"type": "integer"},
+                "content_hash": {"type": "string"}, "download_url": {"type": "string"}, "index_status": {"type": "string"},
+            }},
+            "side_effects": "workspace_write",
+        },
+        {
+            "name": "workspace_update_document",
+            "purpose": "write",
+            "description": (
+                "기존 DOCX·XLSX·PPTX를 연산 단위로 수정합니다(replace_text, insert_paragraph, set_cell, set_range, "
+                "add_sheet, add_chart, add_slide, delete_slide, move_slide, add_table). 변경하지 않은 요소는 보존되고, "
+                "적용하지 못한 연산은 skipped로 알려 줍니다. '수정해서 다른 이름으로 저장'은 이 도구에 output_path를 주세요"
+                "(원본은 그대로 남습니다). "
+                "같은 경로에 덮어쓰려면 사용자 승인(overwrite+confirm_overwrite)이 필요합니다."
+            ),
+            "input_schema": _schema(
+                {
+                    "workspace_id": _WS,
+                    "file_id": _FILE,
+                    "path": _PATH,
+                    "expected_revision": {"type": "integer", "minimum": 1},
+                    "operations": {
+                        "type": "array", "minItems": 1, "maxItems": 200,
+                        "items": {"type": "object", "properties": {
+                            "op": {"type": "string", "enum": [
+                                "replace_text", "insert_paragraph", "delete_paragraph", "set_cell", "set_range",
+                                "add_table", "add_chart", "add_sheet", "add_slide", "delete_slide", "move_slide",
+                            ]},
+                            "find": {"type": "string"}, "replace": {"type": "string"},
+                            "sheet": {"type": "string"}, "cell": {"type": "string", "description": "예: C5"},
+                            "range": {"type": "string", "description": "예: A1:C3"},
+                            "value": {}, "formula": {"type": "string", "description": "예: =B5/C5"},
+                            "rows": {"type": "array", "items": {"type": "array"}},
+                            "text": {"type": "string"}, "slide": {"type": "integer", "minimum": 1},
+                            "paragraph": {"type": "integer", "minimum": 0},
+                            "from_index": {"type": "integer"}, "to_index": {"type": "integer"},
+                            "chart_type": {"type": "string"}, "title": {"type": "string"},
+                        }, "required": ["op"]},
+                        "description": "예: [{\"op\": \"set_cell\", \"sheet\": \"Sheet1\", \"cell\": \"C5\", \"value\": 200}]",
+                    },
+                    "output_path": _PATH,
+                    "overwrite": {"type": "boolean", "default": False},
+                    "confirm_overwrite": {"type": "boolean", "default": False},
+                },
+                ["workspace_id", "operations"],
+            ),
+            "output_schema": {"type": "object", "properties": {
+                "saved": {"type": "boolean"}, "applied": {"type": "array"}, "skipped": {"type": "array"},
+                "revision": {"type": "integer"}, "previous_revision": {"type": ["integer", "null"]},
             }},
             "side_effects": "workspace_write",
         },
@@ -568,7 +662,10 @@ class WorkspaceToolAdapter:
             started = time.monotonic()
             # v1 aliases keep their own handler so old callers see the old payload shape.
             handler = getattr(self, f"_{name if name in LEGACY_TOOL_ALIASES else canonical}")
-            result = handler(arguments or {}, context)
+            arguments, path_notes = self._normalize_paths(arguments or {}, context)
+            result = handler(arguments, context)
+            if path_notes and isinstance(result, dict):
+                result.setdefault("path_normalized", path_notes)
             spec = self.tool_spec(canonical) or {}
             return {
                 "status": "ok",
@@ -772,6 +869,7 @@ class WorkspaceToolAdapter:
         per_file = max(1, min(int(arguments.get("max_matches_per_file") or 5), 50))
         file_ids = set(arguments.get("file_ids") or [])
         matches: List[Dict[str, Any]] = []
+        skipped: List[Dict[str, Any]] = []
         scanned = 0
         truncated_scan = False
         for identity in self.manager.list_files(workspace_id, context.scope, recursive=True):
@@ -785,7 +883,19 @@ class WorkspaceToolAdapter:
             scanned += 1
             try:
                 text, revision, content_hash = _read_text(self.manager, workspace_id, identity, context.scope)
-            except WorkspaceFailure:
+            except WorkspaceFailure as exc:
+                skipped.append({"file_id": identity.file_id, "name": identity.name, "reason": exc.error.code.value})
+                continue
+            if text is None:
+                # WO-R3.1 WO-01/WO-03: a PDF/Office/sheet has no raw text. Search its indexed text of
+                # this revision instead, and say so; never report "no match" for a file not searched.
+                indexed = self._search_indexed_text(identity, revision, content_hash, needle, case_sensitive, per_file)
+                if indexed is None:
+                    status = getattr(identity.index_status, "value", identity.index_status) or "NONE"
+                    skipped.append({"file_id": identity.file_id, "name": identity.name,
+                                    "reason": "not_searchable_text" if status == "SKIPPED" else f"text_index_{status.lower()}"})
+                elif indexed:
+                    matches.append(indexed)
                 continue
             if not text:
                 continue
@@ -833,6 +943,46 @@ class WorkspaceToolAdapter:
             "total_matches": sum(item["occurrences"] for item in matches),
             "files_scanned": scanned,
             "truncated_scan": truncated_scan,
+            # Files that could not be searched (no raw text and no ready index): "no match" does
+            # not cover them. The reader or workspace_retrieve can still be used.
+            "skipped_files": skipped[:50],
+            "result": "matches" if matches else ("not_searched" if skipped and not matches and scanned == len(skipped) else "no_matches"),
+        }
+
+    def _search_indexed_text(self, identity, revision, content_hash, needle, case_sensitive, per_file):
+        """Exact-string search over the indexed chunks of one revision (None when not indexed)."""
+
+        status = getattr(identity.index_status, "value", identity.index_status)
+        if status != IndexState.READY.value:
+            return None
+        rows, total = self.manager.store.chunk_window(identity.file_id, revision, 0, 10_000)
+        if not total:
+            return None
+        hits: List[Dict[str, Any]] = []
+        occurrences = 0
+        for row in rows:
+            body = row.get("content") or ""
+            hay = body if case_sensitive else body.lower()
+            start = hay.find(needle)
+            while start >= 0:
+                occurrences += 1
+                if len(hits) < per_file:
+                    line_start = hay.rfind("\n", 0, start) + 1
+                    line_end = hay.find("\n", start)
+                    hits.append({
+                        "chunk_index": row.get("chunk_index"),
+                        "page": row.get("page_number"),
+                        "section": row.get("section"),
+                        "text": sanitize_document_text(body[line_start:line_end if line_end >= 0 else len(body)])[:300],
+                    })
+                start = hay.find(needle, start + max(1, len(needle)))
+        if not occurrences:
+            return {}
+        return {
+            "file_id": identity.file_id, "path": relative_path_of(identity), "relative_path": relative_path_of(identity),
+            "name": identity.name, "revision": revision, "content_hash": content_hash,
+            "occurrences": occurrences, "hits": hits, "searched": "indexed_text",
+            "injection_suspected": False,
         }
 
     def _workspace_retrieve(self, arguments: Dict[str, Any], context: ToolInvocationContext) -> Dict[str, Any]:
@@ -922,6 +1072,14 @@ class WorkspaceToolAdapter:
         content = arguments.get("content")
         if not isinstance(content, str):
             raise ValueError("content must be a string")
+        # WO-R3.1 WO-04: a text write can never produce a valid Office/PDF/image file. Live R31-05:
+        # after a refused rebuild the model wrote CSV-like text into sales-v2.xlsx (not a zip).
+        suffix = PurePosixPath(rel).suffix.lower()
+        if suffix in _BINARY_DOCUMENT_SUFFIXES:
+            raise WorkspaceFailure(
+                WorkspaceErrorCode.INVALID_REQUEST, path=rel, reason="binary_format_requires_document_tool",
+                use="workspace_update_document" if self._find_rel(workspace_id, context.scope, rel) else "workspace_create_document",
+            )
         existing = self._find_rel(workspace_id, context.scope, rel)
         if existing is not None and existing.kind is FileKind.FOLDER:
             raise WorkspaceFailure(WorkspaceErrorCode.INVALID_PATH, path=rel, reason="is_a_folder")
@@ -951,6 +1109,100 @@ class WorkspaceToolAdapter:
         payload["file"]["path"] = "/" + rel
         payload["file"]["relative_path"] = rel
         return payload
+
+    # -- WO-R3.1 WO-03: one path contract for every workspace tool ---------------------------
+    _PATH_KEYS = ("path", "output_path", "destination", "destination_path", "new_path", "parent_path")
+
+    def _normalize_paths(self, arguments: Dict[str, Any], context: ToolInvocationContext):
+        """Tools display paths as "/reports/a.pdf" (workspace-rooted); accept that form back.
+
+        A leading "/" means the workspace root, and the workspace's own absolute root prefix is
+        removed. Anything else is left for validate_relative_path, which still rejects "..",
+        drive letters and paths that leave the root.
+        """
+
+        notes: List[Dict[str, str]] = []
+        workspace_id = arguments.get("workspace_id")
+        root = None
+        for key in self._PATH_KEYS:
+            value = arguments.get(key)
+            if not isinstance(value, str) or not value.startswith("/") or value.startswith("//"):
+                continue
+            if root is None and workspace_id:
+                try:
+                    record = self.manager.store.get_workspace(workspace_id) or {}
+                    root = (record.get("root_path") or "").rstrip("/")
+                except Exception:
+                    root = ""
+            fixed = value
+            if root and (value == root or value.startswith(root + "/")):
+                fixed = value[len(root):]
+            fixed = fixed.lstrip("/") or "."
+            if fixed != value:
+                arguments = {**arguments, key: fixed}
+                notes.append({"argument": key, "given": value, "used": fixed})
+        return arguments, notes
+
+    # -- WO-R3.1 WO-04: office artifact lifecycle -------------------------------------------
+    def _artifacts(self):
+        from app.workspace.artifacts import ArtifactLifecycle
+
+        if self._agtools is None:
+            from app.knowledge.providers import AgtoolsProvider
+
+            self._agtools = AgtoolsProvider()
+        return ArtifactLifecycle(
+            self.manager, self._agtools,
+            find_rel=self._find_rel,
+            download_url=lambda ws, fid, rev: f"/api/v1/workspaces/{ws}/files/{fid}/content?revision={rev}",
+        )
+
+    def _artifact_call(self, fn):
+        from app.knowledge.contracts import KnowledgeError
+        from app.workspace.artifacts import ArtifactError
+
+        try:
+            return fn()
+        except ArtifactError as exc:
+            # Not saved: say so explicitly, with the reason; never a success-shaped payload.
+            raise WorkspaceFailure(WorkspaceErrorCode.INVALID_REQUEST, saved=False, reason=exc.code,
+                                   message=exc.message, **exc.context) from exc
+        except KnowledgeError as exc:
+            # The document engine refused the request (e.g. an operation it cannot apply): pass its
+            # reason on so the caller can correct the arguments. Live R31-05/06 only saw
+            # "execution_error" here and fell back to rebuilding the file.
+            code = getattr(getattr(exc, "code", None), "value", None) or str(getattr(exc, "code", "engine_error"))
+            raise WorkspaceFailure(WorkspaceErrorCode.INVALID_REQUEST, saved=False, reason=f"engine_{code}",
+                                   message=str(getattr(exc, "message", None) or exc)[:500],
+                                   detail=getattr(exc, "detail", None)) from exc
+        except (WorkspaceFailure, ValueError):
+            raise
+        except Exception as exc:  # never a bare execution_error: name what failed, not where
+            raise WorkspaceFailure(WorkspaceErrorCode.INVALID_REQUEST, saved=False, reason="artifact_internal_error",
+                                   message=f"{type(exc).__name__}: {str(exc)[:300]}") from exc
+
+    def _workspace_create_document(self, arguments: Dict[str, Any], context: ToolInvocationContext) -> Dict[str, Any]:
+        workspace_id = self._require(arguments, "workspace_id")
+        blocks = arguments.get("blocks")
+        if not isinstance(blocks, list) or not blocks:
+            raise ValueError("blocks must be a non-empty list")
+        return self._artifact_call(lambda: self._artifacts().create(
+            workspace_id, context.scope, path=self._require(arguments, "path"), blocks=blocks,
+            sheet_name=arguments.get("sheet_name"),
+            overwrite=bool(arguments.get("overwrite")), confirm_overwrite=bool(arguments.get("confirm_overwrite")),
+        ))
+
+    def _workspace_update_document(self, arguments: Dict[str, Any], context: ToolInvocationContext) -> Dict[str, Any]:
+        workspace_id = self._require(arguments, "workspace_id")
+        operations = arguments.get("operations")
+        if not isinstance(operations, list) or not operations:
+            raise ValueError("operations must be a non-empty list")
+        return self._artifact_call(lambda: self._artifacts().update(
+            workspace_id, context.scope, file_id=arguments.get("file_id"), path=arguments.get("path"),
+            operations=operations, expected_revision=arguments.get("expected_revision"),
+            output_path=arguments.get("output_path"), overwrite=bool(arguments.get("overwrite")),
+            confirm_overwrite=bool(arguments.get("confirm_overwrite")),
+        ))
 
     def _workspace_patch_file(self, arguments: Dict[str, Any], context: ToolInvocationContext) -> Dict[str, Any]:
         workspace_id = self._require(arguments, "workspace_id")

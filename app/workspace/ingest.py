@@ -15,7 +15,15 @@ import httpx
 from app.workspace.chunking import CHUNKING_VERSION, SourceChunk, chunk_text
 from app.workspace.config import WorkspaceSettings
 
-STRUCTURED_EXTENSIONS = {".pdf": "application/pdf", ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document", ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation"}
+STRUCTURED_EXTENSIONS = {
+    ".pdf": "application/pdf",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    # WO-R3.1 WO-01: AGTools already parses these (sheet chunks; images through its vision engine).
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
+}
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 TEXT_EXTENSIONS = {
     ".txt", ".md", ".markdown", ".csv", ".tsv", ".json", ".jsonl", ".yaml", ".yml", ".xml", ".html", ".htm",
     ".log", ".ini", ".cfg", ".toml", ".rst", ".tex", ".py", ".ts", ".tsx", ".js", ".jsx", ".css", ".sql", ".sh",
@@ -235,6 +243,9 @@ class AGToolsIngestor:
                 if text_response.status_code != 200:
                     raise ExtractionError("empty_document", "parser returned no chunks")
                 text = str(text_response.json().get("text") or "")
+                if not text.strip() and _extension(name) in IMAGE_EXTENSIONS:
+                    # A valid image whose vision description is unavailable: nothing to index.
+                    raise ExtractionError("no_extractable_text", "image has no text without a vision description")
                 chunks = chunk_text(
                     text,
                     target_tokens=self.settings.chunk_target_tokens,
@@ -242,6 +253,8 @@ class AGToolsIngestor:
                     max_tokens=self.settings.chunk_max_tokens,
                 )
                 if not chunks:
+                    if _extension(name) in IMAGE_EXTENSIONS:
+                        raise ExtractionError("no_extractable_text", "image has no text without a vision description")
                     raise ExtractionError("empty_document", "parser returned empty text")
                 return ExtractionResult(
                     chunks=chunks,
@@ -264,7 +277,9 @@ class AGToolsIngestor:
                     content=content,
                     token_count=int(payload.get("token_count") or 0),
                     page_number=self._page_of(source),
-                    section=section_titles.get(section_id) or None,
+                    # XLSX chunks are located by sheet name (WO-R3.1 WO-01 citations).
+                    section=(source.get("sheet") if isinstance(source, dict) else None)
+                    or section_titles.get(section_id) or None,
                     offset_start=0,
                     offset_end=len(content),
                     metadata={"agtools_chunk_id": chunk_id, "section_id": section_id or None},
@@ -274,6 +289,8 @@ class AGToolsIngestor:
                 chunks = list(pool.map(fetch, listed))
             chunks = [chunk for chunk in chunks if chunk.content.strip()]
             if not chunks:
+                if _extension(name) in IMAGE_EXTENSIONS:
+                    raise ExtractionError("no_extractable_text", "image has no text without a vision description")
                 raise ExtractionError("empty_document", "parser chunks were empty")
             return ExtractionResult(
                 chunks=chunks,
