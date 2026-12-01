@@ -525,7 +525,29 @@ class AgentRunner:
                         memory_used = memory.get("used") or {}
                 except Exception:  # noqa: BLE001 - memory is advisory; a turn never fails on it
                     memory_block = ""
-            messages.append(GatewayMessage(role="user", content=req.message + examples_context(examples) + memory_block))
+            # WO-R33 WP-07: ``/skill <name> <request>`` applies that skill's instructions (Library or this
+            # workspace's own, never another workspace's) on the user turn; tools stay policy-gated.
+            skill_block = ""
+            skill_match = re.match(r"^/skill\s+([a-z0-9][a-z0-9\-_]{1,63})\b", (req.message or "").strip())
+            if skill_match:
+                engine = getattr(getattr(shared_services, "tool_runtime", None), "skills", None)
+                skill_name = skill_match.group(1)
+                try:
+                    if engine is None:
+                        from app.api.workflow import get_workflow_service
+                        from app.library.scoped import get_scoped_catalog
+
+                        engine = get_scoped_catalog().engine_for(get_workflow_service().runtime.skills, workspace_id,
+                                                                 caller_scope or SimpleNamespace(
+                                                                     tenant_id=tenant_id, owner_id=owner_id, service_id=service_id))
+                    loaded_skill = engine.load_skill(skill_name)
+                    references = "\n".join(f"### {ref}\n{body[:1500]}" for ref, body in loaded_skill.references.items())
+                    skill_block = (f"\n\n[스킬 지침: {loaded_skill.manifest.name} v{loaded_skill.manifest.version}]\n"
+                                   f"{loaded_skill.instructions[:6000]}" + (f"\n\n[스킬 참고]\n{references[:3000]}" if references else ""))
+                except Exception:  # noqa: BLE001 - an unknown skill is said, never guessed
+                    skill_block = (f"\n\n[요청한 스킬 '{skill_name}'을(를) 이 대화에서 찾을 수 없습니다. "
+                                   "사용자에게 그 사실을 알리고, 스킬 없이 진행할지 물어보세요.]")
+            messages.append(GatewayMessage(role="user", content=req.message + examples_context(examples) + memory_block + skill_block))
             if memory_used:
                 shared_context["memory"] = memory_used
 

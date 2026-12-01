@@ -191,6 +191,12 @@ def _utcnow() -> datetime:
 # --------------------------------------------------------------------------------------
 # Errors
 # --------------------------------------------------------------------------------------
+
+from contextvars import ContextVar as _ContextVar
+
+#: WO-R33: the ExecutionContext of the step being executed (read by AGCore-native capabilities).
+CURRENT_WORKFLOW_CONTEXT: "_ContextVar[Optional[ExecutionContext]]" = _ContextVar("current_workflow_context", default=None)
+
 class WorkflowRuntimeError(RuntimeError):
     """A run could not start, resume or continue under the current state."""
 
@@ -1364,9 +1370,14 @@ class _RunContext:
             "read" if getattr(spec, "is_read_only", False) else "write"
         )
         self.budget.guard_tool_call()
-        value = await self.registry.execute(
-            spec.qualified_name, dict(params), context=self.context, granted_permission=granted,
-        )
+        # WO-R33: an AGCore-native capability (``artifact.verify``) reads the verified run scope here.
+        context_token = CURRENT_WORKFLOW_CONTEXT.set(self.context)
+        try:
+            value = await self.registry.execute(
+                spec.qualified_name, dict(params), context=self.context, granted_permission=granted,
+            )
+        finally:
+            CURRENT_WORKFLOW_CONTEXT.reset(context_token)
         if isinstance(value, MCPToolResult):
             return value.content, "mcp", {"server_id": "", "tool": spec.qualified_name}
         return value, "registry", {}

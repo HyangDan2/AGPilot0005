@@ -154,6 +154,12 @@ app.include_router(workflows_library_router, prefix="/api/v1")
 from app.api.learning import router as learning_router  # noqa: E402
 
 app.include_router(learning_router, prefix="/api/v1")
+from app.api.verification import router as verification_router  # noqa: E402
+
+app.include_router(verification_router, prefix="/api/v1")
+from app.api.commands import router as commands_router  # noqa: E402
+
+app.include_router(commands_router, prefix="/api/v1")
 
 # Mount built demo console frontend if dist directory exists
 demo_dist = BASE_PATH / "demo" / "dist"

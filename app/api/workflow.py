@@ -329,6 +329,11 @@ class WorkflowService:
 
             self.library = LibraryRuntime(get_library_store(), skills=stack.skills, hooks=stack.hooks)
             self.runtime.library = self.library
+        # WO-R33 WP-06: ``artifact.verify`` is a real capability of this runtime (read-only, no correction).
+        if os.environ.get("AGCORE_VERIFICATION_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off"):
+            from app.api.verification import register_artifact_verify
+
+            register_artifact_verify(stack.registry)
 
     # -- scope helpers ----------------------------------------------------------------
     def execution_context(self, scope: ExecutionScope, request: WorkflowRunRequest) -> ExecutionContext:

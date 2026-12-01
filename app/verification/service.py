@@ -1,0 +1,448 @@
+"""WO-R33 WP-06: vision-grounded autonomous verification (closed loop, no Computer Use).
+
+    criteria (frozen) → resolve artifact revision → deterministic checks → render & capture
+      → vision judge → verdict (GO / NO_GO / UNVERIFIED / NOT_APPLICABLE)
+      → [NO_GO and correction allowed] correct (new revision) → re-verify      (≤ max_iterations)
+
+Rules this module enforces
+--------------------------
+* **Vision alone never yields GO**: every required deterministic criterion must pass too, and a
+  visual criterion only passes on page images whose fidelity is real (layout / export / viewport).
+* **No renderer or no vision model → UNVERIFIED**, never a guess and never a structured preview.
+* **Original revisions are preserved**: a correction writes a *new* revision of the same file
+  through the workspace (history keeps the original); the run records both revision numbers.
+* **No blind side effects**: the correction is the only step allowed to write, and a correction
+  that changed any other file or did not change the artifact stops the loop.
+* **Bounded**: max iterations (Library rule, ≤3), total timeout, page and pixel limits, and
+  no-progress detection (same failures or same content hash twice).
+* Evidence is stored per iteration: artifact id, revision, content hash, render mode, renderer and
+  version, fidelity, page numbers, image hashes and files, model id and capability source.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import os
+import threading
+import time
+import uuid
+from pathlib import Path, PurePosixPath
+from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional
+
+from app.verification.criteria import freeze_criteria
+
+__all__ = ["VerificationService", "VerificationError", "get_verification_service", "VERDICTS"]
+
+VERDICTS = ("GO", "NO_GO", "UNVERIFIED", "NOT_APPLICABLE")
+_FIDELITY_OK = {"layout", "export", "viewport"}
+_KINDS = {".pdf": "pdf", ".docx": "docx", ".xlsx": "xlsx", ".pptx": "pptx", ".md": "markdown", ".markdown": "markdown",
+          ".html": "html", ".htm": "html", ".txt": "text", ".png": "image", ".jpg": "image", ".jpeg": "image",
+          ".webp": "image", ".gif": "image"}
+
+Capture = Callable[[bytes, str, Dict[str, Any], Any], Awaitable[Dict[str, Any]]]
+Judge = Callable[[List[Dict[str, Any]], List[Dict[str, Any]], int, Any], Awaitable[Dict[str, Any]]]
+Corrector = Callable[[Dict[str, Any], Any], Awaitable[Dict[str, Any]]]
+
+
+class VerificationError(RuntimeError):
+    def __init__(self, code: str, detail: str = "", *, status: int = 400) -> None:
+        self.code = code
+        self.status = status
+        super().__init__(f"{code}: {detail}" if detail else code)
+
+
+def kind_of(name: str) -> str:
+    return _KINDS.get(PurePosixPath(name or "").suffix.lower(), "unknown")
+
+
+# --------------------------------------------------------------------------------------
+# AGTools bindings (replaced in tests)
+# --------------------------------------------------------------------------------------
+async def agtools_capture(data: bytes, name: str, limits: Dict[str, Any], scope: Any) -> Dict[str, Any]:
+    from app.api.render import _call
+
+    response = await asyncio.to_thread(
+        _call, "POST", "/verification/capture", scope,
+        files={"file": (name, data, "application/octet-stream")},
+        data={"max_pages": str(limits["max_pages"]), "max_px": str(limits["max_px"])},
+    )
+    return response.json()
+
+
+async def agtools_judge(pages: List[Dict[str, Any]], criteria: List[Dict[str, Any]], total: int, scope: Any) -> Dict[str, Any]:
+    from app.api.render import _call
+
+    response = await asyncio.to_thread(
+        _call, "POST", "/verification/judge", scope,
+        json={"pages": pages, "criteria": [{"id": c["id"], "description": c["description"]} for c in criteria],
+              "total_pages": total},
+        timeout=900,
+    )
+    return response.json()
+
+
+class VerificationService:
+    def __init__(self, *, root: Optional[str] = None, manager_factory: Any = None, capture: Optional[Capture] = None,
+                 judge: Optional[Judge] = None, corrector: Optional[Corrector] = None,
+                 rules: Optional[Callable[[str, Any], Any]] = None) -> None:
+        if root is None:
+            from app.config import STATE_DIR
+
+            root = str(Path(STATE_DIR) / "verification")
+        self.root = Path(root)
+        self._manager_factory = manager_factory
+        self._capture = capture or agtools_capture
+        self._judge = judge or agtools_judge
+        self._corrector = corrector
+        self._rules = rules
+        self._lock = threading.Lock()
+        self._tasks: Dict[str, asyncio.Task] = {}
+
+    # -- infrastructure -----------------------------------------------------------------
+    def manager(self) -> Any:
+        if self._manager_factory is not None:
+            return self._manager_factory()
+        from app.workspace.runtime import get_runtime
+
+        return get_runtime().manager
+
+    def rule(self, key: str, default: Any) -> Any:
+        if self._rules is not None:
+            return self._rules(key, default)
+        try:
+            from app.api.workflow import peek_workflow_service
+
+            service = peek_workflow_service()
+            library = getattr(service, "library", None) if service is not None else None
+            if library is not None:
+                return library.rule_value(key, default)
+        except Exception:  # noqa: BLE001
+            pass
+        return default
+
+    def _path(self, run_id: str) -> Path:
+        return self.root / run_id / "run.json"
+
+    def _save(self, record: Mapping[str, Any]) -> None:
+        path = self._path(record["run_id"])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(record, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(tmp, path)
+
+    def load(self, run_id: str, scope: Any) -> Dict[str, Any]:
+        if not run_id.startswith("vrf_") or "/" in run_id or ".." in run_id:
+            raise VerificationError("verification_not_found", run_id, status=404)
+        path = self._path(run_id)
+        if not path.is_file():
+            raise VerificationError("verification_not_found", run_id, status=404)
+        record = json.loads(path.read_text(encoding="utf-8"))
+        owner = record.get("scope") or {}
+        if (owner.get("tenant_id"), owner.get("owner_id")) != (str(getattr(scope, "tenant_id", "") or ""),
+                                                              str(getattr(scope, "owner_id", "") or "")):
+            raise VerificationError("verification_not_found", run_id, status=404)
+        return record
+
+    def evidence_file(self, run_id: str, name: str, scope: Any) -> Path:
+        self.load(run_id, scope)
+        if not name.endswith(".png") or "/" in name or ".." in name:
+            raise VerificationError("evidence_not_found", name, status=404)
+        path = self.root / run_id / name
+        if not path.is_file():
+            raise VerificationError("evidence_not_found", name, status=404)
+        return path
+
+    def list(self, scope: Any, *, workspace_id: Optional[str] = None, limit: int = 20) -> List[Dict[str, Any]]:
+        out = []
+        if not self.root.is_dir():
+            return out
+        for path in sorted(self.root.glob("vrf_*/run.json"), key=lambda item: item.stat().st_mtime, reverse=True):
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            owner = record.get("scope") or {}
+            if (owner.get("tenant_id"), owner.get("owner_id")) != (str(getattr(scope, "tenant_id", "") or ""),
+                                                                  str(getattr(scope, "owner_id", "") or "")):
+                continue
+            if workspace_id and record.get("artifact", {}).get("workspace_id") != workspace_id:
+                continue
+            out.append({key: record.get(key) for key in ("run_id", "status", "verdict", "artifact", "created_at",
+                                                          "finished_at", "iterations_used")})
+            if len(out) >= limit:
+                break
+        return out
+
+    # -- start --------------------------------------------------------------------------
+    def create(self, scope: Any, *, workspace_id: str, file_id: str, requirements: str = "",
+               definition: Optional[Mapping[str, Any]] = None, auto_correct: bool = False,
+               max_iterations: Optional[int] = None, conversation_id: Optional[str] = None) -> Dict[str, Any]:
+        manager = self.manager()
+        metadata = manager.get_file_metadata(workspace_id, file_id, scope)
+        name = metadata.name
+        kind = kind_of(name)
+        frozen = freeze_criteria(kind, requirements=requirements, definition=definition)
+        cap = int(self.rule("verification.max_iterations", 3) or 3)
+        iterations = max(1, min(int(max_iterations or cap), cap))
+        record = {
+            "run_id": f"vrf_{uuid.uuid4().hex[:16]}", "status": "running", "verdict": None,
+            "created_at": time.time(), "finished_at": None,
+            "scope": {"tenant_id": str(getattr(scope, "tenant_id", "") or ""), "owner_id": str(getattr(scope, "owner_id", "") or ""),
+                      "service_id": str(getattr(scope, "service_id", "") or "")},
+            "artifact": {"workspace_id": workspace_id, "file_id": file_id, "name": name,
+                         "path": (metadata.relative_path or metadata.path or "").lstrip("/"), "kind": kind,
+                         "original_revision": metadata.revision, "original_hash": metadata.content_hash},
+            "criteria": frozen["criteria"], "criteria_checksum": frozen["checksum"], "requirements": requirements[:2000],
+            "limits": {"max_iterations": iterations,
+                       "max_pages": int(self.rule("verification.max_render_pages", 12) or 12),
+                       "max_px": int(self.rule("verification.max_image_px", 1600) or 1600),
+                       "timeout_seconds": int(self.rule("verification.timeout_seconds", 300) or 300)},
+            "auto_correct": bool(auto_correct), "conversation_id": conversation_id,
+            "iterations": [], "timeline": [], "iterations_used": 0, "stop_reason": None,
+        }
+        self._event(record, "criteria_frozen", f"{len(frozen['criteria'])}개 기준 고정", checksum=frozen["checksum"])
+        self._save(record)
+        return record
+
+    async def run(self, record: Dict[str, Any], scope: Any) -> Dict[str, Any]:
+        deadline = time.monotonic() + record["limits"]["timeout_seconds"]
+        try:
+            await asyncio.wait_for(self._loop(record, scope, deadline), timeout=record["limits"]["timeout_seconds"] + 5)
+        except asyncio.TimeoutError:
+            record.update(status="finished", verdict=record.get("verdict") or "UNVERIFIED", stop_reason="timeout")
+            self._event(record, "stopped", "시간 제한에 도달했습니다")
+        except Exception as exc:  # noqa: BLE001 - a broken run is reported, never a silent GO
+            record.update(status="finished", verdict="UNVERIFIED", stop_reason=f"error:{type(exc).__name__}")
+            self._event(record, "error", str(exc)[:300])
+        record["finished_at"] = time.time()
+        self._save(record)
+        return record
+
+    def start_background(self, record: Dict[str, Any], scope: Any) -> None:
+        task = asyncio.get_event_loop().create_task(self.run(record, scope))
+        self._tasks[record["run_id"]] = task
+        task.add_done_callback(lambda _t, rid=record["run_id"]: self._tasks.pop(rid, None))
+
+    # -- loop ---------------------------------------------------------------------------
+    def _event(self, record: Dict[str, Any], step: str, message: str, **data: Any) -> None:
+        record["timeline"].append({"at": time.time(), "step": step, "message": message, **data})
+
+    async def _loop(self, record: Dict[str, Any], scope: Any, deadline: float) -> None:
+        artifact = record["artifact"]
+        previous_failures: Optional[List[str]] = None
+        previous_hash: Optional[str] = None
+        for index in range(1, record["limits"]["max_iterations"] + 1):
+            if time.monotonic() > deadline:
+                record["stop_reason"] = "timeout"
+                break
+            iteration = await self._verify_once(record, scope, index)
+            record["iterations"].append(iteration)
+            record["iterations_used"] = index
+            record["verdict"] = iteration["verdict"]
+            self._save(record)
+            if iteration["verdict"] != "NO_GO":
+                record["stop_reason"] = "verdict_" + iteration["verdict"].lower()
+                break
+            failures = sorted(c["id"] for c in iteration["criteria"] if c["status"] == "fail")
+            if previous_failures is not None and failures == previous_failures:
+                record["stop_reason"] = "no_progress_same_failures"
+                self._event(record, "stopped", "같은 실패가 반복되어 중단합니다", failures=failures)
+                break
+            if previous_hash is not None and iteration["artifact"]["content_hash"] == previous_hash:
+                record["stop_reason"] = "no_progress_unchanged_artifact"
+                self._event(record, "stopped", "결과물이 바뀌지 않아 중단합니다")
+                break
+            previous_failures, previous_hash = failures, iteration["artifact"]["content_hash"]
+            if not record["auto_correct"] or self._corrector is None:
+                record["stop_reason"] = "correction_not_requested" if not record["auto_correct"] else "no_corrector"
+                break
+            if index >= record["limits"]["max_iterations"]:
+                record["stop_reason"] = "max_iterations"
+                break
+            correction = await self._correct(record, scope, iteration)
+            iteration["correction"] = correction
+            self._save(record)
+            if not correction.get("ok"):
+                record["stop_reason"] = f"correction_{correction.get('reason', 'failed')}"
+                break
+        record["status"] = "finished"
+        self._event(record, "verdict", f"최종 판정 {record['verdict']}", verdict=record["verdict"],
+                    stop_reason=record.get("stop_reason"))
+        if artifact.get("original_revision") is not None:
+            record["artifact"]["final_revision"] = (record["iterations"][-1]["artifact"]["revision"]
+                                                    if record["iterations"] else artifact["original_revision"])
+
+    async def _verify_once(self, record: Dict[str, Any], scope: Any, index: int) -> Dict[str, Any]:
+        artifact = record["artifact"]
+        manager = self.manager()
+        content = await asyncio.to_thread(manager.read_file, artifact["workspace_id"], artifact["file_id"], scope,
+                                          max_bytes=20 * 1024 * 1024)
+        evidence_artifact = {"file_id": artifact["file_id"], "revision": content.revision,
+                             "content_hash": content.content_hash, "name": artifact["name"]}
+        self._event(record, "artifact_resolved", f"{artifact['name']} r{content.revision}", iteration=index,
+                    revision=content.revision, content_hash=content.content_hash)
+        captured = await self._capture(content.bytes, artifact["name"], record["limits"], scope)
+        checks = {item["id"]: item for item in captured.get("checks") or []}
+        self._event(record, "deterministic_checks", f"파일 검사 {len(checks)}개", iteration=index,
+                    failed=[k for k, v in checks.items() if v.get("status") == "fail"])
+        pages = []
+        for page in captured.get("pages") or []:
+            image = page.get("png_base64")
+            file_name = f"i{index}-p{page['page']}.png"
+            if image:
+                (self.root / record["run_id"]).mkdir(parents=True, exist_ok=True)
+                (self.root / record["run_id"] / file_name).write_bytes(base64.b64decode(image))
+            pages.append({"page": page["page"], "width": page.get("width"), "height": page.get("height"),
+                          "sha256": page.get("sha256"), "image": file_name if image else None})
+        render = {key: captured.get(key) for key in ("render_mode", "fidelity", "renderer", "page_count",
+                                                       "captured_pages", "truncated", "limitation", "source_sha256")}
+        self._event(record, "rendered", f"{render.get('render_mode')} · {len(pages)}쪽 캡처", iteration=index,
+                    fidelity=render.get("fidelity"))
+        if render.get("source_sha256") and content.content_hash and render["source_sha256"] != content.content_hash:
+            render["hash_mismatch"] = True  # capture must be of exactly this revision
+        vision_criteria = [c for c in record["criteria"] if c.get("method") == "vision"]
+        vision: Dict[str, Any] = {"used": False}
+        if vision_criteria and pages and render.get("fidelity") in _FIDELITY_OK and not render.get("hash_mismatch"):
+            payload_pages = [{"page": page["page"], "sha256": page["sha256"], "png_base64": raw["png_base64"]}
+                             for page, raw in zip(pages, captured.get("pages") or []) if raw.get("png_base64")]
+            judged = await self._judge(payload_pages, vision_criteria, int(render.get("page_count") or len(pages)), scope)
+            vision = {"used": bool(judged.get("available")), "available": bool(judged.get("available")),
+                      "model": judged.get("model"), "capability_source": judged.get("capability_source"),
+                      "reason": judged.get("reason"), "pages": judged.get("pages") or []}
+            self._event(record, "vision", "시각 판정 완료" if vision["available"] else f"시각 판정 불가 ({judged.get('reason')})",
+                        iteration=index, model=judged.get("model"))
+        elif vision_criteria:
+            reason = "no_layout_render" if render.get("fidelity") not in _FIDELITY_OK else "no_pages"
+            vision = {"used": False, "available": False, "reason": render.get("limitation") or reason, "pages": []}
+            self._event(record, "vision", f"시각 판정 생략 ({vision['reason']})", iteration=index)
+        results = [self._decide(criterion, checks, vision, render) for criterion in record["criteria"]]
+        verdict = aggregate(results)
+        self._event(record, "iteration_verdict", f"{index}차 판정 {verdict}", iteration=index, verdict=verdict)
+        return {"iteration": index, "artifact": evidence_artifact, "render": render, "pages": pages,
+                "checks": list(checks.values()), "vision": {k: v for k, v in vision.items() if k != "pages"},
+                "vision_pages": vision.get("pages", []), "criteria": results, "verdict": verdict}
+
+    @staticmethod
+    def _decide(criterion: Mapping[str, Any], checks: Mapping[str, Any], vision: Mapping[str, Any],
+                render: Mapping[str, Any]) -> Dict[str, Any]:
+        base = {"id": criterion["id"], "required": criterion.get("required", True), "method": criterion.get("method"),
+                "type": criterion.get("type"), "description": criterion.get("description")}
+        if criterion.get("method") == "deterministic":
+            wanted = list(criterion.get("checks") or [])
+            found = [checks.get(check_id) for check_id in wanted]
+            if not wanted or any(item is None for item in found):
+                return {**base, "status": "unverified", "evidence": "파일 검사 결과가 없습니다", "source": "deterministic"}
+            if any(item.get("status") == "fail" for item in found):
+                failed = [item for item in found if item.get("status") == "fail"]
+                return {**base, "status": "fail", "evidence": "; ".join(str(item.get("detail")) for item in failed)[:400],
+                        "source": "deterministic", "checks": wanted}
+            if all(item.get("status") == "not_applicable" for item in found):
+                return {**base, "status": "not_applicable", "evidence": "해당 없음", "source": "deterministic"}
+            return {**base, "status": "pass", "evidence": "; ".join(str(item.get("detail")) for item in found)[:400],
+                    "source": "deterministic", "checks": wanted}
+        if not vision.get("available"):
+            return {**base, "status": "unverified", "source": "vision",
+                    "evidence": f"시각 판정을 할 수 없습니다: {vision.get('reason') or render.get('limitation') or 'vision_unavailable'}"}
+        verdicts = []
+        for page in vision.get("pages") or []:
+            for item in page.get("verdicts") or []:
+                if item.get("id") == criterion["id"]:
+                    verdicts.append({"page": page["page"], "verdict": item.get("verdict"), "evidence": item.get("evidence", "")})
+        fails = [item for item in verdicts if item["verdict"] == "fail"]
+        passes = [item for item in verdicts if item["verdict"] == "pass"]
+        if fails:
+            return {**base, "status": "fail", "source": "vision", "pages": [item["page"] for item in fails],
+                    "evidence": "; ".join(f"p{item['page']}: {item['evidence']}" for item in fails)[:500]}
+        if passes:
+            return {**base, "status": "pass", "source": "vision", "pages": [item["page"] for item in passes],
+                    "evidence": "; ".join(f"p{item['page']}: {item['evidence']}" for item in passes[:3])[:500]}
+        if verdicts and all(item["verdict"] == "not_applicable" for item in verdicts):
+            return {**base, "status": "not_applicable", "source": "vision", "evidence": "모든 페이지에서 해당 없음"}
+        return {**base, "status": "unverified", "source": "vision", "evidence": "모델이 판단하지 못했습니다(unclear)"}
+
+    async def _correct(self, record: Dict[str, Any], scope: Any, iteration: Mapping[str, Any]) -> Dict[str, Any]:
+        artifact = record["artifact"]
+        manager = self.manager()
+        before = {item.file_id: item.content_hash for item in manager.list_files(artifact["workspace_id"], scope, recursive=True)
+                  if getattr(item.kind, "value", item.kind) == "file"}
+        failed = [c for c in iteration["criteria"] if c["status"] == "fail"]
+        self._event(record, "correction_started", f"{len(failed)}개 실패 기준 수정 시도", iteration=iteration["iteration"])
+        task = {"workspace_id": artifact["workspace_id"], "file_id": artifact["file_id"], "path": artifact["path"],
+                "name": artifact["name"], "kind": artifact["kind"], "revision": iteration["artifact"]["revision"],
+                "failures": [{"id": c["id"], "description": c["description"], "evidence": c.get("evidence", "")} for c in failed],
+                "conversation_id": record.get("conversation_id") or f"verify-{record['run_id']}"}
+        try:
+            result = await self._corrector(task, scope)
+        except Exception as exc:  # noqa: BLE001
+            self._event(record, "correction_failed", f"{type(exc).__name__}: {str(exc)[:200]}")
+            return {"ok": False, "reason": "error"}
+        after = {item.file_id: item.content_hash for item in manager.list_files(artifact["workspace_id"], scope, recursive=True)
+                 if getattr(item.kind, "value", item.kind) == "file"}
+        others = sorted(fid for fid in set(before) | set(after)
+                        if fid != artifact["file_id"] and before.get(fid) != after.get(fid))
+        if others:
+            self._event(record, "correction_rejected", "대상 외 파일이 바뀌어 중단합니다", files=others[:10])
+            return {"ok": False, "reason": "unexpected_side_effects", "files": others[:10], "run_id": result.get("run_id")}
+        if after.get(artifact["file_id"]) == before.get(artifact["file_id"]):
+            self._event(record, "correction_no_change", "수정 실행이 결과물을 바꾸지 않았습니다")
+            return {"ok": False, "reason": "no_change", "run_id": result.get("run_id")}
+        self._event(record, "correction_done", "새 리비전이 저장되었습니다(원본 리비전 보존)", run_id=result.get("run_id"))
+        return {"ok": True, "run_id": result.get("run_id"), "status": result.get("status")}
+
+
+def aggregate(results: List[Mapping[str, Any]]) -> str:
+    required = [item for item in results if item.get("required")]
+    applicable = [item for item in results if item.get("status") != "not_applicable"]
+    if not applicable:
+        return "NOT_APPLICABLE"
+    if any(item["status"] == "fail" for item in required):
+        return "NO_GO"
+    if any(item["status"] == "unverified" for item in required):
+        return "UNVERIFIED"
+    deterministic_ok = any(item.get("method") == "deterministic" and item["status"] == "pass" for item in required)
+    if not deterministic_ok:
+        return "UNVERIFIED"  # vision success alone never yields GO
+    return "GO"
+
+
+# --------------------------------------------------------------------------------------
+# Correction through the ordinary agent runtime
+# --------------------------------------------------------------------------------------
+async def agent_corrector(task: Mapping[str, Any], scope: Any) -> Dict[str, Any]:
+    """Ask the Omni agent to rewrite exactly one file (new revision) to fix the listed failures."""
+    from app.runtime.runner import runner
+    from app.schemas.agent import AgentRunRequest
+
+    failures = "\n".join(f"- {item['description']} (근거: {item['evidence'][:200]})" for item in task["failures"])
+    message = (f"검증에서 `{task['path']}` 파일({task['kind']})이 아래 기준을 통과하지 못했습니다.\n{failures}\n\n"
+               f"이 파일만 고쳐서 같은 경로 `{task['path']}`에 다시 저장하세요(새 리비전으로 저장되고 원본은 보존됩니다). "
+               "다른 파일은 만들거나 바꾸지 마세요. 내용을 지어내지 말고 기존 내용을 유지한 채 레이아웃·형식 문제만 고치세요.")
+    request = AgentRunRequest(agent_id="general-agent", message=message, stream=False,
+                              conversation_id=task["conversation_id"], session_id=task["conversation_id"],
+                              workspace_id=task["workspace_id"], bind_workspace=True, execution_mode="workspace",
+                              options={"reasoning_effort": "off"})
+    session = await runner.create_run(request, service_id=getattr(scope, "service_id", None),
+                                      owner_id=getattr(scope, "owner_id", None), caller_scope=scope)
+    await runner.start_run(session)
+    for _ in range(600):
+        status = session.state.status
+        if status in ("completed", "failed", "cancelled", "partial", "needs_input"):
+            break
+        await asyncio.sleep(1)
+    return {"run_id": session.state.run_id, "status": session.state.status}
+
+
+_SERVICE: Optional[VerificationService] = None
+
+
+def get_verification_service() -> VerificationService:
+    global _SERVICE
+    if _SERVICE is None:
+        _SERVICE = VerificationService(corrector=agent_corrector)
+    return _SERVICE
+
+
+def set_verification_service(service: Optional[VerificationService]) -> None:
+    global _SERVICE
+    _SERVICE = service
