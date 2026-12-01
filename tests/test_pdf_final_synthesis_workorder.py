@@ -70,7 +70,7 @@ def build_shipping_task_and_inputs():
     task = Task(
         job_id='ana_' + '9' * 32,
         owner_id='user_1',
-        service_id='hd2ai-admin',
+        service_id='agcore-test',
         question='2021-08-09 주간 해운 뉴스 PDF 전체 내용을 요약해줘',
         document_ids=[SHIPPING_DOC_ID],
         created_at=now,
@@ -386,7 +386,7 @@ async def test_streaming_split_chunks_normal_done_and_midstream_disconnect(tmp_p
         return httpx.Response(200, content=sse_body_interrupted.encode('utf-8'), headers={'content-type': 'text/event-stream'})
 
     transport = httpx.MockTransport(handler)
-    client = AIGatewayClient(base_url='http://test-gateway', token='tok', route='hd2ai-admin')
+    client = AIGatewayClient(base_url='http://test-gateway', token='tok', route='agcore-test')
     codec = ToolNameCodec({})
 
     async with httpx.AsyncClient(transport=transport) as http_client:

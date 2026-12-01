@@ -34,7 +34,7 @@ from app.workspace.embedding import (
 )
 
 FIXTURE = Path(__file__).parent / "fixtures" / "gateway_knowledge_payload.json"
-ROUTE = "hd2ai-admin"
+ROUTE = "agcore-test"
 ROUTE_TOKEN = "route-token-abc"
 
 

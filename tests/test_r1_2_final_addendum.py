@@ -94,7 +94,7 @@ async def test_add_01_admin_scope_no_header_expansion_and_no_implicit_wildcard(t
                     "fixed_owner": "ops-beta",
                 },
                 "admin-global": {
-                    "allowed_services": ["hd2ai-admin", "*"],
+                    "allowed_services": ["agcore-test", "*"],
                     "allowed_roles": ["admiral"],
                     "allowed_tenants": ["*"],
                     "owner_delegation": False,
@@ -120,7 +120,7 @@ async def test_add_01_admin_scope_no_header_expansion_and_no_implicit_wildcard(t
 
     for rid, svc, tenant in [
         ("run-a01-beta-alpha", "hd2ai-beta", "tenant-alpha"),
-        ("run-a01-adm-alpha", "hd2ai-admin", "tenant-alpha"),
+        ("run-a01-adm-alpha", "agcore-test", "tenant-alpha"),
         ("run-a01-beta-beta", "hd2ai-beta", "tenant-beta"),
         ("run-a01-legacy-nil", None, None),
     ]:
@@ -178,7 +178,7 @@ async def test_add_01_admin_scope_no_header_expansion_and_no_implicit_wildcard(t
         # 3) Explicit server-configured wildcard admin CAN inspect legacy record
         global_hdrs = {
             "X-Service-Token": "tok-admin-global-002",
-            "X-HD2Lab-Service": "hd2ai-admin",
+            "X-HD2Lab-Service": "agcore-test",
         }
         assert (await client.get("/api/v1/agent/runs/run-a01-legacy-nil/trajectory", headers=global_hdrs)).status_code == 200
 

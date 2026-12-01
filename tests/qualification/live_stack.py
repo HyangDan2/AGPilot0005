@@ -131,7 +131,7 @@ GATEWAY_REGISTRY_TOKEN = "qual-registry-" + hashlib.sha256(b"wp02-04-registry").
 
 TENANT = "qual-tenant"
 OWNER = "qual-owner"
-SERVICE = "hd2ai-admin"
+SERVICE = "agcore-test"
 
 
 def _free_port() -> int:

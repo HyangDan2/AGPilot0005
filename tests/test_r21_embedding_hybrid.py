@@ -63,7 +63,7 @@ class ParagraphIngestor:
 class Scope:
     tenant_id = "default_tenant"
     owner_id = "owner_a"
-    service_id = "hd2ai-admin"
+    service_id = "agcore-test"
     authenticated = True
 
 
@@ -91,7 +91,7 @@ def capability_file(tmp_path, models=(MODEL,), full_snapshot=False):
 
 def gateway_vectors(texts, dimension=4, fail=None):
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path != "/internal/hd2ai-admin/embeddings":
+        if request.url.path != "/internal/agcore-test/embeddings":
             return httpx.Response(404)
         assert request.headers.get("authorization") == "Bearer route-token"
         body = json.loads(request.content)
@@ -114,7 +114,7 @@ def gateway_settings(tmp_path, **overrides):
         tmp_path,
         embedding_provider="gateway",
         embedding_gateway_url="http://gateway.test",
-        embedding_gateway_route="hd2ai-admin",
+        embedding_gateway_route="agcore-test",
         embedding_gateway_token="route-token",
         embedding_capability_file=str(capability_file(tmp_path)),
         **overrides,

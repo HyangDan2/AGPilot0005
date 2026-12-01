@@ -122,7 +122,7 @@ class ScriptedGateway:
         return content, tool_calls or None, finish_reason
 
 
-def _proxy_headers(user: str = "alice", tenant: str = "tenant-a", service: str = "hd2ai-admin", role: str = "user") -> Dict[str, str]:
+def _proxy_headers(user: str = "alice", tenant: str = "tenant-a", service: str = "agcore-test", role: str = "user") -> Dict[str, str]:
     return {
         "X-Trusted-Proxy-Secret": "r2-int-proxy-secret",
         "X-HD2Lab-User": user,
@@ -132,7 +132,7 @@ def _proxy_headers(user: str = "alice", tenant: str = "tenant-a", service: str =
     }
 
 
-def _scope(user: str = "alice", tenant: str = "tenant-a", service: str = "hd2ai-admin", role: str = "user") -> ExecutionScope:
+def _scope(user: str = "alice", tenant: str = "tenant-a", service: str = "agcore-test", role: str = "user") -> ExecutionScope:
     return ExecutionScope(
         authenticated=True,
         auth_source="trusted_proxy",
@@ -924,14 +924,14 @@ async def test_r2_int_fix_02_beta_only_service_isolation(monkeypatch, tmp_path):
     ws = ws_rt.manager.open_folder(beta_scope, str(ws_dir), name="beta-only-ws", root_id="rw_root")
 
     hdr_beta = _proxy_headers("alice", "tenant-a", "hd2ai-beta")
-    hdr_admin = _proxy_headers("alice", "tenant-a", "hd2ai-admin")
+    hdr_admin = _proxy_headers("alice", "tenant-a", "agcore-test")
     hdr_public = _proxy_headers("alice", "tenant-a", "hd2ai-public")
 
     from app.tools.policy import tool_policy
 
     # Policy surface: beta sees R2 tools, admin & public see ZERO R2 tools
     beta_tools = set(tool_policy.allowed_tools_for_service("hd2ai-beta"))
-    admin_tools = set(tool_policy.allowed_tools_for_service("hd2ai-admin"))
+    admin_tools = set(tool_policy.allowed_tools_for_service("agcore-test"))
     public_tools = set(tool_policy.allowed_tools_for_service("hd2ai-public"))
     assert "workspace_list_files" in beta_tools and "canvas.create_artifact" in beta_tools
     assert not any(t.startswith("workspace_") or t.startswith("canvas.") for t in admin_tools)
@@ -978,8 +978,8 @@ async def test_r2_int_fix_02_beta_only_service_isolation(monkeypatch, tmp_path):
         assert "workspace_list_files" in gw_beta.calls[0]["tools"]
         assert "canvas.create_artifact" in gw_beta.calls[0]["tools"]
 
-        # 2) hd2ai-admin & hd2ai-public: Workspace/Canvas API -> 403, workspace_id -> 422, Normal Chat -> 200/completed with ZERO R2 tools
-        for svc_name, hdr in (("hd2ai-admin", hdr_admin), ("hd2ai-public", hdr_public)):
+        # 2) agcore-test & hd2ai-public: Workspace/Canvas API -> 403, workspace_id -> 422, Normal Chat -> 200/completed with ZERO R2 tools
+        for svc_name, hdr in (("agcore-test", hdr_admin), ("hd2ai-public", hdr_public)):
             r_ws = await client.get("/api/v1/workspaces", headers=hdr)
             assert r_ws.status_code == 403, f"{svc_name}: {r_ws.text}"
             assert r_ws.json()["detail"]["code"] == "workspace_disabled_for_service"

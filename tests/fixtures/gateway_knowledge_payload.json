@@ -4,7 +4,7 @@
  "policy": {
   "revision": 7,
   "routes": {
-   "hd2ai-admin": {
+   "agcore-test": {
     "engine": "nvidia",
     "model": "qwen3-next",
     "context_tokens": 32768,
@@ -95,7 +95,7 @@
     "context_tokens": 32768,
     "max_output_tokens": 4096,
     "routes": [
-     "hd2ai-admin"
+     "agcore-test"
     ],
     "enabled": true
    },
@@ -226,7 +226,7 @@
    }
   ],
   "routes": {
-   "hd2ai-admin": {
+   "agcore-test": {
     "model": "nvidia/qwen3-next",
     "context_tokens": 32768,
     "max_output_tokens": 4096,

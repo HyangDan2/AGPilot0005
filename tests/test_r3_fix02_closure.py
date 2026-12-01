@@ -658,13 +658,13 @@ class TestFix02HumanApproval:
 
             monkeypatch.setattr(settings, "CREDENTIAL_SCOPES_JSON", json.dumps({
                 "bot": {
-                    "allowed_services": ["hd2ai-admin"],
+                    "allowed_services": ["agcore-test"],
                     "allowed_roles": ["admin"],
                     "allowed_tenants": ["*"],
                     "owner_delegation": True,
                 },
                 "desktop": {
-                    "allowed_services": ["hd2ai-admin"],
+                    "allowed_services": ["agcore-test"],
                     "allowed_roles": ["admin"],
                     "allowed_tenants": ["*"],
                     "owner_delegation": True,
@@ -677,7 +677,7 @@ class TestFix02HumanApproval:
             headers = {
                 "X-Service-Token": "bot-secret-value-1",
                 "X-HD2Lab-Role": "admin",
-                "X-HD2Lab-Service": "hd2ai-admin",
+                "X-HD2Lab-Service": "agcore-test",
                 "X-HD2Lab-Tenant": str(tenant),
                 "X-HD2Lab-User": "default_user",
             }

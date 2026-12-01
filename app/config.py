@@ -34,7 +34,12 @@ class Settings(BaseModel):
     # AI Gateway Settings
     GATEWAY_URL: str = os.environ.get("AGCORE_GATEWAY_URL", "http://127.0.0.1:8080")
     GATEWAY_SOCKET: str = os.environ.get("AGCORE_GATEWAY_SOCKET", "/run/hd2lab-ai-gateway/api.sock")
-    GATEWAY_ROUTE: str = os.environ.get("AGCORE_GATEWAY_ROUTE", "hd2ai-admin")
+    # WO-R3.2: no product route is built in. A deployment names its route; with none, model calls
+    # fail with ``gateway_route_not_configured`` instead of reaching a retired route.
+    GATEWAY_ROUTE: str = os.environ.get("AGCORE_GATEWAY_ROUTE", "").strip()
+    # Service identity for a non-production caller that sends no ``X-HD2Lab-Service`` header.
+    # Empty = such a caller is unauthenticated (production always requires the header).
+    DEFAULT_SERVICE: str = os.environ.get("AGCORE_DEFAULT_SERVICE", "").strip()
     GATEWAY_TOKEN: str = gateway_token()
     
     # Execution & Context Limits (from Master Work Order)

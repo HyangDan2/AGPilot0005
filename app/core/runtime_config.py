@@ -239,17 +239,25 @@ def reset_route_budget(route: str) -> RouteTokenBudget:
     return entry
 
 
-def resolve_route_budget(route: Optional[str] = None, default_route: str = "hd2ai-admin") -> TokenBudgetValues:
+def _configured_route() -> str:
+    """The deployment's Gateway route (WO-R3.2: no built-in product route)."""
+    from app.config import settings
+
+    return settings.GATEWAY_ROUTE
+
+
+def resolve_route_budget(route: Optional[str] = None, default_route: Optional[str] = None) -> TokenBudgetValues:
     cfg = get_runtime_config()
     if route and route in cfg.token_budgets:
         return cfg.token_budgets[route].active
-    if default_route in cfg.token_budgets:
+    default_route = default_route if default_route is not None else _configured_route()
+    if default_route and default_route in cfg.token_budgets:
         return cfg.token_budgets[default_route].active
     return _fallback_budget()
 
 
 async def ensure_route_budget(client: Any, route: Optional[str] = None) -> TokenBudgetValues:
-    target = getattr(client, "route", None) or "hd2ai-admin"
+    target = getattr(client, "route", None) or _configured_route()
     if route and route in get_runtime_config().token_budgets:
         target = route
     existing = get_runtime_config().token_budgets.get(target)
@@ -259,13 +267,13 @@ async def ensure_route_budget(client: Any, route: Optional[str] = None) -> Token
             limits = await getter(target)
             if isinstance(limits, dict) and "context_tokens" in limits and "max_output_tokens" in limits:
                 return sync_route_contract(target, limits).active
-    return resolve_route_budget(target, default_route=getattr(client, "route", "hd2ai-admin"))
+    return resolve_route_budget(target, default_route=getattr(client, "route", None) or _configured_route())
 
 
 async def get_effective_route_budget(client: Any, route: Optional[str] = None) -> tuple[TokenBudgetValues, bool]:
     budget = await ensure_route_budget(client, route)
     cfg = get_runtime_config()
-    target = route if route and route in cfg.token_budgets else (getattr(client, "route", None) or "hd2ai-admin")
+    target = route if route and route in cfg.token_budgets else (getattr(client, "route", None) or _configured_route())
     entry = cfg.token_budgets.get(target)
     has_contract = bool(entry and entry.gateway_contract is not None) or any(
         b.gateway_contract is not None for b in cfg.token_budgets.values()
@@ -274,7 +282,7 @@ async def get_effective_route_budget(client: Any, route: Optional[str] = None) -
 
 
 async def sync_contracts_from_gateway(client: Any, routes: Optional[list[str]] = None) -> None:
-    targets = routes or [getattr(client, "route", None) or "hd2ai-admin"]
+    targets = routes or [getattr(client, "route", None) or _configured_route()]
     getter = getattr(client, "get_route_limits", None)
     if not callable(getter):
         return

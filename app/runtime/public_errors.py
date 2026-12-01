@@ -19,6 +19,11 @@ _CODE = re.compile(r"^[a-z0-9_]{1,64}$")
 
 
 def public_error(exc: BaseException) -> Dict[str, str]:
+    from app.gateway.client import GatewayRouteNotConfigured
+
+    if isinstance(exc, GatewayRouteNotConfigured):
+        return {"code": "gateway_route_not_configured",
+                "message": "모델 게이트웨이 Route가 설정되지 않았습니다. 관리자에게 문의해 주세요."}
     if isinstance(exc, httpx.HTTPStatusError):
         status = exc.response.status_code
         code, detail = "", ""

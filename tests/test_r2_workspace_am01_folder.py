@@ -68,7 +68,7 @@ class ParagraphIngestor:
 
 
 class Scope:
-    def __init__(self, tenant_id="tenant_a", owner_id="owner_a", service_id="hd2ai-admin"):
+    def __init__(self, tenant_id="tenant_a", owner_id="owner_a", service_id="agcore-test"):
         self.tenant_id = tenant_id
         self.owner_id = owner_id
         self.service_id = service_id

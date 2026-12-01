@@ -216,7 +216,7 @@ async def run_agent_runner_replay(
     monkeypatch.setattr("app.tracing.store.get_trajectory_logger", lambda: tlogger)
 
     req = AgentRunRequest(message=message, stream=True)
-    session = await runner.create_run(req, owner_id="replay-user", service_id="hd2ai-admin", custom_client=client)
+    session = await runner.create_run(req, owner_id="replay-user", service_id="agcore-test", custom_client=client)
     await runner.start_run(session)
 
     sse_events: List[str] = []

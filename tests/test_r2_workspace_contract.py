@@ -21,7 +21,7 @@ from app.workspace.mock import MockWorkspaceProvider, build_mock_router
 class _Scope:
     tenant_id = "mock_tenant"
     owner_id = "mock_user"
-    service_id = "hd2ai-admin"
+    service_id = "agcore-test"
 
 
 def test_contract_version_and_operation_names_frozen():
@@ -101,7 +101,7 @@ def test_mock_provider_hides_cross_owner_workspace():
     class _Other:
         tenant_id = "mock_tenant"
         owner_id = "someone_else"
-        service_id = "hd2ai-admin"
+        service_id = "agcore-test"
 
     with pytest.raises(Exception) as hidden:
         provider.get_workspace(workspace.workspace_id, _Other())

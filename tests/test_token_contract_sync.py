@@ -21,7 +21,7 @@ def test_contract_sync_preserves_custom_when_unchanged_and_resets_when_changed(t
     monkeypatch.setattr(rc, "_ACTIVE_CONFIG", rc.AgentRuntimeConfig())
 
     # 1. Initial sync from Gateway contract
-    entry = rc.sync_route_contract("hd2ai-admin", {
+    entry = rc.sync_route_contract("agcore-test", {
         "context_tokens": 131072,
         "max_output_tokens": 32768,
         "reasoning_effort": "on",
@@ -34,13 +34,13 @@ def test_contract_sync_preserves_custom_when_unchanged_and_resets_when_changed(t
     assert entry.active.input_budget_tokens == 131072 - 32768 - 2048
 
     # 2. Customize AGCore budget while Gateway contract stays identical
-    custom = rc.customize_route_budget("hd2ai-admin", {"write_max_tokens": 6000, "compose_max_tokens": 12000})
+    custom = rc.customize_route_budget("agcore-test", {"write_max_tokens": 6000, "compose_max_tokens": 12000})
     assert custom.is_customized is True
     assert custom.active.write_max_tokens == 6000
     assert custom.active.compose_max_tokens == 12000
 
     # 3. Re-sync with SAME Gateway contract -> custom overrides must be preserved
-    same = rc.sync_route_contract("hd2ai-admin", {
+    same = rc.sync_route_contract("agcore-test", {
         "context_tokens": 131072,
         "max_output_tokens": 32768,
         "reasoning_effort": "on",
@@ -52,7 +52,7 @@ def test_contract_sync_preserves_custom_when_unchanged_and_resets_when_changed(t
     assert same.active.compose_max_tokens == 12000
 
     # 4. Re-sync with CHANGED Gateway contract -> reset to new recommended defaults
-    changed = rc.sync_route_contract("hd2ai-admin", {
+    changed = rc.sync_route_contract("agcore-test", {
         "context_tokens": 32768,
         "max_output_tokens": 16384,
         "reasoning_effort": "on",
@@ -140,14 +140,14 @@ async def test_task_services_use_contract_budgets_for_plan_write_and_verify(tmp_
     cfg_path = tmp_path / "runtime_config.json"
     monkeypatch.setattr(rc, "CONFIG_PATH_ENV", str(cfg_path))
     monkeypatch.setattr(rc, "_ACTIVE_CONFIG", rc.AgentRuntimeConfig())
-    rc.sync_route_contract("hd2ai-admin", {
+    rc.sync_route_contract("agcore-test", {
         "context_tokens": 65536,
         "max_output_tokens": 16384,
         "reasoning_effort": "on",
         "revision": 1,
         "version": 1,
     })
-    rc.customize_route_budget("hd2ai-admin", {
+    rc.customize_route_budget("agcore-test", {
         "plan_max_tokens": 1800,
         "write_max_tokens": 5200,
         "verify_max_tokens": 1900,
@@ -158,7 +158,7 @@ async def test_task_services_use_contract_budgets_for_plan_write_and_verify(tmp_
     task = Task(
         job_id="ana_" + "a" * 32,
         owner_id="u1",
-        service_id="hd2ai-admin",
+        service_id="agcore-test",
         question="요약해줘",
         document_ids=["doc"],
         created_at=now,
@@ -170,7 +170,7 @@ async def test_task_services_use_contract_budgets_for_plan_write_and_verify(tmp_
     seen_max_tokens = []
 
     class RecordingModel:
-        route = "hd2ai-admin"
+        route = "agcore-test"
 
         async def complete(self, **kwargs):
             seen_max_tokens.append(kwargs["max_tokens"])
@@ -243,7 +243,7 @@ async def test_lookup_uses_single_final_verify_and_capped_reasoning_and_groundin
     task = Task(
         job_id="ana_" + "b" * 32,
         owner_id="u1",
-        service_id="hd2ai-admin",
+        service_id="agcore-test",
         question="GAN 아티팩트 처리 방법은?",
         document_ids=["doc_1"],
         reasoning_effort="high",

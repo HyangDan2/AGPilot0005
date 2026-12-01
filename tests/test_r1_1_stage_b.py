@@ -44,12 +44,12 @@ async def test_qa_r1_10_policy_parameters_actually_applied(tmp_path):
             )
 
     constraints = ConstraintSpec.from_runtime(
-        service_id="hd2ai-admin", owner_id="alice", authenticated=True,
+        service_id="agcore-test", owner_id="alice", authenticated=True,
         allowed_tools=[], max_steps=3, max_tool_calls=0,
         time_budget_seconds=30.0, context_budget_tokens=4000, check_live_tool_policy=False,
     )
     state = AgentState(
-        run_id="run-param-1", service_id="hd2ai-admin", owner_id="alice",
+        run_id="run-param-1", service_id="agcore-test", owner_id="alice",
         messages=[GatewayMessage(role="user", content="hello")],
         max_steps=3, max_tool_calls=0, status="running",
         reasoning_effort="low",  # state starts at low; policy proposes high!
@@ -72,13 +72,13 @@ async def test_qa_r1_10_policy_parameters_actually_applied(tmp_path):
 async def test_qa_r1_11_safe_fallback_preserves_counts_and_blocks_empty_completed(tmp_path):
     validator = ActionValidator()
     constraints = ConstraintSpec.from_runtime(
-        service_id="hd2ai-admin", owner_id="alice", authenticated=True,
+        service_id="agcore-test", owner_id="alice", authenticated=True,
         allowed_tools=["system.echo"], max_steps=4, max_tool_calls=1,
         time_budget_seconds=30.0, context_budget_tokens=500, check_live_tool_policy=False,
     )
     # Non-terminal fallback SAFE_RESPOND MUST fail validation when context exceeds budget
     sv_over_ctx = StateView(
-        run_id="run-fb-ctx", service_id="hd2ai-admin", step_count=1, tool_call_count=1,
+        run_id="run-fb-ctx", service_id="agcore-test", step_count=1, tool_call_count=1,
         elapsed_seconds=1.0, remaining_time_budget_seconds=29.0,
         estimated_context_tokens=1500,  # exceeds 500!
         has_pending_tool_calls=False,
@@ -104,7 +104,7 @@ async def test_qa_r1_11_safe_fallback_preserves_counts_and_blocks_empty_complete
             return "   ", None, "stop"  # empty answer must NOT be marked completed!
 
     state = AgentState(
-        run_id="run-empty-fb", service_id="hd2ai-admin", owner_id="alice",
+        run_id="run-empty-fb", service_id="agcore-test", owner_id="alice",
         messages=[GatewayMessage(role="user", content="go")],
         max_steps=4, max_tool_calls=1, status="running",
         custom_client=EmptySafeGateway(),
@@ -183,12 +183,12 @@ async def test_qa_r1_13_actual_token_usage_and_tool_outcome_recorded(tmp_path):
     store = TrajectoryEventStore(tmp_path / "usage.db")
     tlogger = TrajectoryLogger(store, clock=MockClock())
     constraints = ConstraintSpec.from_runtime(
-        service_id="hd2ai-admin", owner_id="alice", authenticated=True,
+        service_id="agcore-test", owner_id="alice", authenticated=True,
         allowed_tools=[], max_steps=3, max_tool_calls=0,
         time_budget_seconds=30.0, context_budget_tokens=4000, check_live_tool_policy=False,
     )
     state = AgentState(
-        run_id="run-usage-1", service_id="hd2ai-admin", owner_id="alice",
+        run_id="run-usage-1", service_id="agcore-test", owner_id="alice",
         messages=[GatewayMessage(role="user", content="usage test")],
         max_steps=3, max_tool_calls=0, status="running",
         custom_client=UsageGateway(),

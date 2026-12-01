@@ -141,7 +141,7 @@ def _configure_proxy_auth(monkeypatch) -> Dict[str, str]:
     return {
         "X-Trusted-Proxy-Secret": "parity-proxy-secret-01",
         "X-HD2Lab-User": "alice",
-        "X-HD2Lab-Service": "hd2ai-admin",
+        "X-HD2Lab-Service": "agcore-test",
         "X-HD2Lab-Tenant": "tenant-a",
         "X-HD2Lab-Role": "user",
     }
@@ -589,12 +589,12 @@ async def test_parity_07_document_analysis_and_durable_orchestrator(engine, monk
         auth_source="trusted_proxy",
         tenant_id="tenant-a",
         owner_id="alice",
-        service_id="hd2ai-admin",
+        service_id="agcore-test",
         role="user",
     )
     sess = await local_runner.create_run(
         AgentRunRequest(message="문서 핵심 요약", context_refs=["doc_001"], stream=False),
-        service_id="hd2ai-admin",
+        service_id="agcore-test",
         owner_id="alice",
         caller_scope=scope,
         custom_client=doc_gw,
@@ -710,7 +710,7 @@ async def test_parity_09_session_isolation(engine, monkeypatch, tmp_path):
     alice_hdr = _hdr("alice", "hd2ai-beta", "tenant-a", "user")
     bob_hdr = _hdr("bob", "hd2ai-beta", "tenant-a", "user")
     cross_tenant_hdr = _hdr("alice", "hd2ai-beta", "tenant-b", "user")
-    cross_service_hdr = _hdr("alice", "hd2ai-admin", "tenant-a", "user")
+    cross_service_hdr = _hdr("alice", "agcore-test", "tenant-a", "user")
     same_tenant_admin_hdr = {
         "X-Service-Token": "tok-admin-a-parity-01",
         "X-HD2Lab-Service": "hd2ai-beta",

@@ -76,13 +76,13 @@ async def test_cr_01_http_provider_sync_registration_and_execution(tmp_path, mon
     disp = ToolDispatcher(tool_registry=reg)
     from app.runtime.policy.constraints import ConstraintSpec
     c = ConstraintSpec.from_runtime(
-        service_id="hd2ai-admin", owner_id="alice", authenticated=True,
+        service_id="agcore-test", owner_id="alice", authenticated=True,
         allowed_tools=["web.search"], max_steps=3, max_tool_calls=3,
         time_budget_seconds=10.0, context_budget_tokens=4000, check_live_tool_policy=False,
     )
     res = await disp.execute_tool_call(
         ToolCall(id="tc_ws_1", function=FunctionCall(name="web.search", arguments='{"query":"hd2lab"}')),
-        service="hd2ai-admin",
+        service="agcore-test",
         constraints=c,
     )
     assert not res.is_error
@@ -103,7 +103,7 @@ async def test_cr_01_http_provider_sync_registration_and_execution(tmp_path, mon
     }
     pol["profiles"]["admin-full"]["tools"].append("other.ping")
     tp.save(pol)
-    allowed_other, reason_other = tp.is_tool_allowed("other.ping", "hd2ai-admin")
+    allowed_other, reason_other = tp.is_tool_allowed("other.ping", "agcore-test")
     assert allowed_other is True, f"Unrelated provider tool was wrongly blocked: {reason_other}"
 
 
@@ -257,7 +257,7 @@ def test_cr_03_duplicate_secret_collision_rejected_at_boot(monkeypatch):
         json.dumps(
             {
                 "cred-a": {"allowed_services": ["hd2ai-beta"], "allowed_roles": ["service"], "allowed_tenants": ["t1"]},
-                "cred-b": {"allowed_services": ["hd2ai-admin"], "allowed_roles": ["admin"], "allowed_tenants": ["t2"]},
+                "cred-b": {"allowed_services": ["agcore-test"], "allowed_roles": ["admin"], "allowed_tenants": ["t2"]},
             }
         ),
     )

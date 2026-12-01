@@ -371,7 +371,11 @@ def resolve_caller_scope(request: Request) -> ExecutionScope:
                 allowed_services=allowed_s,
                 principal_kind="user",
             )
-        resolved_service = service or "hd2ai-admin"
+        # WO-R3.2: no built-in product service. A caller without the header gets the deployment's
+        # AGCORE_DEFAULT_SERVICE, or is unauthenticated (the same as production).
+        resolved_service = service or settings.DEFAULT_SERVICE
+        if not resolved_service:
+            return ExecutionScope("unknown", "", "", "guest", False, "unauthenticated", principal_kind="anonymous")
         tenant_id = req_tenant or ("public_tenant" if resolved_service == "hd2ai-public" else settings.AGTOOLS_TENANT)
         # In non-prod without verified proxy secret, ignore admin expansion headers & fail closed for admin scope
         admin_tenants_hdr = (request.headers.get("X-HD2Lab-Admin-Tenants") or "").strip() if has_proxy_secret else ""
@@ -403,7 +407,9 @@ def resolve_caller_scope(request: Request) -> ExecutionScope:
     # 3. Development ASGI TestClient (only when not production and no auth gates configured)
     if not is_prod and not has_cred_scopes and not has_proxy_secret and request.client and request.client.host == "testclient":
         owner = (request.headers.get("X-HD2Lab-User") or "default_user").strip()
-        service = (request.headers.get("X-HD2Lab-Service") or "hd2ai-admin").strip()
+        service = (request.headers.get("X-HD2Lab-Service") or settings.DEFAULT_SERVICE).strip()
+        if not service:
+            return ExecutionScope("unknown", "", "", "guest", False, "unauthenticated", principal_kind="anonymous")
         role = (request.headers.get("X-HD2Lab-Role") or "user").strip().lower()
         req_tenant = (request.headers.get("X-HD2Lab-Tenant") or "").strip()
         tenant_id = req_tenant or ("public_tenant" if service == "hd2ai-public" else settings.AGTOOLS_TENANT)

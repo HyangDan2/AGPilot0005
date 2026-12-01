@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import platform
 import statistics
 import sys
@@ -87,7 +88,7 @@ async def run_one_r1(idx: int, constraints: ConstraintSpec, tlogger: TrajectoryL
 
 async def main() -> None:
     constraints = ConstraintSpec.from_runtime(
-        service_id="hd2ai-admin",
+        service_id=os.environ.get("AGCORE_DEFAULT_SERVICE", "benchmark"),
         owner_id="bench-user",
         authenticated=True,
         allowed_tools=["system.echo"],

@@ -437,7 +437,7 @@ def test_tool_manifest_matches_registry_and_opt_in_registration(canvas):
     assert shipped["scope"]["client_supplied_identity"] is False
 
     # Existing service profiles do not expose Canvas tools yet: runtime behaviour is unchanged.
-    for service_id in ("hd2ai-admin", "hd2ai-public"):
+    for service_id in ("agcore-test", "hd2ai-public"):
         exposed = {reg.name for reg in registry.list_tools(service=service_id)}
         assert not (exposed & names), service_id
 

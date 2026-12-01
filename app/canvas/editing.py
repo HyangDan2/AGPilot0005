@@ -259,7 +259,9 @@ class RuntimeEditAdapter:
         from app.gateway.client import gateway_client, gateway_for_service
         from app.schemas.gateway import ModelReply
 
-        service_id = request.get("service_id") or "hd2ai-admin"
+        from app.config import settings as app_settings
+
+        service_id = request.get("service_id") or app_settings.DEFAULT_SERVICE
         client = gateway_for_service(service_id, gateway_client)
         # Never allow mock fallback for Canvas AI edit proposals
         if getattr(client, "mock_mode", False):

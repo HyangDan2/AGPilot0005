@@ -16,6 +16,12 @@ _PROD_PREFIXES = ("/var/lib/hd2lab", "/run/hd2lab", "/var/lib/hd2ai", "/etc/hd2l
 _PROD_STATE_DIRS = ("/var/lib/hd2lab-agcore", "/var/lib/hd2lab-agtools", "/var/lib/hd2lab-admin")
 
 
+#: Test-only Gateway route / service identity (WO-R3.2). Not a product route.
+TEST_ROUTE = "agcore-test"
+#: Services the suite exercises and the built-in profiles they bind to.
+TEST_SERVICE_BINDINGS = f"{TEST_ROUTE}=admin-full,hd2ai-beta=admin-full,hd2ai-public=public-safe,demo-console=public-safe"
+
+
 def _isolate_test_environment() -> Path:
     for directory in _PROD_STATE_DIRS:
         if os.path.isdir(directory) and os.access(directory, os.W_OK):
@@ -50,6 +56,11 @@ def _isolate_test_environment() -> Path:
         "AGCORE_AGTOOLS_URL": unreachable + "/api/v1",
         "AGCORE_WORKSPACE_AGTOOLS_URL": unreachable + "/api/v1",
     }
+    # WO-R3.2: the runtime has no built-in route, service or tool-policy binding. The suite's
+    # identities are fixtures injected here, never product defaults.
+    os.environ["AGCORE_GATEWAY_ROUTE"] = TEST_ROUTE
+    os.environ["AGCORE_DEFAULT_SERVICE"] = TEST_ROUTE
+    os.environ["AGCORE_TOOL_POLICY_SERVICE_BINDINGS"] = TEST_SERVICE_BINDINGS
     # FIX-04 (QP-18): the product default is "no mock fallback". Unit tests that exercise the
     # development fallback opt in explicitly here; qualification stacks set their own value.
     os.environ.setdefault("AGCORE_ALLOW_MOCK_FALLBACK", "true")

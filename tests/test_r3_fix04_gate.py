@@ -483,9 +483,9 @@ class TestFix04ScopedCapabilityDiscovery:
         registry, manager, _client = await _mcp_with_two_tenants()
         index = ScopedCapabilityIndex(registry=registry, mcp=manager)
         admin = ExecutionScope(
-            tenant_id="default_tenant", owner_id="someone-else", service_id="hd2ai-admin",
+            tenant_id="default_tenant", owner_id="someone-else", service_id="agcore-test",
             role="admin", authenticated=True, auth_source="dev_local",
-            allowed_tenants=frozenset({"default_tenant"}), allowed_services=frozenset({"hd2ai-admin"}),
+            allowed_tenants=frozenset({"default_tenant"}), allowed_services=frozenset({"agcore-test"}),
             principal_kind="user",
         )
         visible = index.server_ids(ctx(tenant_id="default_tenant", owner_id="someone-else"), scope=admin)
@@ -571,9 +571,9 @@ class TestFix04ScopedCapabilityDiscovery:
             workflow = {}
 
         scope = ExecutionScope(
-            tenant_id="default_tenant", owner_id="default_user", service_id="hd2ai-admin",
+            tenant_id="default_tenant", owner_id="default_user", service_id="agcore-test",
             role="user", authenticated=True, auth_source="dev_local",
-            allowed_tenants=frozenset({"default_tenant"}), allowed_services=frozenset({"hd2ai-admin"}),
+            allowed_tenants=frozenset({"default_tenant"}), allowed_services=frozenset({"agcore-test"}),
             principal_kind="user",
         )
         services = bridge.shared_services(_Request(), scope)
@@ -710,7 +710,7 @@ class TestFix04ApprovalReject:
             run_tenant = (runtime.store.load_raw(run_id).scope or {}).get("tenant_id")
             monkeypatch.setattr(settings, "CREDENTIAL_SCOPES_JSON", json.dumps({
                 "bot": {
-                    "allowed_services": ["hd2ai-admin"], "allowed_roles": ["admin"],
+                    "allowed_services": ["agcore-test"], "allowed_roles": ["admin"],
                     "allowed_tenants": ["*"], "owner_delegation": True,
                 },
             }))
@@ -719,7 +719,7 @@ class TestFix04ApprovalReject:
                 f"/api/v1/agent/workflows/runs/{run_id}/reject", json={},
                 headers={
                     "X-Service-Token": "bot-secret-value-1", "X-HD2Lab-Role": "admin",
-                    "X-HD2Lab-Service": "hd2ai-admin", "X-HD2Lab-Tenant": str(run_tenant),
+                    "X-HD2Lab-Service": "agcore-test", "X-HD2Lab-Tenant": str(run_tenant),
                     "X-HD2Lab-User": "default_user",
                 },
             )

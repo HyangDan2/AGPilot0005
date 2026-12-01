@@ -48,7 +48,7 @@ class ParagraphIngestor:
 
 
 class Scope:
-    def __init__(self, owner="owner_a", service="hd2ai-admin"):
+    def __init__(self, owner="owner_a", service="agcore-test"):
         self.owner_id = owner
         self.tenant_id = "default_tenant"
         self.service_id = service
@@ -88,7 +88,7 @@ def runtime(tmp_path):
 def client(runtime):
     app = FastAPI()
     app.include_router(r3_router)
-    return lambda owner="owner_a", service="hd2ai-admin": TestClient(
+    return lambda owner="owner_a", service="agcore-test": TestClient(
         app, headers={"X-HD2Lab-User": owner, "X-HD2Lab-Service": service}
     )
 

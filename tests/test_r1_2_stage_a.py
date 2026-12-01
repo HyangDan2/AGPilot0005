@@ -29,13 +29,13 @@ async def test_fix_201_complete_auth_and_role_escalation_block(monkeypatch):
         json.dumps(
             {
                 "svc-user": {
-                    "allowed_services": ["hd2ai-admin"],
+                    "allowed_services": ["agcore-test"],
                     "allowed_roles": ["service"],
                     "allowed_tenants": ["default_tenant"],
                     "owner_delegation": True,
                 },
                 "svc-admin": {
-                    "allowed_services": ["hd2ai-admin"],
+                    "allowed_services": ["agcore-test"],
                     "allowed_roles": ["admiral"],
                     "allowed_tenants": ["default_tenant"],
                     "owner_delegation": True,
@@ -77,7 +77,7 @@ async def test_fix_201_complete_auth_and_role_escalation_block(monkeypatch):
             headers={
                 "X-Service-Token": "curr-user-tok",
                 "X-HD2Lab-User": "alice",
-                "X-HD2Lab-Service": "hd2ai-admin",
+                "X-HD2Lab-Service": "agcore-test",
                 "X-HD2Lab-Role": "admiral",  # forged role escalation!
             },
         )
@@ -89,7 +89,7 @@ async def test_fix_201_complete_auth_and_role_escalation_block(monkeypatch):
             headers={
                 "X-Service-Token": "admin-only-tok",
                 "X-HD2Lab-User": "ops",
-                "X-HD2Lab-Service": "hd2ai-admin",
+                "X-HD2Lab-Service": "agcore-test",
                 "X-HD2Lab-Role": "admiral",
             },
         )
@@ -101,14 +101,14 @@ async def test_fix_201_complete_auth_and_role_escalation_block(monkeypatch):
             headers={
                 "X-Service-Token": "prev-user-tok",
                 "X-HD2Lab-User": "alice",
-                "X-HD2Lab-Service": "hd2ai-admin",
+                "X-HD2Lab-Service": "agcore-test",
             },
         )
         assert r_prev.status_code == 404  # authenticated, run just doesn't exist
 
         r_revoked = await client.get(
             "/api/v1/agent/runs/run-nonexistent123",
-            headers={"X-Service-Token": "revoked-old-tok", "X-HD2Lab-User": "alice", "X-HD2Lab-Service": "hd2ai-admin"},
+            headers={"X-Service-Token": "revoked-old-tok", "X-HD2Lab-User": "alice", "X-HD2Lab-Service": "agcore-test"},
         )
         assert r_revoked.status_code == 401
 
@@ -120,7 +120,7 @@ async def test_fix_201_complete_auth_and_role_escalation_block(monkeypatch):
 async def test_fix_202_verified_constraint_spec_and_unauthenticated_runtime_blocked():
     # 1) ConstraintSpec.from_runtime MUST default authenticated=False (fail-closed)
     c = ConstraintSpec.from_runtime(
-        service_id="hd2ai-admin",
+        service_id="agcore-test",
         owner_id="alice",
         allowed_tools=["system.echo"],
         max_steps=4,
@@ -201,14 +201,14 @@ async def test_fix_204_unowned_trajectory_isolated_from_regular_users(tmp_path, 
         # Regular user MUST be denied reading unowned trajectory
         r_read = await client.get(
             "/api/v1/agent/runs/run-unowned001/trajectory",
-            headers={"X-HD2Lab-User": "alice", "X-HD2Lab-Service": "hd2ai-admin", "X-HD2Lab-Role": "user"},
+            headers={"X-HD2Lab-User": "alice", "X-HD2Lab-Service": "agcore-test", "X-HD2Lab-Role": "user"},
         )
         assert r_read.status_code == 403
 
         # Regular user MUST be denied submitting feedback (never adopt first submitter as owner!)
         r_fb = await client.post(
             "/api/v1/agent/runs/run-unowned001/feedback",
-            headers={"X-HD2Lab-User": "alice", "X-HD2Lab-Service": "hd2ai-admin", "X-HD2Lab-Role": "user"},
+            headers={"X-HD2Lab-User": "alice", "X-HD2Lab-Service": "agcore-test", "X-HD2Lab-Role": "user"},
             json={"feedback_type": "thumbs_up"},
         )
         assert r_fb.status_code == 403
@@ -216,7 +216,7 @@ async def test_fix_204_unowned_trajectory_isolated_from_regular_users(tmp_path, 
         # Regular admin without explicit wildcard scope MUST ALSO be denied (ADD-01: no implicit wildcard)
         r_reg_adm = await client.get(
             "/api/v1/agent/runs/run-unowned001/trajectory",
-            headers={"X-HD2Lab-User": "ops", "X-HD2Lab-Service": "hd2ai-admin", "X-HD2Lab-Role": "admiral"},
+            headers={"X-HD2Lab-User": "ops", "X-HD2Lab-Service": "agcore-test", "X-HD2Lab-Role": "admiral"},
         )
         assert r_reg_adm.status_code == 403
 
@@ -229,7 +229,7 @@ async def test_fix_204_unowned_trajectory_isolated_from_regular_users(tmp_path, 
             _json.dumps(
                 {
                     "global-admin": {
-                        "allowed_services": ["hd2ai-admin", "*"],
+                        "allowed_services": ["agcore-test", "*"],
                         "allowed_roles": ["admiral"],
                         "allowed_tenants": ["*"],
                         "owner_delegation": False,
@@ -245,6 +245,6 @@ async def test_fix_204_unowned_trajectory_isolated_from_regular_users(tmp_path, 
         )
         r_adm = await client.get(
             "/api/v1/agent/runs/run-unowned001/trajectory",
-            headers={"X-Service-Token": "global-admin-secret-204", "X-HD2Lab-Service": "hd2ai-admin"},
+            headers={"X-Service-Token": "global-admin-secret-204", "X-HD2Lab-Service": "agcore-test"},
         )
         assert r_adm.status_code == 200

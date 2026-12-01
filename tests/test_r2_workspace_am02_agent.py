@@ -84,7 +84,7 @@ class ParagraphIngestor:
 class Scope:
     tenant_id = "default_tenant"
     owner_id = "owner_a"
-    service_id = "hd2ai-admin"
+    service_id = "agcore-test"
 
 
 @pytest.fixture()
@@ -228,7 +228,7 @@ def test_agent_tool_security_boundaries(env):
     )
     assert read_only["status"] == "error" and read_only["error"]["code"] == "capability_denied"
 
-    other_scope = type("S", (), {"tenant_id": "default_tenant", "owner_id": "other", "service_id": "hd2ai-admin"})()
+    other_scope = type("S", (), {"tenant_id": "default_tenant", "owner_id": "other", "service_id": "agcore-test"})()
     cross = tools.invoke("workspace_list_files", {"workspace_id": workspace_id}, ToolInvocationContext(scope=other_scope))
     assert cross["status"] == "error" and cross["error"]["code"] == "workspace_not_found"
 
@@ -436,7 +436,7 @@ def test_preview_api_exposes_chat_context_and_agent_turn(tmp_path):
     set_runtime(runtime)
     app = FastAPI()
     app.include_router(workspace_router)
-    client = TestClient(app, headers={"X-HD2Lab-User": "owner_a", "X-HD2Lab-Service": "hd2ai-admin"})
+    client = TestClient(app, headers={"X-HD2Lab-User": "owner_a", "X-HD2Lab-Service": "agcore-test"})
     try:
         created = client.post("/api/v1/workspaces", json={"name": "api am02"})
         assert created.status_code == 201, created.text

@@ -39,12 +39,12 @@ async def test_fix_205_tool_outcome_uses_completed_status_ssot(tmp_path):
     store = TrajectoryEventStore(tmp_path / "status.db")
     tlogger = TrajectoryLogger(store, clock=MockClock())
     constraints = ConstraintSpec.from_runtime(
-        service_id="hd2ai-admin", owner_id="alice", authenticated=True,
+        service_id="agcore-test", owner_id="alice", authenticated=True,
         allowed_tools=["system.echo"], max_steps=5, max_tool_calls=4,
         time_budget_seconds=30.0, context_budget_tokens=4000, check_live_tool_policy=False,
     )
     state = AgentState(
-        run_id="run-stat-1", service_id="hd2ai-admin", owner_id="alice", authenticated=True,
+        run_id="run-stat-1", service_id="agcore-test", owner_id="alice", authenticated=True,
         messages=[GatewayMessage(role="user", content="echo")],
         max_steps=5, max_tool_calls=4, status="running",
         custom_client=OneToolGateway(),
@@ -101,7 +101,7 @@ async def test_fix_206_strict_zero_and_tiny_budget_and_additional_properties():
     res = await disp.execute_tool_call(
         ToolCall(id="c_extra", function=FunctionCall(name="strict.tool", arguments='{"q":"hi","injected":"bad"}')),
         constraints=ConstraintSpec.from_runtime(
-            service_id="hd2ai-admin", owner_id="u1", authenticated=True,
+            service_id="agcore-test", owner_id="u1", authenticated=True,
             allowed_tools=["strict.tool"], max_steps=3, max_tool_calls=3,
             time_budget_seconds=10.0, context_budget_tokens=4000, check_live_tool_policy=False,
         ),
@@ -136,14 +136,14 @@ async def test_fix_207_per_invocation_usage_isolated_across_concurrent_runs(tmp_
     store = TrajectoryEventStore(tmp_path / "gw_usage.db")
     tlogger = TrajectoryLogger(store, clock=MockClock())
     constraints = ConstraintSpec.from_runtime(
-        service_id="hd2ai-admin", owner_id="alice", authenticated=True,
+        service_id="agcore-test", owner_id="alice", authenticated=True,
         allowed_tools=[], max_steps=3, max_tool_calls=0,
         time_budget_seconds=30.0, context_budget_tokens=4000, check_live_tool_policy=False,
     )
 
     async def run_one(rid: str, text: str):
         st = AgentState(
-            run_id=rid, service_id="hd2ai-admin", owner_id="alice", authenticated=True,
+            run_id=rid, service_id="agcore-test", owner_id="alice", authenticated=True,
             messages=[GatewayMessage(role="user", content=text)],
             max_steps=3, max_tool_calls=0, status="running",
             custom_client=shared_gw,
@@ -181,15 +181,15 @@ async def test_fix_208_atomic_feedback_uniqueness_concurrent_and_idempotent_migr
         constraints={}, chosen_action="CALL_MODEL", proposed_parameters={},
         behavior_policy_version="agpolicy-r1-v1", config_digest="1111",
         action_probability=None, validator_result={"accepted": True},
-        owner_id="alice", service_id="hd2ai-admin", tenant_id="default_tenant",
+        owner_id="alice", service_id="agcore-test", tenant_id="default_tenant",
     )
     monkeypatch.setattr("app.api.agent.get_trajectory_logger", lambda: tlogger)
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         # 1) Concurrent identical run-level (decision_id=NULL) feedback -> exactly one 201, rest 409!
         res_pair = await asyncio.gather(
-            client.post("/api/v1/agent/runs/run-fbatom01/feedback", headers={"X-HD2Lab-User": "alice", "X-HD2Lab-Service": "hd2ai-admin"}, json={"feedback_type": "thumbs_up"}),
-            client.post("/api/v1/agent/runs/run-fbatom01/feedback", headers={"X-HD2Lab-User": "alice", "X-HD2Lab-Service": "hd2ai-admin"}, json={"feedback_type": "thumbs_up"}),
+            client.post("/api/v1/agent/runs/run-fbatom01/feedback", headers={"X-HD2Lab-User": "alice", "X-HD2Lab-Service": "agcore-test"}, json={"feedback_type": "thumbs_up"}),
+            client.post("/api/v1/agent/runs/run-fbatom01/feedback", headers={"X-HD2Lab-User": "alice", "X-HD2Lab-Service": "agcore-test"}, json={"feedback_type": "thumbs_up"}),
         )
         codes = sorted(r.status_code for r in res_pair)
         assert codes == [201, 409]
@@ -197,7 +197,7 @@ async def test_fix_208_atomic_feedback_uniqueness_concurrent_and_idempotent_migr
         # 2) Alternating opposite feedback type (thumbs_down after thumbs_up) on same run -> blocked (409)!
         r_flip = await client.post(
             "/api/v1/agent/runs/run-fbatom01/feedback",
-            headers={"X-HD2Lab-User": "alice", "X-HD2Lab-Service": "hd2ai-admin"},
+            headers={"X-HD2Lab-User": "alice", "X-HD2Lab-Service": "agcore-test"},
             json={"feedback_type": "thumbs_down"},
         )
         assert r_flip.status_code == 409

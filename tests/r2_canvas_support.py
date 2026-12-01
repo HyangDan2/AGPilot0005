@@ -22,7 +22,7 @@ BASE = "/api/v1/canvas"
 
 def headers(
     owner: str = "u1",
-    service: str = "hd2ai-admin",
+    service: str = "agcore-test",
     tenant: str = "default_tenant",
     role: Optional[str] = None,
 ) -> dict:
@@ -42,7 +42,7 @@ def client() -> AsyncClient:
 
 def scope(
     owner: str = "u1",
-    service: str = "hd2ai-admin",
+    service: str = "agcore-test",
     tenant: str = "default_tenant",
     role: str = "user",
 ) -> ExecutionScope:

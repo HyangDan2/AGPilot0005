@@ -92,7 +92,7 @@ class MockWorkspaceProvider:
         *,
         owner_id: str = "mock_user",
         tenant_id: str = "mock_tenant",
-        service_id: str = "hd2ai-admin",
+        service_id: str = "mock_service",
         storage_provider: WorkspaceStorageProvider = WorkspaceStorageProvider.SERVER_MANAGED,
         display_path: str = "",
         read_only: bool = False,
@@ -689,6 +689,6 @@ def _mock_scope() -> ScopeView:
     class _Scope:
         tenant_id = "mock_tenant"
         owner_id = "mock_user"
-        service_id = "hd2ai-admin"
+        service_id = "mock_service"
 
     return _Scope()  # type: ignore[return-value]

@@ -60,7 +60,7 @@ class ParagraphIngestor:
 
 
 class Scope:
-    def __init__(self, owner="owner_a", tenant="default_tenant", service="hd2ai-admin", authenticated=True):
+    def __init__(self, owner="owner_a", tenant="default_tenant", service="agcore-test", authenticated=True):
         self.owner_id = owner
         self.tenant_id = tenant
         self.service_id = service
@@ -179,7 +179,7 @@ def test_owner_reads_own_document(runtime):
 
 
 def test_session_attachment_tenant_is_bound_to_owner_and_conversation(monkeypatch):
-    monkeypatch.setenv("AGCORE_SESSION_ATTACHMENT_SERVICES", "hd2ai-admin")
+    monkeypatch.setenv("AGCORE_SESSION_ATTACHMENT_SERVICES", "agcore-test")
     owner_a, owner_b = Scope("owner_a"), Scope("owner_b")
     provider = SessionAttachmentProvider(base_url="http://agtools.test")
     a1 = provider.tenant_for(owner_a, "conv-1")
@@ -190,7 +190,7 @@ def test_session_attachment_tenant_is_bound_to_owner_and_conversation(monkeypatc
 
 
 def test_session_search_uses_the_callers_tenant_only(monkeypatch):
-    monkeypatch.setenv("AGCORE_SESSION_ATTACHMENT_SERVICES", "hd2ai-admin")
+    monkeypatch.setenv("AGCORE_SESSION_ATTACHMENT_SERVICES", "agcore-test")
     seen = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -217,9 +217,9 @@ def client(runtime):
     app.include_router(knowledge_router)
     knowledge_api._SERVICES.clear()
     os.environ["AGCORE_KNOWLEDGE_ENABLED"] = "true"
-    os.environ["AGCORE_KNOWLEDGE_ALLOWED_SERVICES"] = "hd2ai-admin"
+    os.environ["AGCORE_KNOWLEDGE_ALLOWED_SERVICES"] = "agcore-test"
     try:
-        yield lambda owner="owner_a", service="hd2ai-admin": TestClient(
+        yield lambda owner="owner_a", service="agcore-test": TestClient(
             app, headers={"X-HD2Lab-User": owner, "X-HD2Lab-Service": service}
         )
     finally:

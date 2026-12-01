@@ -60,7 +60,7 @@ def configured(tmp_path, model=None, n=4, size=1400):
 @pytest.mark.asyncio
 async def test_repeated_group_answers_become_one_verified_document_answer(tmp_path):
     repo, model, docs, o = configured(tmp_path)
-    result = await o.create('a', 'hd2ai-admin', '전체 문서를 요약해', ['doc_sdk'])
+    result = await o.create('a', 'agcore-test', '전체 문서를 요약해', ['doc_sdk'])
     await o.tasks[result['job_id']]
     task = repo.load(result['job_id'])
     assert task.status == 'completed', (task.status, task.error_code, task.last_failure_reason, task.contract_errors)
@@ -83,7 +83,7 @@ async def test_repeated_group_answers_become_one_verified_document_answer(tmp_pa
 @pytest.mark.parametrize('duplicate,reject', [(True, False), (False, True)])
 async def test_global_failure_cannot_publish_concatenated_intermediates(tmp_path, duplicate, reject):
     repo, model, _, o = configured(tmp_path, SummaryModel(reject_final=reject, duplicate=duplicate))
-    result = await o.create('a', 'hd2ai-admin', '전체 요약', ['doc_sdk'])
+    result = await o.create('a', 'agcore-test', '전체 요약', ['doc_sdk'])
     await o.tasks[result['job_id']]
     task = repo.load(result['job_id'])
     assert len(task.verified_groups) == len(task.drafts)
@@ -92,7 +92,7 @@ async def test_global_failure_cannot_publish_concatenated_intermediates(tmp_path
     assert model.compositions == 3
     assert any(r.get('repair') and r.get('previous_answer') for r in model.synthesis_requests)
     # Resume honors the persisted repair limit instead of paying for repeated failures.
-    o.resume(task.job_id, 'a', 'hd2ai-admin')
+    o.resume(task.job_id, 'a', 'agcore-test')
     await o.tasks[task.job_id]
     assert model.compositions == 3
 
@@ -101,7 +101,7 @@ async def test_global_failure_cannot_publish_concatenated_intermediates(tmp_path
 async def test_synthesis_is_required_even_when_every_source_group_passed(tmp_path):
     repo, _, _, o = configured(tmp_path)
     o.composer = None
-    result = await o.create('a', 'hd2ai-admin', '전체 요약', ['doc_sdk'])
+    result = await o.create('a', 'agcore-test', '전체 요약', ['doc_sdk'])
     await o.tasks[result['job_id']]
     task = repo.load(result['job_id'])
     assert task.status == 'partial' and task.error_code == 'final_answer_composer_unavailable'
@@ -120,7 +120,7 @@ async def test_large_drafts_use_checkpointed_tree_without_losing_source_facts(tm
         draft.sections[0].body += '\n' + '문서 설명 자료. ' * 220
         return draft
     o.writer.write = verbose
-    result = await o.create('a', 'hd2ai-admin', '전체 요약', ['doc_sdk'])
+    result = await o.create('a', 'agcore-test', '전체 요약', ['doc_sdk'])
     await o.tasks[result['job_id']]
     task = repo.load(result['job_id'])
     assert task.status == 'completed', (task.status, task.error_code, task.last_failure_reason, task.contract_errors)
@@ -151,16 +151,16 @@ async def test_cancel_during_final_check_resumes_saved_composition(tmp_path):
             return await super().complete(**kwargs)
     model = BlockingModel()
     repo, _, _, o = configured(tmp_path, model, size=100)
-    result = await o.create('a', 'hd2ai-admin', '전체 요약', ['doc_sdk'])
+    result = await o.create('a', 'agcore-test', '전체 요약', ['doc_sdk'])
     await asyncio.wait_for(model.entered.wait(), 5)
-    o.cancel(result['job_id'], 'a', 'hd2ai-admin')
+    o.cancel(result['job_id'], 'a', 'agcore-test')
     await o.tasks[result['job_id']]
     task = repo.load(result['job_id'])
     assert task.status == 'cancelled' and task.final_draft is None
     assert any(n.draft and n.verification is None for n in task.composition_nodes.values())
     count = model.compositions
     model.release.set()
-    o.resume(task.job_id, 'a', 'hd2ai-admin')
+    o.resume(task.job_id, 'a', 'agcore-test')
     await o.tasks[task.job_id]
     assert repo.load(task.job_id).status == 'completed'
     assert model.compositions == count
@@ -181,7 +181,7 @@ async def test_out_of_scope_verifier_failure_retries_verifier_not_answer(tmp_pat
                     'missing_requirements': ['EnumerateImageDevice 상세 설명 누락'], 'unsupported_claims': []}))
             return await super().complete(**kwargs)
     repo, model, _, o = configured(tmp_path, ConfusedVerifier(), size=100)
-    result = await o.create('a', 'hd2ai-admin', '핵심 요약', ['doc_sdk'])
+    result = await o.create('a', 'agcore-test', '핵심 요약', ['doc_sdk'])
     await o.tasks[result['job_id']]
     task = repo.load(result['job_id'])
     assert task.status == 'completed', (task.status, task.error_code, task.last_failure_reason, task.contract_errors)
@@ -237,7 +237,7 @@ async def test_empty_chunk_sections_skip_verifier_and_planner_auto_normalizes(tm
     docs.search = lambda doc_id, query, limit=5: asyncio.sleep(0, result={'results': [{'chunk_id': 'chk_0'}, {'chunk_id': 'chk_1'}]})
     repo, model, _, o = setup(tmp_path, ChunkSelectiveModel(), docs)
     o._groups = lambda task: [[{'key': k, 'part': 1, 'content': task.evidence[k].content, 'source': task.evidence[k].source}] for k in task.selected_keys]
-    res = await o.create('a', 'hd2ai-admin', 'Function0 근거 알려줘', ['doc_sdk'])
+    res = await o.create('a', 'agcore-test', 'Function0 근거 알려줘', ['doc_sdk'])
     await o.tasks[res['job_id']]
     task = repo.load(res['job_id'])
     assert task.status == 'completed', (task.status, task.error_code, task.last_failure_reason, task.contract_errors)
@@ -256,7 +256,7 @@ async def test_final_composition_streams_answer_incrementally_after_reasoning(tm
     task = Task(
         job_id='ana_' + '9' * 32,
         owner_id='a',
-        service_id='hd2ai-admin',
+        service_id='agcore-test',
         question='요약',
         document_ids=['doc_sdk'],
         created_at=0,
@@ -294,7 +294,7 @@ async def test_dynamic_topic_summary_and_chunk_verifier_filters_other_chapter_te
     task = Task(
         job_id='ana_' + '8' * 32,
         owner_id='a',
-        service_id='hd2ai-admin',
+        service_id='agcore-test',
         question='위의 내용에서 매매전략과 실행 방안에 대해 요약 후 보고',
         document_ids=['doc_stock'],
         created_at=0,
@@ -352,7 +352,7 @@ async def test_final_composition_preserves_answer_when_absence_disclosed_without
             return await super().complete(**kwargs)
 
     repo, model, _, o = configured(tmp_path, AbsenceDisclosedModel())
-    result = await o.create('a', 'hd2ai-admin', '전체 문서를 요약해', ['doc_sdk'])
+    result = await o.create('a', 'agcore-test', '전체 문서를 요약해', ['doc_sdk'])
     await o.tasks[result['job_id']]
     task = repo.load(result['job_id'])
     assert task.status == 'completed', (task.status, task.error_code, task.last_failure_reason, task.contract_errors)

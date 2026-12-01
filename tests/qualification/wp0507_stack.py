@@ -82,7 +82,7 @@ PROVIDER_KEY_EMBED = "provider-key-embed-" + hashlib.sha256(b"pk3").hexdigest()[
 TENANT = "wp0507-tenant"
 OWNER = "wp0507-owner"
 OTHER_OWNER = "wp0507-owner-2"
-SERVICE = "hd2ai-admin"
+SERVICE = "agcore-test"
 OTHER_SERVICE = "hd2ai-public"
 
 ANSWER_TEXT = "WP0507_STANDIN_ANSWER"

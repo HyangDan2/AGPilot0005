@@ -49,7 +49,7 @@ class Scope:
     # dev_local scope resolves to the configured AGTOOLS tenant
     tenant_id = "default_tenant"
     owner_id = "owner_a"
-    service_id = "hd2ai-admin"
+    service_id = "agcore-test"
 
 
 @pytest.fixture()
@@ -84,7 +84,7 @@ def api(tmp_path):
 
     app = FastAPI()
     app.include_router(workspace_router)
-    client = TestClient(app, headers={"X-HD2Lab-User": "owner_a", "X-HD2Lab-Service": "hd2ai-admin"})
+    client = TestClient(app, headers={"X-HD2Lab-User": "owner_a", "X-HD2Lab-Service": "agcore-test"})
     yield client, runtime
     set_runtime(None)
 
@@ -147,7 +147,7 @@ def test_workspace_and_file_crud_over_http(api):
 def test_http_isolation_and_error_contract(api):
     client, runtime = api
     workspace = _create(client, "private")
-    other = TestClient(client.app, headers={"X-HD2Lab-User": "owner_b", "X-HD2Lab-Service": "hd2ai-admin"})
+    other = TestClient(client.app, headers={"X-HD2Lab-User": "owner_b", "X-HD2Lab-Service": "agcore-test"})
     hidden = other.get(f"/api/v1/workspaces/{workspace['workspace_id']}")
     assert hidden.status_code == 404 and hidden.json()["detail"]["code"] == "workspace_not_found"
     assert other.get("/api/v1/workspaces").json()["total"] == 0
@@ -391,7 +391,7 @@ def test_extension_tools_manifest_and_invocation(api):
         "workspace_search",
         {"workspace_id": workspace_id, "query": "파싱"},
         ToolInvocationContext(
-            scope=type("S", (), {"tenant_id": "default_tenant", "owner_id": "other", "service_id": "hd2ai-admin"})()
+            scope=type("S", (), {"tenant_id": "default_tenant", "owner_id": "other", "service_id": "agcore-test"})()
         ),
     )
     assert cross_scope["status"] == "error" and cross_scope["error"]["code"] == "workspace_not_found"

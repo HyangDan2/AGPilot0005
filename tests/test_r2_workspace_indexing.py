@@ -27,7 +27,7 @@ from app.workspace.textutil import estimate_tokens, fts_body, fts_query
 class Scope:
     tenant_id = "tenant_a"
     owner_id = "owner_a"
-    service_id = "hd2ai-admin"
+    service_id = "agcore-test"
 
 
 class StubIngestor:

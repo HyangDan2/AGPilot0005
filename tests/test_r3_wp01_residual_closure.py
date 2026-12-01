@@ -397,7 +397,7 @@ class TestWp01ServiceAuthentication:
     @pytest.mark.parametrize("payload", [
         {"file_ref": "tbl_001", "tenant_id": "tenant-b"},
         {"file_ref": "tbl_001", "owner_id": "user-2"},
-        {"file_ref": "tbl_001", "service_id": "hd2ai-admin"},
+        {"file_ref": "tbl_001", "service_id": "agcore-test"},
         {"file_ref": "tbl_001", "access_token": "forged"},
         {"file_ref": "tbl_001", "headers": {"X-Owner-Id": "user-2"}},
         {"workspace_id": "ws-1", "query": "x", "X-HD2Lab-User": "user-2"},

@@ -14,7 +14,7 @@ from test_task_orchestrator import setup, Model
 @pytest.mark.parametrize('intent', ['conversation', 'clarify'])
 async def test_user_reply_is_not_plan_and_needs_no_document_io(tmp_path, intent):
     repo, model, docs, runner = setup(tmp_path, Model(intent=intent, scope='none'))
-    job = await runner.create('owner', 'hd2ai-admin', '방금 답변이 이상한데?', ['doc_sdk'],
+    job = await runner.create('owner', 'agcore-test', '방금 답변이 이상한데?', ['doc_sdk'],
                               [{'role':'user','content':'문서 개요를 설명해 줘'}])
     await runner.tasks[job['job_id']]
     task = repo.load(job['job_id'])
@@ -28,15 +28,15 @@ async def test_user_reply_is_not_plan_and_needs_no_document_io(tmp_path, intent)
 @pytest.mark.asyncio
 async def test_old_plan_echo_is_not_returned_by_public_api(tmp_path):
     repo, _, _, runner = setup(tmp_path)
-    job = await runner.create('owner', 'hd2ai-admin', '문서 설명', ['doc_sdk'])
+    job = await runner.create('owner', 'agcore-test', '문서 설명', ['doc_sdk'])
     await runner.tasks[job['job_id']]
     task = repo.load(job['job_id'])
     task.plan = Plan(objective='사용자 의도를 확인하여 답변한다', intent='clarify', scope='none',
                      required_outputs=['확인'], completion_criteria=['대상 지정'])
     task.status='needs_input';task.answer=task.plan.objective;repo.save(task)
-    public=runner.get(task.job_id,'owner','hd2ai-admin')
+    public=runner.get(task.job_id,'owner','agcore-test')
     assert public['answer'] != task.plan.objective and public['answer_kind']=='invalid'
-    assert runner.get(task.job_id,'other','hd2ai-admin') is None
+    assert runner.get(task.job_id,'other','agcore-test') is None
 
 
 @pytest.mark.asyncio
@@ -77,9 +77,9 @@ async def test_agent_reasoning_option_and_event_flow():
 @pytest.mark.asyncio
 async def test_document_result_has_human_citations_and_replayable_progress(tmp_path):
     repo, _, _, runner=setup(tmp_path)
-    job=await runner.create('owner','hd2ai-admin','문서 함수 설명',['doc_sdk'])
+    job=await runner.create('owner','agcore-test','문서 함수 설명',['doc_sdk'])
     await runner.tasks[job['job_id']]
-    task=repo.load(job['job_id']);public=runner.get(task.job_id,'owner','hd2ai-admin')
+    task=repo.load(job['job_id']);public=runner.get(task.job_id,'owner','agcore-test')
     assert task.status=='completed' and 'doc_sdk/chk_' not in task.answer
     assert 'p.' in task.answer and public['citations']
     assert [e['seq'] for e in public['events']]==sorted({e['seq'] for e in public['events']})
@@ -104,7 +104,7 @@ async def test_response_kind_is_derived_from_plan_not_model_reclassification(tmp
                                                      'kind':'clarification'},ensure_ascii=False))
             return await super().complete(**kwargs)
     repo, _, _, runner = setup(tmp_path, WrongKindModel(intent='conversation',scope='none'))
-    job = await runner.create('owner','hd2ai-admin','방금 답변이 이상한데?',['doc_sdk'])
+    job = await runner.create('owner','agcore-test','방금 답변이 이상한데?',['doc_sdk'])
     await runner.tasks[job['job_id']]
     task = repo.load(job['job_id'])
     assert task.status == 'completed' and task.public_reply.kind == 'answer'
@@ -133,8 +133,8 @@ async def test_document_response_model_excludes_planning_and_verification(tmp_pa
             return reply.model_copy(update={'model_label': label})
 
     repo, _, _, runner = setup(tmp_path, Models(intent='conversation', scope='none'))
-    job = await runner.create('owner', 'hd2ai-admin', '이전 대화에 답해 주세요.', ['doc_sdk'])
+    job = await runner.create('owner', 'agcore-test', '이전 대화에 답해 주세요.', ['doc_sdk'])
     await runner.tasks[job['job_id']]
-    final = runner.get(job['job_id'], 'owner', 'hd2ai-admin')
+    final = runner.get(job['job_id'], 'owner', 'agcore-test')
     assert final['status'] == 'completed' and final['model_label'] == 'answer-model'
     assert repo.load(job['job_id']).model_label == 'answer-model'

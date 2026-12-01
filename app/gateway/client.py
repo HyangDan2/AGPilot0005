@@ -17,6 +17,13 @@ from app.schemas.gateway import (
     ModelReply,
 )
 
+class GatewayRouteNotConfigured(RuntimeError):
+    """No Gateway route is configured (``AGCORE_GATEWAY_ROUTE`` unset). WO-R3.2: never a default."""
+
+    def __init__(self) -> None:
+        super().__init__("gateway_route_not_configured")
+
+
 class GatewayStreamError(RuntimeError):
     """Stable gateway code only; never include a provider body or credentials."""
     def __init__(self, code):
@@ -106,6 +113,8 @@ class AIGatewayClient:
             result = await self._mock_completion(messages, tools, on_content_delta)
             return ModelReply(content=result[0], tool_calls=result[1], finish_reason=result[2]) if _structured else result
 
+        if not self.route:
+            raise GatewayRouteNotConfigured()
         url = f"{self.base_url}/internal/{self.route}/chat/completions"
         transport = self._get_transport()
 
