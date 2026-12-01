@@ -1,0 +1,82 @@
+{
+ "pass": true,
+ "problems": [],
+ "junit": [
+  {
+   "result": "mac-AGPilot0005-junit.xml",
+   "tests": 1222,
+   "failures": 0,
+   "errors": 0,
+   "skipped": 169,
+   "failed": []
+  },
+  {
+   "result": "mac-AGPilot0006-junit.xml",
+   "tests": 173,
+   "failures": 0,
+   "errors": 0,
+   "skipped": 1,
+   "failed": []
+  },
+  {
+   "result": "mac-AGPilot0010-junit.xml",
+   "tests": 97,
+   "failures": 0,
+   "errors": 0,
+   "skipped": 2,
+   "failed": []
+  },
+  {
+   "result": "mac-agtools-ocr-kor-junit.xml",
+   "tests": 5,
+   "failures": 0,
+   "errors": 0,
+   "skipped": 0,
+   "failed": []
+  }
+ ],
+ "scenarios": [
+  {
+   "result": "portable-mac.json",
+   "platform": "Darwin arm64",
+   "scenario": "P1 independent boot",
+   "pass": true
+  },
+  {
+   "result": "portable-mac.json",
+   "platform": "Darwin arm64",
+   "scenario": "P2 HTTP transport and BYOK provider",
+   "pass": true
+  },
+  {
+   "result": "portable-mac.json",
+   "platform": "Darwin arm64",
+   "scenario": "P3 workspace files",
+   "pass": true
+  },
+  {
+   "result": "portable-mac.json",
+   "platform": "Darwin arm64",
+   "scenario": "P4 RAG keyword/vector/hybrid",
+   "pass": true
+  },
+  {
+   "result": "portable-mac.json",
+   "platform": "Darwin arm64",
+   "scenario": "P5 agent tools and Office artifacts over BYOK",
+   "pass": true
+  },
+  {
+   "result": "portable-mac.json",
+   "platform": "Darwin arm64",
+   "scenario": "P7 OCR scanned document",
+   "pass": true
+  },
+  {
+   "result": "portable-mac.json",
+   "platform": "Darwin arm64",
+   "scenario": "P6 restart keeps state",
+   "pass": true
+  }
+ ]
+}

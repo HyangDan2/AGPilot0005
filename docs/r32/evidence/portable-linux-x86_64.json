@@ -1,0 +1,367 @@
+{
+ "platform": {
+  "system": "Linux",
+  "release": "7.0.0-1020-azure",
+  "machine": "x86_64",
+  "python": "3.12.16",
+  "implementation": "CPython"
+ },
+ "provider": "scripted-openai-compatible",
+ "scenarios": {
+  "P1 independent boot": {
+   "pass": true,
+   "checks": {
+    "gateway_health": true,
+    "agtools_office_capabilities": true,
+    "agtools_rejects_missing_token": true,
+    "agcore_health": true
+   },
+   "detail": {
+    "seconds_to_ready": {
+     "gateway": 1.06,
+     "agtools": 1.1,
+     "agcore": 1.54,
+     "agcore_restart": 1.53
+    },
+    "agcore_health": {
+     "status": "healthy",
+     "service": "AGCore",
+     "version": "1.3.0",
+     "runtime_engine": "langgraph_r1",
+     "gateway_connected": true
+    }
+   }
+  },
+  "P2 HTTP transport and BYOK provider": {
+   "pass": true,
+   "checks": {
+    "route_limits_with_token": true,
+    "route_rejects_missing_token": true,
+    "chat_through_gateway": true,
+    "provider_got_byok_key": true,
+    "provider_got_byok_model": true
+   },
+   "detail": {
+    "limits": {
+     "route": "portable",
+     "revision": 1,
+     "version": 1,
+     "context_tokens": 32768,
+     "max_output_tokens": 4096,
+     "reasoning_effort": "off",
+     "engine": "custom",
+     "model": "byokchat"
+    }
+   }
+  },
+  "P3 workspace files": {
+   "pass": true,
+   "checks": {
+    "workspace_created": true,
+    "uploads_accepted": true,
+    "all_listed": true,
+    "bytes_round_trip": true
+   },
+   "detail": {
+    "put": {
+     "spec.pdf": 200,
+     "sales.xlsx": 200,
+     "memo.docx": 200,
+     "notes/한글 메모.md": 200
+    },
+    "same": {
+     "spec.pdf": true,
+     "sales.xlsx": true,
+     "memo.docx": true,
+     "notes/한글 메모.md": true
+    },
+    "listed": [
+     "memo.docx",
+     "notes/한글 메모.md",
+     "sales.xlsx",
+     "spec.pdf"
+    ]
+   }
+  },
+  "P4 RAG keyword/vector/hybrid": {
+   "pass": true,
+   "checks": {
+    "all_text_indexed": true,
+    "vector_index_ready": true,
+    "keyword_pdf_page4": true,
+    "hybrid_pdf_page4": true,
+    "vector_not_degraded": true,
+    "keyword_unicode_path_md": true,
+    "hybrid_xlsx_sheet_locator": true,
+    "keyword_docx": true,
+    "embeddings_via_gateway_byok": true
+   },
+   "detail": {
+    "summary": {
+     "workspace_id": "ws_001014577d00",
+     "files_total": 4,
+     "ready": 4,
+     "indexing": 0,
+     "pending": 0,
+     "failed": 0,
+     "stale": 0,
+     "cancelled": 0,
+     "skipped": 0,
+     "chunks_total": 7,
+     "embedder": {
+      "provider": "gateway",
+      "model_id": "custom/byokembed",
+      "dimension": 64,
+      "available": true,
+      "degraded_reason": null
+     },
+     "retrieval_modes": [
+      "keyword",
+      "vector",
+      "hybrid"
+     ]
+    },
+    "capabilities": {
+     "memo.docx": {
+      "direct_read": "supported",
+      "text_index": "ready",
+      "vector_index": "ready",
+      "vision": "not_applicable",
+      "ocr": "not_applicable"
+     },
+     "sales.xlsx": {
+      "direct_read": "supported",
+      "text_index": "ready",
+      "vector_index": "ready",
+      "vision": "not_applicable",
+      "ocr": "not_applicable"
+     },
+     "spec.pdf": {
+      "direct_read": "supported",
+      "text_index": "ready",
+      "vector_index": "ready",
+      "vision": "supported",
+      "ocr": "unavailable"
+     },
+     "notes/한글 메모.md": {
+      "direct_read": "supported",
+      "text_index": "ready",
+      "vector_index": "ready",
+      "vision": "not_applicable",
+      "ocr": "not_applicable"
+     }
+    },
+    "runs": {
+     "keyword:처리량": {
+      "top": {
+       "file": "spec.pdf",
+       "page": 4,
+       "section": "평가 항목 B 성능. 처리량 1,250건/분, 목표 1,000건/분. 지연 시간"
+      },
+      "mode_effective": "keyword",
+      "degraded": false
+     },
+     "vector:처리량": {
+      "top": {
+       "file": "spec.pdf",
+       "page": 1,
+       "section": "표지: 제품 평가 보고서 (2026)"
+      },
+      "mode_effective": "vector",
+      "degraded": false
+     },
+     "hybrid:처리량": {
+      "top": {
+       "file": "spec.pdf",
+       "page": 4,
+       "section": "평가 항목 B 성능. 처리량 1,250건/분, 목표 1,000건/분. 지연 시간"
+      },
+      "mode_effective": "hybrid",
+      "degraded": false
+     },
+     "keyword:Throughput target": {
+      "top": {
+       "file": "한글 메모.md",
+       "page": null,
+       "section": null
+      },
+      "mode_effective": "keyword",
+      "degraded": false
+     },
+     "vector:Throughput target": {
+      "top": {
+       "file": "한글 메모.md",
+       "page": null,
+       "section": null
+      },
+      "mode_effective": "vector",
+      "degraded": false
+     },
+     "hybrid:Throughput target": {
+      "top": {
+       "file": "한글 메모.md",
+       "page": null,
+       "section": null
+      },
+      "mode_effective": "hybrid",
+      "degraded": false
+     },
+     "keyword:Q4 목표 미달": {
+      "top": {
+       "file": "sales.xlsx",
+       "page": 1,
+       "section": "분기매출"
+      },
+      "mode_effective": "keyword",
+      "degraded": false
+     },
+     "vector:Q4 목표 미달": {
+      "top": {
+       "file": "sales.xlsx",
+       "page": 1,
+       "section": "분기매출"
+      },
+      "mode_effective": "vector",
+      "degraded": false
+     },
+     "hybrid:Q4 목표 미달": {
+      "top": {
+       "file": "sales.xlsx",
+       "page": 1,
+       "section": "분기매출"
+      },
+      "mode_effective": "hybrid",
+      "degraded": false
+     },
+     "keyword:latency p95": {
+      "top": {
+       "file": "memo.docx",
+       "page": null,
+       "section": "운영 메모"
+      },
+      "mode_effective": "keyword",
+      "degraded": false
+     },
+     "vector:latency p95": {
+      "top": {
+       "file": "memo.docx",
+       "page": null,
+       "section": "운영 메모"
+      },
+      "mode_effective": "vector",
+      "degraded": false
+     },
+     "hybrid:latency p95": {
+      "top": {
+       "file": "memo.docx",
+       "page": null,
+       "section": "운영 메모"
+      },
+      "mode_effective": "hybrid",
+      "degraded": false
+     }
+    }
+   }
+  },
+  "P5 agent tools and Office artifacts over BYOK": {
+   "pass": true,
+   "checks": {
+    "search_run_completed": true,
+    "docx_reopens": true,
+    "pptx_two_slides": true,
+    "xlsx_c5_200_formula_kept": true,
+    "xlsx_original_unchanged": true,
+    "runs_completed": true,
+    "no_unverified_save_claim": true
+   },
+   "detail": {
+    "search": {
+     "run_id": "run-aeefceab1f364786",
+     "status": "completed",
+     "answer": "도구 결과입니다. {\"status\": \"ok\", \"tool\": \"workspace_search_text\", \"side_effects\": \"none\", \"duration_ms\": 13, \"result\": {\"workspace_id\": \"ws_001014577d00\", \"query\": \"처리량\", \"matches\": [{\"file_id\": \"wf_56991d1bbc8f\", \"path\": \"spec.pdf\", \"relative_path\": \"spec.pdf\", \"name\": \"spec.pdf\", \"revision\": 1, \"content_hash\": \"s",
+     "error": null,
+     "partial_reasons": {},
+     "traces": [
+      {
+       "tool": "workspace_search_text",
+       "status": "completed",
+       "error": null
+      }
+     ]
+    },
+    "docx": {
+     "run_id": "run-7011b8e20dc54a1c",
+     "status": "completed",
+     "answer": "요청한 작업을 완료했고 저장을 확인했습니다. {\"status\": \"ok\", \"tool\": \"workspace_create_document\", \"side_effects\": \"workspace_write\", \"duration_ms\": 96, \"result\": {\"saved\": true, \"artifact_id\": \"wf_dcc02fd13aed@1\", \"file_id\": \"wf_dcc02fd13aed\", \"path\": \"reports/summary.docx\", \"name\": \"summary.docx\", \"mime_type\": \"application/vnd.openxmlformats",
+     "error": null,
+     "partial_reasons": {},
+     "traces": [
+      {
+       "tool": "workspace_create_document",
+       "status": "completed",
+       "error": null
+      }
+     ]
+    },
+    "pptx": {
+     "run_id": "run-40100e5b05c24a11",
+     "status": "completed",
+     "answer": "요청한 작업을 완료했고 저장을 확인했습니다. {\"status\": \"ok\", \"tool\": \"workspace_create_document\", \"side_effects\": \"workspace_write\", \"duration_ms\": 129, \"result\": {\"saved\": true, \"artifact_id\": \"wf_1aad1962c3d0@1\", \"file_id\": \"wf_1aad1962c3d0\", \"path\": \"deck.pptx\", \"name\": \"deck.pptx\", \"mime_type\": \"application/vnd.openxmlformats-officedocume",
+     "error": null,
+     "partial_reasons": {},
+     "traces": [
+      {
+       "tool": "workspace_create_document",
+       "status": "completed",
+       "error": null
+      }
+     ]
+    },
+    "xlsx": {
+     "run_id": "run-4b9a78a16cb84411",
+     "status": "completed",
+     "answer": "도구 결과입니다. {\"status\": \"ok\", \"tool\": \"workspace_retrieve\", \"side_effects\": \"none\", \"duration_ms\": 20, \"result\": {\"workspace_id\": \"ws_001014577d00\", \"query\": \"sales.xlsx의 C5를 200으로 바꿔 sales-v2.xlsx로 저장해 줘\", \"status\": \"ok\", \"context_text\": \"\", \"used_tokens\": 124, \"budget_tokens\": 4096, \"truncated\": false, \"source",
+     "error": null,
+     "partial_reasons": {},
+     "traces": [
+      {
+       "tool": "workspace_update_document",
+       "status": "completed",
+       "error": null
+      },
+      {
+       "tool": "workspace_retrieve",
+       "status": "completed",
+       "error": null
+      }
+     ]
+    }
+   }
+  },
+  "P6 restart keeps state": {
+   "pass": true,
+   "checks": {
+    "workspace_survives_restart": true
+   },
+   "detail": {
+    "files": [
+     "deck.pptx",
+     "memo.docx",
+     "notes/한글 메모.md",
+     "reports/summary.docx",
+     "sales-v2.xlsx",
+     "sales.xlsx",
+     "spec.pdf"
+    ]
+   }
+  }
+ },
+ "started_at": 1796114174.2753384,
+ "finished_at": 1796114188.513682,
+ "failures": [],
+ "provider_requests": {
+  "chat": 17,
+  "embeddings": 16,
+  "bad_key": 0
+ }
+}

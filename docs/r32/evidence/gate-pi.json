@@ -1,0 +1,31 @@
+{
+ "pass": true,
+ "problems": [],
+ "junit": [
+  {
+   "result": "pi-AGPilot0005-junit.xml",
+   "tests": 1222,
+   "failures": 0,
+   "errors": 0,
+   "skipped": 169,
+   "failed": []
+  },
+  {
+   "result": "pi-AGPilot0006-junit.xml",
+   "tests": 173,
+   "failures": 0,
+   "errors": 0,
+   "skipped": 3,
+   "failed": []
+  },
+  {
+   "result": "pi-AGPilot0010-junit.xml",
+   "tests": 98,
+   "failures": 0,
+   "errors": 0,
+   "skipped": 1,
+   "failed": []
+  }
+ ],
+ "scenarios": []
+}
