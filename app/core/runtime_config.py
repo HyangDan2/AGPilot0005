@@ -13,7 +13,10 @@ DEFAULT_MAX_AGENT_STEPS = 20
 DEFAULT_RUN_TIMEOUT_SECONDS = 180.0
 CONTRACT_SYNC_TTL_SECONDS = 30.0
 
-CONFIG_PATH_ENV = os.environ.get("AGCORE_RUNTIME_CONFIG_PATH", "/var/lib/hd2lab-agcore/runtime_config.json")
+CONFIG_PATH_ENV = os.environ.get(
+    "AGCORE_RUNTIME_CONFIG_PATH",
+    os.path.join(os.environ.get("AGCORE_STATE_DIR", "/var/lib/hd2lab-agcore"), "runtime_config.json"),
+)
 LOCAL_FALLBACK_PATH = Path(__file__).resolve().parent.parent.parent / "data" / "runtime_config.json"
 
 

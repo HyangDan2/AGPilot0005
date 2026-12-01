@@ -79,7 +79,8 @@ class ArtifactLifecycle:
 
     # ------------------------------------------------------------------ public
     def create(self, workspace_id: str, scope, *, path: str, blocks: List[Dict[str, Any]],
-               overwrite: bool = False, confirm_overwrite: bool = False) -> Dict[str, Any]:
+               sheet_name: Optional[str] = None, overwrite: bool = False,
+               confirm_overwrite: bool = False) -> Dict[str, Any]:
         rel = self._rel(path)
         mime = office_mime(rel)
         for block in blocks:
@@ -99,7 +100,8 @@ class ArtifactLifecycle:
         doc_id = None
         try:
             created = self.engine.create_as(
-                {"name": PurePosixPath(rel).name, "mime_type": mime, "blocks": blocks},
+                {"name": PurePosixPath(rel).name, "mime_type": mime, "blocks": blocks,
+                 "metadata": {"sheet_name": str(sheet_name)[:31]} if sheet_name and rel.lower().endswith(".xlsx") else {}},
                 tenant=tenant, owner=owner,
             )
             doc_id = created["document"]["document_id"]

@@ -325,8 +325,12 @@ TOOL_MANIFEST: Dict[str, Any] = {
                             "rows": {"type": "array", "items": {"type": "array"}},
                             "header_rows": {"type": "integer", "minimum": 0, "maximum": 5},
                         }, "required": ["kind"]},
-                        "description": "XLSX: table 블록 하나가 시트 하나(제목은 heading). PPTX: heading마다 새 슬라이드.",
+                        "description": (
+                            "XLSX: 모든 블록이 한 시트에 위에서부터 들어갑니다(heading은 굵은 제목 행, table은 셀). "
+                            "PPTX: level 1 heading마다 새 슬라이드. DOCX: 문서 순서 그대로."
+                        ),
                     },
+                    "sheet_name": {"type": "string", "maxLength": 31, "description": "XLSX 시트 이름(기본 Sheet1)"},
                     "overwrite": {"type": "boolean", "default": False},
                     "confirm_overwrite": {"type": "boolean", "default": False},
                 },
@@ -1136,6 +1140,7 @@ class WorkspaceToolAdapter:
         )
 
     def _artifact_call(self, fn):
+        from app.knowledge.contracts import KnowledgeError
         from app.workspace.artifacts import ArtifactError
 
         try:
@@ -1144,6 +1149,19 @@ class WorkspaceToolAdapter:
             # Not saved: say so explicitly, with the reason; never a success-shaped payload.
             raise WorkspaceFailure(WorkspaceErrorCode.INVALID_REQUEST, saved=False, reason=exc.code,
                                    message=exc.message, **exc.context) from exc
+        except KnowledgeError as exc:
+            # The document engine refused the request (e.g. an operation it cannot apply): pass its
+            # reason on so the caller can correct the arguments. Live R31-05/06 only saw
+            # "execution_error" here and fell back to rebuilding the file.
+            code = getattr(getattr(exc, "code", None), "value", None) or str(getattr(exc, "code", "engine_error"))
+            raise WorkspaceFailure(WorkspaceErrorCode.INVALID_REQUEST, saved=False, reason=f"engine_{code}",
+                                   message=str(getattr(exc, "message", None) or exc)[:500],
+                                   detail=getattr(exc, "detail", None)) from exc
+        except (WorkspaceFailure, ValueError):
+            raise
+        except Exception as exc:  # never a bare execution_error: name what failed, not where
+            raise WorkspaceFailure(WorkspaceErrorCode.INVALID_REQUEST, saved=False, reason="artifact_internal_error",
+                                   message=f"{type(exc).__name__}: {str(exc)[:300]}") from exc
 
     def _workspace_create_document(self, arguments: Dict[str, Any], context: ToolInvocationContext) -> Dict[str, Any]:
         workspace_id = self._require(arguments, "workspace_id")
@@ -1152,6 +1170,7 @@ class WorkspaceToolAdapter:
             raise ValueError("blocks must be a non-empty list")
         return self._artifact_call(lambda: self._artifacts().create(
             workspace_id, context.scope, path=self._require(arguments, "path"), blocks=blocks,
+            sheet_name=arguments.get("sheet_name"),
             overwrite=bool(arguments.get("overwrite")), confirm_overwrite=bool(arguments.get("confirm_overwrite")),
         ))
 

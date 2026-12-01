@@ -184,3 +184,17 @@ def test_a_text_write_cannot_create_an_office_file(office):
     assert out["error"]["context"]["reason"] == "binary_format_requires_document_tool"
     assert out["error"]["context"]["use"] == "workspace_create_document"
     assert _call(tools, "workspace_create_file", workspace_id=ws, path="notes.csv", content="a,b")["status"] == "ok"
+
+
+def test_state_dir_drives_every_runtime_state_path(tmp_path):
+    """WO-R3.1 WO-09: a desktop assembly moves all runtime state with one variable."""
+    import subprocess
+    import sys
+
+    code = ("import app.config as c, app.tools.policy as p, app.core.runtime_config as r;"
+            "print(c.settings.ANALYSIS_DIR); print(c.settings.TRAJECTORY_DB_PATH); print(p.POLICY_PATH); print(r.CONFIG_PATH_ENV)")
+    env = {"PATH": "/usr/bin:/bin", "AGCORE_STATE_DIR": str(tmp_path), "HOME": str(tmp_path)}
+    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, cwd=str(__import__("pathlib").Path(__file__).parents[1]))
+    lines = out.stdout.split()
+    assert out.returncode == 0, out.stderr
+    assert all(line.startswith(str(tmp_path)) for line in lines), lines

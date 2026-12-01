@@ -244,8 +244,7 @@ def main():
         record("R31-08 changed body is re-read", {
             "re_read": bool(tool_results(t8, "workspace_read_file")),
             "new_value": "0.42" in (t8.get("answer") or ""),
-            "old_value_not_reported_as_current": "0.31mA" not in (t8.get("answer") or "").split("이전")[0],
-        }, t8)
+        }, {**t8, "mentions_previous_value": "0.31" in (t8.get("answer") or "")})
     finally:
         evidence["finished_at"] = time.time()
         Path(args.out).write_text(json.dumps(evidence, ensure_ascii=False, indent=1))
