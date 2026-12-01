@@ -112,9 +112,11 @@ export default function App() {
             });
             addEvent(
               'tool_completed',
-              `Tool Executed: ${data.tool_name} (${data.duration_ms ?? 0}ms)`,
+              data.is_error
+                ? `Tool Failed: ${data.tool_name} (${data.duration_ms ?? 0}ms)`
+                : `Tool Executed: ${data.tool_name} (${data.duration_ms ?? 0}ms)`,
               undefined,
-              'done'
+              data.is_error ? 'failed' : 'done'
             );
           },
           onStepCompleted: () => {
@@ -138,17 +140,26 @@ export default function App() {
             });
             setResponseContent((prev) => prev + delta);
           },
-          onRunCompleted: () => {
+          onRunCompleted: (data) => {
+            const partial = data?.partial === true || data?.status === 'partial';
             setEvents((prev) =>
-              prev.map((e) => (e.type === 'generating' ? { ...e, status: 'done' } : e))
+              prev.map((e) => (e.status === 'running' ? { ...e, status: 'done' } : e))
             );
-            addEvent('completed', 'Execution Completed Successfully', undefined, 'done');
+            addEvent(
+              partial ? 'error' : 'completed',
+              partial ? 'Execution Partially Completed' : 'Execution Completed Successfully',
+              partial ? data : undefined,
+              partial ? 'failed' : 'done',
+            );
           },
           onRunFailed: (err) => {
             setError(err.message || '실행 실패');
+            // Nothing that was still running can have succeeded.
+            setEvents((prev) => prev.map((e) => (e.status === 'running' ? { ...e, status: 'failed' } : e)));
             addEvent('error', `Execution Failed: ${err.message}`, err, 'failed');
           },
           onRunCancelled: () => {
+            setEvents((prev) => prev.map((e) => (e.status === 'running' ? { ...e, status: 'failed' } : e)));
             addEvent('error', 'Execution Cancelled by User', undefined, 'failed');
           },
         },

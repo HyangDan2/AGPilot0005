@@ -688,7 +688,9 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
         terminal_status = "failed"
         if run_fence.try_finalize("failed"):
             st.status = "failed"
-            st.error = {"code": "internal_error", "message": str(exc)}
+            from app.runtime.public_errors import public_error
+
+            st.error = public_error(exc)  # never the raw exception text (internal URLs)
 
     if fallback_applied:
         fallback_records.append(

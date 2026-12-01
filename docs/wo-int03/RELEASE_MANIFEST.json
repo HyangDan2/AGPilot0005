@@ -1,0 +1,95 @@
+{
+  "release": "wo-int03-uat01-rc1",
+  "work_orders": [
+    "WO-INT-03",
+    "WO-UAT-01",
+    "HD2AI Admin -> Beta merge",
+    "Execution Console UAT fixes"
+  ],
+  "date": "2026-12-01",
+  "branch": "feature/wo-int03-uat01",
+  "repositories": {
+    "AGCore": {
+      "repo": "HyangDan2/AGPilot0005",
+      "base": "46d002e7f4c2f0c798e7219d800f36cd3bc71dca",
+      "code_sha": "ce79c088ca443fb38dda099f54f2c809930e0e69",
+      "pr": "https://github.com/HyangDan2/AGPilot0005/pull/7",
+      "artifact": "AGPilot0005-ce79c08.tar.gz",
+      "sha256": "4818aaa4b3c85417524336d2f176554b8d3bd88fe958514c7dd8cc86122e0519",
+      "supersedes": "130dfb0 (live-model UAT continuation fixes)"
+    },
+    "AGTools": {
+      "repo": "HyangDan2/AGPilot0006",
+      "base": "fd12642",
+      "code_sha": "efb25d1ec7ae24c4f3a8fd519f29da195597ca2a",
+      "pr": "https://github.com/HyangDan2/AGPilot0006/pull/5",
+      "artifact": "AGPilot0006-efb25d1.tar.gz",
+      "sha256": "ef45c2b5ca5690dd2326f04cee2508e8ec2f36ced15c87e13988baece34874af"
+    },
+    "Gateway": {
+      "repo": "HyangDan2/AGPilot0010",
+      "base": "97e248b",
+      "code_sha": "3d06c727241d0d960e112a1c7330e3e0d25ba353",
+      "pr": "https://github.com/HyangDan2/AGPilot0010/pull/3",
+      "artifact": "AGPilot0010-3d06c72.tar.gz",
+      "sha256": "d7f2559003176e4a3145eb51778360e157c3097e5d0ae641cecb7569b97097c6",
+      "deploy": "not required: only the retire_route.py tool is new; the live Gateway code is unchanged"
+    },
+    "HD2AI": {
+      "repo": "HyangDan2/AGPilot0011",
+      "base": "1624ca8",
+      "code_sha": "4b58c32199f6bb4294ebb1e95d30935d4b41d582",
+      "pr": "https://github.com/HyangDan2/AGPilot0011/pull/4",
+      "artifact": "AGPilot0011-4b58c32.tar.gz",
+      "sha256": "196791372fd7d609b48fefe701988a977fc91f150b6e8d9a78fc7a3da58b5693"
+    },
+    "Server-HQ": {
+      "repo": "HyangDan2/Server-HQ",
+      "base": "bf2d9e6",
+      "code_sha": "a27017b28e33805dd0dc6d728a854f33ac27d62e",
+      "pr": "https://github.com/HyangDan2/Server-HQ/pull/8",
+      "artifact": "Server-HQ-a27017b.tar.gz",
+      "sha256": "53f22894b937d34026d9064b50beb03e063b42aca0f045b1f2fe8f5428a0893a"
+    }
+  },
+  "frontend_release": {
+    "version": "2026.12.01.1",
+    "artifact": "hd2ai-2026.12.01.1.zip",
+    "sha256": "7099faf5f0d358bbbbcd369568ca673ab61ebd33607393005777927047038b41",
+    "source_fingerprint": "0be236399e2249775cd40302b97995b887753804c4f137d21aa22032a0ceadc0",
+    "builder": "Server-HQ scripts/hd2ai_release.py (services/hd2ai-beta)",
+    "feature_flags": {
+      "VITE_ENABLE_WORKSPACE": "true",
+      "VITE_ENABLE_CANVAS": "true",
+      "VITE_ENABLE_SESSION_ATTACHMENTS": "true",
+      "VITE_ENABLE_WORKFLOW": "unset (off), as in the live bundle 2026.11.27.10"
+    }
+  },
+  "production_baseline_for_rollback": {
+    "agcore_release_dir": "/var/www/releases/agcore/r2-beta-hotfix08b-4e12f7a",
+    "agtools_release_dir": "/var/www/releases/agtools/budget-search-20261124-r1",
+    "gateway_current": "/opt/hd2lab-ai-gateway/releases/beta-isolation-20261121-r2",
+    "hd2ai_catalog": {
+      "beta": "2026.11.27.10 (previous 2026.11.27.8)",
+      "public": "2026.11.26.1",
+      "admin": "2026.11.26.1 (retired channel)"
+    },
+    "agcore_public": "/var/www/releases/agcore/dynamic-compaction-20261124-r1 (not part of this release)"
+  },
+  "verification": {
+    "pi_regression_qa_account": {
+      "AGCore": "1161 passed / 12 host-dependent MCP sandbox tests",
+      "AGTools": "159 passed",
+      "Gateway": "91 passed",
+      "production_state": "untouched (mtimes compared before/after)"
+    },
+    "mac_regression": {
+      "AGCore": "987 passed / 29 macOS-only (no bwrap/unshare)",
+      "AGTools": "159 passed",
+      "Gateway": "88 passed / 2 macOS socket tests",
+      "HD2AI": "190/190 node tests, tsc clean"
+    },
+    "browser_e2e": "11/11 Chromium scenarios against real AGCore/AGTools/Gateway processes (AGPilot0011/e2e)",
+    "real_model_uat": "RUN on the Pi QA route (same VL model as Beta), evidence docs/wo-int03/evidence/pi-uat-final.json (sha256 db4bcdeb60ba8103ac74f4d6718f03606668aeec825af0871c0269b4445c590c): UAT-02, 05, 07 pass; UAT-09 behaves correctly (fixture fully read in one turn); UAT-01/03 and UAT-04 answers correct with model tool-choice variance. Two continuation defects found and fixed in ce79c08."
+  }
+}

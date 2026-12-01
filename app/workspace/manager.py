@@ -727,7 +727,7 @@ class WorkspaceManager:
                 continue
             stamp = self.clock()
             file_id = _new_id("wf")
-            self.store.insert_file(
+            file_id = self._insert_folder(
                 {
                     "file_id": file_id,
                     "workspace_id": workspace_id,
@@ -748,10 +748,27 @@ class WorkspaceManager:
                     "rel_path": prefix,
                     "ext_mtime": None,
                     "synced_at": stamp,
-                }
+                },
+                existing=(parent_id, part),
             )
             parent_id = file_id
         return parent_id
+
+    def _insert_folder(self, record: Dict[str, Any], *, existing: Tuple[Optional[str], str]) -> str:
+        """Insert a folder row; if a concurrent request created the same folder first, reuse it.
+
+        WO-INT-03 (QP-16 under load): folder creation was check-then-insert, so two writes into
+        the same new folder raced and the loser surfaced the UNIQUE violation as HTTP 500.
+        """
+        try:
+            self.store.insert_file(record)
+            return record["file_id"]
+        except sqlite3.IntegrityError:
+            parent_id, name = existing
+            winner = self.store.find_file_by_name(record["workspace_id"], parent_id, name)
+            if winner is None or winner["kind"] != FileKind.FOLDER.value:
+                raise
+            return winner["file_id"]
 
     def _initial_sync(self, record: Dict[str, Any]) -> None:
         """First scan after open/new. A failure closes the workspace instead of leaving it half-open."""
@@ -1064,7 +1081,10 @@ class WorkspaceManager:
             "updated_at": stamp,
             "deleted_at": None,
         }
-        self.store.insert_file(record)
+        try:
+            self.store.insert_file(record)
+        except sqlite3.IntegrityError as exc:
+            raise WorkspaceFailure(WorkspaceErrorCode.FILE_EXISTS, name=clean) from exc
         self._emit(workspace_id, record["file_id"], "file.created", 1)
         return self.file_identity(record)
 
@@ -1110,7 +1130,14 @@ class WorkspaceManager:
                         raise WorkspaceFailure(WorkspaceErrorCode.FILE_EXISTS, name=part, file_id=found["file_id"])
                     parent_id = found["file_id"]
                     continue
-                parent_id = self.create_folder(workspace_id, scope, part, parent_id).file_id
+                try:
+                    parent_id = self.create_folder(workspace_id, scope, part, parent_id).file_id
+                except WorkspaceFailure as exc:
+                    # A concurrent request created the folder between the lookup and the insert.
+                    winner = self.store.find_file_by_name(workspace_id, parent_id, part)
+                    if exc.error.code is not WorkspaceErrorCode.FILE_EXISTS or winner is None or winner["kind"] != FileKind.FOLDER.value:
+                        raise
+                    parent_id = winner["file_id"]
             return self.get_file_metadata(workspace_id, parent_id, scope)
 
     def _extension_blocked(self, name: str) -> bool:

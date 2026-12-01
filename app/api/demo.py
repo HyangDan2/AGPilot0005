@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.config import settings
-from app.core.auth import require_authenticated_caller
+from app.core.auth import ExecutionScope, require_authenticated_caller
 from app.gateway.client import authorized_gateway_clients, gateway_client
 from app.gateway.direct import DirectLLMClient, SSRFSecurityError, validate_base_url
 from app.runtime.runner import runner
@@ -177,7 +177,7 @@ async def test_connection(req: DemoConnectRequest):
     return res
 
 @router.post("/run")
-async def run_demo(req: DemoRunRequest, request: Request):
+async def run_demo(req: DemoRunRequest, request: Request, scope: ExecutionScope = Depends(require_authenticated_caller)):
     """Executes either standard Chat or LangGraph Agent with real-time SSE stream."""
     if not req.message.strip():
         raise HTTPException(status_code=400, detail="메시지를 입력해 주세요.")
@@ -225,11 +225,19 @@ async def run_demo(req: DemoRunRequest, request: Request):
         stream=True,
         options=req.options,
     )
-    session = await runner.create_run(
-        agent_req,
-        service_id="demo-console",
-        custom_client=custom_client,
-    )
+    # WO-INT-03 (UAT): the console used to omit the verified caller scope, so production
+    # refused the run with an unhandled PermissionError -> HTTP 500. It now runs as the verified
+    # caller (same scope, policy and audit as any agent run) and a refusal is a typed 403.
+    try:
+        session = await runner.create_run(
+            agent_req,
+            service_id="demo-console",
+            custom_client=custom_client,
+            caller_scope=scope,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail={"code": str(exc) or "forbidden",
+                                                     "message": "이 실행을 시작할 권한이 없습니다."}) from None
     await runner.start_run(session)
 
     return StreamingResponse(

@@ -326,6 +326,7 @@ def test_extension_tools_manifest_and_invocation(api):
         "workspace_find_files",
         "workspace_get_file_info",
         "workspace_read_file",
+        "workspace_view_page",
         "workspace_search_text",
         "workspace_retrieve",
         "workspace_create_file",
@@ -335,12 +336,13 @@ def test_extension_tools_manifest_and_invocation(api):
         "workspace_create_directory",
     ]
     manifest = runtime.tools.manifest()
-    assert manifest["version"] == "r2-w/v1+a02"
+    assert manifest["version"] == "r2-w/v1+a02+uat01"
     read_names = {
         "workspace_list_files",
         "workspace_find_files",
         "workspace_get_file_info",
         "workspace_read_file",
+        "workspace_view_page",
         "workspace_search_text",
         "workspace_retrieve",
     }

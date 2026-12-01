@@ -123,6 +123,9 @@ def agtools_handler(request: httpx.Request) -> httpx.Response:
                             "revision": 1,
                             "content_hash": "sha256:" + "a" * 64,
                             "size_bytes": 100,
+                            # Real AGTools stamps caller-owned documents with owner and tenant;
+                            # AGCore keeps attachment hits only for the conversation's tenant.
+                            "metadata": {"tenant_id": tenant, "owner_id": request.headers.get("x-owner-id")},
                         },
                         "locator": {"kind": "page", "page": 2},
                         "excerpt": "PDF 표는 페이지 단위로 인용됩니다.",

@@ -219,6 +219,10 @@ class AIGatewayClient:
         model_label = None
 
         async with client.stream("POST", url, json=body, headers=self._get_headers()) as response:
+            if response.status_code >= 400:
+                # Read the (small) error body first so the caller can surface the Gateway's typed
+                # code and Korean detail instead of a generic failure (WO-INT-03 FIX-04).
+                await response.aread()
             response.raise_for_status()
             async for line in response.aiter_lines():
                 parsed = SSEStreamParser.parse_line(line)

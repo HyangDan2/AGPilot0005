@@ -5,9 +5,86 @@ service-construction time, so each test gets a throw-away data directory and a f
 """
 from __future__ import annotations
 
-import pytest
+# --- WO-INT-03 test isolation guard -----------------------------------------------------------
+# Must run before any ``app`` import: several settings are resolved at import time and silently
+# fall back to the production state directory when it is writable (incident 2026-11-30).
+import os
+import tempfile
+from pathlib import Path
 
-from tests.r2_canvas_support import configure
+_PROD_PREFIXES = ("/var/lib/hd2lab", "/run/hd2lab", "/var/lib/hd2ai", "/etc/hd2lab", "/var/www")
+_PROD_STATE_DIRS = ("/var/lib/hd2lab-agcore", "/var/lib/hd2lab-agtools", "/var/lib/hd2lab-admin")
+
+
+def _isolate_test_environment() -> Path:
+    for directory in _PROD_STATE_DIRS:
+        if os.path.isdir(directory) and os.access(directory, os.W_OK):
+            raise SystemExit(
+                f"[test-isolation] refusing to run: production state {directory} is writable by "
+                f"uid {os.getuid()}. Run the suite as an account without production write access."
+            )
+    root = Path(os.environ.get("AGCORE_TEST_STATE_ROOT") or tempfile.mkdtemp(prefix="agcore-tests-"))
+    root.mkdir(parents=True, exist_ok=True)
+    # Runtime config: a scratch copy of the repository default (what a dev checkout falls back to),
+    # so tests never write the tracked data/runtime_config.json either.
+    seed = Path(__file__).resolve().parents[1] / "data" / "runtime_config.json"
+    runtime_config = root / "runtime_config.json"
+    if seed.exists() and not runtime_config.exists():
+        runtime_config.write_bytes(seed.read_bytes())
+    # Tool policy: an unwritable directory keeps the policy in memory only (save() hits OSError),
+    # matching a host without a policy file; a shared on-disk file leaks state between tests.
+    policy_dir = root / "policy-readonly"
+    policy_dir.mkdir(exist_ok=True)
+    policy_dir.chmod(0o555)
+    unreachable = "http://127.0.0.1:9"  # discard port: never a production service
+    pinned = {
+        "AGCORE_RUNTIME_CONFIG_PATH": str(runtime_config),
+        "AGCORE_TOOL_POLICY_FILE": str(policy_dir / "tool_policy.json"),
+        "AGCORE_TRAJECTORY_DB_PATH": str(root / "trajectory.db"),
+        "AGCORE_ANALYSIS_DIR": str(root / "analysis"),
+        "AGCORE_CANVAS_DATA_DIR": str(root / "canvas"),
+        "AGCORE_WORKSPACE_DB_PATH": str(root / "workspace" / "workspace.db"),
+        "AGCORE_WORKSPACE_STORAGE_ROOT": str(root / "workspace" / "storage"),
+        "AGCORE_WORKSPACE_ALLOWED_ROOTS": str(root / "workspace" / "roots"),
+        "AGCORE_GATEWAY_SOCKET": str(root / "no-gateway.sock"),
+        "AGCORE_AGTOOLS_URL": unreachable + "/api/v1",
+        "AGCORE_WORKSPACE_AGTOOLS_URL": unreachable + "/api/v1",
+    }
+    # FIX-04 (QP-18): the product default is "no mock fallback". Unit tests that exercise the
+    # development fallback opt in explicitly here; qualification stacks set their own value.
+    os.environ.setdefault("AGCORE_ALLOW_MOCK_FALLBACK", "true")
+    for name, value in pinned.items():
+        current = os.environ.get(name, "")
+        if not current or current.startswith(_PROD_PREFIXES) or ":8006" in current or ":8200" in current:
+            os.environ[name] = value
+    return root
+
+
+TEST_STATE_ROOT = _isolate_test_environment()
+# ------------------------------------------------------------------------------------------------
+
+import pytest  # noqa: E402
+
+from tests.r2_canvas_support import configure  # noqa: E402
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _assert_no_production_paths():
+    """Fail loudly if anything still resolves to a production location after app import."""
+    from app.config import settings
+    from app.core import runtime_config
+    from app.tools import policy
+
+    resolved = {
+        "trajectory": str(settings.TRAJECTORY_DB_PATH),
+        "analysis": str(settings.ANALYSIS_DIR),
+        "gateway_socket": str(settings.GATEWAY_SOCKET),
+        "runtime_config": str(runtime_config._resolve_config_path()),
+        "tool_policy": str(policy.POLICY_PATH),
+    }
+    leaked = {k: v for k, v in resolved.items() if v.startswith(_PROD_PREFIXES)}
+    assert not leaked, f"[test-isolation] production paths leaked into tests: {leaked}"
+    yield
 
 
 @pytest.fixture()

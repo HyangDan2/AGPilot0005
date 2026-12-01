@@ -264,7 +264,9 @@ export async function streamRun(
 
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }));
-    throw new Error(err.detail || `실행 실패 (${res.status})`);
+    // detail may be a string or a structured {code, message} (e.g. the console's 403).
+    const detail = typeof err.detail === 'string' ? err.detail : err.detail?.message || err.detail?.code;
+    throw new Error(detail || `실행 실패 (${res.status})`);
   }
 
   const reader = res.body?.getReader();
@@ -272,6 +274,7 @@ export async function streamRun(
 
   const decoder = new TextDecoder();
   let pending = '';
+  let terminal = false;
 
   try {
     while (true) {
@@ -322,15 +325,18 @@ export async function streamRun(
               callbacks.onAnswerDelta?.(payload.delta || '');
               break;
             case 'run.completed':
+              terminal = true;
               callbacks.onRunCompleted?.(payload);
               break;
             case 'run.failed':
+              terminal = true;
               callbacks.onRunFailed?.({
                 code: payload.code || 'error',
                 message: payload.message || '실행 오류',
               });
               break;
             case 'run.cancelled':
+              terminal = true;
               callbacks.onRunCancelled?.(payload);
               break;
           }
@@ -341,6 +347,11 @@ export async function streamRun(
     }
   } finally {
     reader.releaseLock();
+  }
+  // A stream that ends without a terminal event is not a success (dropped connection, proxy
+  // timeout, server restart): report it as a failure instead of leaving the run 'running'.
+  if (!terminal && !signal?.aborted) {
+    callbacks.onRunFailed?.({ code: 'stream_ended', message: '실행 결과를 받기 전에 연결이 끊겼습니다.' });
   }
 }
 

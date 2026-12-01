@@ -1,0 +1,278 @@
+{
+ "started_at": 1796079519.6806407,
+ "route": "hd2ai-beta-qa",
+ "scenarios": {
+  "UAT-01/03 direct PDF read": {
+   "pass": false,
+   "checks": {
+    "completed": true,
+    "read_file_used": false,
+    "page_3_requested": false,
+    "no_repeated_search": true,
+    "answer_cites_body": true
+   },
+   "turns": [
+    {
+     "run_id": "run-d7590e5d18e74789",
+     "http": 200,
+     "status": "completed",
+     "answer": "**분석 결과 (spec.pdf 3페이지)**\n\n| 항목 | 내용 |\n|------|------|\n| **물리 페이지** | 3페이지 |\n| **인쇄된 페이지 번호** | 1 (페이지 하단/상단에 표시된 인쇄 라벨) |\n| **주요 내용** | 평가 항목 A 안전성 관련 측정 결과:<br>• 누설 전류: 기준 0.5 mA 이하 / 측정값 0.31 mA → **적합**<br>• 절연 저항: 기준 100 MΩ / 측정값 120 MΩ → **충족** |\n\n이 페이지는 안전성 평가 항목 A에 대한 측정 결과가 반복되어 기록되어 있으며, 모든 항목이 기준을 충족하는 것으로 나타납니다.",
+     "error": null,
+     "traces": [
+      {
+       "tool": "workspace_find_files",
+       "args": {
+        "query": "spec.pdf",
+        "kind": "file",
+        "workspace_id": "ws_aa1b1a6435e0",
+        "limit": 4
+       },
+       "status": "completed",
+       "error": null
+      },
+      {
+       "tool": "workspace_view_page",
+       "args": {
+        "file_id": "wf_fbe4189049d1",
+        "page": 3,
+        "question": "이 페이지의 전체 내용을 분석해 주세요. 인쇄된 페이지 번호(페이지 하단이나 상단에 표시된 숫자)를 포함해서 알려 주세요.",
+        "workspace_id": "ws_aa1b1a6435e0"
+       },
+       "status": "completed",
+       "error": null
+      }
+     ]
+    }
+   ]
+  },
+  "UAT-02 multi-turn continuation": {
+   "pass": true,
+   "checks": {
+    "first_turn_read": true,
+    "yes_continues_reading": true,
+    "yes_reads_next_range": true,
+    "no_file_rediscovery": true
+   },
+   "turns": [
+    {
+     "run_id": "run-5d292e86d93f4b93",
+     "http": 200,
+     "status": "completed",
+     "answer": "**spec.pdf 1페이지 요약**\n\n- 표지: 제품 평가 보고서 (2026)\n\n이 문서는 총 5페이지로 구성되어 있습니다.  \n2페이지부터 계속 읽을까요? (계속하시려면 \"계속\"이라고 답해 주세요)",
+     "error": null,
+     "traces": [
+      {
+       "tool": "workspace_find_files",
+       "args": {
+        "query": "spec.pdf",
+        "kind": "file",
+        "workspace_id": "ws_aa1b1a6435e0",
+        "limit": 4
+       },
+       "status": "completed",
+       "error": null
+      },
+      {
+       "tool": "workspace_read_file",
+       "args": {
+        "path": "spec.pdf",
+        "page_range": "1",
+        "mode": "direct_parse",
+        "workspace_id": "ws_aa1b1a6435e0"
+       },
+       "status": "completed",
+       "error": null
+      }
+     ]
+    },
+    {
+     "run_id": "run-4767d0fb6d7f4283",
+     "http": 200,
+     "status": "completed",
+     "answer": "**spec.pdf 2페이지 요약**\n\n- 목차: 1 안전성, 2 성능, 3 그림\n\n이 문서는 총 5페이지입니다.  \n3페이지부터 계속 읽을까요? (계속하시려면 \"계속\"이라고 답해 주세요)",
+     "error": null,
+     "traces": [
+      {
+       "tool": "workspace_read_file",
+       "args": {
+        "path": "spec.pdf",
+        "page_range": "2",
+        "mode": "direct_parse",
+        "workspace_id": "ws_aa1b1a6435e0"
+       },
+       "status": "completed",
+       "error": null
+      }
+     ]
+    }
+   ]
+  },
+  "UAT-04 search to read": {
+   "pass": false,
+   "checks": {
+    "searched": true,
+    "read_after_search": false,
+    "numbers_reported": true
+   },
+   "turns": [
+    {
+     "run_id": "run-cc7bee2850764a87",
+     "http": 200,
+     "status": "completed",
+     "answer": "spec.pdf에서 **‘평가 항목 B’** 섹션을 정독한 결과, 주요 수치는 다음과 같습니다.\n\n| 항목 | 수치 | 비고 |\n|------|------|------|\n| **처리량** | 1,250건/분 | 목표 1,000건/분 대비 **125%** |\n| **지연 시간 (p95)** | 180ms | — |\n\n**출처:** spec.pdf 4페이지, 섹션 “평가 항목 B 성능” (citation: cit_5e7ad0dd764c)\n\n요약하면, 평가 항목 B는 성능 항목으로 처리량이 목표치를 25% 초과 달성했으며, p95 지연 시간은 180ms로 기록되어 있습니다.",
+     "error": null,
+     "traces": [
+      {
+       "tool": "workspace_find_files",
+       "args": {
+        "query": "spec.pdf",
+        "kind": "file",
+        "limit": 10,
+        "workspace_id": "ws_aa1b1a6435e0"
+       },
+       "status": "completed",
+       "error": null
+      },
+      {
+       "tool": "workspace_search_text",
+       "args": {
+        "query": "평가 항목 B",
+        "file_ids": [
+         "wf_fbe4189049d1"
+        ],
+        "case_sensitive": false,
+        "max_files": 1,
+        "max_matches_per_file": 10,
+        "workspace_id": "ws_aa1b1a6435e0"
+       },
+       "status": "completed",
+       "error": null
+      },
+      {
+       "tool": "workspace_retrieve",
+       "args": {
+        "query": "평가 항목 B",
+        "file_id": "wf_fbe4189049d1",
+        "mode": "hybrid",
+        "top_k": 10,
+        "include_context": true,
+        "neighbor_chunks": 2,
+        "workspace_id": "ws_aa1b1a6435e0"
+       },
+       "status": "completed",
+       "error": null
+      }
+     ]
+    }
+   ]
+  },
+  "UAT-05 PDF image analysis": {
+   "pass": true,
+   "checks": {
+    "vision_tool_used": true,
+    "vision_succeeded_or_reported_unavailable": true
+   },
+   "turns": [
+    {
+     "run_id": "run-d66524ca61f1447a",
+     "http": 200,
+     "status": "completed",
+     "answer": "spec.pdf 5페이지에 있는 그림은 **분기별 매출 막대그래프**입니다.\n\n내용 요약:\n- Q1부터 Q4까지의 분기별 매출을 막대그래프로 나타낸 차트입니다.\n- Q1이 가장 낮고, Q2가 Q1보다 높으며, Q3가 네 분기 중 가장 높습니다.\n- Q4는 Q3보다는 낮지만 Q2보다는 높은 수준입니다.\n- 전체적으로 Q3에 매출이 정점을 찍었다가 Q4에 다소 감소하는 추세를 보입니다.",
+     "error": null,
+     "traces": [
+      {
+       "tool": "workspace_find_files",
+       "args": {
+        "query": "spec.pdf",
+        "kind": "file",
+        "workspace_id": "ws_aa1b1a6435e0",
+        "limit": 4
+       },
+       "status": "completed",
+       "error": null
+      },
+      {
+       "tool": "workspace_view_page",
+       "args": {
+        "file_id": "wf_fbe4189049d1",
+        "page": 5,
+        "question": "이 페이지에 있는 그림(도표, 차트, 이미지 등)이 무엇인지 설명해 주세요.",
+        "workspace_id": "ws_aa1b1a6435e0"
+       },
+       "status": "completed",
+       "error": null
+      }
+     ]
+    }
+   ]
+  },
+  "UAT-07 reference invalidation": {
+   "pass": true,
+   "checks": {
+    "changed_file_reread": true,
+    "old_cursor_not_reused_successfully": true,
+    "turn_finished": true
+   },
+   "turns": [
+    {
+     "run_id": "run-67d42c1087234dc0",
+     "http": 200,
+     "status": "completed",
+     "answer": "**spec.pdf 3페이지 요약**\n\n- 평가 항목 A 안전성  \n  - 누설 전류: 기준 0.5 mA 이하 → 측정값 0.31 mA (적합)  \n  - 절연 저항: 기준 100 MΩ → 측정값 120 MΩ (충족)\n\n이 문서는 총 5페이지입니다.  \n4페이지부터 계속 읽을까요? (계속하시려면 \"계속\"이라고 답해 주세요)",
+     "error": null,
+     "traces": [
+      {
+       "tool": "workspace_read_file",
+       "args": {
+        "path": "spec.pdf",
+        "page_range": "3",
+        "max_tokens": 2000,
+        "workspace_id": "ws_aa1b1a6435e0"
+       },
+       "status": "completed",
+       "error": null
+      }
+     ]
+    }
+   ]
+  },
+  "UAT-09 restore after restart": {
+   "pass": false,
+   "checks": {
+    "continued_after_restart": false,
+    "resumed_not_restarted": false
+   },
+   "turns": [
+    {
+     "run_id": "run-35d88e8bbad142ab",
+     "http": 200,
+     "status": "completed",
+     "answer": "spec.pdf를 처음부터 조금 읽어보았습니다.\n\n**읽은 내용 (1~5페이지 전체):**\n- 표지: 제품 평가 보고서 (2026)\n- 목차: 1 안전성, 2 성능, 3 그림\n- 평가 항목 A(안전성): 누설 전류 0.31mA(기준 0.5mA 이하)로 적합, 절연 저항 120MΩ(기준 100MΩ)로 충족\n- 평가 항목 B(성능): 처리량 1,250건/분(목표 1,000건/분 대비 125%), 지연 시간 p95 180ms\n- 그림 1: 분기별 매출 막대그래프(Q1~Q4)\n\n파일은 총 5페이지로, 이미 끝까지 읽었습니다.\n\n**어떻게 진행할까요?**  \n예를 들어:\n- 특정 항목(안전성·성능·그림)에 대해 더 자세히 알아보기\n- 다른 문서와 비교하거나 요약하기\n- 새로운 질문하기\n\n원하시는 방향을 말씀해 주세요.",
+     "error": null,
+     "traces": [
+      {
+       "tool": "workspace_read_file",
+       "args": {
+        "path": "spec.pdf",
+        "mode": "direct_parse",
+        "max_tokens": 2000,
+        "workspace_id": "ws_aa1b1a6435e0"
+       },
+       "status": "completed",
+       "error": null
+      }
+     ]
+    },
+    {
+     "run_id": "run-c624f1eb12444ecc",
+     "http": 200,
+     "status": "completed",
+     "answer": "spec.pdf는 총 5페이지로 이미 처음부터 끝까지 읽었습니다. 추가로 읽을 내용이 없습니다.\n\n어떤 내용을 더 확인하거나 작업하고 싶으신가요? 예를 들어:\n\n- 특정 항목(안전성, 성능, 그림 등)에 대한 상세 내용 확인\n- 문서 요약 또는 특정 섹션 추출\n- 다른 문서와 비교\n- 새로운 질문이나 작업\n\n원하시는 방향을 말씀해 주세요.",
+     "error": null,
+     "traces": []
+    }
+   ]
+  }
+ },
+ "finished_at": 1796079557.7405467
+}

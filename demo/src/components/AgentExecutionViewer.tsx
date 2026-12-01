@@ -22,6 +22,14 @@ export const AgentExecutionViewer: React.FC<Props> = ({ events, busy }) => {
     return null;
   }
 
+  // The header reflects the terminal event, not merely "no longer busy" (WO-INT-03 UAT:
+  // failed and partial runs used to be headed 'Complete' with a green check).
+  const terminalEvent = [...events].reverse().find((e) => e.type === 'completed' || e.type === 'error');
+  const outcome: 'success' | 'partial' | 'failed' =
+    terminalEvent?.type === 'completed' && terminalEvent.status === 'done'
+      ? 'success'
+      : terminalEvent?.title.includes('Partially') ? 'partial' : 'failed';
+
   return (
     <div className="execution-viewer">
       <div className="execution-header">
@@ -31,10 +39,15 @@ export const AgentExecutionViewer: React.FC<Props> = ({ events, busy }) => {
               <Loader2 className="animate-spin" size={16} color="var(--accent)" />
               <span>Agent Running...</span>
             </>
-          ) : (
+          ) : outcome === 'success' ? (
             <>
               <Check size={16} color="var(--success)" />
               <span>Agent Execution Complete</span>
+            </>
+          ) : (
+            <>
+              <AlertTriangle size={16} color="var(--danger)" />
+              <span>{outcome === 'partial' ? 'Agent Execution Partially Complete' : 'Agent Execution Failed'}</span>
             </>
           )}
         </div>
@@ -52,7 +65,7 @@ export const AgentExecutionViewer: React.FC<Props> = ({ events, busy }) => {
         {events.map((item) => (
           <div
             key={item.id}
-            className={`step-item ${item.status === 'running' ? 'active' : item.status === 'done' ? 'done' : ''}`}
+            className={`step-item ${item.status === 'running' ? 'active' : item.status === 'done' ? 'done' : item.status === 'failed' ? 'failed' : ''}`}
           >
             {item.status === 'done' ? (
               <span className="step-check">✓</span>

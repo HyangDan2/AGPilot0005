@@ -36,16 +36,18 @@ from app.workspace.contracts import (
 )
 from app.workspace.ingest import STRUCTURED_EXTENSIONS
 from app.workspace.manager import WorkspaceFailure, WorkspaceManager
+from app.workspace.reader import DocumentReader, ReaderError
 from app.workspace.retrieval import WorkspaceRetriever
 from app.workspace.textutil import estimate_tokens
 
-TOOL_MANIFEST_VERSION = "r2-w/v1+a02"
+TOOL_MANIFEST_VERSION = "r2-w/v1+a02+uat01"  # WO-UAT-01: workspace_view_page
 
 READ_TOOLS = (
     "workspace_list_files",
     "workspace_find_files",
     "workspace_get_file_info",
     "workspace_read_file",
+    "workspace_view_page",
     "workspace_search_text",
     "workspace_retrieve",
 )
@@ -155,16 +157,26 @@ TOOL_MANIFEST: Dict[str, Any] = {
         {
             "name": "workspace_read_file",
             "purpose": "inspect",
-            "description": "파일 본문을 토큰 예산 안에서 읽습니다. 리비전을 지정하면 과거 리비전을 읽습니다. (읽기 전용)",
+            "description": (
+                "파일 원본을 토큰 예산 안에서 읽습니다. PDF·DOCX·PPTX·XLSX는 색인이 없어도 원본을 직접 파싱합니다. "
+                "page_range로 PDF 페이지를, start_chunk로 색인 청크를 지정합니다. has_more가 true이면 "
+                "next_cursor를 그대로 넘겨 이어 읽습니다(검색 결과는 문서 전체를 읽었다는 뜻이 아닙니다). "
+                "페이지 본문·수치·요약은 이 도구로 먼저 읽습니다. (읽기 전용)"
+            ),
             "input_schema": _schema(
                 {
                     "workspace_id": _WS,
                     "file_id": _FILE,
                     "path": _PATH,
                     "revision": {"type": "integer", "minimum": 1},
-                    "include_indexed_text": {"type": "boolean", "description": "바이너리 파일의 현재 리비전에 대해 색인된 본문을 읽습니다."},
+                    "mode": {"type": "string", "enum": ["auto", "raw_text", "indexed_chunks", "direct_parse"], "default": "auto"},
+                    "page_range": {"type": "string", "description": "PDF 물리 페이지(1부터). 예: 3, 3-5, 1,4-6"},
+                    "start_chunk": {"type": "integer", "minimum": 0},
+                    "max_chunks": {"type": "integer", "minimum": 1, "maximum": 50, "default": 8},
+                    "cursor": {"type": "string", "description": "이전 응답의 next_cursor"},
+                    "include_indexed_text": {"type": "boolean", "description": "(호환) mode=indexed_chunks와 같습니다."},
                     "max_tokens": {"type": "integer", "minimum": 64, "maximum": 32000},
-                    "offset_chars": {"type": "integer", "minimum": 0, "default": 0},
+                    "offset_chars": {"type": "integer", "minimum": 0, "default": 0, "description": "(호환) 텍스트 파일 문자 오프셋"},
                 },
                 ["workspace_id"],
             ),
@@ -175,6 +187,37 @@ TOOL_MANIFEST: Dict[str, Any] = {
                 "content_hash": {"type": "string"},
                 "text": {"type": "string"},
                 "truncated": {"type": "boolean"},
+                "reader_mode": {"type": "string"},
+                "has_more": {"type": "boolean"},
+                "next_cursor": {"type": ["string", "null"]},
+                "range": {"type": "object"},
+                "total": {"type": "object"},
+                "pages": {"type": "array", "items": {"type": "object"}},
+            }},
+            "side_effects": "none",
+        },
+        {
+            "name": "workspace_view_page",
+            "purpose": "inspect",
+            "description": (
+                "PDF의 한 페이지(또는 이미지 파일)를 렌더링해 Vision으로 확인합니다. 그림·도형·스캔 페이지처럼 "
+                "workspace_read_file로 텍스트를 얻을 수 없는 내용에만 씁니다. 본문 읽기·요약에는 쓰지 마세요. "
+                "region=[x0,y0,x1,y1](0~1 비율)로 일부만 볼 수 있습니다. Vision을 쓸 수 없으면 vision_unavailable을 "
+                "반환하며, 그때는 그림 내용을 추측해 설명하지 마세요. (읽기 전용)"
+            ),
+            "input_schema": _schema(
+                {
+                    "workspace_id": _WS,
+                    "file_id": _FILE,
+                    "path": _PATH,
+                    "page": {"type": "integer", "minimum": 1, "description": "PDF 물리 페이지 번호(1부터)"},
+                    "region": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4},
+                    "question": {"type": "string", "maxLength": 2000},
+                },
+                ["workspace_id"],
+            ),
+            "output_schema": {"type": "object", "properties": {
+                "analysed": {"type": "boolean"}, "text": {"type": "string"}, "source": {"type": "object"},
             }},
             "side_effects": "none",
         },
@@ -211,8 +254,11 @@ TOOL_MANIFEST: Dict[str, Any] = {
                     "mode": {"type": "string", "enum": ["keyword", "vector", "hybrid"], "default": "hybrid"},
                     "top_k": {"type": "integer", "minimum": 1, "maximum": 50, "default": 8},
                     "file_ids": {"type": "array", "items": {"type": "string"}},
+                    "file_id": {"type": "string", "description": "(호환) file_ids의 단일 값"},
                     "token_budget": {"type": "integer", "minimum": 64, "maximum": 131072},
                     "include_context": {"type": "boolean", "default": True},
+                    "neighbor_chunks": {"type": "integer", "minimum": 0, "maximum": 3, "default": 0,
+                                        "description": "상위 결과마다 앞뒤 청크를 함께 돌려줍니다."},
                 },
                 ["workspace_id", "query"],
             ),
@@ -463,11 +509,27 @@ class WorkspaceToolAdapter:
         retriever: WorkspaceRetriever,
         assembler: ContextAssembler,
         settings: Optional[Any] = None,
+        agtools: Optional[Any] = None,
     ) -> None:
         self.manager = manager
         self.retriever = retriever
         self.assembler = assembler
         self.settings = settings
+        self._agtools = agtools
+        self.reader = DocumentReader(manager.store, self._parse_inline)
+
+    def _parse_inline(self, *, name, mime_type, data, pages, cursor, max_chars):
+        """AGTools dk/v1 read-inline: parse the original bytes without storing or indexing them."""
+        from app.knowledge.contracts import ReadMode, ReadRequest
+        from app.knowledge.providers import AgtoolsProvider
+
+        if self._agtools is None:
+            self._agtools = AgtoolsProvider()
+        request = ReadRequest(
+            document_id="ws-inline-read", mode=ReadMode.PAGES if pages else ReadMode.FULL,
+            pages=pages, cursor=cursor, max_chars=max_chars,
+        )
+        return self._agtools.read_inline(name=name, mime_type=mime_type, data=data, request=request)
 
     # -- manifest ----------------------------------------------------------------
     @staticmethod
@@ -629,43 +691,19 @@ class WorkspaceToolAdapter:
             context.scope,
             revision=int(arguments["revision"]) if arguments.get("revision") else None,
         )
-        structured = (
-            PurePosixPath(identity.name).suffix.lower() in STRUCTURED_EXTENSIONS
-            or identity.mime_type in STRUCTURED_EXTENSIONS.values()
-        )
-        text = None if structured else content.text
-        if (
-            text is None and arguments.get("include_indexed_text")
-            and content.revision == identity.revision
-            and "sha256:" + hashlib.sha256(content.bytes).hexdigest() == content.content_hash
-        ):
-            chunks = self.manager.store.chunks_for_file(identity.file_id, revision=content.revision, limit=4)
-            text = "\n\n".join(
-                sanitize_document_text(chunk["content"])
-                for chunk in chunks
-                if chunk["workspace_id"] == workspace_id
-            ) or None
-        if text is None:
-            return {
-                "file_id": identity.file_id,
-                "path": relative_path_of(identity),
-                "name": identity.name,
-                "revision": content.revision,
-                "content_hash": content.content_hash,
-                "binary": True,
-                "text": "",
-                "truncated": False,
-            }
-        offset = max(0, int(arguments.get("offset_chars") or 0))
-        total_chars = len(text)
-        injection_hits = detect_injection(text)
-        text = text[offset:]
-        tokens = estimate_tokens(text)
-        clipped = tokens > max_tokens
-        truncated = structured or content.text is None or clipped
-        if clipped:
-            ratio = max_tokens / float(tokens)
-            text = text[: max(80, int(len(text) * ratio))].rstrip() + " …"
+        if arguments.get("include_indexed_text") and not arguments.get("mode"):
+            arguments = {**arguments, "mode": "indexed_chunks"}  # backward compatible flag
+        try:
+            result = self.reader.read(
+                identity=identity,
+                content=content,
+                workspace_id=workspace_id,
+                arguments=arguments,
+                max_tokens=max_tokens,
+                sanitize=sanitize_document_text,
+            )
+        except ReaderError as exc:
+            raise WorkspaceFailure(exc.code, exc.message, file_id=identity.file_id, **exc.context) from None
         return {
             "file_id": identity.file_id,
             "path": relative_path_of(identity),
@@ -674,11 +712,55 @@ class WorkspaceToolAdapter:
             "revision": content.revision,
             "revision_status": content.revision_status.value,
             "content_hash": content.content_hash,
-            "text": text,
-            "truncated": truncated,
-            "total_chars": total_chars,
-            "next_offset_chars": offset + len(text) if clipped else None,
-            "injection_suspected": injection_hits,
+            "index_status": getattr(identity.index_status, "value", identity.index_status),
+            **result,
+            "injection_suspected": detect_injection(result.get("text") or ""),
+        }
+
+    def _workspace_view_page(self, arguments: Dict[str, Any], context: ToolInvocationContext) -> Dict[str, Any]:
+        from pathlib import PurePosixPath as _Path
+
+        from app.workspace.reader import IMAGES, PARSEABLE
+
+        workspace_id = self._require(arguments, "workspace_id")
+        identity = resolve_file(self.manager, workspace_id, context.scope,
+                                file_id=arguments.get("file_id"), path=arguments.get("path"))
+        content = self.manager.read_file(workspace_id, identity.file_id, context.scope)  # access check first
+        suffix = _Path(identity.name).suffix.lower()
+        if suffix == ".pdf":
+            mime = PARSEABLE[".pdf"]
+        elif suffix in IMAGES:
+            mime = IMAGES[suffix]
+        else:
+            raise WorkspaceFailure(WorkspaceErrorCode.UNSUPPORTED_MEDIA_TYPE, "vision reads PDF pages and image files")
+        if self._agtools is None:
+            from app.knowledge.providers import AgtoolsProvider
+
+            self._agtools = AgtoolsProvider()
+        try:
+            out = self._agtools.vision_analyze_page(
+                name=identity.name, mime_type=mime, data=content.bytes,
+                page=int(arguments["page"]) if arguments.get("page") else (1 if mime == PARSEABLE[".pdf"] else None),
+                region=arguments.get("region"), prompt=str(arguments.get("question") or ""),
+            )
+        except Exception as exc:  # AGTools unreachable or refused the input
+            code = getattr(getattr(getattr(exc, "body", None), "code", None), "value", "") or type(exc).__name__
+            if code in ("invalid_request", "unsupported_format"):
+                raise WorkspaceFailure(WorkspaceErrorCode.INVALID_REQUEST, str(exc)[:200]) from None
+            raise WorkspaceFailure(WorkspaceErrorCode.VISION_UNAVAILABLE,
+                                   "vision service unreachable; do not describe the image", retryable=True) from None
+        if not out.get("analysed"):
+            raise WorkspaceFailure(
+                WorkspaceErrorCode.VISION_UNAVAILABLE,
+                "the image was not analysed; say so and do not describe it",
+                reason=out.get("error") or "vision_unavailable", source=out.get("source") or {},
+            )
+        return {
+            "file_id": identity.file_id, "name": identity.name, "revision": content.revision,
+            "content_hash": content.content_hash, "analysed": True, "text": out.get("text") or "",
+            "engine": out.get("engine"), "model": out.get("model"),
+            # evidence: which document, revision and page (and region) the description is about
+            "source": {"document_ref": f"workspace:{identity.file_id}@{content.revision}", **(out.get("source") or {})},
         }
 
     def _workspace_search_text(self, arguments: Dict[str, Any], context: ToolInvocationContext) -> Dict[str, Any]:
@@ -762,12 +844,15 @@ class WorkspaceToolAdapter:
         budget = int(requested) if requested else None
         if context.context_budget:
             budget = min(budget or int(context.context_budget), int(context.context_budget))
+        file_ids = list(arguments.get("file_ids") or [])
+        if arguments.get("file_id") and arguments["file_id"] not in file_ids:
+            file_ids.append(arguments["file_id"])  # WP-03: one contract for file_id / file_ids
         response = self.assembler.build(
             workspace_id,
             query,
             top_k=int(arguments.get("top_k") or 8),
             token_budget=budget,
-            file_ids=arguments.get("file_ids"),
+            file_ids=file_ids or None,
             mode=mode,
         )
         include_context = bool(arguments.get("include_context", True))
@@ -776,7 +861,56 @@ class WorkspaceToolAdapter:
         payload["citations"] = payload.get("sources", [])
         if not include_context:
             payload["context_text"] = ""
+        neighbors = max(0, min(int(arguments.get("neighbor_chunks") or 0), 3))
+        payload["retrieved"] = self._locate_hits(workspace_id, context, payload.get("retrieved") or [], neighbors)
+        # A hit is a pointer into a document, never proof the document was read in full.
+        payload["coverage_note"] = "search_results_are_excerpts"
+        if not payload["retrieved"]:
+            payload["no_search_results"] = True
         return payload
+
+    def _locate_hits(self, workspace_id, context, hits, neighbors):
+        """WP-03: give every hit a locator the reader accepts as-is, plus optional neighbours."""
+        from app.workspace.reader import encode_cursor
+
+        rows = self.manager.store.chunks_by_ids([hit["chunk_id"] for hit in hits])
+        files: Dict[str, Any] = {}
+        located = []
+        for rank, hit in enumerate(hits):
+            row = rows.get(hit["chunk_id"])
+            if row is None or row["workspace_id"] != workspace_id:
+                located.append(hit)
+                continue
+            record = files.get(hit["file_id"])
+            if record is None:
+                record = files[hit["file_id"]] = self.manager.store.get_file(workspace_id, hit["file_id"]) or {}
+            index = int(row["chunk_index"])
+            current = record.get("revision") == row["file_revision"]
+            item = {
+                **hit,
+                "document_ref": f"workspace:{hit['file_id']}@{row['file_revision']}",
+                "chunk_index": index,
+                "char_range": [row.get("offset_start"), row.get("offset_end")],
+                "pdf_page_number": row.get("page_number"),
+                "citation_ref": row.get("citation_id"),
+                "revision_current": current,
+                # Pass straight to workspace_read_file as {"file_id", "cursor"}: reads from this chunk.
+                "read_cursor": encode_cursor(
+                    hit["file_id"], row["file_revision"], record.get("content_hash") or "",
+                    "indexed_chunks", {"chunk": max(0, index - neighbors)},
+                ) if current and record.get("content_hash") else None,
+            }
+            if neighbors and rank < 5:
+                window, _ = self.manager.store.chunk_window(
+                    hit["file_id"], row["file_revision"], max(0, index - neighbors), 2 * neighbors + 1
+                )
+                item["neighbor_chunks"] = [
+                    {"chunk_index": n["chunk_index"], "chunk_id": n["chunk_id"],
+                     "pdf_page_number": n.get("page_number"), "text": sanitize_document_text(n["content"])[:1200]}
+                    for n in window if n["chunk_index"] != index and n["workspace_id"] == workspace_id
+                ]
+            located.append(item)
+        return located
 
     # -- write tools --------------------------------------------------------------
     def _workspace_create_file(self, arguments: Dict[str, Any], context: ToolInvocationContext) -> Dict[str, Any]:

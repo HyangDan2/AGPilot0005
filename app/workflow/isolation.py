@@ -740,6 +740,10 @@ def validate_allowed_root(
     return real
 
 
+#: Top-level merged-/usr compatibility links recreated inside the bwrap sandbox.
+_MERGED_USR_LINKS = ("/lib", "/lib64", "/lib32", "/bin", "/sbin")
+
+
 def sandbox_read_paths(
     executable: str,
     *,
@@ -761,6 +765,14 @@ def sandbox_read_paths(
     resolved_executable = os.path.realpath(executable) if executable else ""
     if resolved_executable:
         candidates.append(os.path.dirname(resolved_executable))
+    if executable:
+        # WO-INT-03: bwrap execs the *unresolved* launcher. A virtualenv's bin/python is a
+        # symlink into /usr/bin, so exposing only the resolved directory left the venv (its
+        # bin/ entry point and site-packages) outside the sandbox and every stdio server
+        # died with "execvp ... No such file". Expose the venv root read-only.
+        venv_root = os.path.dirname(os.path.dirname(os.path.abspath(executable)))
+        if os.path.isfile(os.path.join(venv_root, "pyvenv.cfg")):
+            candidates.append(venv_root)
     candidates.extend(_MINIMAL_READ_PATHS)
     for item in extra_read:
         text = str(item or "").strip()
@@ -917,6 +929,12 @@ def build_sandboxed_argv(
         ]
         for path in exposed:
             wrapper.extend(["--ro-bind", path, path])
+        # WO-INT-03: on merged-/usr hosts (Debian 12, Raspberry Pi OS) /lib, /bin, ... are
+        # symlinks into /usr. The ELF interpreter is addressed as /lib/ld-linux-*.so, so without
+        # the link every dynamically linked launcher fails with "execvp: No such file".
+        for link in _MERGED_USR_LINKS:
+            if os.path.islink(link):
+                wrapper.extend(["--symlink", os.readlink(link), link])
         wrapper.extend(["--bind", work, work, "--chdir", work])
         if not allow_network:
             wrapper.append("--unshare-net")

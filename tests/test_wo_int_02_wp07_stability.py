@@ -545,8 +545,8 @@ class TestWp07Runtime:
         assert ANSWER_TEXT not in json.dumps(body)
 
     def test_development_mock_fallback_is_dev_only(self):
-        # The qualification stack runs with the honest setting; the product default in
-        # development is the mock one and production forbids it outright.
+        # WO-INT-03 FIX-04 (QP-18): the mock fallback is off by default everywhere; development may
+        # opt in explicitly, production forbids it even when asked.
         import os
         import subprocess
 
@@ -555,13 +555,15 @@ class TestWp07Runtime:
             "from app.config import settings;"
             "print(int(settings.ALLOW_MOCK_FALLBACK))"
         ) % str(Path(__file__).resolve().parents[1])
-        dev_env = {key: value for key, value in os.environ.items() if key != "AGCORE_ALLOW_MOCK_FALLBACK"}
-        dev_env["AGCORE_ENV"] = "development"
-        dev = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=dev_env)
-        prod = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
-                              env={**os.environ, "AGCORE_ENV": "production", "AGCORE_ALLOW_MOCK_FALLBACK": "true"})
-        assert dev.stdout.strip() == "1", dev.stderr[-300:]
-        assert prod.stdout.strip() == "0", prod.stderr[-300:]
+        base = {key: value for key, value in os.environ.items() if key != "AGCORE_ALLOW_MOCK_FALLBACK"}
+
+        def flag(**env):
+            out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env={**base, **env})
+            return out.stdout.strip(), out.stderr[-300:]
+
+        assert flag(AGCORE_ENV="development")[0] == "0"
+        assert flag(AGCORE_ENV="development", AGCORE_ALLOW_MOCK_FALLBACK="true")[0] == "1"
+        assert flag(AGCORE_ENV="production", AGCORE_ALLOW_MOCK_FALLBACK="true")[0] == "0"
 
     def test_latency_distribution_of_the_gateway(self, stack, provider, measurement):
         provider.chunks = 4

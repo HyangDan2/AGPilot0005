@@ -1172,6 +1172,29 @@ class WorkspaceStore:
                 ).fetchall()
             ]
 
+    def chunks_by_ids(self, chunk_ids: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+        if not chunk_ids:
+            return {}
+        marks = ",".join("?" for _ in chunk_ids)
+        with self.read() as conn:
+            rows = conn.execute(f"SELECT * FROM workspace_chunk WHERE chunk_id IN ({marks})", tuple(chunk_ids)).fetchall()
+        return {row["chunk_id"]: dict(row) for row in rows}
+
+    def chunk_window(
+        self, file_id: str, revision: int, start: int, limit: int
+    ) -> Tuple[List[Dict[str, Any]], int]:
+        """Chunks ``start .. start+limit-1`` (0-based chunk_index) of one revision, plus the total."""
+        with self.read() as conn:
+            total = conn.execute(
+                "SELECT COUNT(*) FROM workspace_chunk WHERE file_id=? AND file_revision=?", (file_id, revision)
+            ).fetchone()[0]
+            rows = conn.execute(
+                "SELECT * FROM workspace_chunk WHERE file_id=? AND file_revision=? AND chunk_index>=? "
+                "ORDER BY chunk_index ASC LIMIT ?",
+                (file_id, revision, start, limit),
+            ).fetchall()
+        return [dict(r) for r in rows], int(total)
+
     def search_keyword(
         self,
         workspace_id: str,
