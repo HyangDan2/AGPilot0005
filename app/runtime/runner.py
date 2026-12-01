@@ -495,9 +495,9 @@ class AgentRunner:
             # pattern of its own earlier answers and invented the next page instead of reading it.
             if continuity_line:
                 messages.append(GatewayMessage(role="system", content=continuity_line))
-            from app.runtime.conversation_state import CONTINUE_MARKER, REREAD_MARKER
-            continuation_required = bool(continuity_line) and (
-                CONTINUE_MARKER in continuity_line or REREAD_MARKER in continuity_line)
+            from app.runtime.conversation_state import CONTINUE_MARKER, DONE_MARKER, REREAD_MARKER
+            continuation_required = bool(continuity_line) and any(
+                marker in continuity_line for marker in (CONTINUE_MARKER, REREAD_MARKER, DONE_MARKER))
             messages.append(GatewayMessage(role="user", content=req.message))
 
             initial_state = AgentState(

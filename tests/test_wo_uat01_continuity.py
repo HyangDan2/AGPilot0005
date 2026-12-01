@@ -187,3 +187,14 @@ def test_live_uat07_continuing_a_changed_file_forces_a_fresh_read():
     line = cs.context_message(state, notes, "계속")
     assert cs.REREAD_MARKER in line and "file_id=f1" in line and cs.CONTINUE_MARKER not in line
     assert cs.REREAD_MARKER not in (cs.context_message(state, notes, "표 3을 새로 비교해 줘") or "")
+
+
+def test_live_r31_uat09_continuation_after_a_complete_read_still_looks_at_the_file():
+    """Live UAT-09 (R3.1): the first turn read all 5 pages; after a restart "계속" was answered with
+    invented "remaining pages". A continuation over fully-read documents now forces a fresh read and
+    says the document was already read to the end."""
+    state = cs.update_after_run({}, workspace_id="ws", messages=[page_read("f1", 5, 5)], final_answer="")
+    assert state["pending"] is None
+    line = cs.context_message(state, [], "계속")
+    assert cs.DONE_MARKER in line and "spec.pdf" in line and "workspace_read_file" in line
+    assert cs.DONE_MARKER not in (cs.context_message(state, [], "표 2를 설명해 줘") or "")
