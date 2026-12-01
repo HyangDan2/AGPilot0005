@@ -16,6 +16,7 @@ provider stand-in behind the Gateway.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import os
 import sys
@@ -26,7 +27,9 @@ from typing import Any, Dict, List
 
 import httpx
 import pytest
+from tests.conftest import posix_only
 
+_NESTED_IDS = itertools.count(1)
 from tests.conftest import only_with_sandbox, only_without_sandbox
 
 pytest_plugins = ("qualification.wp0507_plugin",)
@@ -615,7 +618,7 @@ class TestWp05Hooks:
         registry = HookRegistry(max_depth=2)
 
         async def reenter(_payload):
-            await registry.dispatch(HookEvent.ON_ERROR, {}, event_id=f"nested-{time.time_ns()}")
+            await registry.dispatch(HookEvent.ON_ERROR, {}, event_id=f"nested-{next(_NESTED_IDS)}")  # time_ns collides at Windows clock resolution
             return {}
 
         registry.register(HookDefinition(hook_id="reenter", event=HookEvent.ON_ERROR, handler=reenter))
@@ -709,6 +712,7 @@ def http_mcp():
 
 
 class TestWp05McpStdioRealServer:
+    @posix_only
     async def test_initialize_discovery_calls_and_close(self):
         registry = UnifiedToolRegistry(bridge_legacy=False)
         manager = MCPClientManager(registry)
@@ -760,6 +764,8 @@ class TestWp05McpStdioRealServer:
 
             os.kill(pid, 0)
 
+    @posix_only
+
     async def test_reconnect_after_close_gets_a_fresh_process(self):
         registry = UnifiedToolRegistry(bridge_legacy=False)
         manager = MCPClientManager(registry)
@@ -781,6 +787,8 @@ class TestWp05McpStdioRealServer:
         assert result.content == {"echo": "again"}
         await manager.close_all()
 
+    @posix_only
+
     async def test_unlisted_tool_and_resource_are_refused(self):
         registry = UnifiedToolRegistry(bridge_legacy=False)
         manager = MCPClientManager(registry)
@@ -801,6 +809,8 @@ class TestWp05McpStdioRealServer:
         with pytest.raises(MCPToolDenied):
             await manager.bind_resource("wp05allow", "memo://unknown")
         await manager.close_all()
+
+    @posix_only
 
     async def test_tool_description_that_carries_instructions_is_quarantined(self, tmp_path):
         server = tmp_path / "poison_server.py"
@@ -1021,7 +1031,7 @@ class TestWp05McpSandboxAndFilesystemIsolation:
     @only_without_sandbox
     def test_this_host_has_no_read_confining_sandbox(self):
         capability = probe_sandbox(refresh=True)
-        assert capability.platform == "linux"
+        assert capability.platform in ("linux", "windows")  # Windows: never a read-confining sandbox
         assert capability.confines_reads is False
         assert stdio_allowed_without_sandbox(allow_unsandboxed=None) is False
         with pytest.raises(MCPSecurityError):
@@ -1061,6 +1071,8 @@ class TestWp05McpSandboxAndFilesystemIsolation:
             asyncio.run(client.initialize())
         assert excinfo.value.code == "mcp_unsandboxed_stdio_forbidden"
 
+    @posix_only
+
     def test_child_process_reads_only_a_minimal_allowlist(self):
         exposed = sandbox_read_paths(sys.executable)
         joined = "\n".join(exposed)
@@ -1083,6 +1095,8 @@ class TestWp05McpSandboxAndFilesystemIsolation:
                 assert_not_protected(protected)
         assert protected_overlap(str(REPO_ROOT / "data" / "x.db")) == "descendant"
         assert protected_overlap("/") == "ancestor"
+
+    @posix_only
 
     async def test_child_environment_has_no_service_secrets(self, monkeypatch):
         monkeypatch.setenv("OPENAI_API_KEY", "sk-should-never-reach-the-child")

@@ -101,7 +101,7 @@ def _make_folder(base: Path, name="docs", files=None) -> Path:
     for rel, text in (files or {}).items():
         target = folder / rel
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text, encoding="utf-8")
+        target.write_bytes(text.encode("utf-8"))  # exact bytes (write_text adds CRLF on Windows)
     return folder
 
 

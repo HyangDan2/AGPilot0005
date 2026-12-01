@@ -150,6 +150,10 @@ def _host_has_pid_namespace() -> bool:
 #: WO-R3.2: read confinement is not process isolation. bwrap gives both; macOS sandbox-exec
 #: confines reads but runs the server in the host PID space.
 PID_NAMESPACE_HOST = _host_has_pid_namespace()
+
+#: WO-R3.2: stdio MCP is fail-closed on Windows (no read-confining sandbox, no process groups);
+#: tests that spawn a real stdio server or build another platform's sandbox argv do not apply there.
+posix_only = pytest.mark.skipif(os.name == "nt", reason="stdio MCP / POSIX sandbox: unsupported on Windows (fail-closed)")
 only_without_sandbox = pytest.mark.skipif(
     SANDBOX_HOST, reason="host has a read-confining sandbox (bwrap); covered by the sandbox-host tests")
 only_with_sandbox = pytest.mark.skipif(

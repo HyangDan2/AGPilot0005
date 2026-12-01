@@ -63,3 +63,13 @@ def test_sandboxed_python_runs_but_cannot_read_protected_paths_or_connect(tmp_pa
     assert out["repo_file"] != "readable"
     assert out["secret"] != "readable"
     assert out["network"] != "connected"
+
+
+def test_windows_refuses_stdio_even_with_the_development_opt_in(monkeypatch):
+    """WO-R3.2: no read-confining sandbox and no process groups on Windows -> fail-closed always."""
+    from app.workflow import isolation
+
+    monkeypatch.setattr(isolation, "_windows", lambda: True)
+    assert isolation.stdio_allowed_without_sandbox(allow_unsandboxed=True) is False
+    monkeypatch.setenv("AGCORE_MCP_STDIO_ALLOW_UNSANDBOXED", "true")
+    assert isolation.stdio_allowed_without_sandbox() is False

@@ -193,7 +193,10 @@ def test_state_dir_drives_every_runtime_state_path(tmp_path):
 
     code = ("import app.config as c, app.tools.policy as p, app.core.runtime_config as r;"
             "print(c.settings.ANALYSIS_DIR); print(c.settings.TRAJECTORY_DB_PATH); print(p.POLICY_PATH); print(r.CONFIG_PATH_ENV)")
-    env = {"PATH": "/usr/bin:/bin", "AGCORE_STATE_DIR": str(tmp_path), "HOME": str(tmp_path)}
+    import os
+
+    env = {key: value for key, value in os.environ.items() if not key.startswith("AGCORE_")}
+    env.update({"AGCORE_STATE_DIR": str(tmp_path), "HOME": str(tmp_path)})  # SYSTEMROOT etc. kept for Windows
     out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, cwd=str(__import__("pathlib").Path(__file__).parents[1]))
     lines = out.stdout.split()
     assert out.returncode == 0, out.stderr

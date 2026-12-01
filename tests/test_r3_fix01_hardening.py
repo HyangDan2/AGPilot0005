@@ -25,6 +25,7 @@ import threading
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 import pytest
+from tests.conftest import posix_only
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -613,6 +614,8 @@ class TestFix03RealMcpTransport:
         # The stub is now an explicit test/opt-out helper, never the default.
         assert not isinstance(default_client_factory(stdio_config, None), type(unavailable_client_factory(stdio_config, None)))
 
+    @posix_only
+
     async def test_stdio_server_lifecycle_discovery_and_calls(self):
         registry = UnifiedToolRegistry(bridge_legacy=False)
         manager = MCPClientManager(registry)
@@ -646,6 +649,8 @@ class TestFix03RealMcpTransport:
         await manager.close("stdio")
         assert client.running is False
         assert client.returncode is not None
+
+    @posix_only
 
     async def test_stdio_tool_runs_inside_a_workflow(self):
         registry = UnifiedToolRegistry(bridge_legacy=False)
@@ -693,6 +698,8 @@ class TestFix03RealMcpTransport:
         assert [item["method"] for item in state.requests][:2] == ["initialize", "notifications/initialized"]
         await manager.close("http")
         assert state.deleted is True
+
+    @posix_only
 
     async def test_transport_timeout_is_typed_as_ambiguous(self):
         from app.workflow.transport import MCPTransportTimeout

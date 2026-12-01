@@ -642,6 +642,11 @@ def _capability_chain(request: PlannerRequest, capabilities: Sequence[str]) -> L
         # binding is explicit so the runtime's scope check still sees the value.
         if capability.startswith("workspace.") and "workspace_id" not in bindings:
             bindings["workspace_id"] = "$scope.workspace_id"
+        # WO-R3.2: as in the document pipeline, a search without an explicit query searches
+        # for the request itself (it failed with missing_parameter: 'query' on the real stack).
+        if capability == "workspace.rag.search":
+            bindings.setdefault("query", "$request.query")
+            bindings.setdefault("limit", 5)
         step = PlanStep(
             step_id=f"s{index}_{_step_key(capability)}",
             name=f"Run {capability}",
@@ -978,6 +983,41 @@ _LLM_SYSTEM_PROMPT = (
 )
 
 
+_OFFICE_METHODS = {
+    "workspace.rag.search": "workspace_rag_search",
+    "office.xlsx.analyze": "xlsx_analyze",
+    "office.docx.compare": "docx_compare",
+    "office.pptx.generate": "pptx_generate",
+    "workspace.file.write": "workspace_file_write",
+}
+
+
+def _office_parameters(capability: str) -> Dict[str, Any]:
+    """Parameter names of an office-adapter capability, read from its abstract signature."""
+    import inspect
+
+    method_name = _OFFICE_METHODS.get(capability)
+    if not method_name:
+        return {}
+    from app.workflow.office_adapter import OfficeCapabilityAdapter
+
+    required, optional = [], []
+    for name, parameter in inspect.signature(getattr(OfficeCapabilityAdapter, method_name)).parameters.items():
+        if name == "self" or parameter.kind in (parameter.VAR_KEYWORD, parameter.VAR_POSITIONAL):
+            continue
+        (required if parameter.default is parameter.empty else optional).append(name)
+    return {"required_parameters": required, "optional_parameters": optional,
+            "note": "input_bindings may use only these parameter names"}
+
+
+def _response_text(exc: BaseException) -> str:
+    response = getattr(exc, "response", None)
+    try:
+        return (response.text if response is not None else "") or str(exc)
+    except Exception:  # noqa: BLE001 - a streamed body that was never read
+        return str(exc)
+
+
 def _llm_error_code(exc: BaseException) -> str:
     if isinstance(exc, PlannerError):
         return exc.code
@@ -1026,6 +1066,11 @@ class LLMPlannerAdapter:
         for capability in capabilities:
             spec = specs.get(capability)
             entry: Dict[str, Any] = {"capability": capability}
+            if spec is None:
+                # WO-R3.2: the five Office/workspace capabilities run through the office adapter,
+                # not the tool registry, so the model got bare names and invented parameters
+                # (document_filter) on the real stack. Their contract is the adapter signature.
+                entry.update(_office_parameters(capability))
             if spec is not None:
                 entry.update({
                     "tool": spec.qualified_name,
@@ -1079,10 +1124,25 @@ class LLMPlannerAdapter:
             "max_tokens": self.max_tokens,
             "timeout_seconds": self.timeout_seconds,
             "response_format": {"type": "json_object"},
+            # WO-R3.2: a route in system_prompt_mode=override (HD2AI Beta) drops caller system
+            # messages, so the model never saw the planner contract and answered with a single
+            # tool call (llm_plan_without_steps on the real model). The contract travels in the
+            # Gateway's task-instruction channel, without the chat persona.
+            "task_instructions": getattr(messages[0], "content", None),
+            "include_persona": False,
         }
         self.calls += 1
         try:
-            reply = await self.gateway.complete(**kwargs)
+            try:
+                reply = await self.gateway.complete(**kwargs)
+            except Exception as exc:  # noqa: BLE001
+                # A route that does not accept task instructions answers 422
+                # invalid_task_instructions: fall back to the plain system message.
+                if "invalid_task_instructions" not in _response_text(exc):
+                    raise
+                kwargs.pop("task_instructions")
+                kwargs.pop("include_persona")
+                reply = await self.gateway.complete(**kwargs)
         except TypeError:
             # Minimal gateway doubles may not accept every optional keyword.
             reply = await self.gateway.complete(messages=messages)

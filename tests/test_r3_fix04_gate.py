@@ -19,6 +19,7 @@ import os
 from typing import Any, Dict, List, Mapping, Optional
 
 import pytest
+from tests.conftest import posix_only
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -282,6 +283,7 @@ class TestFix04CommonToolApproval:
 # FIX-02 — MCP sandbox confidentiality
 # ======================================================================================
 class TestFix04SandboxConfidentiality:
+    @posix_only
     async def test_bwrap_exposes_only_the_minimal_read_paths(self, monkeypatch):
         from app.workflow import isolation
 
@@ -345,6 +347,8 @@ class TestFix04SandboxConfidentiality:
             await client.initialize()
         assert excinfo.value.code in ("mcp_unsandboxed_stdio_forbidden", "mcp_sandbox_unavailable")
         assert client.pid is None
+
+    @posix_only
 
     def test_the_sandbox_exec_profile_has_no_unrestricted_file_read(self, monkeypatch):
         from app.workflow import isolation

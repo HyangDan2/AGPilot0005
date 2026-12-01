@@ -28,6 +28,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Mapping, Optional
 
 import pytest
+from tests.conftest import posix_only
 
 from tests.conftest import PID_NAMESPACE_HOST, SANDBOX_HOST
 from fastapi import FastAPI
@@ -484,6 +485,8 @@ class TestFix02StdioIsolation:
             validate_command("python -ic 'print(1)'")
         assert excinfo.value.code == "mcp_command_inline_code_forbidden"
 
+    @posix_only
+
     def test_a_symlink_cannot_escape_the_allowlist(self, tmp_path):
         shadow = tmp_path / "python"
         shadow.symlink_to("/bin/echo")
@@ -513,6 +516,8 @@ class TestFix02StdioIsolation:
             assert secret not in env
         # A variable outside the whitelist is not forwarded either.
         assert "MCP_LOG_LEVEL" not in env
+
+    @posix_only
 
     async def test_child_process_gets_a_clean_env_and_its_own_session(self):
         client = StdioMCPClient(

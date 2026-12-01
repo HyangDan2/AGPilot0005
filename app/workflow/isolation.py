@@ -940,6 +940,10 @@ def probe_sandbox(*, refresh: bool = False) -> SandboxCapability:
     return result
 
 
+def _windows() -> bool:
+    return os.name == "nt"
+
+
 def stdio_allowed_without_sandbox(*, allow_unsandboxed: Optional[bool] = None) -> bool:
     """Whether stdio may run without a sandbox.  Default: never (fail-closed).
 
@@ -949,6 +953,10 @@ def stdio_allowed_without_sandbox(*, allow_unsandboxed: Optional[bool] = None) -
     either** (FIX-02): there the answer is always ``False``.
     """
     if unsandboxed_stdio_forbidden_in_production():
+        return False
+    if _windows():
+        # WO-R3.2: Windows has no read-confining sandbox and no POSIX process groups, so even the
+        # development opt-in is refused there (the child could not be confined or reaped).
         return False
     if allow_unsandboxed is not None:
         return bool(allow_unsandboxed)
