@@ -1,0 +1,49 @@
+{
+ "schema": "agcore.workflow/1",
+ "id": "workspace-research",
+ "version": "1.0.0",
+ "name": "Workspace 리서치",
+ "description": "Workspace에서 질문의 근거를 찾아 출처와 함께 정리합니다(파일을 바꾸지 않음).",
+ "inputs": [
+  {
+   "name": "question",
+   "type": "string",
+   "required": true
+  }
+ ],
+ "required_capabilities": [
+  "workspace.rag.search"
+ ],
+ "steps": [
+  {
+   "step_id": "s1_search",
+   "name": "근거 검색",
+   "capability": "workspace.rag.search",
+   "input_bindings": {
+    "workspace_id": "$scope.workspace_id",
+    "query": "$context.inputs.question",
+    "limit": 10
+   },
+   "depends_on": [],
+   "skill_name": "workspace-research"
+  }
+ ],
+ "approval_gates": [],
+ "verification": {
+  "criteria": [
+   {
+    "id": "has-evidence",
+    "type": "structural",
+    "description": "근거 1건 이상",
+    "required": false
+   }
+  ]
+ },
+ "output": {
+  "kind": "run_result"
+ },
+ "recovery": {
+  "max_retries": 1,
+  "replan_on_failure": false
+ }
+}

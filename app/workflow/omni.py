@@ -348,12 +348,27 @@ class OmniRuntimeBridge:
         if runtime is None:
             return None
         context: Dict[str, Any] = {}
+        # WO-R33: the workspace's own skills / hooks / rules (``.agcore``) layer on the shared
+        # Library for this run only — never visible from another workspace.
+        workspace_id = str(getattr(agent_request, "workspace_id", "") or "") or None
+        skills_engine = runtime.skills
+        project_rule_items: List[Dict[str, Any]] = []
+        if workspace_id:
+            try:
+                from app.library.scoped import get_project_hooks, get_scoped_catalog, project_rules
+                from app.library.project import get_project_customizations
+
+                skills_engine = get_scoped_catalog().engine_for(runtime.skills, workspace_id, scope)
+                get_project_hooks().sync(runtime.hooks, workspace_id, scope)
+                project_rule_items = project_rules(get_project_customizations(), workspace_id, scope)
+            except Exception:  # noqa: BLE001 - project customisation never breaks a chat
+                skills_engine = runtime.skills
         try:
             context["capabilities"] = self.available_capabilities(scope)
         except Exception:  # noqa: BLE001 - a broken catalogue must not break chat
             context["capabilities"] = []
         try:
-            skills = runtime.skills
+            skills = skills_engine
             if skills is not None:
                 summaries = self._match_skills(skills, getattr(agent_request, "message", None) or "")
                 context["skills"] = [
@@ -367,7 +382,9 @@ class OmniRuntimeBridge:
                 query=getattr(agent_request, "message", "") or "",
                 execution_mode="workflow",
                 capabilities=tuple(getattr(agent_request, "capabilities", None) or ()),
-                context=dict(getattr(agent_request, "workflow", None) or {}),
+                context={**dict(getattr(agent_request, "workflow", None) or {}),
+                         **({"rules": [*list((getattr(agent_request, "workflow", None) or {}).get("rules") or []),
+                                       *project_rule_items]} if project_rule_items else {})},
             )
             resolution = runtime.build_rules_engine(rules_request).resolve()
             context["rules"] = dict(resolution.effective)
@@ -405,10 +422,11 @@ class OmniRuntimeBridge:
             context["hooks"] = 0
         if not any(context.get(key) for key in ("capabilities", "skills", "rules", "mcp")):
             return None
-        tool_runtime = self.build_tool_runtime(agent_request, scope, context)
+        tool_runtime = self.build_tool_runtime(agent_request, scope, context, skills=skills_engine)
         return OmniSharedServices(context=context, hooks=runtime.hooks, tool_runtime=tool_runtime)
 
-    def build_tool_runtime(self, agent_request: Any, scope: Any, shared_context: Mapping[str, Any]) -> Any:
+    def build_tool_runtime(self, agent_request: Any, scope: Any, shared_context: Mapping[str, Any],
+                           *, skills: Any = None) -> Any:
         """FIX-05: the shared stack as an executable tool runtime for the Omni path."""
         from app.workflow.authorization import RuleEnforcer
         from app.workflow.omni_tools import OmniToolRuntime
@@ -423,7 +441,7 @@ class OmniRuntimeBridge:
             registry=runtime.registry,
             mcp=runtime.mcp,
             hooks=runtime.hooks,
-            skills=runtime.skills,
+            skills=skills if skills is not None else runtime.skills,
             rules=RuleEnforcer(dict(shared_context.get("rules") or {})),
             context=execution_context,
             service_id=getattr(scope, "service_id", None),

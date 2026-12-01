@@ -1,0 +1,10 @@
+{
+  "version": "1.0.0",
+  "description": "Platform availability notes for capabilities whose support depends on the host (merged into the tool catalogue).",
+  "capabilities": {
+    "render.office_layout": {"platforms": ["linux-arm64", "linux-x86_64", "macos-arm64", "windows-x86_64"], "requires": "LibreOffice (soffice) on PATH or AGTOOLS_SOFFICE"},
+    "render.browser": {"platforms": ["linux-arm64", "linux-x86_64", "macos-arm64", "windows-x86_64"], "requires": "Chromium/Chrome on PATH or AGTOOLS_CHROMIUM"},
+    "knowledge.ocr": {"platforms": ["linux-arm64", "linux-x86_64", "macos-arm64", "windows-x86_64"], "requires": "Tesseract with kor+eng"},
+    "mcp.stdio": {"platforms": ["linux-arm64", "linux-x86_64", "macos-arm64"], "note": "Windows stdio MCP is fail-closed (no safe sandbox)."}
+  }
+}

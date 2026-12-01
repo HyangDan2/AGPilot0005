@@ -38,6 +38,7 @@ __all__ = [
     "SkillPrivilegeError",
     "SkillFormatError",
     "parse_skill_markdown",
+    "library_skill_package",
     "SkillsEngine",
 ]
 
@@ -303,7 +304,11 @@ def parse_skill_markdown(text: str, *, source: Optional[str] = None) -> SkillPac
 
 
 def _read_reference(base: Path, ref: str) -> str:
+    # WO-R33: library skills keep reference files under ``references/``; a manifest may name them
+    # with or without that folder (the reference key stays what the manifest says).
     candidate = (base / ref).resolve()
+    if not candidate.is_file() and (base / "references" / ref).is_file():
+        candidate = (base / "references" / ref).resolve()
     if base.resolve() not in candidate.parents and candidate != base.resolve():
         raise SkillFormatError(f"reference_escapes_skill_directory: {ref}")
     if not candidate.is_file():
@@ -411,7 +416,59 @@ _BUILTIN_DEFINITIONS: Tuple[Dict[str, Any], ...] = (
 )
 
 
+def library_skill_package(files: Mapping[str, str], *, source: str = "library") -> SkillPackage:
+    """A skill from the WO-R33 Built-in Library (``SKILL.md`` + ``references/*``) held in memory.
+
+    The reference keys stay the names the manifest lists; the files live under ``references/``.
+    """
+    package = parse_skill_markdown(files["SKILL.md"], source=source)
+    manifest = package.manifest
+    if manifest.source != source:
+        package.manifest = manifest.model_copy(update={"source": source})
+    bodies = dict(files)
+
+    def _load(ref: str) -> str:
+        for candidate in (ref, f"references/{ref}"):
+            if candidate in bodies:
+                return bodies[candidate]
+        raise SkillFormatError(f"missing_reference: {ref}")
+
+    package._reference_loader = _load
+    package.checksum = _checksum("\n".join(f"{name}\0{bodies[name]}" for name in sorted(bodies)))
+    return package
+
+
+def _library_skill_dir() -> Optional[Path]:
+    import os
+
+    configured = os.environ.get("AGCORE_LIBRARY_DIR", "").strip()
+    root = Path(configured) if configured else Path(__file__).resolve().parents[2] / "library"
+    folder = root / "skills"
+    return folder if folder.is_dir() else None
+
+
 def builtin_packages() -> List[SkillPackage]:
+    """The bundled skills, read from ``library/skills`` (Git is canonical, WO-R33 WP-01).
+
+    The Python definitions below stay only as the fallback for an installation that ships
+    without the ``library/`` folder; the Library files carry the same content.
+    """
+    folder = _library_skill_dir()
+    if folder is not None:
+        packages: List[SkillPackage] = []
+        for name in BUILTIN_SKILL_NAMES:
+            skill_dir = folder / name
+            if not (skill_dir / "SKILL.md").is_file():
+                break
+            files = {path.relative_to(skill_dir).as_posix(): path.read_text(encoding="utf-8")
+                     for path in sorted(skill_dir.rglob("*")) if path.is_file()}
+            packages.append(library_skill_package(files, source="builtin"))
+        else:
+            return packages
+    return _python_builtin_packages()
+
+
+def _python_builtin_packages() -> List[SkillPackage]:
     packages: List[SkillPackage] = []
     for definition in _BUILTIN_DEFINITIONS:
         manifest = SkillManifest(
@@ -453,17 +510,39 @@ class SkillsEngine:
                 self.register(package)
 
     # -- registration ------------------------------------------------------------------
-    def register(self, package: SkillPackage) -> SkillSummary:
+    def register(self, package: SkillPackage, *, replace: bool = False) -> SkillSummary:
+        """Register a package; ``replace=True`` swaps a same-version package (WO-R33).
+
+        A replaced package drops its cached materialisation when the content checksum changed,
+        so an edit published under the same version is never served from a stale cache.
+        """
         if not isinstance(package, SkillPackage):
             raise SkillError("package_must_be_SkillPackage")
         key = (package.manifest.name, package.manifest.version)
-        if key in self._packages:
+        if key in self._packages and not replace:
             raise SkillError(f"duplicate_skill: {package.manifest.name}@{package.manifest.version}")
+        previous = self._packages.get(key)
+        if previous is not None and previous.checksum != package.checksum:
+            self._loaded.pop(key, None)
         self._packages[key] = package
         current = self._latest.get(package.manifest.name)
         if current is None or _version_key(package.manifest.version) >= _version_key(current[1]):
             self._latest[package.manifest.name] = key
         return package.summary(loaded=key in self._loaded)
+
+    def unregister(self, name: str, version: Optional[str] = None) -> None:
+        keys = [key for key in self._packages if key[0] == name and (version is None or key[1] == version)]
+        for key in keys:
+            self._packages.pop(key, None)
+            self._loaded.pop(key, None)
+        remaining = [key for key in self._packages if key[0] == name]
+        if remaining:
+            self._latest[name] = max(remaining, key=lambda key: _version_key(key[1]))
+        else:
+            self._latest.pop(name, None)
+
+    def packages(self) -> List[SkillPackage]:
+        return list(self._packages.values())
 
     def register_skill_file(self, path: str | Path, *, scope: Optional[SkillScope] = None) -> SkillSummary:
         file_path = Path(path)

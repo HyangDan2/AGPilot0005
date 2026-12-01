@@ -1,0 +1,54 @@
+{
+ "schema": "agcore.workflow/1",
+ "id": "artifact-verification",
+ "version": "1.0.0",
+ "name": "결과물 검증",
+ "description": "Workspace 결과물을 렌더링해 요구 기준으로 GO/NO-GO를 판정합니다(시각 검증은 가능할 때만).",
+ "inputs": [
+  {
+   "name": "file_id",
+   "type": "workspace_file_id",
+   "required": true
+  },
+  {
+   "name": "requirements",
+   "type": "string",
+   "required": true
+  }
+ ],
+ "required_capabilities": [
+  "artifact.verify"
+ ],
+ "steps": [
+  {
+   "step_id": "s1_verify",
+   "name": "결과물 검증",
+   "capability": "artifact.verify",
+   "input_bindings": {
+    "workspace_id": "$scope.workspace_id",
+    "file_id": "$context.inputs.file_id",
+    "requirements": "$context.inputs.requirements"
+   },
+   "depends_on": [],
+   "timeout_seconds": 300
+  }
+ ],
+ "approval_gates": [],
+ "verification": {
+  "criteria": [
+   {
+    "id": "verdict",
+    "type": "functional",
+    "description": "검증 판정과 증거가 반환됨",
+    "required": true
+   }
+  ]
+ },
+ "output": {
+  "kind": "run_result"
+ },
+ "recovery": {
+  "max_retries": 1,
+  "replan_on_failure": false
+ }
+}

@@ -142,6 +142,18 @@ app.include_router(demo_router, prefix="/api/v1")
 from app.api.render import router as render_router  # noqa: E402
 
 app.include_router(render_router, prefix="/api/v1")
+# WO-R33: Built-in Library, project customisations, workflow library, verification, slash commands.
+from app.api.library import router as library_router  # noqa: E402
+
+app.include_router(library_router, prefix="/api/v1")
+from app.api.customizations import router as customizations_router  # noqa: E402
+from app.api.workflows_library import router as workflows_library_router  # noqa: E402
+
+app.include_router(customizations_router, prefix="/api/v1")
+app.include_router(workflows_library_router, prefix="/api/v1")
+from app.api.learning import router as learning_router  # noqa: E402
+
+app.include_router(learning_router, prefix="/api/v1")
 
 # Mount built demo console frontend if dist directory exists
 demo_dist = BASE_PATH / "demo" / "dist"

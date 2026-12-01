@@ -1,0 +1,81 @@
+{
+ "schema": "agcore.workflow/1",
+ "id": "document-comparison",
+ "version": "1.0.0",
+ "name": "문서 비교",
+ "description": "두 DOCX 문서를 비교해 추가·삭제·변경을 보고합니다.",
+ "inputs": [
+  {
+   "name": "base_ref",
+   "type": "document_id",
+   "required": true,
+   "description": "기준 문서"
+  },
+  {
+   "name": "target_ref",
+   "type": "document_id",
+   "required": true,
+   "description": "비교 문서"
+  },
+  {
+   "name": "output_path",
+   "type": "string",
+   "required": false,
+   "default": "reports/document-comparison.md"
+  }
+ ],
+ "required_capabilities": [
+  "office.docx.compare",
+  "workspace.file.write"
+ ],
+ "steps": [
+  {
+   "step_id": "s1_compare",
+   "name": "문단 비교",
+   "capability": "office.docx.compare",
+   "input_bindings": {
+    "base_ref": "$context.inputs.base_ref",
+    "target_ref": "$context.inputs.target_ref"
+   },
+   "depends_on": [],
+   "skill_name": "document-comparison"
+  },
+  {
+   "step_id": "s2_write",
+   "name": "비교 결과 저장",
+   "capability": "workspace.file.write",
+   "input_bindings": {
+    "workspace_id": "$scope.workspace_id",
+    "path": "$context.inputs.output_path",
+    "content": {
+     "$template": "# 문서 비교\n\n추가 {a} · 삭제 {r}\n",
+     "vars": {
+      "a": "$outputs.s1_compare.added_count",
+      "r": "$outputs.s1_compare.removed_count"
+     }
+    }
+   },
+   "depends_on": [
+    "s1_compare"
+   ]
+  }
+ ],
+ "approval_gates": [],
+ "verification": {
+  "criteria": [
+   {
+    "id": "file-saved",
+    "type": "functional",
+    "description": "비교 결과 파일 저장",
+    "required": true
+   }
+  ]
+ },
+ "output": {
+  "kind": "workspace_file"
+ },
+ "recovery": {
+  "max_retries": 1,
+  "replan_on_failure": false
+ }
+}

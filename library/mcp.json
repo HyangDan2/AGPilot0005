@@ -1,0 +1,5 @@
+{
+  "version": "1.0.0",
+  "description": "Approved MCP connection definitions. No credentials here: a server names a credential reference that the deployment resolves.",
+  "servers": []
+}

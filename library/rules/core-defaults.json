@@ -1,0 +1,50 @@
+{
+ "id": "core-defaults",
+ "version": "1.0.0",
+ "description": "AGCore default rules shared by every product. Lower layers may tighten, never weaken protected categories.",
+ "category": "general",
+ "rules": [
+  {
+   "key": "verification.max_iterations",
+   "value": 3,
+   "category": "verification",
+   "description": "Autonomous correction attempts after a NO-GO."
+  },
+  {
+   "key": "verification.max_render_pages",
+   "value": 12,
+   "category": "verification",
+   "description": "Pages, slides or regions rendered per verification."
+  },
+  {
+   "key": "verification.max_image_px",
+   "value": 1600,
+   "category": "verification",
+   "description": "Longest side of a rendered evidence image."
+  },
+  {
+   "key": "verification.timeout_seconds",
+   "value": 300,
+   "category": "verification",
+   "description": "Wall-clock budget for one verified run."
+  },
+  {
+   "key": "memory.context_budget_tokens",
+   "value": 1500,
+   "category": "memory",
+   "description": "Project memory added to one turn."
+  },
+  {
+   "key": "memory.max_entries_per_turn",
+   "value": 4,
+   "category": "memory",
+   "description": "Detailed memory entries added to one turn."
+  },
+  {
+   "key": "skills.learning_requires_approval",
+   "value": true,
+   "category": "approval",
+   "description": "A learned skill is saved only after a person approves it."
+  }
+ ]
+}

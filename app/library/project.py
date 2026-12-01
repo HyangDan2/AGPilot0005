@@ -1,0 +1,728 @@
+"""WO-R33 WP-02/WP-04: repository-based project customisation (``<project>/.agcore/``).
+
+A project's memory, skills, rules, hooks, workflows, MCP definitions and settings are plain
+files in the project's own folder, so they travel with the repository and survive restarts::
+
+    .agcore/
+      MEMORY.md                      index (managed block + free text)
+      memory/architecture.md         entries (one ``##`` section each)
+      memory/decisions.md
+      memory/known-issues.md
+      memory/lessons-learned.md
+      skills/<name>/SKILL.md
+      rules/*.json|md                the existing workspace rules path (R3)
+      hooks/*.json                   trusted handler ids only
+      workflows/*.json
+      mcp.json                       definitions only (registration stays an admin action)
+      settings.json
+
+Every read and write goes through the workspace manager with the caller's scope, so a project
+is only visible to whoever may open its workspace (scope isolation) and every provider gets
+the same contract:
+
+* ``server_managed`` / ``server_mounted_folder`` (incl. desktop): read + write, with the
+  manager's revisions (history, diff) and ``expected_content_hash`` conflict detection.
+* read-only folders: read only.
+* ``local_browser``: the server holds a *snapshot*; customisations are read from it and are
+  read-only here (stated in :meth:`ProjectCustomizations.overview` as ``limitation``).
+
+Memory entries carry provenance (``source``), timestamps and a verification flag; context
+assembly (:meth:`memory_context`) uses MEMORY.md as the index and adds only the entries that
+are relevant to the turn, inside a token budget.
+"""
+from __future__ import annotations
+
+import difflib
+import hashlib
+import json
+import re
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
+
+from app.library.definitions import validate_item
+from app.library.secret_scan import find_secrets
+
+__all__ = ["ProjectCustomizations", "ProjectError", "MemoryEntry", "MEMORY_CATEGORIES", "SessionMemory",
+           "ProductMemory", "get_project_customizations", "turn_memory_context"]
+
+ROOT = ".agcore"
+MEMORY_CATEGORIES = ("architecture", "decisions", "known-issues", "lessons-learned")
+_ENTRY_META = re.compile(r"<!--\s*agcore:memory\s+(.*?)-->", re.S)
+_META_PAIR = re.compile(r'(\w+)=("([^"]*)"|\S+)')
+_INDEX_START = "<!-- agcore:index:start -->"
+_INDEX_END = "<!-- agcore:index:end -->"
+_MAX_ENTRY_CHARS = 4000
+_KIND_DIRS = {"skills": "skills", "rules": "rules", "hooks": "hooks", "workflows": "workflows"}
+
+
+class ProjectError(RuntimeError):
+    def __init__(self, code: str, detail: str = "", *, status: int = 400, **context: Any) -> None:
+        self.code = code
+        self.status = status
+        self.context = context
+        super().__init__(f"{code}: {detail}" if detail else code)
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _tokens(text: str) -> List[str]:
+    lowered = (text or "").lower()
+    words = re.findall(r"[a-z0-9_]{2,}", lowered)
+    hangul = re.findall(r"[가-힣]+", lowered)
+    grams = [chunk[i:i + 2] for chunk in hangul for i in range(max(1, len(chunk) - 1))]
+    return words + grams
+
+
+def _similarity(a: str, b: str) -> float:
+    left, right = set(_tokens(a)), set(_tokens(b))
+    if not left or not right:
+        return 0.0
+    return len(left & right) / len(left | right)
+
+
+def estimate_tokens(text: str) -> int:
+    # Conservative for Korean: ~1 token per 2 characters, never below the word count.
+    return max(len(text) // 2, len(text.split()))
+
+
+@dataclass
+class MemoryEntry:
+    id: str
+    category: str
+    title: str
+    body: str
+    source: str = "user"
+    created: str = ""
+    updated: str = ""
+    verified: bool = False
+    scope: str = "workspace"
+
+    def render(self) -> str:
+        meta = (f'id={self.id} source="{self.source}" created={self.created} updated={self.updated} '
+                f'verified={"true" if self.verified else "false"}')
+        return f"## {self.title}\n<!-- agcore:memory {meta} -->\n{self.body.strip()}\n"
+
+    def as_dict(self) -> Dict[str, Any]:
+        return {"id": self.id, "category": self.category, "title": self.title, "body": self.body,
+                "source": self.source, "created": self.created, "updated": self.updated,
+                "verified": self.verified, "scope": self.scope}
+
+
+def parse_memory_file(category: str, text: str) -> Tuple[str, List[MemoryEntry]]:
+    """Split a category file into (preamble, entries).  Unmanaged ``##`` sections become entries too."""
+    lines = (text or "").splitlines()
+    preamble: List[str] = []
+    entries: List[MemoryEntry] = []
+    current: Optional[Dict[str, Any]] = None
+    for line in lines:
+        if line.startswith("## "):
+            if current is not None:
+                entries.append(_finish(category, current))
+            current = {"title": line[3:].strip(), "lines": []}
+            continue
+        if current is None:
+            preamble.append(line)
+        else:
+            current["lines"].append(line)
+    if current is not None:
+        entries.append(_finish(category, current))
+    return "\n".join(preamble).strip(), entries
+
+
+def _finish(category: str, raw: Mapping[str, Any]) -> MemoryEntry:
+    body = "\n".join(raw["lines"])
+    meta: Dict[str, str] = {}
+    match = _ENTRY_META.search(body)
+    if match:
+        for key, value, quoted in _META_PAIR.findall(match.group(1)):
+            meta[key] = quoted if value.startswith('"') else value
+        body = (body[:match.start()] + body[match.end():])
+    digest = hashlib.sha1(f"{category}:{raw['title']}".encode("utf-8")).hexdigest()[:10]
+    return MemoryEntry(
+        id=meta.get("id") or f"mem-{digest}", category=category, title=str(raw["title"]), body=body.strip(),
+        source=meta.get("source", "file"), created=meta.get("created", ""), updated=meta.get("updated", ""),
+        verified=meta.get("verified", "false") == "true",
+    )
+
+
+def render_memory_file(category: str, preamble: str, entries: Iterable[MemoryEntry]) -> str:
+    title = category.replace("-", " ").title()
+    head = preamble.strip() or f"# {title}"
+    parts = [head, ""]
+    for entry in entries:
+        parts.append(entry.render())
+    return "\n".join(parts).rstrip() + "\n"
+
+
+def render_index(existing: str, entries: Mapping[str, List[MemoryEntry]]) -> str:
+    lines = [_INDEX_START, "", "<!-- 이 블록은 AGCore가 관리합니다. 블록 밖의 내용은 그대로 유지됩니다. -->", ""]
+    for category in MEMORY_CATEGORIES:
+        items = entries.get(category) or []
+        lines.append(f"### {category} ({len(items)})")
+        for entry in items:
+            mark = "" if entry.verified else " _(미검증)_"
+            lines.append(f"- [{entry.title}](memory/{category}.md) `{entry.id}`{mark}")
+        lines.append("")
+    lines.append(_INDEX_END)
+    block = "\n".join(lines)
+    text = existing or "# Project Memory\n\n프로젝트에서 반복해서 쓰는 사실·결정·주의사항입니다.\n\n"
+    if _INDEX_START in text and _INDEX_END in text:
+        start = text.index(_INDEX_START)
+        end = text.index(_INDEX_END) + len(_INDEX_END)
+        return text[:start] + block + text[end:]
+    return text.rstrip() + "\n\n" + block + "\n"
+
+
+# --------------------------------------------------------------------------------------
+# Session / product memory (server-side scopes)
+# --------------------------------------------------------------------------------------
+class SessionMemory:
+    """Per-conversation notes: bounded, in-process, never written to disk."""
+
+    def __init__(self, max_entries: int = 50) -> None:
+        self._data: Dict[Tuple[str, str, str], List[MemoryEntry]] = {}
+        self._lock = threading.Lock()
+        self.max_entries = max_entries
+
+    def add(self, key: Tuple[str, str, str], entry: MemoryEntry) -> MemoryEntry:
+        entry.scope = "session"
+        with self._lock:
+            items = self._data.setdefault(key, [])
+            items.append(entry)
+            del items[:-self.max_entries]
+        return entry
+
+    def list(self, key: Tuple[str, str, str]) -> List[MemoryEntry]:
+        with self._lock:
+            return list(self._data.get(key, []))
+
+    def delete(self, key: Tuple[str, str, str], entry_id: str) -> bool:
+        with self._lock:
+            items = self._data.get(key, [])
+            kept = [entry for entry in items if entry.id != entry_id]
+            self._data[key] = kept
+            return len(kept) != len(items)
+
+
+class ProductMemory:
+    """Per tenant+service memory (``product`` scope), a JSON file under the AGCore state dir."""
+
+    def __init__(self, path: Optional[str] = None) -> None:
+        from pathlib import Path
+
+        if path is None:
+            from app.config import STATE_DIR
+
+            path = str(Path(STATE_DIR) / "memory" / "product.json")
+        self.path = Path(path)
+        self._lock = threading.Lock()
+
+    def _load(self) -> Dict[str, List[Dict[str, Any]]]:
+        if not self.path.is_file():
+            return {}
+        try:
+            return json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def list(self, tenant: str, service: str) -> List[MemoryEntry]:
+        rows = self._load().get(f"{tenant}/{service}", [])
+        return [MemoryEntry(**{**row, "scope": "product"}) for row in rows]
+
+    def save(self, tenant: str, service: str, entries: List[MemoryEntry]) -> None:
+        with self._lock:
+            data = self._load()
+            data[f"{tenant}/{service}"] = [entry.as_dict() for entry in entries]
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+            tmp.replace(self.path)
+
+
+# --------------------------------------------------------------------------------------
+# Project service
+# --------------------------------------------------------------------------------------
+class ProjectCustomizations:
+    def __init__(self, manager_factory: Any = None, *, product_memory: Optional[ProductMemory] = None) -> None:
+        self._manager_factory = manager_factory
+        self.sessions = SessionMemory()
+        self._product = product_memory
+        self.listeners: List[Any] = []
+
+    @property
+    def product(self) -> ProductMemory:
+        if self._product is None:
+            self._product = ProductMemory()
+        return self._product
+
+    def manager(self) -> Any:
+        if self._manager_factory is not None:
+            return self._manager_factory()
+        from app.workspace.runtime import get_runtime
+
+        return get_runtime().manager
+
+    # -- provider / access --------------------------------------------------------------
+    def access(self, workspace_id: str, scope: Any) -> Dict[str, Any]:
+        from app.workspace.contracts import WorkspaceStorageProvider
+
+        identity = self.manager().get_workspace(workspace_id, scope)
+        root = identity.root
+        provider = root.storage_provider
+        adapter, writable, limitation = "server_managed", True, ""
+        if provider is WorkspaceStorageProvider.LOCAL_BROWSER:
+            adapter, writable = "browser_snapshot", False
+            limitation = ("브라우저 로컬 폴더는 서버가 스냅샷만 보관합니다. .agcore 변경은 폴더에서 직접 편집한 뒤 "
+                          "다시 동기화하세요(이 화면에서는 읽기 전용).")
+        elif root.read_only:
+            adapter, writable = "read_only_folder", False
+            limitation = "읽기 전용 폴더입니다. .agcore를 수정할 수 없습니다."
+        elif provider is WorkspaceStorageProvider.SERVER_MOUNTED_FOLDER:
+            adapter = "writable_folder"
+        elif root.zero_copy or root.display_path:
+            adapter = "writable_folder"
+        return {"workspace_id": workspace_id, "name": identity.name, "storage_provider": provider.value,
+                "adapter": adapter, "writable": writable, "limitation": limitation}
+
+    def _require_writable(self, workspace_id: str, scope: Any) -> None:
+        access = self.access(workspace_id, scope)
+        if not access["writable"]:
+            raise ProjectError("project_read_only", access["limitation"], status=409, adapter=access["adapter"])
+
+    # -- raw files ----------------------------------------------------------------------
+    def _files(self, workspace_id: str, scope: Any) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        manager = self.manager()
+        store = getattr(manager, "store", None)
+        if store is not None and hasattr(store, "find_file_by_name") and store.find_file_by_name(workspace_id, None, ROOT) is None:
+            manager.get_workspace(workspace_id, scope)  # access is still checked for an empty project
+            return out
+        for item in manager.list_files(workspace_id, scope, recursive=True):
+            if getattr(item.kind, "value", item.kind) != "file":
+                continue
+            rel = (item.relative_path or item.path or "").lstrip("/")
+            if rel == ROOT or rel.startswith(ROOT + "/"):
+                out[rel] = item
+        return out
+
+    def read(self, workspace_id: str, scope: Any, rel: str, *, revision: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        item = self._files(workspace_id, scope).get(rel)
+        if item is None:
+            return None
+        content = self.manager().read_file(workspace_id, item.file_id, scope, revision=revision, max_bytes=512 * 1024)
+        text = content.text if content.text is not None else content.bytes.decode("utf-8", errors="replace")
+        return {"path": rel, "file_id": item.file_id, "text": text, "content_hash": content.content_hash,
+                "revision": content.revision}
+
+    def write(self, workspace_id: str, scope: Any, rel: str, text: str, *,
+              expected_content_hash: Optional[str] = None, create_only: bool = False) -> Dict[str, Any]:
+        from app.workspace.contracts import WorkspaceWriteRequest
+        from app.workspace.manager import WorkspaceFailure
+
+        if not (rel == ROOT or rel.startswith(ROOT + "/")) or ".." in rel.split("/"):
+            raise ProjectError("path_outside_agcore", rel)
+        self._require_writable(workspace_id, scope)
+        findings = find_secrets(text)
+        if findings:
+            raise ProjectError("credential_not_allowed", ", ".join(findings), status=422)
+        if create_only and rel in self._files(workspace_id, scope):
+            raise ProjectError("already_exists", rel, status=409)
+        try:
+            result = self.manager().write_file(workspace_id, scope, WorkspaceWriteRequest(
+                path=rel, content=text, mime_type="text/markdown" if rel.endswith(".md") else "application/json",
+                expected_content_hash=expected_content_hash,
+            ))
+        except WorkspaceFailure as exc:
+            code = getattr(getattr(exc, "error", None), "code", None)
+            code_value = getattr(code, "value", str(code))
+            if code_value == "content_conflict":
+                raise ProjectError("edit_conflict", "the file changed since it was read", status=409) from exc
+            raise ProjectError(code_value or "workspace_error", str(exc), status=getattr(exc, "status_code", 400)) from exc
+        for listener in list(self.listeners):
+            listener(workspace_id, rel)
+        return {"path": rel, "revision": result.revision, "content_hash": result.content_hash}
+
+    def delete(self, workspace_id: str, scope: Any, rel: str) -> Dict[str, Any]:
+        self._require_writable(workspace_id, scope)
+        item = self._files(workspace_id, scope).get(rel)
+        if item is None:
+            raise ProjectError("not_found", rel, status=404)
+        self.manager().delete_file(workspace_id, item.file_id, scope)
+        for listener in list(self.listeners):
+            listener(workspace_id, rel)
+        return {"path": rel, "deleted": True}
+
+    def history(self, workspace_id: str, scope: Any, rel: str) -> List[Dict[str, Any]]:
+        item = self._files(workspace_id, scope).get(rel)
+        if item is None:
+            raise ProjectError("not_found", rel, status=404)
+        rows = self.manager().store.list_revisions(item.file_id)
+        return [{"revision": row.get("revision"), "content_hash": row.get("content_hash"),
+                 "created_at": row.get("created_at"), "size_bytes": row.get("size_bytes")} for row in rows]
+
+    def diff(self, workspace_id: str, scope: Any, rel: str, base: int, target: Optional[int] = None) -> Dict[str, Any]:
+        left = self.read(workspace_id, scope, rel, revision=base)
+        right = self.read(workspace_id, scope, rel, revision=target)
+        if left is None or right is None:
+            raise ProjectError("not_found", rel, status=404)
+        lines = difflib.unified_diff(left["text"].splitlines(keepends=True), right["text"].splitlines(keepends=True),
+                                     fromfile=f"{rel}@{left['revision']}", tofile=f"{rel}@{right['revision']}")
+        text = "".join(lines)
+        return {"path": rel, "base": left["revision"], "target": right["revision"], "changed": bool(text), "diff": text}
+
+    # -- overview -----------------------------------------------------------------------
+    def overview(self, workspace_id: str, scope: Any) -> Dict[str, Any]:
+        access = self.access(workspace_id, scope)
+        files = sorted(self._files(workspace_id, scope))
+        groups: Dict[str, List[str]] = {"memory": [], "skills": [], "rules": [], "hooks": [], "workflows": [],
+                                        "mcp": [], "settings": [], "other": []}
+        for rel in files:
+            sub = rel[len(ROOT) + 1:]
+            if sub == "MEMORY.md" or sub.startswith("memory/"):
+                groups["memory"].append(rel)
+            elif sub.startswith("skills/"):
+                groups["skills"].append(rel)
+            elif sub.startswith("rules/") or sub in ("rules.json", "rules.md"):
+                groups["rules"].append(rel)
+            elif sub.startswith("hooks/"):
+                groups["hooks"].append(rel)
+            elif sub.startswith("workflows/"):
+                groups["workflows"].append(rel)
+            elif sub == "mcp.json":
+                groups["mcp"].append(rel)
+            elif sub == "settings.json":
+                groups["settings"].append(rel)
+            else:
+                groups["other"].append(rel)
+        return {**access, "root": ROOT, "files": groups, "initialized": bool(files)}
+
+    def initialize(self, workspace_id: str, scope: Any) -> Dict[str, Any]:
+        """Create the ``.agcore`` skeleton (never overwrites an existing file)."""
+        self._require_writable(workspace_id, scope)
+        existing = self._files(workspace_id, scope)
+        created = []
+        skeleton = {f"{ROOT}/memory/{category}.md": f"# {category.replace('-', ' ').title()}\n"
+                    for category in MEMORY_CATEGORIES}
+        skeleton[f"{ROOT}/settings.json"] = json.dumps(
+            {"memory": {"enabled": True, "context_budget_tokens": 1500, "max_entries_per_turn": 4}}, indent=1) + "\n"
+        for rel, text in skeleton.items():
+            if rel not in existing:
+                self.write(workspace_id, scope, rel, text)
+                created.append(rel)
+        if f"{ROOT}/MEMORY.md" not in existing:
+            self.write(workspace_id, scope, f"{ROOT}/MEMORY.md", render_index("", {}))
+            created.append(f"{ROOT}/MEMORY.md")
+        return {"created": created}
+
+    def settings(self, workspace_id: str, scope: Any) -> Dict[str, Any]:
+        found = self.read(workspace_id, scope, f"{ROOT}/settings.json")
+        defaults = {"memory": {"enabled": True, "context_budget_tokens": 1500, "max_entries_per_turn": 4}}
+        if not found:
+            return defaults
+        try:
+            data = json.loads(found["text"])
+        except json.JSONDecodeError:
+            return defaults
+        merged = dict(defaults)
+        if isinstance(data, Mapping):
+            for key, value in data.items():
+                merged[key] = {**merged.get(key, {}), **value} if isinstance(value, Mapping) and isinstance(merged.get(key), Mapping) else value
+        return merged
+
+    # -- memory -------------------------------------------------------------------------
+    def _memory(self, workspace_id: str, scope: Any) -> Dict[str, Tuple[str, List[MemoryEntry], Optional[str]]]:
+        out = {}
+        for category in MEMORY_CATEGORIES:
+            found = self.read(workspace_id, scope, f"{ROOT}/memory/{category}.md")
+            preamble, entries = parse_memory_file(category, found["text"] if found else "")
+            out[category] = (preamble, entries, found["content_hash"] if found else None)
+        return out
+
+    def memory_entries(self, workspace_id: str, scope: Any, *, query: str = "") -> List[Dict[str, Any]]:
+        entries = [entry for _, items, _ in self._memory(workspace_id, scope).values() for entry in items]
+        if query.strip():
+            scored = [(self._score(query, entry), entry) for entry in entries]
+            entries = [entry for score, entry in sorted(scored, key=lambda pair: -pair[0]) if score > 0]
+        return [entry.as_dict() for entry in entries]
+
+    @staticmethod
+    def _score(query: str, entry: MemoryEntry) -> float:
+        title = _similarity(query, entry.title)
+        body = _similarity(query, entry.body)
+        lowered = query.lower()
+        exact = 0.5 if entry.title.lower() in lowered or any(word in entry.title.lower() for word in lowered.split() if len(word) > 2) else 0.0
+        return round(2 * title + body + exact, 4)
+
+    def conflicts(self, workspace_id: str, scope: Any, title: str, body: str, *, exclude: str = "") -> List[Dict[str, Any]]:
+        found = []
+        for _, items, _ in self._memory(workspace_id, scope).values():
+            for entry in items:
+                if entry.id == exclude:
+                    continue
+                score = max(_similarity(title, entry.title), _similarity(f"{title} {body}", f"{entry.title} {entry.body}"))
+                if entry.title.strip().lower() == title.strip().lower() or score >= 0.55:
+                    found.append({"id": entry.id, "category": entry.category, "title": entry.title,
+                                  "similarity": round(score, 3)})
+        return found
+
+    def _save_category(self, workspace_id: str, scope: Any, category: str, preamble: str, entries: List[MemoryEntry],
+                       expected_hash: Optional[str]) -> None:
+        self.write(workspace_id, scope, f"{ROOT}/memory/{category}.md", render_memory_file(category, preamble, entries),
+                   expected_content_hash=expected_hash)
+        self._reindex(workspace_id, scope)
+
+    def _reindex(self, workspace_id: str, scope: Any) -> None:
+        memory = self._memory(workspace_id, scope)
+        current = self.read(workspace_id, scope, f"{ROOT}/MEMORY.md")
+        text = render_index(current["text"] if current else "", {cat: items for cat, (_, items, _) in memory.items()})
+        if current is None or current["text"] != text:
+            self.write(workspace_id, scope, f"{ROOT}/MEMORY.md", text,
+                       expected_content_hash=current["content_hash"] if current else None)
+
+    def add_memory(self, workspace_id: str, scope: Any, *, category: str, title: str, body: str, source: str = "user",
+                   verified: bool = False, force: bool = False) -> Dict[str, Any]:
+        if category not in MEMORY_CATEGORIES:
+            raise ProjectError("invalid_category", category)
+        title, body = title.strip(), body.strip()
+        if not title or not body:
+            raise ProjectError("title_and_body_required")
+        if len(body) > _MAX_ENTRY_CHARS:
+            raise ProjectError("entry_too_long", f"max {_MAX_ENTRY_CHARS} chars", status=422)
+        findings = find_secrets(f"{title}\n{body}")
+        if findings:
+            raise ProjectError("credential_not_allowed", ", ".join(findings), status=422)
+        conflicts = self.conflicts(workspace_id, scope, title, body)
+        if conflicts and not force:
+            raise ProjectError("memory_conflict", "a similar entry exists", status=409, conflicts=conflicts)
+        memory = self._memory(workspace_id, scope)
+        preamble, entries, digest = memory[category]
+        now = _now()
+        entry = MemoryEntry(id=f"mem-{uuid.uuid4().hex[:10]}", category=category, title=title, body=body,
+                            source=source[:120], created=now, updated=now, verified=verified)
+        self._save_category(workspace_id, scope, category, preamble, [*entries, entry], digest)
+        return {"entry": entry.as_dict(), "conflicts": conflicts}
+
+    def _locate(self, workspace_id: str, scope: Any, entry_id: str):
+        for category, (preamble, entries, digest) in self._memory(workspace_id, scope).items():
+            for index, entry in enumerate(entries):
+                if entry.id == entry_id:
+                    return category, preamble, entries, digest, index
+        raise ProjectError("memory_not_found", entry_id, status=404)
+
+    def update_memory(self, workspace_id: str, scope: Any, entry_id: str, *, title: Optional[str] = None,
+                      body: Optional[str] = None, verified: Optional[bool] = None,
+                      category: Optional[str] = None) -> Dict[str, Any]:
+        source_cat, preamble, entries, digest, index = self._locate(workspace_id, scope, entry_id)
+        entry = entries[index]
+        if title is not None:
+            entry.title = title.strip()
+        if body is not None:
+            if len(body) > _MAX_ENTRY_CHARS:
+                raise ProjectError("entry_too_long", status=422)
+            entry.body = body.strip()
+        findings = find_secrets(f"{entry.title}\n{entry.body}")
+        if findings:
+            raise ProjectError("credential_not_allowed", ", ".join(findings), status=422)
+        if verified is not None:
+            entry.verified = bool(verified)
+        entry.updated = _now()
+        if category and category != source_cat:
+            if category not in MEMORY_CATEGORIES:
+                raise ProjectError("invalid_category", category)
+            remaining = entries[:index] + entries[index + 1:]
+            self.write(workspace_id, scope, f"{ROOT}/memory/{source_cat}.md",
+                       render_memory_file(source_cat, preamble, remaining), expected_content_hash=digest)
+            target_pre, target_entries, target_digest = self._memory(workspace_id, scope)[category]
+            entry.category = category
+            self._save_category(workspace_id, scope, category, target_pre, [*target_entries, entry], target_digest)
+        else:
+            self._save_category(workspace_id, scope, source_cat, preamble, entries, digest)
+        return {"entry": entry.as_dict()}
+
+    def delete_memory(self, workspace_id: str, scope: Any, entry_id: str) -> Dict[str, Any]:
+        category, preamble, entries, digest, index = self._locate(workspace_id, scope, entry_id)
+        removed = entries.pop(index)
+        self._save_category(workspace_id, scope, category, preamble, entries, digest)
+        return {"deleted": removed.id}
+
+    def memory_context(self, workspace_id: str, scope: Any, query: str, *, budget_tokens: Optional[int] = None,
+                       max_entries: Optional[int] = None) -> Dict[str, Any]:
+        """The memory block for one turn: index headline + only the relevant entries, within budget."""
+        settings = self.settings(workspace_id, scope).get("memory", {})
+        if settings.get("enabled") is False:
+            return {"text": "", "entries": [], "tokens": 0, "reason": "memory_disabled"}
+        budget = int(budget_tokens or settings.get("context_budget_tokens") or 1500)
+        limit = int(max_entries or settings.get("max_entries_per_turn") or 4)
+        memory = self._memory(workspace_id, scope)
+        entries = [entry for _, items, _ in memory.values() for entry in items]
+        if not entries:
+            return {"text": "", "entries": [], "tokens": 0, "reason": "no_memory"}
+        scored = sorted(((self._score(query, entry), entry) for entry in entries), key=lambda pair: -pair[0])
+        chosen: List[MemoryEntry] = []
+        header = (f"[프로젝트 메모리] 이 프로젝트의 .agcore/MEMORY.md에 기록된 항목 {len(entries)}개 중 이번 요청과 관련된 것만 "
+                  "아래에 싣습니다. 미검증 항목은 사실로 단정하지 말고, 현재 파일·근거와 다르면 현재 근거를 따르세요.")
+        used = estimate_tokens(header)
+        lines = [header]
+        for score, entry in scored:
+            if score <= 0 or len(chosen) >= limit:
+                break
+            body = entry.body if len(entry.body) <= 900 else entry.body[:900] + " …"
+            block = f"- ({entry.category}{'' if entry.verified else ', 미검증'}) {entry.title}: {body}"
+            cost = estimate_tokens(block)
+            if used + cost > budget:
+                continue
+            lines.append(block)
+            used += cost
+            chosen.append(entry)
+        if not chosen:
+            return {"text": "", "entries": [], "tokens": 0, "reason": "no_relevant_entry"}
+        return {"text": "\n".join(lines), "entries": [entry.id for entry in chosen], "tokens": used, "budget": budget}
+
+    # -- typed items (skills / rules / hooks / workflows / mcp) ----------------------------
+    def item_path(self, kind: str, item_id: str, *, suffix: str = ".json") -> str:
+        if kind == "skills":
+            return f"{ROOT}/skills/{item_id}/SKILL.md"
+        if kind == "mcp":
+            return f"{ROOT}/mcp.json"
+        if kind in _KIND_DIRS:
+            return f"{ROOT}/{_KIND_DIRS[kind]}/{item_id}{suffix}"
+        raise ProjectError("unknown_kind", kind, status=404)
+
+    def items(self, workspace_id: str, scope: Any, kind: str) -> List[Dict[str, Any]]:
+        files = self._files(workspace_id, scope)
+        out = []
+        for rel in sorted(files):
+            sub = rel[len(ROOT) + 1:]
+            if kind == "skills" and sub.startswith("skills/") and sub.endswith("/SKILL.md"):
+                out.append({"id": sub.split("/")[1], "path": rel})
+            elif kind == "mcp" and sub == "mcp.json":
+                out.append({"id": "mcp", "path": rel})
+            elif kind in ("rules", "hooks", "workflows") and sub.startswith(f"{kind}/") and sub.count("/") == 1:
+                out.append({"id": sub.split("/")[1].rsplit(".", 1)[0], "path": rel})
+        return out
+
+    def skill_files(self, workspace_id: str, scope: Any) -> Dict[str, Dict[str, str]]:
+        files = self._files(workspace_id, scope)
+        grouped: Dict[str, Dict[str, str]] = {}
+        for rel in sorted(files):
+            sub = rel[len(ROOT) + 1:]
+            parts = sub.split("/")
+            if len(parts) >= 3 and parts[0] == "skills":
+                found = self.read(workspace_id, scope, rel)
+                if found:
+                    grouped.setdefault(parts[1], {})["/".join(parts[2:])] = found["text"]
+        return {name: group for name, group in grouped.items() if "SKILL.md" in group}
+
+    def save_item(self, workspace_id: str, scope: Any, kind: str, item_id: str, text: str, *,
+                  expected_content_hash: Optional[str] = None, known_capabilities: Optional[Iterable[str]] = None,
+                  file_name: Optional[str] = None) -> Dict[str, Any]:
+        suffix = ".md" if (kind == "rules" and (file_name or "").endswith(".md")) else ".json"
+        rel = self.item_path(kind, item_id, suffix=suffix)
+        name = rel.rsplit("/", 1)[-1]
+        files = {name: text}
+        if kind == "skills":
+            files = {**self.skill_files(workspace_id, scope).get(item_id, {}), "SKILL.md": text}
+        report = validate_item(kind, item_id, files, known_capabilities=known_capabilities)
+        if not report.ok:
+            raise ProjectError("validation_failed", "; ".join(report["errors"][:5]), status=422, report=dict(report))
+        result = self.write(workspace_id, scope, rel, text, expected_content_hash=expected_content_hash)
+        return {**result, "validation": dict(report)}
+
+    def export_bundle(self, workspace_id: str, scope: Any) -> Dict[str, Any]:
+        files = {}
+        for rel in sorted(self._files(workspace_id, scope)):
+            found = self.read(workspace_id, scope, rel)
+            if found:
+                files[rel] = found["text"]
+        return {"format": "agcore.project-bundle/1", "exported_at": time.time(), "files": files}
+
+    def import_bundle(self, workspace_id: str, scope: Any, bundle: Mapping[str, Any], *, overwrite: bool = False) -> Dict[str, Any]:
+        if bundle.get("format") != "agcore.project-bundle/1":
+            raise ProjectError("unsupported_bundle_format", str(bundle.get("format")), status=422)
+        existing = self._files(workspace_id, scope)
+        written, skipped, failed = [], [], []
+        for rel, text in (bundle.get("files") or {}).items():
+            rel = str(rel)
+            if not rel.startswith(ROOT + "/"):
+                failed.append({"path": rel, "code": "path_outside_agcore"})
+                continue
+            if rel in existing and not overwrite:
+                skipped.append(rel)
+                continue
+            kind_item = _kind_of(rel)
+            if kind_item is not None:
+                kind, item_id, name = kind_item
+                report = validate_item(kind, item_id, {name: str(text)})
+                if not report.ok:
+                    failed.append({"path": rel, "code": "validation_failed", "errors": report["errors"][:3]})
+                    continue
+            try:
+                self.write(workspace_id, scope, rel, str(text))
+                written.append(rel)
+            except ProjectError as exc:
+                failed.append({"path": rel, "code": exc.code})
+        return {"written": written, "skipped": skipped, "failed": failed}
+
+
+def turn_memory_context(service: "ProjectCustomizations", scope: Any, *, workspace_id: Optional[str],
+                        conversation_id: Optional[str], query: str) -> Dict[str, Any]:
+    """Memory for one agent turn: session + product + workspace, each only when relevant (fail-open)."""
+    blocks: List[str] = []
+    used: Dict[str, List[str]] = {"session": [], "product": [], "workspace": []}
+    tenant = str(getattr(scope, "tenant_id", "") or "")
+    owner = str(getattr(scope, "owner_id", "") or "")
+    service_id = str(getattr(scope, "service_id", "") or "")
+    if conversation_id:
+        notes = service.sessions.list((tenant, owner, conversation_id))
+        if notes:
+            blocks.append("[이 대화에서 기억할 내용] " + " / ".join(f"{n.title}: {n.body[:300]}" for n in notes[-6:]))
+            used["session"] = [n.id for n in notes[-6:]]
+    try:
+        product = service.product.list(tenant, service_id)
+    except Exception:  # noqa: BLE001
+        product = []
+    relevant = sorted(((service._score(query, e), e) for e in product), key=lambda pair: -pair[0])
+    picked = [e for score, e in relevant if score > 0][:3]
+    if picked:
+        blocks.append("[서비스 공통 메모리] " + " / ".join(f"{e.title}: {e.body[:300]}" for e in picked))
+        used["product"] = [e.id for e in picked]
+    if workspace_id:
+        try:
+            context = service.memory_context(workspace_id, scope, query)
+        except Exception:  # noqa: BLE001 - memory never breaks a turn
+            context = {"text": ""}
+        if context.get("text"):
+            blocks.append(context["text"])
+            used["workspace"] = list(context.get("entries") or [])
+    return {"text": "\n\n".join(blocks), "used": used}
+
+
+def _kind_of(rel: str) -> Optional[Tuple[str, str, str]]:
+    sub = rel[len(ROOT) + 1:]
+    parts = sub.split("/")
+    if parts[0] in ("rules", "hooks", "workflows") and len(parts) == 2:
+        return parts[0], parts[1].rsplit(".", 1)[0], parts[1]
+    if sub == "mcp.json":
+        return "mcp", "mcp", "mcp.json"
+    return None
+
+
+_SERVICE: Optional[ProjectCustomizations] = None
+
+
+def get_project_customizations() -> ProjectCustomizations:
+    global _SERVICE
+    if _SERVICE is None:
+        _SERVICE = ProjectCustomizations()
+    return _SERVICE
+
+
+def set_project_customizations(service: Optional[ProjectCustomizations]) -> None:
+    global _SERVICE
+    _SERVICE = service

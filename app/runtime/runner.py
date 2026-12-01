@@ -1,5 +1,7 @@
 """Agent Runner with Lifecycle, SSE Event Streaming, and Cancellation."""
 import asyncio
+import os
+from types import SimpleNamespace
 import inspect
 from app.tools.registry import registry
 from app.tools.adapters import ContextAdapter
@@ -504,7 +506,28 @@ class AgentRunner:
             from app.knowledge.document_examples import examples_context
 
             examples = [example.model_dump() for example in req.document_examples]
-            messages.append(GatewayMessage(role="user", content=req.message + examples_context(examples)))
+            # WO-R33 WP-02: project / product / session memory rides the user turn as well (override
+            # routes drop system messages); only entries relevant to this message, inside a budget.
+            memory_block = ""
+            memory_used: Dict[str, Any] = {}
+            if os.environ.get("AGCORE_PROJECT_MEMORY_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off"):
+                try:
+                    from app.library.project import get_project_customizations, turn_memory_context
+
+                    memory = turn_memory_context(
+                        get_project_customizations(), caller_scope or SimpleNamespace(
+                            tenant_id=tenant_id, owner_id=owner_id, service_id=service_id),
+                        workspace_id=workspace_id, conversation_id=(req.conversation_id or "").strip() or None,
+                        query=req.message,
+                    )
+                    if memory.get("text"):
+                        memory_block = "\n\n" + memory["text"]
+                        memory_used = memory.get("used") or {}
+                except Exception:  # noqa: BLE001 - memory is advisory; a turn never fails on it
+                    memory_block = ""
+            messages.append(GatewayMessage(role="user", content=req.message + examples_context(examples) + memory_block))
+            if memory_used:
+                shared_context["memory"] = memory_used
 
             initial_state = AgentState(
                 run_id=run_id,
