@@ -151,7 +151,8 @@ class TestTrustedBinDirs:
         )
         with pytest.raises(MCPTransportError) as excinfo:
             await client.initialize()
-        assert excinfo.value.code == "mcp_resource_path_forbidden"
+        # WO-R3.2: Windows refuses stdio before any path check (fail-closed, no sandbox).
+        assert excinfo.value.code == ("mcp_sandbox_unavailable" if os.name == "nt" else "mcp_resource_path_forbidden")
         assert client.pid is None
 
 
