@@ -138,6 +138,10 @@ app.include_router(workspace_router)
 app.include_router(knowledge_router)
 app.include_router(r3_office_router)
 app.include_router(demo_router, prefix="/api/v1")
+# WO-PRERELEASE-01 WP-09: content PDF export and render capabilities.
+from app.api.render import router as render_router  # noqa: E402
+
+app.include_router(render_router, prefix="/api/v1")
 
 # Mount built demo console frontend if dist directory exists
 demo_dist = BASE_PATH / "demo" / "dist"

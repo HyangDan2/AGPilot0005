@@ -26,6 +26,7 @@ EventType = Literal[
     "artifact.edit.applied",
     "artifact.edit.rejected",
     "artifact.error",
+    "artifact.file",
     # R3 Workflow events (additive; WO-R3-PREDEV WP-02/WP-09)
     "workflow.started",
     "workflow.plan.created",

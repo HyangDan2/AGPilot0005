@@ -499,7 +499,12 @@ class AgentRunner:
             from app.runtime.conversation_state import CONTINUE_MARKER, DONE_MARKER, REREAD_MARKER
             continuation_required = bool(continuity_line) and any(
                 marker in continuity_line for marker in (CONTINUE_MARKER, REREAD_MARKER, DONE_MARKER))
-            messages.append(GatewayMessage(role="user", content=req.message))
+            # WP-12: example structure travels with the user turn (system messages are dropped on
+            # override routes); the stored history keeps the user's own words only.
+            from app.knowledge.document_examples import examples_context
+
+            examples = [example.model_dump() for example in req.document_examples]
+            messages.append(GatewayMessage(role="user", content=req.message + examples_context(examples)))
 
             initial_state = AgentState(
                 run_id=run_id,
@@ -526,6 +531,7 @@ class AgentRunner:
                 max_tool_calls=min(opts.max_tool_calls, get_runtime_config().max_tool_calls) if opts and opts.max_tool_calls else get_runtime_config().max_tool_calls,
                 stream=req.stream,
                 reasoning_effort=opts.reasoning_effort if opts else None,
+                document_examples=[example.model_dump() for example in req.document_examples],
                 continuation_required=continuation_required,
                 status="queued",
                 custom_client=custom_client,
@@ -615,14 +621,20 @@ class AgentRunner:
             )
             traj_logger = get_trajectory_logger() if settings.TRAJECTORY_ENABLED else None
             r1_runtime = LangGraphR1Runtime(trajectory_logger=traj_logger)
-            async with asyncio.timeout(run_deadline.remaining_seconds()):
-                r1_res = await r1_runtime.execute(
+            from app.knowledge.document_examples import current_document_examples
+
+            examples_token = current_document_examples.set(list(getattr(state, "document_examples", []) or []))
+            try:
+                async with asyncio.timeout(run_deadline.remaining_seconds()):
+                    r1_res = await r1_runtime.execute(
                     state,
                     constraints,
-                    emit=session.emit,
-                    deadline=run_deadline,
-                    fence=session.fence,
-                )
+                        emit=session.emit,
+                        deadline=run_deadline,
+                        fence=session.fence,
+                    )
+            finally:
+                current_document_examples.reset(examples_token)
             if state.status == "cancelled" or session.fence.terminal_state == "cancelled":
                 if session.finished_at is None:
                     session.finished_at = time.time()

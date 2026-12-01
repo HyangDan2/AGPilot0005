@@ -26,7 +26,8 @@ IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 VISION_EXTENSIONS = IMAGE_EXTENSIONS | {".pdf"}
 
 # Index-time outcomes that describe the file, not a failure of the system.
-NOT_APPLICABLE_CODES = {"unsupported_media_type", "no_extractable_text"}
+# content_not_captured: a browser-folder file whose text the browser did not send (WP-06).
+NOT_APPLICABLE_CODES = {"unsupported_media_type", "no_extractable_text", "content_not_captured"}
 
 
 def _ext(name: str) -> str:
@@ -92,6 +93,9 @@ def file_capabilities(
         "vision": "supported" if (image or ext in VISION_EXTENSIONS) else "not_applicable",
         "ocr": ("available" if ocr_available() else "unavailable") if (image or ext == ".pdf") else "not_applicable",
     }
+    if index_error == "content_not_captured":
+        # Listed from a browser folder whose content never reached the server (WP-06).
+        caps["direct_read"] = "not_captured"
     if text_state == "not_applicable" and index_error:
         caps["text_index_reason"] = index_error
     if text_state == "failed" and index_error:

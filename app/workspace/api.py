@@ -227,6 +227,18 @@ def delete_workspace(
     return runtime.manager.disconnect_workspace(workspace_id, scope, delete_source_files=False)
 
 
+@router.get("/{workspace_id}/delete-preview")
+@guarded
+def delete_preview(
+    workspace_id: str,
+    scope: ExecutionScope = Depends(get_scope),
+    runtime: WorkspaceRuntime = Depends(get_workspace_runtime),
+) -> Dict[str, Any]:
+    """WP-05: what DELETE /{workspace_id} would remove and keep; changes nothing."""
+
+    return runtime.manager.delete_preview(workspace_id, scope)
+
+
 @router.post("/{workspace_id}/close")
 @guarded
 def close_workspace(
@@ -751,3 +763,9 @@ def agent_turn(
     # The same seven-field scope a chat request receives, so the client can render "what the model saw".
     payload["workspace_context"] = scope_context.model_dump(mode="json")
     return payload
+
+
+# WO-PRERELEASE-01 WP-09: structured preview and PDF export of a workspace file.
+from app.api.render import install_workspace_render_routes  # noqa: E402
+
+install_workspace_render_routes(router, get_scope, get_workspace_runtime, guarded)

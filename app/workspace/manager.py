@@ -635,7 +635,22 @@ class WorkspaceManager:
         }
         self.store.create_workspace(record)
         self._emit(record["workspace_id"], None, "workspace.opened", 1, {"provider": record["storage_provider"]})
+        # WP-06: the same scan exclusions as a server folder (.git, caches, .gitignore rules), so a
+        # source-code folder registers its sources instead of VCS internals.
+        from app.workspace.scan_policy import policy_for_entries
+
+        def _field(entry: Any, key: str) -> Any:
+            return entry.get(key) if isinstance(entry, dict) else getattr(entry, key, None)
+
+        policy = policy_for_entries(
+            ((str(_field(entry, "path") or ""), _field(entry, "text")) for entry in entries),
+            self.settings.scan_excludes,
+        )
         for entry in entries:
+            kind = _field(entry, "kind")
+            kind = getattr(kind, "value", kind) or FileKind.FILE.value
+            if policy.excluded(str(_field(entry, "path") or ""), is_dir=kind == FileKind.FOLDER.value):
+                continue
             self._register_browser_entry(record, entry)
         return self.get_workspace(record["workspace_id"], scope)
 
@@ -663,7 +678,13 @@ class WorkspaceManager:
             digest = "sha256:" + hashlib.sha256(payload).hexdigest()
         if not size:
             size = len(payload)
-        file_id = self._insert_browser_row(workspace, rel, parent_id, FileKind.FILE, size, digest)
+        # WP-06: a file whose content the browser did not send (binary, over the size budget) can
+        # still be listed, but the server has nothing to index. It is SKIPPED with a reason, not
+        # queued for an index job that can only fail with storage_unavailable.
+        file_id = self._insert_browser_row(
+            workspace, rel, parent_id, FileKind.FILE, size, digest,
+            not_captured=not payload and not digest,
+        )
         if payload:
             self.store.put_capture(workspace["workspace_id"], file_id, 1, payload.decode("utf-8", errors="replace"), self.clock())
         return file_id
@@ -676,6 +697,8 @@ class WorkspaceManager:
         kind: FileKind,
         size: int,
         digest: Optional[str],
+        *,
+        not_captured: bool = False,
     ) -> str:
         stamp = self.clock()
         file_id = _new_id("wf")
@@ -691,8 +714,11 @@ class WorkspaceManager:
                 "size_bytes": size,
                 "content_hash": digest,
                 "revision": 1,
-                "index_status": IndexState.PENDING.value if kind is FileKind.FILE and digest else None,
-                "index_error": None,
+                "index_status": (
+                    IndexState.SKIPPED.value if kind is FileKind.FILE and not_captured
+                    else IndexState.PENDING.value if kind is FileKind.FILE and digest else None
+                ),
+                "index_error": "content_not_captured" if kind is FileKind.FILE and not_captured else None,
                 "index_updated_at": stamp,
                 "created_at": stamp,
                 "updated_at": stamp,
@@ -717,7 +743,7 @@ class WorkspaceManager:
                 }
             )
         self._emit(workspace["workspace_id"], file_id, "file.created", 1, {"provider": "local_browser", "path": rel})
-        if kind is FileKind.FILE:
+        if kind is FileKind.FILE and not not_captured:
             self._notify_file(workspace["workspace_id"], file_id)
         return file_id
 
@@ -925,6 +951,43 @@ class WorkspaceManager:
             "purged_files": purged,
             "removed_blobs": removed_blobs,
             "source_files_deleted": source_files_deleted,
+        }
+
+    def delete_preview(self, workspace_id: str, scope: ScopeView) -> Dict[str, Any]:
+        """WO-PRERELEASE-01 WP-05: what deleting this workspace removes and keeps (read-only)."""
+
+        record = self._workspace_record(workspace_id, scope)
+        rows = self.store.list_files(workspace_id, recursive=True, include_deleted=False)
+        files = [row for row in rows if row["kind"] == FileKind.FILE.value]
+        provider = record.get("storage_provider") or WorkspaceStorageProvider.SERVER_MANAGED.value
+        folder_backed = self._is_folder_backed(record)
+        browser = self._is_local_browser(record)
+        pending = sum(1 for row in files if (row.get("index_status") or "") in ("PENDING", "INDEXING"))
+        if browser:
+            originals = "브라우저에서 고른 폴더와 파일은 그대로 남습니다. 서버에는 목록과 읽어 둔 텍스트·색인만 있으며 함께 지워집니다."
+            stored_files_deleted = False
+        elif folder_backed:
+            originals = "원본 폴더와 파일은 삭제하지 않습니다. 연결 정보, 파일 목록, 검색 색인만 지웁니다."
+            stored_files_deleted = False
+        else:
+            originals = "서버에 저장된 이 워크스페이스의 파일이 모두 삭제됩니다. 필요하면 먼저 내려받으세요."
+            stored_files_deleted = True
+        return {
+            "workspace_id": workspace_id,
+            "name": record["name"],
+            "storage_provider": provider,
+            "zero_copy": bool(record.get("zero_copy")),
+            "display_path": record.get("display_path") or "",
+            "files": len(files),
+            "bytes": sum(int(row.get("size_bytes") or 0) for row in files),
+            "conversations": len(self.store.list_conversation_refs(workspace_id)),
+            "pending_index_jobs": pending,
+            "stored_files_deleted": stored_files_deleted,
+            "deleted": ["연결 정보", "파일 목록·메타데이터", "검색 색인(키워드·벡터)"]
+            + (["서버에 저장된 파일"] if stored_files_deleted else []),
+            "kept": (["원본 폴더와 파일"] if not stored_files_deleted else [])
+            + ["대화 세션(브라우저에 보관, 읽기 전용으로 남음)", "Canvas 문서"],
+            "originals": originals,
         }
 
     def _delete_source_tree(self, record: Dict[str, Any]) -> int:
