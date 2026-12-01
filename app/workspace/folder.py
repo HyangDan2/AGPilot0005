@@ -24,15 +24,7 @@ from typing import Iterable, List, Sequence, Set, Tuple
 from app.workspace.contracts import FileKind, validate_relative_path
 from app.workspace.rootfs import RootPolicyError, _is_inside, _resolve_lenient
 
-DEFAULT_EXCLUDES = (
-    ".git",
-    "node_modules",
-    "__pycache__",
-    ".venv",
-    "venv",
-    "dist",
-    "build",
-)
+from app.workspace.scan_policy import DEFAULT_EXCLUDES, ScanPolicy  # noqa: E402  (WP-06 shared rules)
 METADATA_NAMES = (".hd2lab-workspace.json", ".hd2lab-workspace")
 
 
@@ -95,6 +87,7 @@ def scan_root(
         raise FolderError("symlink_escape", "workspace root is a symlink")
 
     excluded: Set[str] = {name for name in excludes if name}
+    policy = ScanPolicy(excludes=tuple(excluded))
     entries: List[FolderEntry] = []
     errors: List[dict] = []
     stack: List[Tuple[Path, str, int]] = [(base, "", 0)]
@@ -110,8 +103,22 @@ def scan_root(
             errors.append({"path": prefix, "code": "unreadable", "detail": str(exc)[:200]})
             continue
         for child in children:
+            if child.name == ".gitignore":
+                try:
+                    if child.is_file(follow_symlinks=False) and child.stat(follow_symlinks=False).st_size <= 256 * 1024:
+                        with open(child.path, "r", encoding="utf-8", errors="replace") as handle:
+                            policy.add_gitignore(handle.read(), prefix)
+                except OSError:
+                    pass
+        for child in children:
             rel = f"{prefix}/{child.name}" if prefix else child.name
             if child.name in excluded or child.name in METADATA_NAMES:
+                continue
+            try:
+                is_dir_hint = child.is_dir(follow_symlinks=False)
+            except OSError:
+                is_dir_hint = False
+            if policy.excluded(rel, is_dir=is_dir_hint):
                 continue
             try:
                 info = child.stat(follow_symlinks=False)

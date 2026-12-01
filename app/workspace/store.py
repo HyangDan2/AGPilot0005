@@ -956,6 +956,21 @@ class WorkspaceStore:
         with self.read() as conn:
             return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
+    def mark_uncaptured_browser_files(self) -> int:
+        """WP-06 repair: browser-folder files that never had content are 'not captured', not FAILED.
+
+        Before WO-PRERELEASE-01 such a file was queued for indexing and failed with
+        storage_unavailable. Idempotent; touches only local_browser rows without any capture.
+        """
+        with self.write() as conn:
+            cur = conn.execute(
+                "UPDATE workspace_file SET index_status='SKIPPED', index_error='content_not_captured' "
+                "WHERE kind='file' AND index_status='FAILED' AND index_error='storage_unavailable' "
+                "AND workspace_id IN (SELECT workspace_id FROM workspace WHERE storage_provider='local_browser') "
+                "AND NOT EXISTS (SELECT 1 FROM workspace_file_capture c WHERE c.file_id=workspace_file.file_id)"
+            )
+            return int(cur.rowcount or 0)
+
     def files_with_revision_mismatch(self, workspace_id: str) -> List[Dict[str, Any]]:
         with self.read() as conn:
             return [

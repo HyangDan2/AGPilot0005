@@ -27,7 +27,26 @@ IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 TEXT_EXTENSIONS = {
     ".txt", ".md", ".markdown", ".csv", ".tsv", ".json", ".jsonl", ".yaml", ".yml", ".xml", ".html", ".htm",
     ".log", ".ini", ".cfg", ".toml", ".rst", ".tex", ".py", ".ts", ".tsx", ".js", ".jsx", ".css", ".sql", ".sh",
+    # WO-PRERELEASE-01 WP-06: source code is read as raw text (direct read + keyword search).
+    ".mjs", ".cjs", ".vue", ".svelte", ".scss", ".sass", ".less", ".java", ".kt", ".kts", ".scala", ".go", ".rs",
+    ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".m", ".mm", ".swift", ".cs", ".fs", ".vb", ".rb", ".php",
+    ".pl", ".pm", ".lua", ".r", ".jl", ".dart", ".ex", ".exs", ".erl", ".hs", ".clj", ".groovy", ".gradle",
+    ".bash", ".zsh", ".fish", ".ps1", ".bat", ".cmd", ".mk", ".cmake", ".proto", ".graphql", ".gql", ".tf",
+    ".hcl", ".conf", ".properties", ".env", ".lock", ".pyi", ".ipynb", ".svg", ".diff", ".patch", ".srt", ".vtt",
 }
+# Text files known by name (no extension, or a dotfile).
+TEXT_FILENAMES = {
+    "dockerfile", "containerfile", "makefile", "gnumakefile", "procfile", "gemfile", "rakefile", "vagrantfile",
+    "jenkinsfile", "license", "licence", "copying", "notice", "authors", "contributors", "changelog", "readme",
+    "codeowners", ".gitignore", ".gitattributes", ".gitmodules", ".dockerignore", ".editorconfig", ".npmrc",
+    ".nvmrc", ".prettierrc", ".eslintrc", ".babelrc", ".flake8", ".pylintrc", ".python-version", ".env.example",
+}
+# "config.yaml.example", "settings.py.sample": judged by the name under the suffix.
+_BINARY_EXTENSIONS = {
+    ".pdf", ".docx", ".xlsx", ".pptx", ".doc", ".xls", ".ppt", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".zip",
+    ".gz", ".tgz", ".bz2", ".xz", ".7z", ".jar", ".so", ".dll", ".exe", ".bin", ".sqlite", ".sqlite3", ".db",
+}
+TEMPLATE_SUFFIXES = (".example", ".sample", ".template", ".tmpl", ".dist", ".orig", ".bak")
 TEXT_MIME_PREFIXES = ("text/",)
 TEXT_MIME_EXACT = {"application/json", "application/xml", "application/x-yaml", "application/csv"}
 
@@ -66,6 +85,13 @@ def _extension(name: str) -> str:
 
 
 def _is_textual(name: str, mime_type: Optional[str]) -> bool:
+    lower = os.path.basename(name or "").lower()
+    if lower in TEXT_FILENAMES:
+        return True
+    for suffix in TEMPLATE_SUFFIXES:
+        if lower.endswith(suffix) and len(lower) > len(suffix):
+            inner = lower[: -len(suffix)]
+            return _is_textual(inner, None) or _extension(inner) not in _BINARY_EXTENSIONS
     extension = _extension(name)
     if extension in TEXT_EXTENSIONS:
         return True

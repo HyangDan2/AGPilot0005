@@ -215,6 +215,10 @@ class WorkspaceIndexer:
             try:
                 data, actual_hash = self.manager.read_revision_bytes(workspace, file_record, revision)
             except WorkspaceFailure as exc:
+                if (exc.error.context or {}).get("client_read_required"):
+                    # WP-06: a browser-folder file the browser never sent. Nothing on the server
+                    # can read it, so it is not an index failure to retry.
+                    raise ExtractionError("content_not_captured", exc.error.message) from exc
                 raise ExtractionError("storage_unavailable", exc.error.message or exc.error.code.value) from exc
             except Exception as exc:  # unreadable root/file
                 raise ExtractionError("storage_unavailable", str(exc)) from exc
@@ -444,6 +448,10 @@ class WorkspaceIndexer:
     def start(self, interval: float = 0.5) -> None:
         if self._worker and self._worker.is_alive():
             return
+        try:
+            self.store.mark_uncaptured_browser_files()
+        except Exception:  # pragma: no cover - a repair must never block the worker
+            pass
         self._stop.clear()
         self._worker = threading.Thread(target=self._loop, args=(interval,), name="workspace-indexer", daemon=True)
         self._worker.start()

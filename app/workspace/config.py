@@ -51,6 +51,12 @@ def _default_state_dir() -> Path:
     return _DEFAULT_DATA_DIR
 
 
+def _scan_defaults():
+    from app.workspace.scan_policy import DEFAULT_EXCLUDES
+
+    return DEFAULT_EXCLUDES
+
+
 @dataclass
 class WorkspaceSettings:
     """Workspace engine settings. All values are env-overridable (`AGCORE_WORKSPACE_*`)."""
@@ -164,7 +170,7 @@ class WorkspaceSettings:
     scan_excludes: Tuple[str, ...] = field(
         default_factory=lambda: tuple(
             name.strip()
-            for name in _env("SCAN_EXCLUDES", ".git,node_modules,__pycache__,.venv,venv,dist,build").split(",")
+            for name in _env("SCAN_EXCLUDES", ",".join(_scan_defaults())).split(",")
             if name.strip()
         )
     )

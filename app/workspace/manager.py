@@ -635,7 +635,22 @@ class WorkspaceManager:
         }
         self.store.create_workspace(record)
         self._emit(record["workspace_id"], None, "workspace.opened", 1, {"provider": record["storage_provider"]})
+        # WP-06: the same scan exclusions as a server folder (.git, caches, .gitignore rules), so a
+        # source-code folder registers its sources instead of VCS internals.
+        from app.workspace.scan_policy import policy_for_entries
+
+        def _field(entry: Any, key: str) -> Any:
+            return entry.get(key) if isinstance(entry, dict) else getattr(entry, key, None)
+
+        policy = policy_for_entries(
+            ((str(_field(entry, "path") or ""), _field(entry, "text")) for entry in entries),
+            self.settings.scan_excludes,
+        )
         for entry in entries:
+            kind = _field(entry, "kind")
+            kind = getattr(kind, "value", kind) or FileKind.FILE.value
+            if policy.excluded(str(_field(entry, "path") or ""), is_dir=kind == FileKind.FOLDER.value):
+                continue
             self._register_browser_entry(record, entry)
         return self.get_workspace(record["workspace_id"], scope)
 
@@ -663,7 +678,13 @@ class WorkspaceManager:
             digest = "sha256:" + hashlib.sha256(payload).hexdigest()
         if not size:
             size = len(payload)
-        file_id = self._insert_browser_row(workspace, rel, parent_id, FileKind.FILE, size, digest)
+        # WP-06: a file whose content the browser did not send (binary, over the size budget) can
+        # still be listed, but the server has nothing to index. It is SKIPPED with a reason, not
+        # queued for an index job that can only fail with storage_unavailable.
+        file_id = self._insert_browser_row(
+            workspace, rel, parent_id, FileKind.FILE, size, digest,
+            not_captured=not payload and not digest,
+        )
         if payload:
             self.store.put_capture(workspace["workspace_id"], file_id, 1, payload.decode("utf-8", errors="replace"), self.clock())
         return file_id
@@ -676,6 +697,8 @@ class WorkspaceManager:
         kind: FileKind,
         size: int,
         digest: Optional[str],
+        *,
+        not_captured: bool = False,
     ) -> str:
         stamp = self.clock()
         file_id = _new_id("wf")
@@ -691,8 +714,11 @@ class WorkspaceManager:
                 "size_bytes": size,
                 "content_hash": digest,
                 "revision": 1,
-                "index_status": IndexState.PENDING.value if kind is FileKind.FILE and digest else None,
-                "index_error": None,
+                "index_status": (
+                    IndexState.SKIPPED.value if kind is FileKind.FILE and not_captured
+                    else IndexState.PENDING.value if kind is FileKind.FILE and digest else None
+                ),
+                "index_error": "content_not_captured" if kind is FileKind.FILE and not_captured else None,
                 "index_updated_at": stamp,
                 "created_at": stamp,
                 "updated_at": stamp,
@@ -717,7 +743,7 @@ class WorkspaceManager:
                 }
             )
         self._emit(workspace["workspace_id"], file_id, "file.created", 1, {"provider": "local_browser", "path": rel})
-        if kind is FileKind.FILE:
+        if kind is FileKind.FILE and not not_captured:
             self._notify_file(workspace["workspace_id"], file_id)
         return file_id
 
