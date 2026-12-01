@@ -45,7 +45,9 @@ print(json.dumps(out))
 def test_sandboxed_python_runs_but_cannot_read_protected_paths_or_connect(tmp_path):
     work = tmp_path / "work"
     work.mkdir()
-    secret = Path.home() / ".agcore-r32-sandbox-probe"
+    # A private file outside every exposed path (the QA account on the Pi has no home directory).
+    secret = tmp_path / "private" / "credential.txt"
+    secret.parent.mkdir()
     secret.write_text("secret", encoding="utf-8")
     try:
         argv = build_sandboxed_argv(

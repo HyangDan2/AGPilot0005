@@ -1,0 +1,96 @@
+# WO-R3.2 item 3: the three engines on platforms the Pi and the Mac cannot cover.
+# Each job checks out AGCore (this repository), AGTools and AI Gateway side by side, runs every
+# repository's own test suite, then the portable qualification (three uvicorn processes over
+# loopback HTTP, BYOK route through a custom engine). Evidence is uploaded as an artifact.
+name: portable-qualification
+
+on:
+  workflow_dispatch:
+    inputs:
+      agtools_ref:
+        description: AGTools (AGPilot0006) ref
+        default: feature/wo-r32
+      gateway_ref:
+        description: AI Gateway (AGPilot0010) ref
+        default: feature/wo-r32
+  push:
+    branches: [feature/wo-r32]
+
+permissions:
+  contents: read
+
+jobs:
+  portable:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest   # Linux x86_64
+            python: "3.12"
+          - os: windows-latest  # Windows x86_64
+            python: "3.12"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      PYTHONUTF8: "1"
+      AGTOOLS_REF: ${{ inputs.agtools_ref || 'feature/wo-r32' }}
+      GATEWAY_REF: ${{ inputs.gateway_ref || 'feature/wo-r32' }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: AGPilot0005
+      - uses: actions/checkout@v4
+        with:
+          repository: HyangDan2/AGPilot0006
+          ref: ${{ env.AGTOOLS_REF }}
+          path: AGPilot0006
+      - uses: actions/checkout@v4
+        with:
+          repository: HyangDan2/AGPilot0010
+          ref: ${{ env.GATEWAY_REF }}
+          path: AGPilot0010
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install (one interpreter for the three engines)
+        run: python -m pip install -r AGPilot0005/requirements.txt -r AGPilot0006/requirements.txt
+      - name: Record platform and revisions
+        run: |
+          mkdir -p results
+          python - <<'EOF' > results/platform.json
+          import json, platform, subprocess, sys
+          rev = lambda d: subprocess.run(["git", "-C", d, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+          print(json.dumps({"system": platform.system(), "release": platform.release(), "machine": platform.machine(),
+                            "platform": platform.platform(), "python": sys.version,
+                            "revisions": {d: rev(d) for d in ("AGPilot0005", "AGPilot0006", "AGPilot0010")}}, indent=1))
+          EOF
+          cat results/platform.json
+          python -m pip freeze > results/pip-freeze.txt
+      - name: AGCore test suite
+        continue-on-error: true
+        working-directory: AGPilot0005
+        run: python -m pytest -q -p no:cacheprovider -rfE --junitxml=../results/agcore-junit.xml 2>&1 | tail -120 | tee ../results/agcore-tail.txt
+      - name: AGTools test suite
+        continue-on-error: true
+        working-directory: AGPilot0006
+        run: python -m pytest -q -p no:cacheprovider -rfE --junitxml=../results/agtools-junit.xml 2>&1 | tail -80 | tee ../results/agtools-tail.txt
+      - name: Gateway test suite
+        continue-on-error: true
+        working-directory: AGPilot0010
+        run: python -m pytest -q -p no:cacheprovider -rfE --junitxml=../results/gateway-junit.xml 2>&1 | tail -80 | tee ../results/gateway-tail.txt
+      - name: Portable qualification (independent boot, HTTP, Workspace, RAG, Office, BYOK)
+        run: >
+          python AGPilot0005/tests/portable/run_portable_qualification.py
+          --agtools AGPilot0006 --gateway AGPilot0010
+          --state "${{ runner.temp }}/portable-state" --out results/portable-qualification.json
+      - name: Collect service logs
+        if: always()
+        run: cp "${{ runner.temp }}"/portable-state/*.log results/ 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: portable-${{ matrix.os }}
+          path: results/

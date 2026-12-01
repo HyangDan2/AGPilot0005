@@ -534,6 +534,8 @@ class Stack:
             "AGCORE_PORT": str(self.ports["agcore"]),
             "AGCORE_GATEWAY_URL": f"http://127.0.0.1:{self.ports['gateway']}",
             "AGCORE_GATEWAY_ROUTE": SERVICE,
+            # WO-R3.2: no built-in tool-policy binding; the stack declares its own.
+            "AGCORE_TOOL_POLICY_SERVICE_BINDINGS": f"{SERVICE}=admin-full",
             "AGCORE_GATEWAY_TOKEN": GATEWAY_ROUTE_TOKEN,
             "AGCORE_TRUSTED_PROXY_IPS": "127.0.0.1,::1",
             "AGCORE_TRUSTED_PROXY_SECRET": TRUSTED_PROXY_SECRET,

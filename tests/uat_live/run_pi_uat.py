@@ -109,6 +109,8 @@ class Stack:
                 "AGCORE_ALLOW_MOCK_FALLBACK": "false",
                 "AGCORE_GATEWAY_SOCKET": self.args.gateway_socket, "AGCORE_GATEWAY_ROUTE": self.args.gateway_route,
                 "AGCORE_GATEWAY_TOKEN": self.token,
+                # WO-R3.2: the runtime binds no service by default; the UAT stack declares its own.
+                "AGCORE_TOOL_POLICY_SERVICE_BINDINGS": f"{SERVICE}=admin-full",
                 "AGCORE_TRUSTED_PROXY_IPS": "127.0.0.1,::1", "AGCORE_TRUSTED_PROXY_SECRET": self.proxy_secret,
                 "AGCORE_WORKSPACE_ENABLED": "true", "AGCORE_WORKSPACE_ALLOWED_SERVICES": SERVICE,
                 "AGCORE_WORKSPACE_DB_PATH": str(s / "workspace.db"), "AGCORE_WORKSPACE_STORAGE_ROOT": str(s / "ws"),
