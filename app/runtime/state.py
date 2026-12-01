@@ -57,6 +57,8 @@ class AgentState(BaseModel):
     reasoning_effort: Optional[str] = None
     # WO-UAT-01 WP-04: the user accepted an offered continuation; the first model call must use a tool.
     continuation_required: bool = False
+    # WO-R3.1 WO-03: runtime claim checks on the final answer (e.g. unverified_save_claim).
+    claim_checks: List[Dict[str, Any]] = Field(default_factory=list)
     
     # Custom client for Direct Demo Adapter
     custom_client: Optional[Any] = None

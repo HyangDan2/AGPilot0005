@@ -330,13 +330,15 @@ def test_extension_tools_manifest_and_invocation(api):
         "workspace_search_text",
         "workspace_retrieve",
         "workspace_create_file",
+        "workspace_create_document",
+        "workspace_update_document",
         "workspace_patch_file",
         "workspace_move_file",
         "workspace_delete_file",
         "workspace_create_directory",
     ]
     manifest = runtime.tools.manifest()
-    assert manifest["version"] == "r2-w/v1+a02+uat01"
+    assert manifest["version"] == "r2-w/v1+a02+uat01+r31"
     read_names = {
         "workspace_list_files",
         "workspace_find_files",

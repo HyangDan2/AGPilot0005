@@ -485,6 +485,48 @@ class AgtoolsProvider:
     def create(self, payload: Dict[str, Any], *, tenant: Optional[str] = None) -> Dict[str, Any]:
         return self._request("POST", "/knowledge/documents/from-blocks", json=payload, tenant=tenant)
 
+    # -- WO-R3.1 WO-04: byte transfer for the artifact lifecycle -----------------------------
+    def _raw(self, method: str, path: str, *, tenant: Optional[str] = None, owner: Optional[str] = None,
+             files=None) -> httpx.Response:
+        url = f"{self.base_url}{path}"
+        headers = self._headers(tenant, owner)
+        if files is not None:
+            headers.pop("Content-Type", None)
+            headers.pop("content-type", None)
+        try:
+            if self._client is not None:
+                response = self._client.request(method, url, files=files, headers=headers)
+            else:
+                with httpx.Client(timeout=self.timeout, transport=self._transport, trust_env=False) as client:
+                    response = client.request(method, url, files=files, headers=headers)
+        except httpx.HTTPError as exc:
+            raise KnowledgeError(
+                KnowledgeErrorCode.PROVIDER_UNAVAILABLE, "document engine unreachable",
+                detail={"reason": type(exc).__name__}, retryable=True,
+            ) from exc
+        if response.status_code >= 400:
+            raise _error_from_response(response)
+        return response
+
+    def upload(self, name: str, mime_type: str, data: bytes, *, tenant: Optional[str] = None,
+               owner: Optional[str] = None) -> Dict[str, Any]:
+        """Register original bytes with the document engine (used to edit an existing file)."""
+        return self._raw("POST", "/knowledge/documents", tenant=tenant, owner=owner,
+                         files={"file": (name, data, mime_type)}).json()
+
+    def create_as(self, payload: Dict[str, Any], *, tenant: Optional[str], owner: Optional[str]) -> Dict[str, Any]:
+        return self._request("POST", "/knowledge/documents/from-blocks", json=payload, tenant=tenant, owner=owner)
+
+    def update_as(self, document_id: str, payload: Dict[str, Any], *, tenant: Optional[str],
+                  owner: Optional[str]) -> Dict[str, Any]:
+        return self._request("POST", f"/knowledge/documents/{document_id}/update", json=payload, tenant=tenant, owner=owner)
+
+    def download(self, document_id: str, *, tenant: Optional[str] = None, owner: Optional[str] = None) -> bytes:
+        return self._raw("GET", f"/knowledge/documents/{document_id}/content", tenant=tenant, owner=owner).content
+
+    def delete(self, document_id: str, *, tenant: Optional[str] = None, owner: Optional[str] = None) -> None:
+        self._raw("DELETE", f"/knowledge/documents/{document_id}", tenant=tenant, owner=owner)
+
     def update(self, document_id: str, payload: Dict[str, Any], *, tenant: Optional[str] = None) -> Dict[str, Any]:
         return self._request("POST", f"/knowledge/documents/{document_id}/update", json=payload, tenant=tenant)
 

@@ -627,7 +627,14 @@ class AgentRunner:
                     session.finished_at = time.time()
                 return
             session.finished_at = time.time()
+            claim_finding = None
             if state.status in ("completed", "partial"):
+                # WO-R3.1 WO-03: a claim the tools did not back is corrected, visibly, by the runtime.
+                from app.runtime import truthfulness
+
+                claim_finding = truthfulness.apply(state)
+                if claim_finding is not None:
+                    await session.emit("answer.delta", {"delta": "\n\n" + claim_finding["notice"], "step": state.step_count})
                 _record_conversation_continuity(state)
                 session.fence.try_finalize(state.status)
                 coverage = state.evidence
@@ -647,6 +654,8 @@ class AgentRunner:
                 # WO-R21-ADD-01: a partial answer is still an answer — deliver the secured
                 # evidence and the missing references with their reasons, never silently.
                 terminal_payload["partial"] = state.status == "partial"
+                if state.claim_checks:
+                    terminal_payload["claim_checks"] = state.claim_checks
                 if state.references is not None:
                     terminal_payload["references"] = state.references.for_report()
                 if coverage is not None:

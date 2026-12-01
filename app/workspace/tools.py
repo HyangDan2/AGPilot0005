@@ -41,7 +41,7 @@ from app.workspace.reader import DocumentReader, ReaderError
 from app.workspace.retrieval import WorkspaceRetriever
 from app.workspace.textutil import estimate_tokens
 
-TOOL_MANIFEST_VERSION = "r2-w/v1+a02+uat01"  # WO-UAT-01: workspace_view_page
+TOOL_MANIFEST_VERSION = "r2-w/v1+a02+uat01+r31"  # WO-R3.1: office artifact lifecycle
 
 READ_TOOLS = (
     "workspace_list_files",
@@ -54,6 +54,8 @@ READ_TOOLS = (
 )
 WRITE_TOOLS = (
     "workspace_create_file",
+    "workspace_create_document",
+    "workspace_update_document",
     "workspace_patch_file",
     "workspace_move_file",
     "workspace_delete_file",
@@ -293,6 +295,69 @@ TOOL_MANIFEST: Dict[str, Any] = {
                 "revision": {"type": "integer"},
                 "content_hash": {"type": "string"},
                 "created": {"type": "boolean"},
+            }},
+            "side_effects": "workspace_write",
+        },
+        {
+            "name": "workspace_create_document",
+            "purpose": "write",
+            "description": (
+                "DOCX·XLSX·PPTX 문서를 만들어 워크스페이스에 저장합니다(path 확장자로 형식 결정). 저장 후 다시 읽어 "
+                "해시가 같을 때만 saved=true를 반환합니다. saved가 true가 아니면 저장되지 않은 것입니다. "
+                "같은 경로의 기존 파일은 사용자 승인(overwrite+confirm_overwrite)이 필요합니다."
+            ),
+            "input_schema": _schema(
+                {
+                    "workspace_id": _WS,
+                    "path": _PATH,
+                    "blocks": {
+                        "type": "array", "minItems": 1, "maxItems": 500,
+                        "items": {"type": "object", "properties": {
+                            "kind": {"type": "string", "enum": ["heading", "paragraph", "bullets", "table", "page_break"]},
+                            "text": {"type": "string"},
+                            "level": {"type": "integer", "minimum": 1, "maximum": 9},
+                            "bullets": {"type": "array", "items": {"type": "string"}},
+                            "rows": {"type": "array", "items": {"type": "array"}},
+                            "header_rows": {"type": "integer", "minimum": 0, "maximum": 5},
+                        }, "required": ["kind"]},
+                        "description": "XLSX: table 블록 하나가 시트 하나(제목은 heading). PPTX: heading마다 새 슬라이드.",
+                    },
+                    "overwrite": {"type": "boolean", "default": False},
+                    "confirm_overwrite": {"type": "boolean", "default": False},
+                },
+                ["workspace_id", "path", "blocks"],
+            ),
+            "output_schema": {"type": "object", "properties": {
+                "saved": {"type": "boolean"}, "file_id": {"type": "string"}, "revision": {"type": "integer"},
+                "content_hash": {"type": "string"}, "download_url": {"type": "string"}, "index_status": {"type": "string"},
+            }},
+            "side_effects": "workspace_write",
+        },
+        {
+            "name": "workspace_update_document",
+            "purpose": "write",
+            "description": (
+                "기존 DOCX·XLSX·PPTX를 연산 단위로 수정합니다(replace_text, insert_paragraph, set_cell, set_range, "
+                "add_sheet, add_chart, add_slide, delete_slide, move_slide, add_table). 변경하지 않은 요소는 보존되고, "
+                "적용하지 못한 연산은 skipped로 알려 줍니다. 원본을 지키려면 output_path로 새 파일에 저장하세요. "
+                "같은 경로에 덮어쓰려면 사용자 승인(overwrite+confirm_overwrite)이 필요합니다."
+            ),
+            "input_schema": _schema(
+                {
+                    "workspace_id": _WS,
+                    "file_id": _FILE,
+                    "path": _PATH,
+                    "expected_revision": {"type": "integer", "minimum": 1},
+                    "operations": {"type": "array", "minItems": 1, "maxItems": 200, "items": {"type": "object"}},
+                    "output_path": _PATH,
+                    "overwrite": {"type": "boolean", "default": False},
+                    "confirm_overwrite": {"type": "boolean", "default": False},
+                },
+                ["workspace_id", "operations"],
+            ),
+            "output_schema": {"type": "object", "properties": {
+                "saved": {"type": "boolean"}, "applied": {"type": "array"}, "skipped": {"type": "array"},
+                "revision": {"type": "integer"}, "previous_revision": {"type": ["integer", "null"]},
             }},
             "side_effects": "workspace_write",
         },
@@ -569,7 +634,10 @@ class WorkspaceToolAdapter:
             started = time.monotonic()
             # v1 aliases keep their own handler so old callers see the old payload shape.
             handler = getattr(self, f"_{name if name in LEGACY_TOOL_ALIASES else canonical}")
-            result = handler(arguments or {}, context)
+            arguments, path_notes = self._normalize_paths(arguments or {}, context)
+            result = handler(arguments, context)
+            if path_notes and isinstance(result, dict):
+                result.setdefault("path_normalized", path_notes)
             spec = self.tool_spec(canonical) or {}
             return {
                 "status": "ok",
@@ -1005,6 +1073,85 @@ class WorkspaceToolAdapter:
         payload["file"]["path"] = "/" + rel
         payload["file"]["relative_path"] = rel
         return payload
+
+    # -- WO-R3.1 WO-03: one path contract for every workspace tool ---------------------------
+    _PATH_KEYS = ("path", "output_path", "destination", "destination_path", "new_path", "parent_path")
+
+    def _normalize_paths(self, arguments: Dict[str, Any], context: ToolInvocationContext):
+        """Tools display paths as "/reports/a.pdf" (workspace-rooted); accept that form back.
+
+        A leading "/" means the workspace root, and the workspace's own absolute root prefix is
+        removed. Anything else is left for validate_relative_path, which still rejects "..",
+        drive letters and paths that leave the root.
+        """
+
+        notes: List[Dict[str, str]] = []
+        workspace_id = arguments.get("workspace_id")
+        root = None
+        for key in self._PATH_KEYS:
+            value = arguments.get(key)
+            if not isinstance(value, str) or not value.startswith("/") or value.startswith("//"):
+                continue
+            if root is None and workspace_id:
+                try:
+                    record = self.manager.store.get_workspace(workspace_id) or {}
+                    root = (record.get("root_path") or "").rstrip("/")
+                except Exception:
+                    root = ""
+            fixed = value
+            if root and (value == root or value.startswith(root + "/")):
+                fixed = value[len(root):]
+            fixed = fixed.lstrip("/") or "."
+            if fixed != value:
+                arguments = {**arguments, key: fixed}
+                notes.append({"argument": key, "given": value, "used": fixed})
+        return arguments, notes
+
+    # -- WO-R3.1 WO-04: office artifact lifecycle -------------------------------------------
+    def _artifacts(self):
+        from app.workspace.artifacts import ArtifactLifecycle
+
+        if self._agtools is None:
+            from app.knowledge.providers import AgtoolsProvider
+
+            self._agtools = AgtoolsProvider()
+        return ArtifactLifecycle(
+            self.manager, self._agtools,
+            find_rel=self._find_rel,
+            download_url=lambda ws, fid, rev: f"/api/v1/workspaces/{ws}/files/{fid}/content?revision={rev}",
+        )
+
+    def _artifact_call(self, fn):
+        from app.workspace.artifacts import ArtifactError
+
+        try:
+            return fn()
+        except ArtifactError as exc:
+            # Not saved: say so explicitly, with the reason; never a success-shaped payload.
+            raise WorkspaceFailure(WorkspaceErrorCode.INVALID_REQUEST, saved=False, reason=exc.code,
+                                   message=exc.message, **exc.context) from exc
+
+    def _workspace_create_document(self, arguments: Dict[str, Any], context: ToolInvocationContext) -> Dict[str, Any]:
+        workspace_id = self._require(arguments, "workspace_id")
+        blocks = arguments.get("blocks")
+        if not isinstance(blocks, list) or not blocks:
+            raise ValueError("blocks must be a non-empty list")
+        return self._artifact_call(lambda: self._artifacts().create(
+            workspace_id, context.scope, path=self._require(arguments, "path"), blocks=blocks,
+            overwrite=bool(arguments.get("overwrite")), confirm_overwrite=bool(arguments.get("confirm_overwrite")),
+        ))
+
+    def _workspace_update_document(self, arguments: Dict[str, Any], context: ToolInvocationContext) -> Dict[str, Any]:
+        workspace_id = self._require(arguments, "workspace_id")
+        operations = arguments.get("operations")
+        if not isinstance(operations, list) or not operations:
+            raise ValueError("operations must be a non-empty list")
+        return self._artifact_call(lambda: self._artifacts().update(
+            workspace_id, context.scope, file_id=arguments.get("file_id"), path=arguments.get("path"),
+            operations=operations, expected_revision=arguments.get("expected_revision"),
+            output_path=arguments.get("output_path"), overwrite=bool(arguments.get("overwrite")),
+            confirm_overwrite=bool(arguments.get("confirm_overwrite")),
+        ))
 
     def _workspace_patch_file(self, arguments: Dict[str, Any], context: ToolInvocationContext) -> Dict[str, Any]:
         workspace_id = self._require(arguments, "workspace_id")
