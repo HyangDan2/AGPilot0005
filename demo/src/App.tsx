@@ -6,6 +6,7 @@ import { AgentExecutionViewer, type ExecutionEventItem } from './components/Agen
 import { ResponsePanel } from './components/ResponsePanel';
 import { ToolsListModal } from './components/ToolsListModal';
 import { ThemeToggle } from './components/ThemeToggle';
+import { LibraryManager } from './components/LibraryManager';
 import {
   type ModelConnectionConfig,
   type ConnectionStatusResult,
@@ -35,6 +36,8 @@ export default function App() {
 
   const [tools, setTools] = useState<ToolDefinitionItem[]>([]);
   const [showToolsModal, setShowToolsModal] = useState(false);
+  const [view, setView] = useState<'console' | 'library'>(() =>
+    typeof window !== 'undefined' && window.location.hash === '#library' ? 'library' : 'console');
 
   const abortControllerRef = useRef<AbortController | null>(null);
 
@@ -193,6 +196,12 @@ export default function App() {
           <span className="brand-badge">v1.1 MVP</span>
         </div>
         <div className="header-actions">
+          <nav className="console-tabs" aria-label="화면">
+            <button type="button" className={view === 'console' ? 'is-active' : ''} aria-pressed={view === 'console'}
+              onClick={() => { setView('console'); window.location.hash = ''; }}>Agent Console</button>
+            <button type="button" className={view === 'library' ? 'is-active' : ''} aria-pressed={view === 'library'}
+              onClick={() => { setView('library'); window.location.hash = 'library'; }}>Built-in Library</button>
+          </nav>
           <button
             type="button"
             className="btn-secondary"
@@ -205,6 +214,9 @@ export default function App() {
         </div>
       </header>
 
+      {view === 'library' && <LibraryManager />}
+
+      {view === 'console' && (<>
       {/* AI Gateway Tool Calling & Agent Runtime Settings */}
       <AgentRuntimeConfigPanel />
 
@@ -240,6 +252,8 @@ export default function App() {
         error={error}
         mode={chatMode}
       />
+
+      </>)}
 
       {/* Active Tools Modal */}
       {showToolsModal && (

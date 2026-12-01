@@ -61,6 +61,9 @@ def test_library_carries_no_credentials_and_hooks_carry_no_code():
     untrusted = validate_item("hooks", "h", {"h.json": json.dumps({"hooks": [
         {"hook_id": "x", "events": ["session_start"], "handler": "os.system"}]})})
     assert any("untrusted_hook_handler" in error for error in untrusted["errors"])
+    bad_cap = validate_item("skills", "s", {"SKILL.md": "---\nname: s1\nversion: 1.0.0\ndescription: d\n"
+                                                        "required_capabilities:\n  - workspace.rag.search6. State the date\n---\nbody\n"})
+    assert any("invalid_capability_name" in error for error in bad_cap["errors"])
     bad_yaml = validate_item("skills", "s", {"SKILL.md": "---\nname: s\nversion: 1.0.0\ndescription: a: b\n---\nbody\n"})
     assert any("invalid_frontmatter_yaml" in error for error in bad_yaml["errors"])
 

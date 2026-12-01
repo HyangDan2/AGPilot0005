@@ -106,7 +106,7 @@ def validate_item(
                 for ref in manifest.references:
                     if ref not in files and f"references/{ref}" not in files:
                         errors.append(f"missing_reference: {ref}")
-                _check_capabilities(manifest.required_capabilities, known_capabilities, warnings)
+                _check_capabilities(manifest.required_capabilities, known_capabilities, warnings, errors)
     elif kind == "rules":
         from app.workflow.rules import RuleLayer, RuleLoadError, parse_rule_document
 
@@ -167,7 +167,14 @@ def _yaml_error(text: str) -> str:
     return ""
 
 
-def _check_capabilities(required: Iterable[str], known: Optional[Iterable[str]], warnings: List[str]) -> None:
+_CAPABILITY_NAME = __import__("re").compile(r"^[A-Za-z][A-Za-z0-9_\-]*(\.[A-Za-z0-9_\-]+)*$")
+
+
+def _check_capabilities(required: Iterable[str], known: Optional[Iterable[str]], warnings: List[str],
+                        errors: Optional[List[str]] = None) -> None:
+    for capability in required:
+        if errors is not None and (len(capability) > 128 or not _CAPABILITY_NAME.match(capability)):
+            errors.append(f"invalid_capability_name: {capability[:60]}")
     if known is None:
         return
     known_set = set(known)

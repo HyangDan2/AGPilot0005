@@ -104,6 +104,8 @@ def validate_workflow(payload: Any, *, known_capabilities: Optional[Iterable[str
                 errors.append(f"binding_to_unknown_or_later_step: {parsed.step_id}: {name}")
             if root in ("outputs", "steps") and name in step_ids and name not in parsed.depends_on:
                 errors.append(f"binding_without_dependency: {parsed.step_id}: {name}")
+        if not re.match(r"^[A-Za-z][A-Za-z0-9_\-]*(\.[A-Za-z0-9_\-]+)*$", parsed.capability):
+            errors.append(f"invalid_capability_name: {parsed.step_id}")
         step_ids.append(parsed.step_id)
         capabilities.append(parsed.capability)
     declared = payload.get("required_capabilities")
