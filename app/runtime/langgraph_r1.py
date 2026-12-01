@@ -108,6 +108,55 @@ def _build_state_view(gstate: R1GraphState, ctx: _RunContext) -> StateView:
     )
 
 
+_FILE_WRITE_TOOLS = {"workspace_create_file", "workspace_create_document", "workspace_update_document", "workspace_patch_file"}
+
+
+def _written_files(st, tool_messages):
+    """artifact.file payloads for successful workspace writes in ``tool_messages`` (WP-07)."""
+
+    events = []
+    workspace_id = getattr(st, "workspace_id", None)
+    scope = getattr(st, "execution_scope", None)
+    if not workspace_id or scope is None:
+        return events
+    for message in tool_messages:
+        name = (message.name or "").rsplit(".", 1)[-1]
+        if name not in _FILE_WRITE_TOOLS:
+            continue
+        try:
+            payload = json.loads(message.content or "{}")
+        except Exception:  # noqa: BLE001
+            continue
+        if not isinstance(payload, dict):
+            continue
+        result = payload.get("result") if isinstance(payload.get("result"), dict) else payload
+        if result.get("error") or payload.get("error") or result.get("saved") is False or result.get("pending_client_write"):
+            continue
+        file_id = result.get("file_id") or ((result.get("file") or {}).get("file_id") if isinstance(result.get("file"), dict) else None)
+        if not file_id:
+            continue
+        try:
+            from app.workspace.runtime import get_runtime
+
+            identity = get_runtime().manager.get_file_metadata(workspace_id, str(file_id), scope)
+        except Exception:  # noqa: BLE001 - not readable in this scope: not announced
+            continue
+        events.append({
+            "workspace_id": workspace_id,
+            "file_id": identity.file_id,
+            "name": identity.name,
+            "path": identity.relative_path or identity.path.lstrip("/"),
+            "revision": identity.revision,
+            "mime_type": identity.mime_type,
+            "size_bytes": identity.size_bytes,
+            "content_hash": identity.content_hash,
+            "operation": "update" if name in ("workspace_update_document", "workspace_patch_file") else "create",
+            "tool_name": name,
+            "tool_call_id": message.tool_call_id,
+        })
+    return events
+
+
 async def _emit_with_fence(ctx: _RunContext, event_name: str, data: Dict[str, Any]) -> None:
     if ctx.fence.is_terminal:
         ctx.fence.record_late_result()
@@ -532,6 +581,10 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
                 )
             # CP-03 #5: Emit Canvas artifact SSE events into the unified Agent SSE stream
             recent_tool_msgs = [m for m in st.messages[-len(validated_tc_objs):] if m.role == "tool"]
+            # WO-PRERELEASE-01 WP-07: register files a workspace write really produced. The file
+            # is looked up in the workspace (caller scope), never taken from model text.
+            for file_event in _written_files(st, recent_tool_msgs):
+                await _emit_with_fence(ctx, "artifact.file", file_event)
             for tmsg in recent_tool_msgs:
                 tname = tmsg.name or ""
                 if not tname.startswith("canvas."):
