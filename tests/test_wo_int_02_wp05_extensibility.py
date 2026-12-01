@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 import threading
 import time
@@ -1068,8 +1069,10 @@ class TestWp05McpSandboxAndFilesystemIsolation:
         venv = str(Path(sys.prefix).resolve())
         assert all(path == venv or not path.startswith(str(REPO_ROOT)) for path in exposed), exposed
         assert str(REPO_ROOT / "data") not in joined
-        assert "/etc/resolv.conf" in joined  # a launcher genuinely needs name resolution
-        assert "/etc/ssl/certs" in joined
+        # A launcher genuinely needs name resolution and CA certificates (resolved: /etc is
+        # /private/etc on macOS).
+        assert os.path.realpath("/etc/resolv.conf") in joined
+        assert os.path.realpath("/etc/ssl/certs") in joined
         assert "/root/.ssh" not in joined
         assert str(Path.home() / ".ssh") not in joined
         # Anything the container does not have is skipped rather than promised.

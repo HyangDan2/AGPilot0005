@@ -29,7 +29,7 @@ from typing import Any, Dict, List, Mapping, Optional
 
 import pytest
 
-from tests.conftest import SANDBOX_HOST
+from tests.conftest import PID_NAMESPACE_HOST, SANDBOX_HOST
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -535,7 +535,7 @@ class TestFix02StdioIsolation:
             pid = int(session["pid"])
             child_pids = [int(item) for item in session["children"]]
             assert child_pids
-            if SANDBOX_HOST:
+            if PID_NAMESPACE_HOST:
                 # Inside a PID namespace the server sees its own small pid, not the host pid:
                 # that difference is the process isolation itself (WO-R3.1 WO-07, Pi/bwrap).
                 assert pid != client.pid and pid < 100
@@ -550,7 +550,7 @@ class TestFix02StdioIsolation:
         # In a PID namespace the reported child pids are namespace-local (not host pids); the
         # namespace's init is the host-visible process, and the kernel ends every process in the
         # namespace when it exits.
-        watched = [client.pid] if SANDBOX_HOST else child_pids
+        watched = [client.pid] if PID_NAMESPACE_HOST else child_pids
         deadline = time.time() + 5
         while time.time() < deadline:
             alive = [p for p in watched if _process_alive(p)]

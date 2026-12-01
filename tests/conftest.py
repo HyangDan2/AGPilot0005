@@ -135,6 +135,20 @@ def _host_confines_reads() -> bool:
 
 
 SANDBOX_HOST = _host_confines_reads()
+
+
+def _host_has_pid_namespace() -> bool:
+    try:
+        from app.workflow.isolation import probe_sandbox
+
+        return bool(probe_sandbox().process_isolation)
+    except Exception:
+        return False
+
+
+#: WO-R3.2: read confinement is not process isolation. bwrap gives both; macOS sandbox-exec
+#: confines reads but runs the server in the host PID space.
+PID_NAMESPACE_HOST = _host_has_pid_namespace()
 only_without_sandbox = pytest.mark.skipif(
     SANDBOX_HOST, reason="host has a read-confining sandbox (bwrap); covered by the sandbox-host tests")
 only_with_sandbox = pytest.mark.skipif(

@@ -297,7 +297,7 @@ class TestFix04SandboxConfidentiality:
         assert ("/", "/") not in binds, "a host-wide read-only bind leaks every file"
         assert all(source == target for source, target in binds)
         assert any(source == "/usr/bin" for source, _ in binds)
-        assert "--bind" in argv and "/tmp/work" in argv
+        assert "--bind" in argv and os.path.realpath("/tmp/work") in argv  # /private/tmp on macOS
 
     async def test_repository_data_is_never_exposed(self):
         from app.workflow.isolation import protected_paths
@@ -313,6 +313,7 @@ class TestFix04SandboxConfidentiality:
 
         monkeypatch.setattr(isolation, "_which", lambda name: "/usr/bin/unshare" if name == "unshare" else None)
         monkeypatch.setattr(isolation, "_unshare_usable", lambda: True)
+        monkeypatch.setattr(isolation.platform, "system", lambda: "Linux")  # the Linux probe path
         capability = probe_sandbox(refresh=True)
         assert capability.mechanism == "unshare"
         assert capability.confines_reads is False
