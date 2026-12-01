@@ -16,3 +16,9 @@ env/
 
 # R2 Canvas development storage (never the production store)
 data/canvas/
+
+# WO-R3.1 WO-09: runtime state never ships in a release
+data/*.db
+data/*.db-wal
+data/*.db-shm
+*.sqlite3
