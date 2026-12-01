@@ -227,6 +227,18 @@ def delete_workspace(
     return runtime.manager.disconnect_workspace(workspace_id, scope, delete_source_files=False)
 
 
+@router.get("/{workspace_id}/delete-preview")
+@guarded
+def delete_preview(
+    workspace_id: str,
+    scope: ExecutionScope = Depends(get_scope),
+    runtime: WorkspaceRuntime = Depends(get_workspace_runtime),
+) -> Dict[str, Any]:
+    """WP-05: what DELETE /{workspace_id} would remove and keep; changes nothing."""
+
+    return runtime.manager.delete_preview(workspace_id, scope)
+
+
 @router.post("/{workspace_id}/close")
 @guarded
 def close_workspace(

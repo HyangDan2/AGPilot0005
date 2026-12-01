@@ -115,3 +115,18 @@ def test_server_folder_scan_uses_the_same_exclusions(env):  # noqa: F811
     listed = _by_rel(env, workspace.workspace_id)
     assert set(listed) == {".gitignore", "README.md", "src/main.py", "Dockerfile"}
     assert listed["Dockerfile"].capabilities["direct_read"] == "supported"
+
+
+def test_delete_preview_states_what_is_removed_and_kept(env):  # noqa: F811
+    folder = _make_folder(env["allowed"], "keep", {"a.md": "x", "b/c.md": "yy"})
+    workspace = _open(env, folder)
+    preview = env["manager"].delete_preview(workspace.workspace_id, env["scope"])
+    assert preview["files"] == 2 and preview["bytes"] == 3 and preview["stored_files_deleted"] is False
+    assert "원본 폴더와 파일" in preview["kept"]
+    env["manager"].delete_workspace(workspace.workspace_id, env["scope"])
+    assert (folder / "a.md").read_text() == "x" and (folder / "b" / "c.md").exists()
+
+    managed = env["manager"].create_workspace(env["scope"], "managed")
+    assert env["manager"].delete_preview(managed.workspace_id, env["scope"])["stored_files_deleted"] is True
+    browser = env["manager"].create_local_browser_workspace(env["scope"], "br", client_handle_id="h")
+    assert env["manager"].delete_preview(browser.workspace_id, env["scope"])["stored_files_deleted"] is False
