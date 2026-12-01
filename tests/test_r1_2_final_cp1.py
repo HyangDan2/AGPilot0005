@@ -41,7 +41,7 @@ async def test_ng_01_agtools_disabled_blocks_all_outbound_paths(tmp_path, monkey
     assert prov["tools"] == []
 
     # 4) is_tool_allowed denies document.* when AGTOOLS_ENABLED=False
-    allowed, reason = store.is_tool_allowed("document.search", "hd2ai-admin")
+    allowed, reason = store.is_tool_allowed("document.search", "agcore-test")
     assert allowed is False
     assert reason == "agtools_disabled"
 
@@ -94,12 +94,12 @@ async def test_ng_03_credential_scope_binding_and_isolation(tmp_path, monkeypatc
     )
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        # 1) Service spoofing (fixed-beta tries to claim hd2ai-admin) -> 403
+        # 1) Service spoofing (fixed-beta tries to claim agcore-test) -> 403
         r_svc = await client.get(
             "/api/v1/agent/runs/run-none12345",
             headers={
                 "X-Service-Token": "secret-fixed-beta-v2",
-                "X-HD2Lab-Service": "hd2ai-admin",
+                "X-HD2Lab-Service": "agcore-test",
                 "X-HD2Lab-User": "victim",
             },
         )
@@ -153,7 +153,7 @@ async def test_ng_03_credential_scope_binding_and_isolation(tmp_path, monkeypatc
     assert allowed is False
     assert reason == "unregistered_service"
 
-    # 6) Dynamic HTTP tool auth_headers uses verified Run ExecutionScope (not hardcoded agcore/hd2ai-admin)
+    # 6) Dynamic HTTP tool auth_headers uses verified Run ExecutionScope (not hardcoded agcore/agcore-test)
     scope = ExecutionScope(
         tenant_id="tenant-alpha",
         owner_id="alice",

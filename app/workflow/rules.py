@@ -282,7 +282,7 @@ def load_workspace_rules(root: str | Path, *, layer: RuleLayer = RuleLayer.WORKS
     for path in _candidate_rule_files(base):
         text = path.read_text(encoding="utf-8")
         fmt = "json" if path.suffix.lower() == ".json" else "md"
-        source = str(path.relative_to(base))
+        source = path.relative_to(base).as_posix()  # WO-R3.2: same contract on Windows
         loaded.extend(parse_rule_document(text, layer=layer, source=source, fmt=fmt))
     return loaded
 

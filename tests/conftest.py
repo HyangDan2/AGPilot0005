@@ -16,6 +16,12 @@ _PROD_PREFIXES = ("/var/lib/hd2lab", "/run/hd2lab", "/var/lib/hd2ai", "/etc/hd2l
 _PROD_STATE_DIRS = ("/var/lib/hd2lab-agcore", "/var/lib/hd2lab-agtools", "/var/lib/hd2lab-admin")
 
 
+#: Test-only Gateway route / service identity (WO-R3.2). Not a product route.
+TEST_ROUTE = "agcore-test"
+#: Services the suite exercises and the built-in profiles they bind to.
+TEST_SERVICE_BINDINGS = f"{TEST_ROUTE}=admin-full,hd2ai-beta=admin-full,hd2ai-public=public-safe,demo-console=public-safe"
+
+
 def _isolate_test_environment() -> Path:
     for directory in _PROD_STATE_DIRS:
         if os.path.isdir(directory) and os.access(directory, os.W_OK):
@@ -33,9 +39,10 @@ def _isolate_test_environment() -> Path:
         runtime_config.write_bytes(seed.read_bytes())
     # Tool policy: an unwritable directory keeps the policy in memory only (save() hits OSError),
     # matching a host without a policy file; a shared on-disk file leaks state between tests.
-    policy_dir = root / "policy-readonly"
-    policy_dir.mkdir(exist_ok=True)
-    policy_dir.chmod(0o555)
+    # WO-R3.2: a regular file as the parent "directory" makes save() fail on every OS (chmod 0o555
+    # does not stop writes on Windows, where the policy then leaked between tests).
+    policy_dir = root / "policy-blocker"
+    policy_dir.write_text("not a directory", encoding="utf-8")
     unreachable = "http://127.0.0.1:9"  # discard port: never a production service
     pinned = {
         "AGCORE_RUNTIME_CONFIG_PATH": str(runtime_config),
@@ -50,6 +57,11 @@ def _isolate_test_environment() -> Path:
         "AGCORE_AGTOOLS_URL": unreachable + "/api/v1",
         "AGCORE_WORKSPACE_AGTOOLS_URL": unreachable + "/api/v1",
     }
+    # WO-R3.2: the runtime has no built-in route, service or tool-policy binding. The suite's
+    # identities are fixtures injected here, never product defaults.
+    os.environ["AGCORE_GATEWAY_ROUTE"] = TEST_ROUTE
+    os.environ["AGCORE_DEFAULT_SERVICE"] = TEST_ROUTE
+    os.environ["AGCORE_TOOL_POLICY_SERVICE_BINDINGS"] = TEST_SERVICE_BINDINGS
     # FIX-04 (QP-18): the product default is "no mock fallback". Unit tests that exercise the
     # development fallback opt in explicitly here; qualification stacks set their own value.
     os.environ.setdefault("AGCORE_ALLOW_MOCK_FALLBACK", "true")
@@ -124,6 +136,24 @@ def _host_confines_reads() -> bool:
 
 
 SANDBOX_HOST = _host_confines_reads()
+
+
+def _host_has_pid_namespace() -> bool:
+    try:
+        from app.workflow.isolation import probe_sandbox
+
+        return bool(probe_sandbox().process_isolation)
+    except Exception:
+        return False
+
+
+#: WO-R3.2: read confinement is not process isolation. bwrap gives both; macOS sandbox-exec
+#: confines reads but runs the server in the host PID space.
+PID_NAMESPACE_HOST = _host_has_pid_namespace()
+
+#: WO-R3.2: stdio MCP is fail-closed on Windows (no read-confining sandbox, no process groups);
+#: tests that spawn a real stdio server or build another platform's sandbox argv do not apply there.
+posix_only = pytest.mark.skipif(os.name == "nt", reason="stdio MCP / POSIX sandbox: unsupported on Windows (fail-closed)")
 only_without_sandbox = pytest.mark.skipif(
     SANDBOX_HOST, reason="host has a read-confining sandbox (bwrap); covered by the sandbox-host tests")
 only_with_sandbox = pytest.mark.skipif(

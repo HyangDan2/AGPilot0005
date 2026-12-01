@@ -431,9 +431,13 @@ def file_content(
             raise WorkspaceFailure(WorkspaceErrorCode.UNSUPPORTED_MEDIA_TYPE, "binary file has no text preview")
         return PlainTextResponse(text[:PREVIEW_CHAR_LIMIT], media_type="text/plain; charset=utf-8")
 
-    filename = metadata.name.replace('"', "")
+    # WO-R3.2: a non-ASCII name (Korean file names) made Starlette fail encoding the header as
+    # latin-1, so every such download was a 500. RFC 6266/5987: ASCII fallback + UTF-8 filename*.
+    from app.canvas.export import build_content_disposition
+
+    filename = "".join(ch for ch in metadata.name if ch >= " " and ch != "\x7f").replace('"', "") or "download"
     headers = {
-        "Content-Disposition": f'attachment; filename="{filename}"',
+        "Content-Disposition": build_content_disposition(filename),
         "X-Content-Type-Options": "nosniff",
         "Cache-Control": "no-store",
     }

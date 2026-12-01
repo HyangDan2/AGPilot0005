@@ -1,0 +1,88 @@
+{
+  "release": "wo-r32-rc1",
+  "work_order": "WO-R3.2 Upstream residual closure (common upstream baseline)",
+  "date": "2026-12-01",
+  "repositories": {
+    "AGCore": {
+      "repo": "HyangDan2/AGPilot0005",
+      "branch": "feature/wo-r32",
+      "r31_code_sha": "e64eaea0c176f0dd6e1c724f43a06ec7280b2ff1",
+      "code_sha": "09752824f069b8e0c208ece1b2bf69fbcf512ac4",
+      "artifact": "AGPilot0005-0975282.tar.gz",
+      "sha256": "3b187820c88fa5ceb0d0f98efa3563667404c1e922045367a7866106a22069bb",
+      "dependency_lock": "requirements.lock"
+    },
+    "AGTools": {
+      "repo": "HyangDan2/AGPilot0006",
+      "branch": "feature/wo-r32",
+      "r31_code_sha": "a2c08910d2af261e2af53b2244b71a42c32a9e1f",
+      "code_sha": "7d37e8989009b93be0ddb7ed7f3b35ac87303cc9",
+      "artifact": "AGPilot0006-7d37e89.tar.gz",
+      "sha256": "f542617d1417bdcc9168ec79995f0203c74a4a0f768869191d9820facb6486fd",
+      "dependency_lock": "requirements.lock"
+    },
+    "Gateway": {
+      "repo": "HyangDan2/AGPilot0010",
+      "branch": "feature/wo-r32",
+      "r31_code_sha": "197a3ba0b0a935ccf3df79627be530bd01b764c6",
+      "code_sha": "04ca6cd837b83c82348444e0fb893532a9530156",
+      "artifact": "AGPilot0010-04ca6cd.tar.gz",
+      "sha256": "d3bca9e4dd302f83ac527f2c2ee9ae7a1fdff2989f8344ea705784d94b48230c",
+      "dependency_lock": "requirements.lock"
+    },
+    "HD2AI": {
+      "repo": "HyangDan2/AGPilot0011",
+      "branch": "feature/wo-r31 (unchanged in R3.2)",
+      "r31_code_sha": "c4a22f95b6b571b502d8698226aeaa44daa7705d",
+      "code_sha": "c4a22f95b6b571b502d8698226aeaa44daa7705d",
+      "artifact": "AGPilot0011-c4a22f9.tar.gz",
+      "sha256": "efef55f025065f9ca72426eac2ec16608d9e73e443f5bb35e90a57714d20abce",
+      "dependency_lock": "package-lock.json"
+    }
+  },
+  "docs_commit": "AGCore feature/wo-r32 head after this manifest (docs only)",
+  "build": {
+    "method": "git archive --format=tar.gz --prefix=<repo>-<sha7>/ <sha>",
+    "reproducible": "rebuilt twice, identical SHA-256",
+    "excluded": "databases, trajectory data, credentials: none present (source files named trajectory.py / test_gateway_credentials.py only)",
+    "location": "/Users/jaehyukshim/CLDWS/.release/r32/ (SHA256SUMS)"
+  },
+  "verification": {
+    "gate": "PASS on every platform (JUnit aggregated by AGPilot0010/.github/scripts/junit_gate.py)",
+    "pi_linux_aarch64": {
+      "AGCore": "1053 passed, 0 failed",
+      "AGTools": "170 passed, 0 failed",
+      "Gateway": "97 passed, 0 failed",
+      "workflow_live": "W1-W5 PASS (QA route, real model)",
+      "uat09": "PASS (24-page document, resumed after restart)"
+    },
+    "macos_arm64": {
+      "AGCore": "1053 passed, 0 failed",
+      "AGTools": "172 passed, 0 failed; OCR kor+eng 5/5",
+      "Gateway": "95 passed, 0 failed",
+      "portable": "P1-P7 PASS (kor+eng OCR)"
+    },
+    "linux_x86_64": {
+      "AGCore": "1053 passed, 0 failed",
+      "AGTools": "170 passed, 0 failed; OCR kor+eng 5/5",
+      "Gateway": "95 passed, 0 failed",
+      "portable": "P1-P6 PASS; OCR job P1-P7 PASS"
+    },
+    "windows_x86_64": {
+      "AGCore": "1043 passed, 0 failed",
+      "AGTools": "170 passed, 0 failed",
+      "Gateway": "89 passed, 0 failed",
+      "portable": "P1-P6 PASS"
+    },
+    "ci_run": "HyangDan2/AGPilot0010 actions run 46608122776 (portable-qualification, all jobs success, gate PASS)"
+  },
+  "deployment_prerequisites": [
+    "Gateway: set GATEWAY_OLLAMA_URL explicitly (production relies on the removed default)",
+    "AGCore: keep AGCORE_GATEWAY_ROUTE=hd2ai-beta; add workspace_create_document/workspace_update_document to tool profile beta-r2",
+    "OCR in production needs tesseract-ocr + tesseract-ocr-kor and the OCR settings (optional)"
+  ],
+  "not_done": [
+    "production deployment",
+    "main merge"
+  ]
+}

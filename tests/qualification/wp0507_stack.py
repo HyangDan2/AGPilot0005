@@ -82,7 +82,7 @@ PROVIDER_KEY_EMBED = "provider-key-embed-" + hashlib.sha256(b"pk3").hexdigest()[
 TENANT = "wp0507-tenant"
 OWNER = "wp0507-owner"
 OTHER_OWNER = "wp0507-owner-2"
-SERVICE = "hd2ai-admin"
+SERVICE = "agcore-test"
 OTHER_SERVICE = "hd2ai-public"
 
 ANSWER_TEXT = "WP0507_STANDIN_ANSWER"
@@ -534,6 +534,8 @@ class Stack:
             "AGCORE_PORT": str(self.ports["agcore"]),
             "AGCORE_GATEWAY_URL": f"http://127.0.0.1:{self.ports['gateway']}",
             "AGCORE_GATEWAY_ROUTE": SERVICE,
+            # WO-R3.2: no built-in tool-policy binding; the stack declares its own.
+            "AGCORE_TOOL_POLICY_SERVICE_BINDINGS": f"{SERVICE}=admin-full",
             "AGCORE_GATEWAY_TOKEN": GATEWAY_ROUTE_TOKEN,
             "AGCORE_TRUSTED_PROXY_IPS": "127.0.0.1,::1",
             "AGCORE_TRUSTED_PROXY_SECRET": TRUSTED_PROXY_SECRET,

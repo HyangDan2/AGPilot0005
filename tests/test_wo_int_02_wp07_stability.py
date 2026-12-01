@@ -436,7 +436,7 @@ class TestWp07GatewayFailureModes:
             from engine import EngineError as _EngineError, budget as _budget
 
             with pytest.raises(_EngineError) as excinfo:
-                _budget(messages, "hd2ai-admin", cfg)
+                _budget(messages, "agcore-test", cfg)
             assert excinfo.value.code == "context_exceeded"
         finally:
             _sys.path.remove(gateway_root)

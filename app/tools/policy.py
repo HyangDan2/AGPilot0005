@@ -173,13 +173,23 @@ DEFAULT_POLICY: Dict[str, Any] = {
             "max_tool_calls": 1,
         },
     },
-    "service_bindings": {
-        "hd2ai-admin": "admin-full",
-        "hd2ai-beta": "admin-full",
-        "hd2ai-public": "public-safe",
-        "demo-console": "public-safe",
-    },
+    # WO-R3.2: the first-boot policy binds no product service. A deployment names its own
+    # ``service=profile`` pairs in AGCORE_TOOL_POLICY_SERVICE_BINDINGS (or edits the stored policy);
+    # an unbound service is refused (NG-03 C).
+    "service_bindings": {},
 }
+
+
+def _seed_service_bindings(raw: str) -> Dict[str, str]:
+    bindings: Dict[str, str] = {}
+    for item in (raw or "").split(","):
+        service, sep, profile = item.partition("=")
+        if sep and service.strip() and profile.strip():
+            bindings[service.strip()] = profile.strip()
+    return bindings
+
+
+DEFAULT_POLICY["service_bindings"] = _seed_service_bindings(os.environ.get("AGCORE_TOOL_POLICY_SERVICE_BINDINGS", ""))
 
 
 def validate_provider_url(base_url: str) -> str:

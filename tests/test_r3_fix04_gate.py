@@ -19,6 +19,7 @@ import os
 from typing import Any, Dict, List, Mapping, Optional
 
 import pytest
+from tests.conftest import posix_only
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -282,6 +283,7 @@ class TestFix04CommonToolApproval:
 # FIX-02 — MCP sandbox confidentiality
 # ======================================================================================
 class TestFix04SandboxConfidentiality:
+    @posix_only
     async def test_bwrap_exposes_only_the_minimal_read_paths(self, monkeypatch):
         from app.workflow import isolation
 
@@ -297,7 +299,7 @@ class TestFix04SandboxConfidentiality:
         assert ("/", "/") not in binds, "a host-wide read-only bind leaks every file"
         assert all(source == target for source, target in binds)
         assert any(source == "/usr/bin" for source, _ in binds)
-        assert "--bind" in argv and "/tmp/work" in argv
+        assert "--bind" in argv and os.path.realpath("/tmp/work") in argv  # /private/tmp on macOS
 
     async def test_repository_data_is_never_exposed(self):
         from app.workflow.isolation import protected_paths
@@ -313,6 +315,7 @@ class TestFix04SandboxConfidentiality:
 
         monkeypatch.setattr(isolation, "_which", lambda name: "/usr/bin/unshare" if name == "unshare" else None)
         monkeypatch.setattr(isolation, "_unshare_usable", lambda: True)
+        monkeypatch.setattr(isolation.platform, "system", lambda: "Linux")  # the Linux probe path
         capability = probe_sandbox(refresh=True)
         assert capability.mechanism == "unshare"
         assert capability.confines_reads is False
@@ -344,6 +347,8 @@ class TestFix04SandboxConfidentiality:
             await client.initialize()
         assert excinfo.value.code in ("mcp_unsandboxed_stdio_forbidden", "mcp_sandbox_unavailable")
         assert client.pid is None
+
+    @posix_only
 
     def test_the_sandbox_exec_profile_has_no_unrestricted_file_read(self, monkeypatch):
         from app.workflow import isolation
@@ -483,9 +488,9 @@ class TestFix04ScopedCapabilityDiscovery:
         registry, manager, _client = await _mcp_with_two_tenants()
         index = ScopedCapabilityIndex(registry=registry, mcp=manager)
         admin = ExecutionScope(
-            tenant_id="default_tenant", owner_id="someone-else", service_id="hd2ai-admin",
+            tenant_id="default_tenant", owner_id="someone-else", service_id="agcore-test",
             role="admin", authenticated=True, auth_source="dev_local",
-            allowed_tenants=frozenset({"default_tenant"}), allowed_services=frozenset({"hd2ai-admin"}),
+            allowed_tenants=frozenset({"default_tenant"}), allowed_services=frozenset({"agcore-test"}),
             principal_kind="user",
         )
         visible = index.server_ids(ctx(tenant_id="default_tenant", owner_id="someone-else"), scope=admin)
@@ -571,9 +576,9 @@ class TestFix04ScopedCapabilityDiscovery:
             workflow = {}
 
         scope = ExecutionScope(
-            tenant_id="default_tenant", owner_id="default_user", service_id="hd2ai-admin",
+            tenant_id="default_tenant", owner_id="default_user", service_id="agcore-test",
             role="user", authenticated=True, auth_source="dev_local",
-            allowed_tenants=frozenset({"default_tenant"}), allowed_services=frozenset({"hd2ai-admin"}),
+            allowed_tenants=frozenset({"default_tenant"}), allowed_services=frozenset({"agcore-test"}),
             principal_kind="user",
         )
         services = bridge.shared_services(_Request(), scope)
@@ -710,7 +715,7 @@ class TestFix04ApprovalReject:
             run_tenant = (runtime.store.load_raw(run_id).scope or {}).get("tenant_id")
             monkeypatch.setattr(settings, "CREDENTIAL_SCOPES_JSON", json.dumps({
                 "bot": {
-                    "allowed_services": ["hd2ai-admin"], "allowed_roles": ["admin"],
+                    "allowed_services": ["agcore-test"], "allowed_roles": ["admin"],
                     "allowed_tenants": ["*"], "owner_delegation": True,
                 },
             }))
@@ -719,7 +724,7 @@ class TestFix04ApprovalReject:
                 f"/api/v1/agent/workflows/runs/{run_id}/reject", json={},
                 headers={
                     "X-Service-Token": "bot-secret-value-1", "X-HD2Lab-Role": "admin",
-                    "X-HD2Lab-Service": "hd2ai-admin", "X-HD2Lab-Tenant": str(run_tenant),
+                    "X-HD2Lab-Service": "agcore-test", "X-HD2Lab-Tenant": str(run_tenant),
                     "X-HD2Lab-User": "default_user",
                 },
             )

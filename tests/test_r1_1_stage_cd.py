@@ -33,7 +33,7 @@ async def test_qa_r1_14_cross_runtime_replay_and_fixture_exhaustion(tmp_path):
 
     # 2) Legacy vs LangGraph semantic equivalence on identical recorded fixtures
     constraints = ConstraintSpec.from_runtime(
-        service_id="hd2ai-admin", owner_id="alice", authenticated=True,
+        service_id="agcore-test", owner_id="alice", authenticated=True,
         allowed_tools=["system.echo"], max_steps=5, max_tool_calls=4,
         time_budget_seconds=30.0, context_budget_tokens=4000, check_live_tool_policy=False,
     )
@@ -105,7 +105,7 @@ async def test_qa_r1_16_and_17_dynamic_tool_budget_and_schema_validation():
     r_arr = await disp.execute_tool_call(
         ToolCall(id="c1", function=FunctionCall(name="custom.reader", arguments='["not-an-object"]')),
         constraints=ConstraintSpec.from_runtime(
-            service_id="hd2ai-admin", owner_id="u1", authenticated=True,
+            service_id="agcore-test", owner_id="u1", authenticated=True,
             allowed_tools=["custom.reader"], max_steps=3, max_tool_calls=3,
             time_budget_seconds=10.0, context_budget_tokens=4000, check_live_tool_policy=False,
         ),
@@ -116,7 +116,7 @@ async def test_qa_r1_16_and_17_dynamic_tool_budget_and_schema_validation():
     r_req = await disp.execute_tool_call(
         ToolCall(id="c2", function=FunctionCall(name="custom.reader", arguments='{"limit": 3}')),
         constraints=ConstraintSpec.from_runtime(
-            service_id="hd2ai-admin", owner_id="u1", authenticated=True,
+            service_id="agcore-test", owner_id="u1", authenticated=True,
             allowed_tools=["custom.reader"], max_steps=3, max_tool_calls=3,
             time_budget_seconds=10.0, context_budget_tokens=4000, check_live_tool_policy=False,
         ),
@@ -129,7 +129,7 @@ async def test_qa_r1_16_and_17_dynamic_tool_budget_and_schema_validation():
         input_budget_tokens=4000,
         remaining_input_tokens=500,
         constraints=ConstraintSpec.from_runtime(
-            service_id="hd2ai-admin", owner_id="u1", authenticated=True,
+            service_id="agcore-test", owner_id="u1", authenticated=True,
             allowed_tools=["custom.reader"], max_steps=3, max_tool_calls=3,
             time_budget_seconds=10.0, context_budget_tokens=4000, check_live_tool_policy=False,
         ),
@@ -146,13 +146,13 @@ def test_r1_fix_13_strict_allowlist_sanitizer_blocks_short_unknown_keys():
     sanitized = sanitize_mapping(
         {
             "step_count": 2,
-            "service_id": "hd2ai-admin",
+            "service_id": "agcore-test",
             "x": "short user secret",  # short string under non-standard key MUST be redacted!
             "custom_note": "1234",
         }
     )
     assert sanitized["step_count"] == 2
-    assert sanitized["service_id"] == "hd2ai-admin"
+    assert sanitized["service_id"] == "agcore-test"
     assert sanitized["x"]["redacted"] is True
     assert sanitized["custom_note"]["redacted"] is True
 

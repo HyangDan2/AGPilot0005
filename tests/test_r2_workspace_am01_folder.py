@@ -68,7 +68,7 @@ class ParagraphIngestor:
 
 
 class Scope:
-    def __init__(self, tenant_id="tenant_a", owner_id="owner_a", service_id="hd2ai-admin"):
+    def __init__(self, tenant_id="tenant_a", owner_id="owner_a", service_id="agcore-test"):
         self.tenant_id = tenant_id
         self.owner_id = owner_id
         self.service_id = service_id
@@ -101,7 +101,7 @@ def _make_folder(base: Path, name="docs", files=None) -> Path:
     for rel, text in (files or {}).items():
         target = folder / rel
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text, encoding="utf-8")
+        target.write_bytes(text.encode("utf-8"))  # exact bytes (write_text adds CRLF on Windows)
     return folder
 
 

@@ -62,15 +62,15 @@ async def test_complete_coverage_and_persistence(tmp_path, monkeypatch, count, s
     monkeypatch.setattr(module, "document_adapter", FakeDocuments(count, size))
     monkeypatch.setattr(module, "gateway_client", FakeModel())
     manager = module.DocumentAnalysisManager(module.AnalysisStore(str(tmp_path)))
-    created = await manager.create("alice", "hd2ai-admin", "전체 분석", ["doc_test"])
+    created = await manager.create("alice", "agcore-test", "전체 분석", ["doc_test"])
     job = await finished(manager, created["job_id"])
     assert job["status"] == "completed"
     assert len(job["processed_chunk_ids"]) == count
     assert len(set(job["processed_chunk_ids"])) == count
     assert "분석 범위" in job["answer"]
     reloaded = module.DocumentAnalysisManager(module.AnalysisStore(str(tmp_path)))
-    assert reloaded.get(created["job_id"], "alice", "hd2ai-admin")["status"] == "completed"
-    assert reloaded.get(created["job_id"], "bob", "hd2ai-admin") is None
+    assert reloaded.get(created["job_id"], "alice", "agcore-test")["status"] == "completed"
+    assert reloaded.get(created["job_id"], "bob", "agcore-test") is None
 
 
 @pytest.mark.asyncio
@@ -119,7 +119,7 @@ async def test_snapshot_change_never_claims_completion(tmp_path, monkeypatch):
     monkeypatch.setattr(module, "document_adapter", docs)
     monkeypatch.setattr(module, "gateway_client", FakeModel())
     manager = module.DocumentAnalysisManager(module.AnalysisStore(str(tmp_path)))
-    created = await manager.create("alice", "hd2ai-admin", "전체 분석", ["doc_test"])
+    created = await manager.create("alice", "agcore-test", "전체 분석", ["doc_test"])
     completed = await finished(manager, created["job_id"])
     assert completed["status"] == "completed"
     docs.chunks["chk_0000"] = "changed source"
@@ -128,7 +128,7 @@ async def test_snapshot_change_never_claims_completion(tmp_path, monkeypatch):
     job["processed_chunk_ids"] = []
     job["processed_parts"] = {}
     manager.store.write(job)
-    manager.resume(created["job_id"], "alice", "hd2ai-admin")
+    manager.resume(created["job_id"], "alice", "agcore-test")
     changed = await finished(manager, created["job_id"])
     assert changed["status"] == "failed"
     assert changed["error_code"] == "document_snapshot_changed"
@@ -153,7 +153,7 @@ async def test_gateway_busy_is_retried_within_budget(tmp_path, monkeypatch):
         return None
     monkeypatch.setattr(module.asyncio, "sleep", no_wait)
     manager = module.DocumentAnalysisManager(module.AnalysisStore(str(tmp_path)))
-    created = await manager.create("alice", "hd2ai-admin", "전체 분석", ["doc_test"])
+    created = await manager.create("alice", "agcore-test", "전체 분석", ["doc_test"])
     await manager.tasks[created["job_id"]]
     completed = manager.store.read(created["job_id"])
     assert completed["status"] == "completed"
@@ -166,7 +166,7 @@ async def test_analysis_sets_output_and_timeout_budgets(tmp_path, monkeypatch):
     model = FakeModel()
     monkeypatch.setattr(module, "gateway_client", model)
     manager = module.DocumentAnalysisManager(module.AnalysisStore(str(tmp_path)))
-    created = await manager.create("alice", "hd2ai-admin", "전체 분석", ["doc_test"])
+    created = await manager.create("alice", "agcore-test", "전체 분석", ["doc_test"])
     await manager.tasks[created["job_id"]]
     assert [option["max_tokens"] for option in model.options] == [4096, 2048]
     assert all(option["timeout_seconds"] == module.settings.ANALYSIS_MODEL_TIMEOUT_SECONDS for option in model.options)
@@ -187,7 +187,7 @@ async def test_oversized_note_is_retried_from_original_chunk(tmp_path, monkeypat
     model = LongFirst()
     monkeypatch.setattr(module, "gateway_client", model)
     manager = module.DocumentAnalysisManager(module.AnalysisStore(str(tmp_path)))
-    created = await manager.create("alice", "hd2ai-admin", "전체 분석", ["doc_test"])
+    created = await manager.create("alice", "agcore-test", "전체 분석", ["doc_test"])
     await manager.tasks[created["job_id"]]
     completed = manager.store.read(created["job_id"])
     assert completed["status"] == "completed"
@@ -228,7 +228,7 @@ async def test_output_truncated_expands_budget_and_retries(tmp_path, monkeypatch
     model = TruncatedOnce()
     monkeypatch.setattr(module, "gateway_client", model)
     manager = module.DocumentAnalysisManager(module.AnalysisStore(str(tmp_path)))
-    created = await manager.create("alice", "hd2ai-admin", "전체 분석", ["doc_test"])
+    created = await manager.create("alice", "agcore-test", "전체 분석", ["doc_test"])
     await manager.tasks[created["job_id"]]
     assert manager.store.read(created["job_id"])["status"] == "completed"
     assert [option["max_tokens"] for option in model.options] == [4096, 8192, 2048]

@@ -6,7 +6,7 @@ from app.runtime.public_errors import public_error
 
 
 def _status_error(status, body):
-    request = httpx.Request("POST", "http://127.0.0.1:61856/internal/hd2ai-admin/chat/completions")
+    request = httpx.Request("POST", "http://127.0.0.1:61856/internal/agcore-test/chat/completions")
     response = httpx.Response(status, json=body, request=request)
     return httpx.HTTPStatusError(f"Client error '{status}' for url '{request.url}'", request=request, response=response)
 

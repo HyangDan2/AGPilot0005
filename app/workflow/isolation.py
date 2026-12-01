@@ -96,6 +96,27 @@ DEFAULT_COMMAND_ALLOWLIST: Tuple[str, ...] = (
     "mcp-server",
 )
 
+_VERSIONED_PYTHON = re.compile(r"python3\.\d{1,2}")
+
+
+def launcher_allowed(name: str, trusted: Iterable[str]) -> bool:
+    """Is ``name`` an allowlisted launcher? (WO-R3.2)
+
+    A versioned CPython (``python3.13``) is the same program as ``python3`` and is what a
+    ``python``/``python3`` launcher resolves to on Homebrew, Debian 13 and the python.org
+    installers; it is accepted whenever ``python`` or ``python3`` is allowlisted, instead of
+    hard-coding the minor versions a given host happened to ship. On Windows the ``.exe``
+    suffix is ignored.
+    """
+    lowered = (name or "").strip().lower()
+    if os.name == "nt" and lowered.endswith(".exe"):
+        lowered = lowered[:-4]
+    names = {str(item).strip().lower() for item in trusted}
+    if lowered in names:
+        return True
+    return bool(_VERSIONED_PYTHON.fullmatch(lowered)) and bool(names & {"python", "python3"})
+
+
 BLOCKED_HOSTNAMES: Tuple[str, ...] = (
     "localhost",
     "localhost.localdomain",
@@ -125,6 +146,26 @@ _BLOCKED_NETWORKS = tuple(
 )
 
 _SHELL_METACHARS = re.compile(r"[;&|`$<>\n\r\\]")
+#: WO-R3.2: on Windows the backslash is the path separator, not an escape; cmd.exe's own
+#: metacharacters (``^``, ``%``) are refused instead.
+_SHELL_METACHARS_WINDOWS = re.compile(r"[;&|`$<>\n\r^%]")
+
+
+def split_command(target: str) -> List[str]:
+    """Split a declared stdio command the way this OS writes paths (WO-R3.2).
+
+    POSIX ``shlex`` treats ``C:\\Python\\python.exe`` as escapes and returned
+    ``C:Pythonpython.exe``; on Windows the command is split without escape processing and only
+    surrounding double quotes are removed.
+    """
+    if os.name != "nt":
+        return shlex.split(target)
+    parts = shlex.split(target, posix=False)
+    return [part[1:-1] if len(part) >= 2 and part[0] == part[-1] == '"' else part for part in parts]
+
+
+def shell_metacharacters(target: str) -> bool:
+    return bool((_SHELL_METACHARS_WINDOWS if os.name == "nt" else _SHELL_METACHARS).search(target))
 _ALLOWED_SCHEMES = ("http", "https")
 
 #: Interpreter flags that execute code supplied on the command line (or open an
@@ -378,7 +419,7 @@ def resolve_executable(
         raise MCPSecurityError("mcp_command_invalid", "control character")
     trusted = {str(item).strip().lower() for item in (allowlist or DEFAULT_COMMAND_ALLOWLIST) if str(item).strip()}
     declared_name = os.path.basename(declared).lower()
-    if declared_name not in trusted:
+    if not launcher_allowed(declared_name, trusted):
         raise MCPSecurityError("mcp_command_not_allowlisted", declared_name)
     has_separator = os.sep in declared or (os.altsep is not None and os.altsep in declared)
     if has_separator and not os.path.isabs(declared):
@@ -389,9 +430,13 @@ def resolve_executable(
         resolved = os.path.realpath(declared)
     else:
         resolved = ""
+        names = [declared]
+        if os.name == "nt" and not os.path.splitext(declared)[1]:
+            names += [declared + ext for ext in (".exe", ".cmd", ".bat")]  # PATHEXT, fixed order
         for directory in dirs:
-            candidate = os.path.join(directory, declared)
-            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            candidate = next((os.path.join(directory, name) for name in names
+                              if os.path.isfile(os.path.join(directory, name))), "")
+            if candidate and os.access(candidate, os.X_OK):
                 resolved = os.path.realpath(candidate)
                 break
         if not resolved and search_path:
@@ -407,7 +452,7 @@ def resolve_executable(
         raise MCPSecurityError("mcp_command_not_executable", resolved[:200])
     resolved_name = os.path.basename(resolved).lower()
     # A symlink/shadow that resolves to a different, non-allowlisted program is refused.
-    if resolved_name not in trusted:
+    if not launcher_allowed(resolved_name, trusted):
         raise MCPSecurityError("mcp_command_path_escape", f"{declared_name} -> {resolved_name}")
     if require_trusted_dir and not _under_dirs(resolved, dirs):
         raise MCPSecurityError("mcp_command_untrusted_location", resolved[:200])
@@ -495,17 +540,17 @@ def validate_command(
     target = (command or "").strip()
     if not target:
         raise MCPSecurityError("mcp_command_required")
-    if _SHELL_METACHARS.search(target):
+    if shell_metacharacters(target):
         raise MCPSecurityError("mcp_command_shell_forbidden", target[:80])
     try:
-        argv = shlex.split(target)
+        argv = split_command(target)
     except ValueError as exc:
         raise MCPSecurityError("mcp_command_unparsable", str(exc)) from exc
     if not argv:
         raise MCPSecurityError("mcp_command_required")
     launcher = os.path.basename(argv[0]).lower()
     trusted = {str(item).strip().lower() for item in (allowlist or DEFAULT_COMMAND_ALLOWLIST) if str(item).strip()}
-    if launcher not in trusted:
+    if not launcher_allowed(launcher, trusted):
         raise MCPSecurityError("mcp_command_not_allowlisted", launcher)
     validate_exec_arguments(argv[1:], script_roots=script_roots, protected=protected)
     for denied in extra_env_denied:
@@ -744,6 +789,32 @@ def validate_allowed_root(
 _MERGED_USR_LINKS = ("/lib", "/lib64", "/lib32", "/bin", "/sbin")
 
 
+def _python_runtime_dirs(executable: str, resolved: str) -> List[str]:
+    """The standard library of a Python launcher that lives outside ``/usr`` (WO-R3.2).
+
+    A venv only holds site-packages; its stdlib and ``libpython`` stay in the base install
+    named by ``pyvenv.cfg`` (``home = <base>/bin``). On Debian that base is ``/usr`` and was
+    already exposed, but a Homebrew, python.org, pyenv or conda interpreter keeps it in
+    ``<base>/lib``; without it every sandboxed Python server aborted at start-up (macOS).
+    """
+    name = os.path.basename(resolved or executable).lower()
+    if not (name in ("python", "python3") or _VERSIONED_PYTHON.fullmatch(name)):
+        return []
+    bases: List[str] = []
+    cfg = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(executable))), "pyvenv.cfg")
+    if os.path.isfile(cfg):
+        try:
+            for line in open(cfg, encoding="utf-8", errors="replace"):
+                key, sep, value = line.partition("=")
+                if sep and key.strip().lower() == "home" and value.strip():
+                    bases.append(os.path.dirname(os.path.realpath(value.strip())))
+        except OSError:
+            pass
+    if resolved:
+        bases.append(os.path.dirname(os.path.dirname(resolved)))
+    return [os.path.join(base, "lib") for base in bases if os.path.isdir(os.path.join(base, "lib"))]
+
+
 def sandbox_read_paths(
     executable: str,
     *,
@@ -773,6 +844,7 @@ def sandbox_read_paths(
         venv_root = os.path.dirname(os.path.dirname(os.path.abspath(executable)))
         if os.path.isfile(os.path.join(venv_root, "pyvenv.cfg")):
             candidates.append(venv_root)
+        candidates.extend(_python_runtime_dirs(executable, resolved_executable))
     candidates.extend(_MINIMAL_READ_PATHS)
     for item in extra_read:
         text = str(item or "").strip()
@@ -868,6 +940,10 @@ def probe_sandbox(*, refresh: bool = False) -> SandboxCapability:
     return result
 
 
+def _windows() -> bool:
+    return os.name == "nt"
+
+
 def stdio_allowed_without_sandbox(*, allow_unsandboxed: Optional[bool] = None) -> bool:
     """Whether stdio may run without a sandbox.  Default: never (fail-closed).
 
@@ -877,6 +953,10 @@ def stdio_allowed_without_sandbox(*, allow_unsandboxed: Optional[bool] = None) -
     either** (FIX-02): there the answer is always ``False``.
     """
     if unsandboxed_stdio_forbidden_in_production():
+        return False
+    if _windows():
+        # WO-R3.2: Windows has no read-confining sandbox and no POSIX process groups, so even the
+        # development opt-in is refused there (the child could not be confined or reaped).
         return False
     if allow_unsandboxed is not None:
         return bool(allow_unsandboxed)
@@ -949,10 +1029,14 @@ def build_sandboxed_argv(
             else f'(allow file-read* (literal "{path}"))'
             for path in exposed
         )
+        # WO-R3.2: dyld and the interpreter read the root directory entry itself (not its
+        # contents); without it every child aborted (SIGABRT) before running a line. The
+        # private work directory is the child's cwd, so it must be readable as well as writable.
         profile = (
             "(version 1)(deny default)(allow process-exec)(allow process-fork)"
+            + '(allow file-read* (literal "/"))'
             + reads
-            + '(allow file-write* (subpath "' + work + '"))'
+            + '(allow file-read* file-write* (subpath "' + work + '"))'
             + network
         )
         return [sandbox, "-p", profile, executable, *argv]

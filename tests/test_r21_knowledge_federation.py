@@ -68,7 +68,7 @@ class ParagraphIngestor:
 class Scope:
     tenant_id = "default_tenant"
     owner_id = "owner_a"
-    service_id = "hd2ai-admin"
+    service_id = "agcore-test"
     authenticated = True
 
 
@@ -208,7 +208,7 @@ def runtime(tmp_path):
 
 @pytest.fixture()
 def service(runtime, monkeypatch):
-    monkeypatch.setenv("AGCORE_SESSION_ATTACHMENT_SERVICES", "hd2ai-admin")
+    monkeypatch.setenv("AGCORE_SESSION_ATTACHMENT_SERVICES", "agcore-test")
     transport = httpx.MockTransport(agtools_handler)
     agtools = AgtoolsProvider(
         base_url="http://agtools.test/api/v1", token="t", tenant="default_tenant", transport=transport
@@ -434,7 +434,7 @@ def test_api_surface_end_to_end(runtime):
 
         knowledge_api._SERVICES[id(runtime)] = service
         client = TestClient(
-            app, headers={"X-HD2Lab-User": "owner_a", "X-HD2Lab-Service": "hd2ai-admin"}
+            app, headers={"X-HD2Lab-User": "owner_a", "X-HD2Lab-Service": "agcore-test"}
         )
         import os
 

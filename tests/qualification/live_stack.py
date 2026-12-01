@@ -131,7 +131,7 @@ GATEWAY_REGISTRY_TOKEN = "qual-registry-" + hashlib.sha256(b"wp02-04-registry").
 
 TENANT = "qual-tenant"
 OWNER = "qual-owner"
-SERVICE = "hd2ai-admin"
+SERVICE = "agcore-test"
 
 
 def _free_port() -> int:
@@ -564,6 +564,8 @@ class LiveStack:
                 # model provider: through the real Gateway
                 "AGCORE_GATEWAY_URL": f"http://127.0.0.1:{self.ports['gateway']}",
                 "AGCORE_GATEWAY_ROUTE": SERVICE,
+                # WO-R3.2: no built-in tool-policy binding; the stack declares its own.
+                "AGCORE_TOOL_POLICY_SERVICE_BINDINGS": f"{SERVICE}=admin-full",
                 "AGCORE_GATEWAY_TOKEN": GATEWAY_ROUTE_TOKEN,
                 # caller identity: verified trusted proxy (the nginx contract) + one machine
                 # credential used by the R3 office adapter for the AGCore half.

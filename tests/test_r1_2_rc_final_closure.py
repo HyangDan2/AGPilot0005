@@ -76,7 +76,7 @@ async def test_hf_01_legacy_token_bypass_removed_trusted_proxy_works_and_unregis
             headers={
                 "X-Service-Token": "legacy-adm-secret-token-1234",
                 "X-HD2Lab-User": "ops",
-                "X-HD2Lab-Service": "hd2ai-admin",
+                "X-HD2Lab-Service": "agcore-test",
                 "X-HD2Lab-Role": "admiral",
             },
         )
@@ -145,7 +145,7 @@ async def test_hf_02_tenant_scope_propagation_and_same_owner_cross_tenant_isolat
                     "fixed_owner": "alice",  # SAME owner_id, DIFFERENT tenant!
                 },
                 "admin-alpha": {
-                    "allowed_services": ["hd2ai-admin", "hd2ai-beta"],
+                    "allowed_services": ["agcore-test", "hd2ai-beta"],
                     "allowed_roles": ["admin"],
                     "allowed_tenants": ["tenant-alpha"],  # Explicit admin tenant scope!
                     "owner_delegation": False,

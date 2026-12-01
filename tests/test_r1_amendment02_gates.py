@@ -30,7 +30,7 @@ from tests.replay.harness import RecordedGatewayClient, RecordedGatewayStep, run
 # ---------------------------------------------------------------------------
 def test_reg_pol_11_agpolicy_cannot_mutate_state_or_execute_tools():
     constraints = ConstraintSpec.from_runtime(
-        service_id="hd2ai-admin",
+        service_id="agcore-test",
         owner_id="tester",
         allowed_tools=["system.echo"],
         max_steps=5,
@@ -41,7 +41,7 @@ def test_reg_pol_11_agpolicy_cannot_mutate_state_or_execute_tools():
     )
     sv = StateView(
         run_id="run-imm-1",
-        service_id="hd2ai-admin",
+        service_id="agcore-test",
         step_count=0,
         tool_call_count=0,
         elapsed_seconds=0.0,
@@ -92,7 +92,7 @@ def test_reg_pol_12_validator_reject_and_safe_fallback():
 
     # 1. Auth failure -> DENY (no data exposure)
     unauth = ConstraintSpec.from_runtime(
-        service_id="hd2ai-admin", owner_id="anon", allowed_tools=["system.echo"],
+        service_id="agcore-test", owner_id="anon", allowed_tools=["system.echo"],
         max_steps=4, max_tool_calls=2, time_budget_seconds=60.0, context_budget_tokens=2000,
         authenticated=False, check_live_tool_policy=False,
     )
@@ -197,13 +197,13 @@ def test_reg_pol_13_fallback_permission_revalidation():
 def test_reg_pol_14_no_infinite_retry_loop():
     validator = ActionValidator()
     constraints = ConstraintSpec.from_runtime(
-        service_id="hd2ai-admin", owner_id="u1", authenticated=True, allowed_tools=["system.echo"],
+        service_id="agcore-test", owner_id="u1", authenticated=True, allowed_tools=["system.echo"],
         max_steps=5, max_tool_calls=2, time_budget_seconds=60.0, context_budget_tokens=2000,
         check_live_tool_policy=False,
     )
     prop = PolicyProposal("step_action", ActionType.CALL_MODEL.value, MappingProxyType({"reasoning_effort": "bad"}))
     sv_already_rejected = StateView(
-        run_id="run-loop-1", service_id="hd2ai-admin", step_count=1, tool_call_count=0,
+        run_id="run-loop-1", service_id="agcore-test", step_count=1, tool_call_count=0,
         elapsed_seconds=1.0, remaining_time_budget_seconds=59.0, estimated_context_tokens=100,
         has_pending_tool_calls=False, fallback_count=1, rejected_signatures=frozenset({prop.signature()}),
     )
@@ -291,7 +291,7 @@ async def test_reg_pol_18_delayed_feedback_linkage(tmp_path, monkeypatch):
         constraints={}, chosen_action="CALL_MODEL", proposed_parameters={},
         behavior_policy_version="agpolicy-r1-v1", config_digest="1122",
         action_probability=None, validator_result={"accepted": True},
-        owner_id="default_user", service_id="hd2ai-admin", tenant_id="default_tenant",
+        owner_id="default_user", service_id="agcore-test", tenant_id="default_tenant",
     )
     monkeypatch.setattr("app.api.agent.get_trajectory_logger", lambda: tlogger)
 
@@ -312,11 +312,11 @@ async def test_reg_pol_18_delayed_feedback_linkage(tmp_path, monkeypatch):
             headers={
                 "X-Trusted-Proxy-Secret": "proxy-sec-regpol18",
                 "X-HD2Lab-User": "ops",
-                "X-HD2Lab-Service": "hd2ai-admin",
+                "X-HD2Lab-Service": "agcore-test",
                 "X-HD2Lab-Tenant": "default_tenant",
                 "X-HD2Lab-Role": "admin",
                 "X-HD2Lab-Admin-Tenants": "default_tenant",
-                "X-HD2Lab-Admin-Services": "hd2ai-admin",
+                "X-HD2Lab-Admin-Services": "agcore-test",
             },
         )
         assert r2.status_code == 200
@@ -332,7 +332,7 @@ async def test_reg_pol_18_delayed_feedback_linkage(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 async def test_reg_pol_19_deterministic_mock_clock_replay(tmp_path):
     constraints = ConstraintSpec.from_runtime(
-        service_id="hd2ai-admin",
+        service_id="agcore-test",
         owner_id="replay-user",
         authenticated=True,
         allowed_tools=["system.echo"],
@@ -412,7 +412,7 @@ def test_reg_pol_20_telemetry_redacts_secrets_and_raw_user_text(tmp_path):
         trajectory_id="traj-sec-1", run_id="run-sec-1", decision_id="dec-sec-1", step_index=1,
         decision_type="tool_dispatch",
         state_features={"step_count": 1, "user_input": raw_user_prompt, "api_key": secret_token},
-        allowed_actions=["CALL_TOOLS"], constraints={"service_id": "hd2ai-admin"},
+        allowed_actions=["CALL_TOOLS"], constraints={"service_id": "agcore-test"},
         chosen_action="CALL_TOOLS",
         proposed_parameters={"tool_names": ["system.echo"], "message": raw_user_prompt, "authorization": f"Bearer {secret_token}"},
         behavior_policy_version="agpolicy-r1-v1", config_digest="abcd",

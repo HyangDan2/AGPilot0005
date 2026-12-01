@@ -67,7 +67,7 @@ def test_structured_tool_stub_preserves_ids_and_atomic_turn_groups():
         GatewayMessage(role="assistant", content="1번 답변 " + ("내용 " * 40)),
         GatewayMessage(role="user", content="최신 질문"),
     ]
-    compacted, report = cm.compact_with_report(msgs, budget_tokens=180, route="hd2ai-admin")
+    compacted, report = cm.compact_with_report(msgs, budget_tokens=180, route="agcore-test")
     assert report.trimmed is True
     assert report.after_tokens <= 180
     # Never leave orphan tool messages without their matching assistant tool_call
@@ -103,7 +103,7 @@ async def test_reactive_overflow_recovery_in_model_node():
 
     state = AgentState(
         run_id="r1",
-        service_id="hd2ai-admin",
+        service_id="agcore-test",
         owner_id="hd2service",
         messages=[
             GatewayMessage(role="system", content="sys"),

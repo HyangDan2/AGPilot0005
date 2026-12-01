@@ -41,12 +41,12 @@ async def test_fix_209_compiled_graph_reuse_and_50_run_isolation(tmp_path):
         tag = f"u{i}"
         emitted = []
         constraints = ConstraintSpec.from_runtime(
-            service_id="hd2ai-admin", owner_id=tag, authenticated=True,
+            service_id="agcore-test", owner_id=tag, authenticated=True,
             allowed_tools=[], max_steps=3, max_tool_calls=0,
             time_budget_seconds=10.0, context_budget_tokens=4000, check_live_tool_policy=False,
         )
         st = AgentState(
-            run_id=f"run-iso-{i}", service_id="hd2ai-admin", owner_id=tag, authenticated=True,
+            run_id=f"run-iso-{i}", service_id="agcore-test", owner_id=tag, authenticated=True,
             messages=[GatewayMessage(role="user", content=tag)],
             max_steps=3, max_tool_calls=0, status="running",
             custom_client=IsolatedGateway(tag),
@@ -99,7 +99,7 @@ async def test_fix_210_full_agent_runner_cross_runtime_replay(tmp_path, monkeypa
 @pytest.mark.asyncio
 async def test_fix_211_sse_http_410_api_and_disconnect_does_not_cancel_run():
     # 1) Create a session, overflow its replay buffer, and verify real API returns HTTP 410
-    session = await runner.create_run(AgentRunRequest(message="410 test", stream=False), owner_id="alice", service_id="hd2ai-admin")
+    session = await runner.create_run(AgentRunRequest(message="410 test", stream=False), owner_id="alice", service_id="agcore-test")
     session.event_bus.max_buffer_size = 5
     session.event_bus._buffer = type(session.event_bus._buffer)(maxlen=5)
     for i in range(12):
@@ -111,7 +111,7 @@ async def test_fix_211_sse_http_410_api_and_disconnect_does_not_cancel_run():
             f"/api/v1/agent/runs/{session.state.run_id}/events",
             headers={
                 "X-HD2Lab-User": "alice",
-                "X-HD2Lab-Service": "hd2ai-admin",
+                "X-HD2Lab-Service": "agcore-test",
                 "Last-Event-ID": f"{session.state.run_id}-1",
             },
         )
@@ -127,7 +127,7 @@ async def test_fix_211_sse_http_410_api_and_disconnect_does_not_cancel_run():
     sess2 = await runner.create_run(
         AgentRunRequest(message="disconnect test", stream=True),
         owner_id="alice",
-        service_id="hd2ai-admin",
+        service_id="agcore-test",
         custom_client=DelayedGateway(),
     )
     await runner.start_run(sess2)
@@ -157,7 +157,7 @@ async def test_fix_212_legacy_terminal_fence_blocks_late_mutation():
     sess = await runner.create_run(
         AgentRunRequest(message="late test", stream=False),
         owner_id="alice",
-        service_id="hd2ai-admin",
+        service_id="agcore-test",
         custom_client=UncancellableLateGateway(),
     )
     await runner.start_run(sess)

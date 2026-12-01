@@ -64,7 +64,7 @@ TENANT = "default_tenant"
 SERVICE = "agcore"
 #: The service the workflow REST API authenticates as (must be a registered service, and the
 #: workspace store isolates by service).
-API_SERVICE = "hd2ai-admin"
+API_SERVICE = "agcore-test"
 
 
 # ======================================================================================

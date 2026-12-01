@@ -129,7 +129,7 @@ class WorkspaceSettings:
         default_factory=lambda: _env("EMBEDDING_GATEWAY_URL", os.environ.get("AGCORE_GATEWAY_URL", ""))
     )
     embedding_gateway_route: str = field(
-        default_factory=lambda: _env("EMBEDDING_GATEWAY_ROUTE", os.environ.get("AGCORE_GATEWAY_ROUTE", "hd2ai-admin"))
+        default_factory=lambda: _env("EMBEDDING_GATEWAY_ROUTE", os.environ.get("AGCORE_GATEWAY_ROUTE", ""))
     )
     embedding_gateway_token: str = field(
         default_factory=lambda: _env("EMBEDDING_GATEWAY_TOKEN", os.environ.get("AGCORE_GATEWAY_TOKEN", ""))

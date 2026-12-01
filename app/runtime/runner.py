@@ -292,7 +292,7 @@ class AgentRunner:
     async def create_run(
         self,
         req: AgentRunRequest,
-        service_id: str = "hd2ai-admin",
+        service_id: Optional[str] = None,
         custom_client: Optional[Any] = None,
         owner_id: str = "default_user",
         caller_scope: Optional[Any] = None,
@@ -302,13 +302,14 @@ class AgentRunner:
         if caller_scope is not None:
             if not getattr(caller_scope, "authenticated", False):
                 raise PermissionError("unauthenticated_runtime_entry")
-            service_id = caller_scope.service_id or service_id
+            service_id = caller_scope.service_id or service_id or settings.DEFAULT_SERVICE
             owner_id = caller_scope.owner_id or owner_id
             tenant_id = caller_scope.tenant_id or settings.AGTOOLS_TENANT
             is_authenticated = True
         else:
             if settings.ENVIRONMENT.lower() == "production":
                 raise PermissionError("caller_scope_required_in_production")
+            service_id = service_id or settings.DEFAULT_SERVICE
             tenant_id = "public_tenant" if service_id == "hd2ai-public" else settings.AGTOOLS_TENANT
             is_authenticated = True
 

@@ -67,14 +67,14 @@ def setup(tmp_path, model=None, docs=None):
 @pytest.mark.asyncio
 async def test_all_api_coverage_and_followup_reuse(tmp_path):
     repo,model,docs,o=setup(tmp_path)
-    j=await o.create('a','hd2ai-admin','모든 함수 설명',['doc_sdk'])
+    j=await o.create('a','agcore-test','모든 함수 설명',['doc_sdk'])
     await o.tasks[j['job_id']]
     task=repo.load(j['job_id'])
     assert task.status=='completed' and len(task.evidence)==17
     assert all(f'Function{i}(' in task.answer for i in range(17))
-    assert o.get(task.job_id,'b','hd2ai-admin') is None
+    assert o.get(task.job_id,'b','agcore-test') is None
     model.intent='lookup';model.scope='relevant';docs.reads.clear()
-    j2=await o.create('a','hd2ai-admin','그 함수의 인자는?',['doc_sdk'],[{'role':'user','content':'Function0을 설명해'}],[task.job_id])
+    j2=await o.create('a','agcore-test','그 함수의 인자는?',['doc_sdk'],[{'role':'user','content':'Function0을 설명해'}],[task.job_id])
     await o.tasks[j2['job_id']]
     task2=repo.load(j2['job_id'])
     assert task2.status=='completed' and 'Function0(' in task2.answer
@@ -85,10 +85,10 @@ async def test_all_api_coverage_and_followup_reuse(tmp_path):
 @pytest.mark.asyncio
 async def test_clarification_is_not_success_and_failed_verification_is_partial(tmp_path):
     repo,model,docs,o=setup(tmp_path,Model(intent='clarify',scope='none'))
-    j=await o.create('a','hd2ai-admin','내용 중섯',['doc_sdk']);await o.tasks[j['job_id']]
+    j=await o.create('a','agcore-test','내용 중섯',['doc_sdk']);await o.tasks[j['job_id']]
     assert repo.load(j['job_id']).status=='needs_input' and docs.reads==[]
     model.intent='summary';model.scope='all';model.reject=True
-    j=await o.create('a','hd2ai-admin','전체 요약',['doc_sdk']);await o.tasks[j['job_id']]
+    j=await o.create('a','agcore-test','전체 요약',['doc_sdk']);await o.tasks[j['job_id']]
     task=repo.load(j['job_id'])
     assert task.status=='partial' and task.error_code=='answer_requirements_unsatisfied'
     assert task.answer is None and task.answer_repairs==2 and task.replans==0
@@ -97,22 +97,22 @@ async def test_clarification_is_not_success_and_failed_verification_is_partial(t
 @pytest.mark.asyncio
 async def test_conversation_does_not_read_document(tmp_path):
     repo,model,docs,o=setup(tmp_path,Model(intent='conversation',scope='none'))
-    j=await o.create('a','hd2ai-admin','전체분석 기능이 왜 실패해?',['doc_sdk']);await o.tasks[j['job_id']]
+    j=await o.create('a','agcore-test','전체분석 기능이 왜 실패해?',['doc_sdk']);await o.tasks[j['job_id']]
     assert repo.load(j['job_id']).status=='completed' and docs.reads==[]
 
 
 @pytest.mark.asyncio
 async def test_snapshot_changed_does_not_reuse_old_evidence(tmp_path):
     repo,model,docs,o=setup(tmp_path)
-    j=await o.create('a','hd2ai-admin','요약',['doc_sdk']);await o.tasks[j['job_id']]
+    j=await o.create('a','agcore-test','요약',['doc_sdk']);await o.tasks[j['job_id']]
     docs.contents['chk_0']='FunctionChanged(int value) returns TRUE.';docs.reads.clear()
-    j2=await o.create('a','hd2ai-admin','요약',['doc_sdk'],analysis_refs=[j['job_id']]);await o.tasks[j2['job_id']]
+    j2=await o.create('a','agcore-test','요약',['doc_sdk'],analysis_refs=[j['job_id']]);await o.tasks[j2['job_id']]
     assert repo.load(j2['job_id']).status=='completed' and set(docs.reads)==set(docs.contents)
 
 
 def test_task_state_budget_and_repository_invariants(tmp_path):
     repo,_,_,_=setup(tmp_path)
-    t=Task(job_id='ana_'+'a'*32,owner_id='a',service_id='hd2ai-admin',question='요약',created_at=0,updated_at=0,budget=BudgetLedger(deadline=10,max_model_calls=1))
+    t=Task(job_id='ana_'+'a'*32,owner_id='a',service_id='agcore-test',question='요약',created_at=0,updated_at=0,budget=BudgetLedger(deadline=10,max_model_calls=1))
     repo.save(t);old=repo.load(t.job_id)
     t.budget.reserve('model',1);repo.save(t)
     with pytest.raises(ValueError,match='task_write_conflict'):repo.save(old)
@@ -129,12 +129,12 @@ async def test_cancel_and_resume_persist_budget(tmp_path):
             await asyncio.sleep(10)
             return await super().complete(**kwargs)
     repo,_,docs,o=setup(tmp_path,Slow())
-    j=await o.create('a','hd2ai-admin','요약',['doc_sdk'])
+    j=await o.create('a','agcore-test','요약',['doc_sdk'])
     await asyncio.sleep(.02)
     before=repo.load(j['job_id']).budget.model_calls
-    o.cancel(j['job_id'],'a','hd2ai-admin');await o.tasks[j['job_id']]
+    o.cancel(j['job_id'],'a','agcore-test');await o.tasks[j['job_id']]
     assert repo.load(j['job_id']).status=='cancelled'
-    o.planner.invoker.model=Model();o.resume(j['job_id'],'a','hd2ai-admin');await o.tasks[j['job_id']]
+    o.planner.invoker.model=Model();o.resume(j['job_id'],'a','agcore-test');await o.tasks[j['job_id']]
     t=repo.load(j['job_id']);assert t.status=='completed' and t.budget.model_calls>before
 
 
@@ -144,13 +144,13 @@ async def test_admin_api_deferred_history_and_owner_isolation(tmp_path, monkeypa
     from app.main import app
     from app.runtime.tasks.bootstrap import AnalysisServices
     from app.runtime.document_analysis import analysis_manager
-    monkeypatch.setenv("AGCORE_DURABLE_ANALYSIS_SERVICES", "hd2ai-admin")
+    monkeypatch.setenv("AGCORE_DURABLE_ANALYSIS_SERVICES", "agcore-test")
     repo,model,docs,o=setup(tmp_path)
     previous=getattr(app.state,'analysis_services',None)
     app.state.analysis_services=AnalysisServices(analysis_manager,o,repo.store)
     try:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app),base_url='http://test') as c:
-            h={'X-HD2Lab-User':'a','X-HD2Lab-Service':'hd2ai-admin'}
+            h={'X-HD2Lab-User':'a','X-HD2Lab-Service':'agcore-test'}
             r=await c.post('/api/v1/agent/runs',headers=h,json={'message':'모든 함수 설명','context_refs':['doc_sdk'],'history':[{'role':'user','content':'SDK 요약'}],'stream':True})
             assert 'event: run.deferred' in r.text and 'event: run.completed' not in r.text
             deferred=json.loads(r.text.split('event: run.deferred\ndata: ')[1].strip())
@@ -174,7 +174,7 @@ async def test_truncated_model_reply_never_completes(tmp_path):
     repo,model,docs,o=setup(tmp_path,Truncated())
     async def no_wait(_):pass
     o.planner.invoker.sleep=no_wait
-    j=await o.create('a','hd2ai-admin','요약',['doc_sdk']);await o.tasks[j['job_id']]
+    j=await o.create('a','agcore-test','요약',['doc_sdk']);await o.tasks[j['job_id']]
     assert repo.load(j['job_id']).status=='failed'
     assert repo.load(j['job_id']).error_code=='model_response_invalid'
 
@@ -191,7 +191,7 @@ async def test_gateway_port_usage_details_and_instruction_contract():
             'usage':{'prompt_tokens':10,'completion_tokens':5,'total_tokens':15,'prompt_tokens_details':{'cached_tokens':2},'completion_tokens_details':{'reasoning_tokens':1}},'context_truncated':False})
     class Client(AIGatewayClient):
         def _get_transport(self):return httpx.MockTransport(respond)
-    reply=await Client(base_url='https://fixture.invalid',route='hd2ai-admin').complete(
+    reply=await Client(base_url='https://fixture.invalid',route='agcore-test').complete(
         messages=[GatewayMessage(role='user',content='fixture')],task_instructions='trusted',response_format={'type':'json_object'})
     assert reply.usage.total_tokens==15 and reply.finish_reason=='stop'
     assert requests[0]['task_instructions']=='trusted' and requests[0]['response_format']=={'type':'json_object'}
@@ -212,7 +212,7 @@ async def test_api_inventory_drives_entity_groups_and_checkpointed_coverage(tmp_
             return result
     repo,model,docs,o=setup(tmp_path,ApiModel())
     o.evidence_selector=ApiEvidenceSelector(o.planner.invoker,repo)
-    j=await o.create('a','hd2ai-admin','모든 API 설명',['doc_sdk']);await o.tasks[j['job_id']]
+    j=await o.create('a','agcore-test','모든 API 설명',['doc_sdk']);await o.tasks[j['job_id']]
     t=repo.load(j['job_id'])
     assert t.status=='completed' and len(t.inventory)==17
     assert len(t.verified_groups)==17 and all(n in t.answer for n in t.inventory)
@@ -229,7 +229,7 @@ async def test_planner_repairs_invalid_schema_and_keeps_error_checkpoint(tmp_pat
                 value=json.loads(reply.content);value['intent']='summarize';reply.content=json.dumps(value)
             return reply
     repo,model,docs,o=setup(tmp_path,InvalidFirst())
-    j=await o.create('a','hd2ai-admin','전체 요약',['doc_sdk']);await o.tasks[j['job_id']]
+    j=await o.create('a','agcore-test','전체 요약',['doc_sdk']);await o.tasks[j['job_id']]
     t=repo.load(j['job_id'])
     assert t.status=='completed' and t.planning_errors and 'intent' in t.planning_errors[0]
     assert any('previous_plan_validation_errors' in r['messages'][0].content for r in model.requests)
@@ -241,7 +241,7 @@ async def test_durable_run_handle_cancel_during_handoff(tmp_path, monkeypatch):
     from app.main import app
     from app.runtime.tasks.bootstrap import AnalysisServices
     from app.runtime.document_analysis import analysis_manager
-    monkeypatch.setenv("AGCORE_DURABLE_ANALYSIS_SERVICES", "hd2ai-admin")
+    monkeypatch.setenv("AGCORE_DURABLE_ANALYSIS_SERVICES", "agcore-test")
     class Hold(Model):
         async def complete(self,**kwargs):
             await asyncio.sleep(10)
@@ -250,7 +250,7 @@ async def test_durable_run_handle_cancel_during_handoff(tmp_path, monkeypatch):
     app.state.analysis_services=AnalysisServices(analysis_manager,o,repo.store)
     try:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app),base_url='http://test') as c:
-            h={'X-HD2Lab-User':'a','X-HD2Lab-Service':'hd2ai-admin'}
+            h={'X-HD2Lab-User':'a','X-HD2Lab-Service':'agcore-test'}
             r=await c.post('/api/v1/agent/runs',headers=h,json={'message':'요약','context_refs':['doc_sdk'],'session_id':'session-a'})
             job=r.json();run_id=job['run_id']
             assert (await c.get('/api/v1/agent/runs/'+run_id,headers=h)).json()['usage']['job_id']==job['job_id']
@@ -273,7 +273,7 @@ async def test_long_pasted_request_is_preserved_and_normalized_in_bounded_parts(
             return await super().complete(**kwargs)
     repo,model,docs,o=setup(tmp_path,LongInput())
     text='원문 자료 ' * 1000 + ' 모든 함수의 인자와 반환값을 설명해 주세요.'
-    job=await o.create('a','hd2ai-admin',text,['doc_sdk']);await o.tasks[job['job_id']]
+    job=await o.create('a','agcore-test',text,['doc_sdk']);await o.tasks[job['job_id']]
     task=repo.load(job['job_id'])
     assert task.status=='completed' and task.question==text and len(task.request_parts)>=2
     assert any('direct_actions' in r['messages'][0].content for r in model.requests)
@@ -282,7 +282,7 @@ async def test_long_pasted_request_is_preserved_and_normalized_in_bounded_parts(
 @pytest.mark.asyncio
 async def test_model_output_budget_adapts_to_remaining_context(tmp_path):
     repo,model,docs,o=setup(tmp_path)
-    t=Task(job_id='ana_'+'e'*32,owner_id='a',service_id='hd2ai-admin',question='x',created_at=time.time(),updated_at=time.time(),budget=BudgetLedger(deadline=time.time()+60))
+    t=Task(job_id='ana_'+'e'*32,owner_id='a',service_id='agcore-test',question='x',created_at=time.time(),updated_at=time.time(),budget=BudgetLedger(deadline=time.time()+60))
     repo.save(t)
     class Small:
         def __init__(self):self.maximum=None
@@ -294,7 +294,7 @@ async def test_model_output_budget_adapts_to_remaining_context(tmp_path):
 
 def test_api_completion_preserves_case_sensitive_source_symbols(tmp_path):
     from app.runtime.tasks.domain import Evidence
-    t=Task(job_id='ana_'+'f'*32,owner_id='a',service_id='hd2ai-admin',question='API',document_ids=['doc_sdk'],created_at=0,updated_at=0,budget=BudgetLedger(deadline=99999999999))
+    t=Task(job_id='ana_'+'f'*32,owner_id='a',service_id='agcore-test',question='API',document_ids=['doc_sdk'],created_at=0,updated_at=0,budget=BudgetLedger(deadline=99999999999))
     t.apply_plan(Plan(objective='API',intent='extract',scope='all',required_outputs=['API'],completion_criteria=['API']))
     t.entries=[{'doc_id':'doc_sdk','chunk_id':'chk_0'}];t.selected_keys=['doc_sdk/chk_0']
     t.evidence['doc_sdk/chk_0']=Evidence(key='doc_sdk/chk_0',doc_id='doc_sdk',chunk_id='chk_0',content_hash='hash',content='Function0()')

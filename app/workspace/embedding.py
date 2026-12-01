@@ -272,7 +272,7 @@ class GatewayEmbeddingProvider:
         capability: Optional[Dict[str, Any]] = None,
     ) -> None:
         self.base_url = (settings.embedding_gateway_url or "").strip().rstrip("/")
-        self.route = (settings.embedding_gateway_route or "hd2ai-admin").strip()
+        self.route = (settings.embedding_gateway_route or "").strip()  # WO-R3.2: no built-in route
         self.token = settings.embedding_gateway_token or ""
         self.batch_size = max(1, min(int(settings.embedding_batch_size), GATEWAY_MAX_BATCH))
         self.max_input_tokens = int(settings.embedding_max_input_tokens)
@@ -292,6 +292,8 @@ class GatewayEmbeddingProvider:
     def _why_unavailable(self) -> Optional[str]:
         if not self.base_url:
             return "gateway_url_not_configured"
+        if not self.route:
+            return "gateway_route_not_configured"
         if not self.token:
             return "gateway_token_not_configured"
         if not self.model_id:

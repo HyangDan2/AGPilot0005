@@ -642,6 +642,11 @@ def _capability_chain(request: PlannerRequest, capabilities: Sequence[str]) -> L
         # binding is explicit so the runtime's scope check still sees the value.
         if capability.startswith("workspace.") and "workspace_id" not in bindings:
             bindings["workspace_id"] = "$scope.workspace_id"
+        # WO-R3.2: as in the document pipeline, a search without an explicit query searches
+        # for the request itself (it failed with missing_parameter: 'query' on the real stack).
+        if capability == "workspace.rag.search":
+            bindings.setdefault("query", "$request.query")
+            bindings.setdefault("limit", 5)
         step = PlanStep(
             step_id=f"s{index}_{_step_key(capability)}",
             name=f"Run {capability}",
@@ -978,6 +983,89 @@ _LLM_SYSTEM_PROMPT = (
 )
 
 
+_OFFICE_METHODS = {
+    "workspace.rag.search": "workspace_rag_search",
+    "office.xlsx.analyze": "xlsx_analyze",
+    "office.docx.compare": "docx_compare",
+    "office.pptx.generate": "pptx_generate",
+    "workspace.file.write": "workspace_file_write",
+}
+
+
+def _office_parameters(capability: str) -> Dict[str, Any]:
+    """Parameter names of an office-adapter capability, read from its abstract signature."""
+    import inspect
+
+    method_name = _OFFICE_METHODS.get(capability)
+    if not method_name:
+        return {}
+    from app.workflow.office_adapter import OfficeCapabilityAdapter
+
+    required, optional = [], []
+    for name, parameter in inspect.signature(getattr(OfficeCapabilityAdapter, method_name)).parameters.items():
+        if name == "self" or parameter.kind in (parameter.VAR_KEYWORD, parameter.VAR_POSITIONAL):
+            continue
+        (required if parameter.default is parameter.empty else optional).append(name)
+    return {"required_parameters": required, "optional_parameters": optional,
+            "note": "input_bindings may use only these parameter names"}
+
+
+# Step-level PlanStep fields a model sometimes writes inside input_bindings.
+_STEP_FIELDS = ("output_key", "depends_on", "parallel_group", "approval_required", "max_retries",
+                "timeout_seconds", "condition", "tool_name", "skill_name", "name", "step_id")
+
+
+def _conform_office_bindings(raw: Mapping[str, Any], capability: str, index: int) -> Tuple[Mapping[str, Any], List[str]]:
+    """Hold a model step's ``input_bindings`` to the office adapter's real parameters.
+
+    Found on the production Beta route: the model put the step field ``output_key`` inside the
+    bindings of ``workspace.file.write``; the adapter refused the call (invalid_parameters), the
+    replan dropped the write and the requested file was never produced. A misplaced step field
+    is lifted to the step, any other unknown name is dropped (the adapter would refuse it) and
+    recorded in the plan notes, and a missing required parameter rejects the model plan.
+    """
+    params = _office_parameters(capability)
+    bindings = raw.get("input_bindings")
+    if not params or not isinstance(bindings, Mapping):
+        return raw, []
+    allowed = set(params["required_parameters"]) | set(params["optional_parameters"])
+    try:  # the runtime adapter also accepts aliases (doc_id); never drop one it would take
+        import inspect
+
+        from app.workflow.office_adapter import RuntimeOfficeAdapter
+
+        method = getattr(RuntimeOfficeAdapter, _OFFICE_METHODS[capability])
+        allowed |= {name for name, p in inspect.signature(method).parameters.items()
+                    if name != "self" and p.kind not in (p.VAR_KEYWORD, p.VAR_POSITIONAL)}
+    except Exception:  # noqa: BLE001 - the abstract signature stays authoritative
+        pass
+    step = dict(raw)
+    kept: Dict[str, Any] = {}
+    notes: List[str] = []
+    for key, value in bindings.items():
+        if key in allowed:
+            kept[key] = value
+        elif key in _STEP_FIELDS:
+            if step.get(key) in (None, "", [], ()):
+                step[key] = value
+            notes.append(f"step#{index} {capability}: moved {key} out of input_bindings")
+        else:
+            notes.append(f"step#{index} {capability}: dropped unknown parameter {key}")
+    missing = [name for name in params["required_parameters"] if name not in kept]
+    if missing:
+        raise LLMPlannerError("llm_plan_step_invalid", f"step#{index} {capability}: missing {', '.join(missing)}")
+    step["input_bindings"] = kept
+    return step, notes
+
+
+def _response_text(exc: BaseException) -> str:
+    response = getattr(exc, "response", None)
+    try:
+        return (response.text if response is not None else "") or str(exc)
+    except Exception:  # noqa: BLE001 - a streamed body that was never read
+        return str(exc)
+
+
 def _llm_error_code(exc: BaseException) -> str:
     if isinstance(exc, PlannerError):
         return exc.code
@@ -1026,6 +1114,11 @@ class LLMPlannerAdapter:
         for capability in capabilities:
             spec = specs.get(capability)
             entry: Dict[str, Any] = {"capability": capability}
+            if spec is None:
+                # WO-R3.2: the five Office/workspace capabilities run through the office adapter,
+                # not the tool registry, so the model got bare names and invented parameters
+                # (document_filter) on the real stack. Their contract is the adapter signature.
+                entry.update(_office_parameters(capability))
             if spec is not None:
                 entry.update({
                     "tool": spec.qualified_name,
@@ -1079,10 +1172,29 @@ class LLMPlannerAdapter:
             "max_tokens": self.max_tokens,
             "timeout_seconds": self.timeout_seconds,
             "response_format": {"type": "json_object"},
+            # WO-R3.2: a route in system_prompt_mode=override (HD2AI Beta) drops caller system
+            # messages, so the model never saw the planner contract and answered with a single
+            # tool call (llm_plan_without_steps on the real model). The contract travels in the
+            # Gateway's task-instruction channel, without the chat persona.
+            "task_instructions": getattr(messages[0], "content", None),
+            "include_persona": False,
+            # A route with reasoning on (production HD2AI Beta) spent the plan's output budget on
+            # thinking and the Gateway answered 422 output_limit. The plan is a structured JSON
+            # answer, so it is requested without reasoning whatever the route's default is.
+            "reasoning_effort": "off",
         }
         self.calls += 1
         try:
-            reply = await self.gateway.complete(**kwargs)
+            try:
+                reply = await self.gateway.complete(**kwargs)
+            except Exception as exc:  # noqa: BLE001
+                # A route that does not accept task instructions answers 422
+                # invalid_task_instructions: fall back to the plain system message.
+                if "invalid_task_instructions" not in _response_text(exc):
+                    raise
+                kwargs.pop("task_instructions")
+                kwargs.pop("include_persona")
+                reply = await self.gateway.complete(**kwargs)
         except TypeError:
             # Minimal gateway doubles may not accept every optional keyword.
             reply = await self.gateway.complete(messages=messages)
@@ -1143,6 +1255,7 @@ class LLMPlannerAdapter:
 
         granted = set(str(capability) for capability in available_capabilities)
         steps: List[PlanStep] = []
+        conformed: List[str] = []
         for index, raw in enumerate(raw_steps, start=1):
             if not isinstance(raw, Mapping):
                 raise LLMPlannerError("llm_plan_step_invalid", f"step#{index}")
@@ -1151,6 +1264,8 @@ class LLMPlannerAdapter:
                 raise LLMPlannerError(
                     "llm_plan_capability_denied", f"{capability or '<none>'} not granted",
                 )
+            raw, notes = _conform_office_bindings(raw, capability, index)
+            conformed.extend(notes)
             try:
                 steps.append(PlanStep(
                     step_id=str(raw.get("step_id") or f"s{index}"),
@@ -1179,7 +1294,7 @@ class LLMPlannerAdapter:
                 max_steps=int(max_steps),
                 max_retries=int(max_retries),
                 replan_on_failure=bool((request.budget or {}).get("replan_on_failure", True)),
-                notes=("source=llm_planner",),
+                notes=("source=llm_planner", *conformed),
             )
         except PlannerError as exc:
             # The deterministic planner's own DAG/budget codes are reported as one model-plan

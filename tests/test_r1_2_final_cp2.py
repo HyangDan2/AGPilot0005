@@ -54,20 +54,20 @@ async def test_ng_02_real_ai_gateway_client_http_fixture_usage(tmp_path):
         )
 
     transport = httpx.MockTransport(handler)
-    gw = AIGatewayClient(base_url="http://mock-gw", route="hd2ai-admin", token="tok-123", mock_mode=False)
+    gw = AIGatewayClient(base_url="http://mock-gw", route="agcore-test", token="tok-123", mock_mode=False)
     gw._get_transport = lambda: transport  # type: ignore[method-assign]
 
     store = TrajectoryEventStore(tmp_path / "ng02.db")
     tlogger = TrajectoryLogger(store, clock=MockClock())
     constraints = ConstraintSpec.from_runtime(
-        service_id="hd2ai-admin", owner_id="alice", authenticated=True,
+        service_id="agcore-test", owner_id="alice", authenticated=True,
         allowed_tools=[], max_steps=3, max_tool_calls=0,
         time_budget_seconds=30.0, context_budget_tokens=4000, check_live_tool_policy=False,
     )
 
     async def run_one(rid: str, msg: str, stream: bool):
         st = AgentState(
-            run_id=rid, service_id="hd2ai-admin", owner_id="alice", authenticated=True,
+            run_id=rid, service_id="agcore-test", owner_id="alice", authenticated=True,
             messages=[GatewayMessage(role="user", content=msg)],
             max_steps=3, max_tool_calls=0, status="running", stream=stream,
             custom_client=gw,
@@ -109,7 +109,7 @@ async def test_ng_04_zero_budget_blocks_handler_execution():
         input_budget_tokens=4000,
         remaining_input_tokens=0,
         constraints=ConstraintSpec.from_runtime(
-            service_id="hd2ai-admin", owner_id="alice", authenticated=True,
+            service_id="agcore-test", owner_id="alice", authenticated=True,
             allowed_tools=["budget.probe"], max_steps=3, max_tool_calls=3,
             time_budget_seconds=10.0, context_budget_tokens=4000, check_live_tool_policy=False,
         ),
@@ -143,14 +143,14 @@ async def test_ng_05_feedback_fail_closed_503_when_dedup_index_missing(tmp_path,
         constraints={}, chosen_action="CALL_MODEL", proposed_parameters={},
         behavior_policy_version="agpolicy-r1-v1", config_digest="1111",
         action_probability=None, validator_result={"accepted": True},
-        owner_id="alice", service_id="hd2ai-admin", tenant_id="default_tenant",
+        owner_id="alice", service_id="agcore-test", tenant_id="default_tenant",
     )
     monkeypatch.setattr("app.api.agent.get_trajectory_logger", lambda: tlogger)
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         r = await client.post(
             "/api/v1/agent/runs/run-ng05-1/feedback",
-            headers={"X-HD2Lab-User": "alice", "X-HD2Lab-Service": "hd2ai-admin"},
+            headers={"X-HD2Lab-User": "alice", "X-HD2Lab-Service": "agcore-test"},
             json={"feedback_type": "thumbs_up"},
         )
         assert r.status_code == 503
@@ -180,20 +180,20 @@ async def test_ng_07_bounded_session_tombstone_410_and_404(monkeypatch):
     import time as _time
     now_ts = _time.time()
     local_runner = AgentRunner(finished_session_ttl_seconds=0.05, max_finished_sessions=2)
-    sess = await local_runner.create_run(AgentRunRequest(message="hi", stream=False), owner_id="alice", service_id="hd2ai-admin")
+    sess = await local_runner.create_run(AgentRunRequest(message="hi", stream=False), owner_id="alice", service_id="agcore-test")
     sess.state.status = "completed"
     sess.finished_at = now_ts - 10.0  # expired 10s ago
     local_runner.evict_expired_sessions(now=now_ts)
 
     # Owner lookup -> SESSION_EXPIRED (410); other user -> SESSION_NOT_FOUND (404)
-    s_own, code_own = local_runner.lookup_session(sess.state.run_id, owner_id="alice", service_id="hd2ai-admin")
+    s_own, code_own = local_runner.lookup_session(sess.state.run_id, owner_id="alice", service_id="agcore-test")
     assert s_own is None and code_own == "SESSION_EXPIRED"
 
-    s_other, code_other = local_runner.lookup_session(sess.state.run_id, owner_id="bob", service_id="hd2ai-admin")
+    s_other, code_other = local_runner.lookup_session(sess.state.run_id, owner_id="bob", service_id="agcore-test")
     assert s_other is None and code_other == "SESSION_NOT_FOUND"
 
     # Active running session MUST NOT be evicted
-    active = await local_runner.create_run(AgentRunRequest(message="still running", stream=False), owner_id="alice", service_id="hd2ai-admin")
+    active = await local_runner.create_run(AgentRunRequest(message="still running", stream=False), owner_id="alice", service_id="agcore-test")
     active.state.status = "running"
     local_runner.evict_expired_sessions(now=999999.0)
     assert local_runner.get_session(active.state.run_id) is not None
@@ -221,17 +221,17 @@ def test_ng_08_dirty_set_persistence_and_training_export_filter(tmp_path):
         constraints={}, chosen_action="CALL_MODEL", proposed_parameters={},
         behavior_policy_version="agpolicy-r1-v1", config_digest="1111",
         action_probability=None, validator_result={"accepted": True},
-        owner_id="alice", service_id="hd2ai-admin",
+        owner_id="alice", service_id="agcore-test",
     )
     tlogger_sync.log_action(
         trajectory_id="traj-dirty-1", run_id="run-dirty-1", decision_id="dec-d1", action_id="act-d1",
         executed_action="CALL_MODEL", executed_parameters={}, fallback_applied=False,
-        owner_id="alice", service_id="hd2ai-admin",
+        owner_id="alice", service_id="agcore-test",
     )
     tlogger_sync.log_outcome(
         trajectory_id="traj-dirty-1", run_id="run-dirty-1", decision_id="dec-d1", action_id="act-d1",
         outcome="success", next_state_features={}, terminal_status="completed",
-        owner_id="alice", service_id="hd2ai-admin",
+        owner_id="alice", service_id="agcore-test",
     )
 
     rec = store.reconstruct_trajectory(trajectory_id="traj-dirty-1")

@@ -35,7 +35,7 @@ async def test_qa_r1_01_validated_action_direct_instantiation_blocked():
             validated_tool_calls=(),
             actual_call_count=0,
             scope_owner_id="attacker",
-            scope_service_id="hd2ai-admin",
+            scope_service_id="agcore-test",
             budget_reservation=0,
             deadline_monotonic=999999.0,
             fallback_applied=False,
@@ -52,7 +52,7 @@ async def test_qa_r1_01_and_02_only_validated_tool_calls_execute_and_forged_coun
 
     validator = ActionValidator()
     constraints = ConstraintSpec.from_runtime(
-        service_id="hd2ai-admin",
+        service_id="agcore-test",
         owner_id="alice",
         authenticated=True,
         allowed_tools=["system.echo"],
@@ -68,7 +68,7 @@ async def test_qa_r1_01_and_02_only_validated_tool_calls_execute_and_forged_coun
     ]
     sv = StateView(
         run_id="run-va-1",
-        service_id="hd2ai-admin",
+        service_id="agcore-test",
         step_count=1,
         tool_call_count=0,
         elapsed_seconds=0.5,
@@ -143,7 +143,7 @@ async def test_qa_r1_01_and_02_only_validated_tool_calls_execute_and_forged_coun
     tlogger = TrajectoryLogger(store, clock=clock)
     state = AgentState(
         run_id="run-va-exec-1",
-        service_id="hd2ai-admin",
+        service_id="agcore-test",
         owner_id="alice",
         messages=[GatewayMessage(role="user", content="echo test")],
         max_steps=5,
@@ -172,9 +172,9 @@ async def test_qa_r1_03_and_04_trajectory_isolation_and_feedback_integrity(tmp_p
         decision_id="dec-alice-1",
         step_index=1,
         decision_type="step_action",
-        state_features={"owner_id": "alice", "service_id": "hd2ai-admin"},
+        state_features={"owner_id": "alice", "service_id": "agcore-test"},
         allowed_actions=["CALL_MODEL"],
-        constraints={"service_id": "hd2ai-admin", "owner_id": "alice"},
+        constraints={"service_id": "agcore-test", "owner_id": "alice"},
         chosen_action="CALL_MODEL",
         proposed_parameters={},
         behavior_policy_version="agpolicy-r1-v1",
@@ -182,7 +182,7 @@ async def test_qa_r1_03_and_04_trajectory_isolation_and_feedback_integrity(tmp_p
         action_probability=None,
         validator_result={"accepted": True},
         owner_id="alice",
-        service_id="hd2ai-admin",
+        service_id="agcore-test",
         tenant_id="default_tenant",
     )
     monkeypatch.setattr("app.api.agent.get_trajectory_logger", lambda: tlogger)
@@ -191,14 +191,14 @@ async def test_qa_r1_03_and_04_trajectory_isolation_and_feedback_integrity(tmp_p
         # 1) Another user (bob) blocked from reading alice's trajectory
         r_other = await client.get(
             "/api/v1/agent/runs/run-alice0001/trajectory",
-            headers={"X-HD2Lab-User": "bob", "X-HD2Lab-Service": "hd2ai-admin"},
+            headers={"X-HD2Lab-User": "bob", "X-HD2Lab-Service": "agcore-test"},
         )
         assert r_other.status_code in (403, 404)
 
         # 2) Non-existent run blocked from feedback creation
         r_missing_run = await client.post(
             "/api/v1/agent/runs/run-doesnotexist/feedback",
-            headers={"X-HD2Lab-User": "alice", "X-HD2Lab-Service": "hd2ai-admin"},
+            headers={"X-HD2Lab-User": "alice", "X-HD2Lab-Service": "agcore-test"},
             json={"feedback_type": "thumbs_up"},
         )
         assert r_missing_run.status_code == 404
@@ -206,7 +206,7 @@ async def test_qa_r1_03_and_04_trajectory_isolation_and_feedback_integrity(tmp_p
         # 3) Non-existent decision_id blocked
         r_bad_dec = await client.post(
             "/api/v1/agent/runs/run-alice0001/feedback",
-            headers={"X-HD2Lab-User": "alice", "X-HD2Lab-Service": "hd2ai-admin"},
+            headers={"X-HD2Lab-User": "alice", "X-HD2Lab-Service": "agcore-test"},
             json={"feedback_type": "thumbs_up", "decision_id": "dec-forged-999"},
         )
         assert r_bad_dec.status_code == 422
@@ -214,7 +214,7 @@ async def test_qa_r1_03_and_04_trajectory_isolation_and_feedback_integrity(tmp_p
         # 4) Cross-run trajectory_id blocked
         r_bad_traj = await client.post(
             "/api/v1/agent/runs/run-alice0001/feedback",
-            headers={"X-HD2Lab-User": "alice", "X-HD2Lab-Service": "hd2ai-admin"},
+            headers={"X-HD2Lab-User": "alice", "X-HD2Lab-Service": "agcore-test"},
             json={"feedback_type": "thumbs_up", "trajectory_id": "traj-other-run"},
         )
         assert r_bad_traj.status_code == 422
@@ -222,7 +222,7 @@ async def test_qa_r1_03_and_04_trajectory_isolation_and_feedback_integrity(tmp_p
         # 5) Another user (bob) blocked from submitting feedback on alice's run
         r_bob_fb = await client.post(
             "/api/v1/agent/runs/run-alice0001/feedback",
-            headers={"X-HD2Lab-User": "bob", "X-HD2Lab-Service": "hd2ai-admin"},
+            headers={"X-HD2Lab-User": "bob", "X-HD2Lab-Service": "agcore-test"},
             json={"feedback_type": "thumbs_down"},
         )
         assert r_bob_fb.status_code in (403, 404)
@@ -230,7 +230,7 @@ async def test_qa_r1_03_and_04_trajectory_isolation_and_feedback_integrity(tmp_p
         # 6) Owner (alice) succeeds; server normalizes reward_signal (ignores arbitrary weight)
         r_ok = await client.post(
             "/api/v1/agent/runs/run-alice0001/feedback",
-            headers={"X-HD2Lab-User": "alice", "X-HD2Lab-Service": "hd2ai-admin"},
+            headers={"X-HD2Lab-User": "alice", "X-HD2Lab-Service": "agcore-test"},
             json={"feedback_type": "thumbs_up", "reward_signal": 0.123, "decision_id": "dec-alice-1"},
         )
         assert r_ok.status_code == 201
@@ -239,7 +239,7 @@ async def test_qa_r1_03_and_04_trajectory_isolation_and_feedback_integrity(tmp_p
         # 7) Duplicate feedback blocked (409)
         r_dup = await client.post(
             "/api/v1/agent/runs/run-alice0001/feedback",
-            headers={"X-HD2Lab-User": "alice", "X-HD2Lab-Service": "hd2ai-admin"},
+            headers={"X-HD2Lab-User": "alice", "X-HD2Lab-Service": "agcore-test"},
             json={"feedback_type": "thumbs_up", "decision_id": "dec-alice-1"},
         )
         assert r_dup.status_code == 409
@@ -306,7 +306,7 @@ async def test_qa_r1_07_and_08_hard_deadline_and_terminal_fence(tmp_path):
             return "too late", None, "stop"
 
     constraints = ConstraintSpec.from_runtime(
-        service_id="hd2ai-admin",
+        service_id="agcore-test",
         owner_id="alice",
         authenticated=True,
         allowed_tools=[],
@@ -318,7 +318,7 @@ async def test_qa_r1_07_and_08_hard_deadline_and_terminal_fence(tmp_path):
     )
     state = AgentState(
         run_id="run-deadline-1",
-        service_id="hd2ai-admin",
+        service_id="agcore-test",
         owner_id="alice",
         messages=[GatewayMessage(role="user", content="slow")],
         max_steps=3,
@@ -338,7 +338,7 @@ async def test_qa_r1_07_and_08_hard_deadline_and_terminal_fence(tmp_path):
 @pytest.mark.asyncio
 async def test_qa_r1_09_auth_and_secret_fail_closed(monkeypatch):
     # 1) ConstraintSpec.authenticated default MUST be False (fail-closed)
-    c_default = ConstraintSpec(service_id="hd2ai-admin", owner_id="u1")
+    c_default = ConstraintSpec(service_id="agcore-test", owner_id="u1")
     assert c_default.authenticated is False
 
     # 2) No hardcoded production AGTools token in app/config.py

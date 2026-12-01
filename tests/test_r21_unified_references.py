@@ -436,7 +436,7 @@ async def test_workspace_and_attachment_pdfs_are_cited_in_one_answer(monkeypatch
             json={"message": "check", "conversation_id": "other", "context_refs": [attachment]},
         )
         assert foreign.status_code == 422
-        admin_headers = _proxy_headers(service="hd2ai-admin")
+        admin_headers = _proxy_headers(service="agcore-test")
         admin_upload = await client.post(
             "/api/v1/conversations/mixed/attachments",
             headers=admin_headers,
