@@ -130,6 +130,23 @@ def render_capabilities(scope: ExecutionScope = Depends(_scope)) -> Dict[str, An
         return {"preview": [], "pdf": {"available": False}, "unavailable": exc.detail}
 
 
+@router.post("/render/preview")
+async def render_upload_preview(request: Request, scope: ExecutionScope = Depends(_scope)) -> Dict[str, Any]:
+    """WP-12: structured preview of an uploaded DOCX/XLSX/PPTX (a browser-local example). Nothing is stored."""
+    from app.core.http_uploads import parse_multipart_upload
+
+    content_type = request.headers.get("content-type", "")
+    if content_type.partition(";")[0].strip().lower() != "multipart/form-data":
+        raise HTTPException(415, {"code": "multipart_required", "message": "upload the file as multipart/form-data"})
+    body = await request.body()
+    if len(body) > MAX_RENDER_BYTES + 64 * 1024:
+        raise HTTPException(413, {"code": "input_too_large", "message": "the file is larger than 20 MiB"})
+    filename, mime, data, _ = parse_multipart_upload(content_type, body, single_file=True)
+    if not data or PurePosixPath(filename or "").suffix.lower() not in OFFICE:
+        raise HTTPException(415, {"code": "unsupported_media_type", "message": "structured preview supports DOCX, XLSX and PPTX"})
+    return _call("POST", "/render/preview", scope, files={"file": (filename, data, mime or "application/octet-stream")}).json()
+
+
 @router.post("/render/pdf")
 def render_pdf(payload: Dict[str, Any] = Body(...), scope: ExecutionScope = Depends(_scope)) -> Response:
     fmt = str(payload.get("format") or "").lower()

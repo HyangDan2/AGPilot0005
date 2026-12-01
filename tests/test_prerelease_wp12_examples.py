@@ -122,3 +122,12 @@ def test_register_and_delete_example(api):
     assert client.post("/api/v1/document-examples", files={"file": ("a.pdf", b"%PDF")}).status_code == 415
     assert client.delete("/api/v1/document-examples/kd_123").status_code == 204
     assert client.delete("/api/v1/document-examples/..%2Fx").status_code == 404
+
+
+def test_upload_preview_is_forwarded_and_not_stored(api):
+    client, calls = api
+    response = client.post("/api/v1/render/preview", files={"file": ("a.docx", b"PK\x03\x04docx", "application/octet-stream")})
+    assert response.status_code == 200 and response.json()["kind"] == "docx"
+    assert [c.url.path for c in calls][-1].endswith("/render/preview")
+    assert not any(c.url.path.endswith("/knowledge/documents") for c in calls)
+    assert client.post("/api/v1/render/preview", files={"file": ("a.txt", b"x")}).status_code == 415
