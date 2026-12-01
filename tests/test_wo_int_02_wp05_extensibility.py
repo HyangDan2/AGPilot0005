@@ -26,6 +26,8 @@ from typing import Any, Dict, List
 import httpx
 import pytest
 
+from tests.conftest import only_with_sandbox, only_without_sandbox
+
 pytest_plugins = ("qualification.wp0507_plugin",)
 
 from qualification.helpers import raise_for_status
@@ -1015,6 +1017,7 @@ class _RedirectingClient:
 
 
 class TestWp05McpSandboxAndFilesystemIsolation:
+    @only_without_sandbox
     def test_this_host_has_no_read_confining_sandbox(self):
         capability = probe_sandbox(refresh=True)
         assert capability.platform == "linux"
@@ -1023,6 +1026,7 @@ class TestWp05McpSandboxAndFilesystemIsolation:
         with pytest.raises(MCPSecurityError):
             build_sandboxed_argv(capability, "/usr/bin/python3", ["x.py"], workdir="/workspace/tmp")
 
+    @only_without_sandbox
     async def test_stdio_without_an_explicit_opt_in_is_refused_before_spawning(self):
         from app.workflow.transport import StdioMCPClient, MCPTransportError
 
@@ -1040,6 +1044,7 @@ class TestWp05McpSandboxAndFilesystemIsolation:
             await manager.connect("wp05blocked")
         assert manager.state("wp05blocked").value == "degraded"
 
+    @only_without_sandbox
     def test_production_refuses_even_the_test_opt_in(self, monkeypatch):
         from app.config import settings
         from app.workflow.transport import StdioMCPClient, MCPTransportError
@@ -1058,7 +1063,10 @@ class TestWp05McpSandboxAndFilesystemIsolation:
     def test_child_process_reads_only_a_minimal_allowlist(self):
         exposed = sandbox_read_paths(sys.executable)
         joined = "\n".join(exposed)
-        assert str(REPO_ROOT) not in joined
+        # The interpreter's own venv may live inside the checkout (CI, the Pi QA tree); only
+        # that venv may be exposed, never the repository itself.
+        venv = str(Path(sys.prefix).resolve())
+        assert all(path == venv or not path.startswith(str(REPO_ROOT)) for path in exposed), exposed
         assert str(REPO_ROOT / "data") not in joined
         assert "/etc/resolv.conf" in joined  # a launcher genuinely needs name resolution
         assert "/etc/ssl/certs" in joined

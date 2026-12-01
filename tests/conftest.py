@@ -111,3 +111,20 @@ def configured(tmp_path, monkeypatch):
     from app.canvas.service import reset_canvas_service
 
     reset_canvas_service()
+
+
+# WO-R3.1 WO-07: tests that describe one host class run only there; each class has its own tests.
+def _host_confines_reads() -> bool:
+    try:
+        from app.workflow.isolation import probe_sandbox
+
+        return bool(probe_sandbox(refresh=True).confines_reads)
+    except Exception:  # pragma: no cover - probe failure means "no sandbox"
+        return False
+
+
+SANDBOX_HOST = _host_confines_reads()
+only_without_sandbox = pytest.mark.skipif(
+    SANDBOX_HOST, reason="host has a read-confining sandbox (bwrap); covered by the sandbox-host tests")
+only_with_sandbox = pytest.mark.skipif(
+    not SANDBOX_HOST, reason="needs a read-confining sandbox (Linux bwrap/unshare)")

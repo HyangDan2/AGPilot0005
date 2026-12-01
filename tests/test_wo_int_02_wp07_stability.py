@@ -432,6 +432,7 @@ class TestWp07GatewayFailureModes:
         gateway_root = str(GATEWAY_ROOT)
         _sys.path.insert(0, gateway_root)
         try:
+            pytest.importorskip("engine", reason="needs the AI Gateway (AGPilot0010) on sys.path")
             from engine import EngineError as _EngineError, budget as _budget
 
             with pytest.raises(_EngineError) as excinfo:

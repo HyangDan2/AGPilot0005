@@ -324,9 +324,18 @@ class StdioMCPClient:
         env = sanitize_child_env(self._env, extra_allow=self._env_allowlist)
         if capability.confines_reads:
             try:
+                # WO-R3.1 WO-07: the server's own script(s) named in its configured command must be
+                # readable inside the sandbox (otherwise python exits 2 with "can't open file").
+                # A script under a protected path is refused by sandbox_read_paths, by name.
+                scripts = tuple(
+                    os.path.realpath(os.path.join(workdir, a) if not os.path.isabs(a) else a)
+                    for a in argv[1:]
+                    if isinstance(a, str) and not a.startswith("-")
+                    and os.path.isfile(os.path.join(workdir, a) if not os.path.isabs(a) else a)
+                )
                 launch = build_sandboxed_argv(
                     capability, executable, argv[1:], workdir=workdir, allow_network=self._allow_network,
-                    read_only_paths=self._read_only_paths, protected=self._protected_paths,
+                    read_only_paths=tuple(self._read_only_paths or ()) + scripts, protected=self._protected_paths,
                 )
             except MCPSecurityError as exc:
                 raise MCPTransportError(exc.code, str(exc)) from exc
