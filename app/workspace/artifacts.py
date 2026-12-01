@@ -37,6 +37,22 @@ OFFICE_MIME = {
 }
 
 
+import re
+
+# A reader's display of a spreadsheet formula ("=B2/C2 -> 1.2", "=B2/C2 -> ∅"): content copied from
+# a read, not data. Rebuilding an existing workbook from it loses formulas, types and sheet names.
+_READ_DISPLAY = re.compile(r"^=.+\s->\s")
+_NUMBER = re.compile(r"^-?(0|[1-9]\d*)(\.\d+)?$")
+
+
+def _cell(value):
+    """Spreadsheet numbers stay numbers ("120" -> 120); codes like "007" stay text."""
+    if isinstance(value, str) and _NUMBER.match(value.strip()):
+        text = value.strip()
+        return float(text) if "." in text else int(text)
+    return value
+
+
 class ArtifactError(Exception):
     def __init__(self, code: str, message: str, **context: Any) -> None:
         super().__init__(message)
@@ -66,6 +82,17 @@ class ArtifactLifecycle:
                overwrite: bool = False, confirm_overwrite: bool = False) -> Dict[str, Any]:
         rel = self._rel(path)
         mime = office_mime(rel)
+        for block in blocks:
+            for row in block.get("rows") or []:
+                if any(isinstance(v, str) and _READ_DISPLAY.match(v) for v in row):
+                    raise ArtifactError(
+                        "use_update_document",
+                        "these cells are a read display of formulas; to change an existing workbook use "
+                        "workspace_update_document (output_path keeps the original)",
+                        path=rel,
+                    )
+        if rel.lower().endswith(".xlsx"):
+            blocks = [{**b, "rows": [[_cell(v) for v in row] for row in b.get("rows") or []]} for b in blocks]
         existing = self._find_rel(workspace_id, scope, rel)
         self._guard_target(existing, rel, overwrite, confirm_overwrite)
         tenant, owner = self._identity(scope)

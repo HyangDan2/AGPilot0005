@@ -43,6 +43,10 @@ from app.workspace.textutil import estimate_tokens
 
 TOOL_MANIFEST_VERSION = "r2-w/v1+a02+uat01+r31"  # WO-R3.1: office artifact lifecycle
 
+_BINARY_DOCUMENT_SUFFIXES = frozenset({
+    ".docx", ".xlsx", ".pptx", ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".zip",
+})
+
 READ_TOOLS = (
     "workspace_list_files",
     "workspace_find_files",
@@ -302,7 +306,8 @@ TOOL_MANIFEST: Dict[str, Any] = {
             "name": "workspace_create_document",
             "purpose": "write",
             "description": (
-                "DOCX·XLSX·PPTX 문서를 만들어 워크스페이스에 저장합니다(path 확장자로 형식 결정). 저장 후 다시 읽어 "
+                "새 DOCX·XLSX·PPTX 문서를 만들어 워크스페이스에 저장합니다(path 확장자로 형식 결정). 기존 파일을 바꾸거나 "
+                "수정본을 만들 때는 쓰지 말고 workspace_update_document를 쓰세요(시트·수식·서식 보존). 저장 후 다시 읽어 "
                 "해시가 같을 때만 saved=true를 반환합니다. saved가 true가 아니면 저장되지 않은 것입니다. "
                 "같은 경로의 기존 파일은 사용자 승인(overwrite+confirm_overwrite)이 필요합니다."
             ),
@@ -339,7 +344,8 @@ TOOL_MANIFEST: Dict[str, Any] = {
             "description": (
                 "기존 DOCX·XLSX·PPTX를 연산 단위로 수정합니다(replace_text, insert_paragraph, set_cell, set_range, "
                 "add_sheet, add_chart, add_slide, delete_slide, move_slide, add_table). 변경하지 않은 요소는 보존되고, "
-                "적용하지 못한 연산은 skipped로 알려 줍니다. 원본을 지키려면 output_path로 새 파일에 저장하세요. "
+                "적용하지 못한 연산은 skipped로 알려 줍니다. '수정해서 다른 이름으로 저장'은 이 도구에 output_path를 주세요"
+                "(원본은 그대로 남습니다). "
                 "같은 경로에 덮어쓰려면 사용자 승인(overwrite+confirm_overwrite)이 필요합니다."
             ),
             "input_schema": _schema(
@@ -1044,6 +1050,14 @@ class WorkspaceToolAdapter:
         content = arguments.get("content")
         if not isinstance(content, str):
             raise ValueError("content must be a string")
+        # WO-R3.1 WO-04: a text write can never produce a valid Office/PDF/image file. Live R31-05:
+        # after a refused rebuild the model wrote CSV-like text into sales-v2.xlsx (not a zip).
+        suffix = PurePosixPath(rel).suffix.lower()
+        if suffix in _BINARY_DOCUMENT_SUFFIXES:
+            raise WorkspaceFailure(
+                WorkspaceErrorCode.INVALID_REQUEST, path=rel, reason="binary_format_requires_document_tool",
+                use="workspace_update_document" if self._find_rel(workspace_id, context.scope, rel) else "workspace_create_document",
+            )
         existing = self._find_rel(workspace_id, context.scope, rel)
         if existing is not None and existing.kind is FileKind.FOLDER:
             raise WorkspaceFailure(WorkspaceErrorCode.INVALID_PATH, path=rel, reason="is_a_folder")

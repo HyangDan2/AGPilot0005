@@ -156,3 +156,31 @@ def test_stale_revision_and_nothing_applied_are_reported_not_saved(office):
                  operations=[{"op": "set_cell", "sheet": "Sheet1", "cell": "Z9", "value": 1}])
     assert none["error"]["context"]["reason"] == "no_change_applied"
     assert none["error"]["context"]["skipped"] == ["set_cell Sheet1!Z9: sheet locked"]
+
+
+def test_rebuilding_a_workbook_from_a_read_display_is_refused(office):
+    """Live R31-05: the model re-created sales-v2.xlsx from read text; formulas became "=B2/C2 -> ∅",
+    numbers became strings and the sheet name was lost. That path is refused with a pointer to
+    workspace_update_document."""
+    _, tools, ws, _, _ = office
+    out = _call(tools, "workspace_create_document", workspace_id=ws, path="sales-v2.xlsx",
+                blocks=[{"kind": "table", "rows": [["분기", "매출", "달성률"], ["Q1", "120", "=B2/C2 -> ∅"]]}])
+    assert out["status"] == "error" and out["error"]["context"]["reason"] == "use_update_document"
+
+
+def test_numeric_strings_become_spreadsheet_numbers_but_codes_stay_text(office):
+    manager, tools, ws, _, _ = office
+    out = _call(tools, "workspace_create_document", workspace_id=ws, path="t.xlsx",
+                blocks=[{"kind": "table", "rows": [["code", "n", "x"], ["007", "120", "1.5"]]}])
+    sheet = load_workbook(io.BytesIO(_bytes(manager, ws, out["result"]["file_id"])))["Sheet1"]
+    assert sheet["A2"].value == "007" and sheet["B2"].value == 120 and sheet["C2"].value == 1.5
+
+
+def test_a_text_write_cannot_create_an_office_file(office):
+    """Live R31-05 follow-up: text written into sales-v2.xlsx produced a file that is not a zip."""
+    _, tools, ws, _, _ = office
+    out = _call(tools, "workspace_create_file", workspace_id=ws, path="sales-v2.xlsx", content="분기,매출\nQ1,120")
+    assert out["status"] == "error"
+    assert out["error"]["context"]["reason"] == "binary_format_requires_document_tool"
+    assert out["error"]["context"]["use"] == "workspace_create_document"
+    assert _call(tools, "workspace_create_file", workspace_id=ws, path="notes.csv", content="a,b")["status"] == "ok"
