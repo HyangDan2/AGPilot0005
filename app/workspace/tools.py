@@ -27,6 +27,7 @@ from app.workspace.contracts import (
     ContentOrigin,
     FileIdentity,
     FileKind,
+    IndexState,
     InvalidRelativePath,
     SearchMode,
     ScopeView,
@@ -224,7 +225,7 @@ TOOL_MANIFEST: Dict[str, Any] = {
         {
             "name": "workspace_search_text",
             "purpose": "search",
-            "description": "정확한 문자열을 파일 본문에서 찾습니다(줄 번호 포함). 인덱스가 없어도 동작합니다. (읽기 전용)",
+            "description": "정확한 문자열을 파일 본문에서 찾습니다(줄 번호 포함). PDF·Office·시트는 색인된 텍스트에서 찾고 쪽·시트 위치를 붙입니다. 검색하지 못한 파일은 skipped_files로 알려 줍니다(결과 없음과 구분). (읽기 전용)",
             "input_schema": _schema(
                 {
                     "workspace_id": _WS,
@@ -772,6 +773,7 @@ class WorkspaceToolAdapter:
         per_file = max(1, min(int(arguments.get("max_matches_per_file") or 5), 50))
         file_ids = set(arguments.get("file_ids") or [])
         matches: List[Dict[str, Any]] = []
+        skipped: List[Dict[str, Any]] = []
         scanned = 0
         truncated_scan = False
         for identity in self.manager.list_files(workspace_id, context.scope, recursive=True):
@@ -785,7 +787,19 @@ class WorkspaceToolAdapter:
             scanned += 1
             try:
                 text, revision, content_hash = _read_text(self.manager, workspace_id, identity, context.scope)
-            except WorkspaceFailure:
+            except WorkspaceFailure as exc:
+                skipped.append({"file_id": identity.file_id, "name": identity.name, "reason": exc.error.code.value})
+                continue
+            if text is None:
+                # WO-R3.1 WO-01/WO-03: a PDF/Office/sheet has no raw text. Search its indexed text of
+                # this revision instead, and say so; never report "no match" for a file not searched.
+                indexed = self._search_indexed_text(identity, revision, content_hash, needle, case_sensitive, per_file)
+                if indexed is None:
+                    status = getattr(identity.index_status, "value", identity.index_status) or "NONE"
+                    skipped.append({"file_id": identity.file_id, "name": identity.name,
+                                    "reason": "not_searchable_text" if status == "SKIPPED" else f"text_index_{status.lower()}"})
+                elif indexed:
+                    matches.append(indexed)
                 continue
             if not text:
                 continue
@@ -833,6 +847,46 @@ class WorkspaceToolAdapter:
             "total_matches": sum(item["occurrences"] for item in matches),
             "files_scanned": scanned,
             "truncated_scan": truncated_scan,
+            # Files that could not be searched (no raw text and no ready index): "no match" does
+            # not cover them. The reader or workspace_retrieve can still be used.
+            "skipped_files": skipped[:50],
+            "result": "matches" if matches else ("not_searched" if skipped and not matches and scanned == len(skipped) else "no_matches"),
+        }
+
+    def _search_indexed_text(self, identity, revision, content_hash, needle, case_sensitive, per_file):
+        """Exact-string search over the indexed chunks of one revision (None when not indexed)."""
+
+        status = getattr(identity.index_status, "value", identity.index_status)
+        if status != IndexState.READY.value:
+            return None
+        rows, total = self.manager.store.chunk_window(identity.file_id, revision, 0, 10_000)
+        if not total:
+            return None
+        hits: List[Dict[str, Any]] = []
+        occurrences = 0
+        for row in rows:
+            body = row.get("content") or ""
+            hay = body if case_sensitive else body.lower()
+            start = hay.find(needle)
+            while start >= 0:
+                occurrences += 1
+                if len(hits) < per_file:
+                    line_start = hay.rfind("\n", 0, start) + 1
+                    line_end = hay.find("\n", start)
+                    hits.append({
+                        "chunk_index": row.get("chunk_index"),
+                        "page": row.get("page_number"),
+                        "section": row.get("section"),
+                        "text": sanitize_document_text(body[line_start:line_end if line_end >= 0 else len(body)])[:300],
+                    })
+                start = hay.find(needle, start + max(1, len(needle)))
+        if not occurrences:
+            return {}
+        return {
+            "file_id": identity.file_id, "path": relative_path_of(identity), "relative_path": relative_path_of(identity),
+            "name": identity.name, "revision": revision, "content_hash": content_hash,
+            "occurrences": occurrences, "hits": hits, "searched": "indexed_text",
+            "injection_suspected": False,
         }
 
     def _workspace_retrieve(self, arguments: Dict[str, Any], context: ToolInvocationContext) -> Dict[str, Any]:

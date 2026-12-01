@@ -92,6 +92,9 @@ class IndexState(str, Enum):
     FAILED = "FAILED"
     STALE = "STALE"
     CANCELLED = "CANCELLED"
+    # WO-R3.1: the file is valid but has no text to index (an image without a vision description,
+    # an unsupported binary). Not a failure; see FileIdentity.capabilities.
+    SKIPPED = "SKIPPED"
 
 
 class SearchMode(str, Enum):
@@ -288,6 +291,8 @@ class FileIdentity(BaseModel):
     content_origin: ContentOrigin = ContentOrigin.BLOB
     relative_path: Optional[str] = None
     synced_at: Optional[str] = None
+    # WO-R3.1: direct_read / text_index / vector_index / vision / ocr, each on its own.
+    capabilities: Optional[Dict[str, Any]] = None
 
 
 class AccessResult(BaseModel):
@@ -558,6 +563,7 @@ class IndexSummary(BaseModel):
     failed: int = 0
     stale: int = 0
     cancelled: int = 0
+    skipped: int = 0
     chunks_total: int = 0
     embedder: EmbedderStatus
     retrieval_modes: List[SearchMode] = Field(default_factory=list)
