@@ -358,6 +358,11 @@ class VerificationService:
             return {**base, "status": "pass", "source": "vision", "pages": [item["page"] for item in passes],
                     "evidence": "; ".join(f"p{item['page']}: {item['evidence']}" for item in passes[:3])[:500]}
         if verdicts and all(item["verdict"] == "not_applicable" for item in verdicts):
+            if criterion.get("type") == "content" and len(verdicts) >= int(render.get("page_count") or len(verdicts)):
+                # content the user asked for and no page shows it: that is a failure, not "N/A"
+                return {**base, "status": "fail", "source": "vision", "pages": [item["page"] for item in verdicts],
+                        "evidence": "요구한 내용을 어느 페이지에서도 찾지 못했습니다: "
+                                    + "; ".join(f"p{item['page']}: {item['evidence']}" for item in verdicts)[:400]}
             return {**base, "status": "not_applicable", "source": "vision", "evidence": "모든 페이지에서 해당 없음"}
         return {**base, "status": "unverified", "source": "vision", "evidence": "모델이 판단하지 못했습니다(unclear)"}
 

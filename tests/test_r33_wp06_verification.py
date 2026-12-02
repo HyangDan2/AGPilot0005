@@ -171,3 +171,16 @@ def test_aggregate_rules():
     assert aggregate([det, {"method": "vision", "required": False, "status": "unverified"}]) == "GO"
     assert aggregate([{"method": "vision", "required": True, "status": "pass"}]) == "UNVERIFIED"
     assert aggregate([{"method": "vision", "required": True, "status": "not_applicable"}]) == "NOT_APPLICABLE"
+
+
+def test_required_content_missing_on_every_page_is_a_fail(setup):
+    async def judge(pages, criteria, total, scope):
+        return {"available": True, "model": "m", "pages": [{"page": p["page"], "verdicts": [
+            {"id": c["id"], "verdict": "not_applicable" if c["id"].startswith("user-") else "pass", "evidence": "없음"}
+            for c in criteria]} for p in pages]}
+
+    svc = service(setup, capture=capture_ok(pages=2), judge=judge)
+    record = svc.create(setup.scope, workspace_id=setup.ws, file_id=setup.file_id, requirements="'다음 주 계획' 절이 있을 것")
+    result = asyncio.run(svc.run(record, setup.scope))
+    user = [c for c in result["iterations"][0]["criteria"] if c["id"] == "user-1"][0]
+    assert user["status"] == "fail" and result["verdict"] == "NO_GO"

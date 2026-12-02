@@ -125,7 +125,9 @@ class Stack:
                 "AGCORE_TOOL_POLICY_FILE": str(s / "tool_policy.json"),
                 "AGCORE_RUNTIME_CONFIG_PATH": str(s / "runtime_config.json"),
                 "AGCORE_CANVAS_DATA_DIR": str(s / "canvas"),
-                "AGCORE_CONVERSATION_STATE_DB": str(s / "conversation_state.db")}
+                "AGCORE_CONVERSATION_STATE_DB": str(s / "conversation_state.db"),
+                # WO-R33: Library overlay, memory, learning and verification evidence stay in this stack
+                "AGCORE_STATE_DIR": str(s)}
 
     def spawn(self, name):
         root, env = (self.args.agtools, self.agtools_env()) if name == "agtools" else (AGCORE_ROOT, self.agcore_env())
