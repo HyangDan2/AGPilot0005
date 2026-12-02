@@ -409,7 +409,14 @@ class VerificationService:
                   if getattr(item.kind, "value", item.kind) == "file"}
         failed = [c for c in iteration["criteria"] if c["status"] == "fail"]
         self._event(record, "correction_started", f"{len(failed)}개 실패 기준 수정 시도", iteration=iteration["iteration"])
+        text_kind = artifact["kind"] in ("markdown", "text", "html")
+        original_text = ""
+        if text_kind:
+            current = await asyncio.to_thread(manager.read_file, artifact["workspace_id"], artifact["file_id"], scope,
+                                              max_bytes=2 * 1024 * 1024)
+            original_text = current.bytes.decode("utf-8", errors="replace")
         task = {"workspace_id": artifact["workspace_id"], "file_id": artifact["file_id"], "path": artifact["path"],
+                "current_text": original_text if len(original_text) <= 20_000 else "",
                 "name": artifact["name"], "kind": artifact["kind"], "revision": iteration["artifact"]["revision"],
                 "failures": [{"id": c["id"], "description": c["description"], "evidence": c.get("evidence", "")} for c in failed],
                 "conversation_id": record.get("conversation_id") or f"verify-{record['run_id']}"}
@@ -428,8 +435,26 @@ class VerificationService:
         if after.get(artifact["file_id"]) == before.get(artifact["file_id"]):
             self._event(record, "correction_no_change", "수정 실행이 결과물을 바꾸지 않았습니다")
             return {"ok": False, "reason": "no_change", "run_id": result.get("run_id")}
+        if text_kind and original_text:
+            fixed = await asyncio.to_thread(manager.read_file, artifact["workspace_id"], artifact["file_id"], scope,
+                                            max_bytes=2 * 1024 * 1024)
+            kept = preserved_ratio(original_text, fixed.bytes.decode("utf-8", errors="replace"))
+            if kept < 0.9:
+                # A fix must not cost existing content; the original revision stays in the file's history.
+                self._event(record, "correction_rejected", f"수정본이 기존 내용의 {round((1 - kept) * 100)}%를 지웠습니다 — 중단",
+                            kept_ratio=round(kept, 3))
+                return {"ok": False, "reason": "removed_content", "kept_ratio": round(kept, 3), "run_id": result.get("run_id")}
         self._event(record, "correction_done", "새 리비전이 저장되었습니다(원본 리비전 보존)", run_id=result.get("run_id"))
         return {"ok": True, "run_id": result.get("run_id"), "status": result.get("status")}
+
+
+def preserved_ratio(original: str, fixed: str) -> float:
+    """Share of the original's non-empty lines still present in the corrected text."""
+    lines = [line.strip() for line in original.splitlines() if line.strip()]
+    if not lines:
+        return 1.0
+    remaining = set(line.strip() for line in fixed.splitlines() if line.strip())
+    return sum(1 for line in lines if line in remaining) / len(lines)
 
 
 def aggregate(results: List[Mapping[str, Any]]) -> str:
@@ -456,9 +481,12 @@ async def agent_corrector(task: Mapping[str, Any], scope: Any) -> Dict[str, Any]
     from app.schemas.agent import AgentRunRequest
 
     failures = "\n".join(f"- {item['description']} (근거: {item['evidence'][:200]})" for item in task["failures"])
-    message = (f"검증에서 `{task['path']}` 파일({task['kind']})이 아래 기준을 통과하지 못했습니다.\n{failures}\n\n"
-               f"이 파일만 고쳐서 같은 경로 `{task['path']}`에 다시 저장하세요(새 리비전으로 저장되고 원본은 보존됩니다). "
-               "다른 파일은 만들거나 바꾸지 마세요. 내용을 지어내지 말고 기존 내용을 유지한 채 레이아웃·형식 문제만 고치세요.")
+    current = task.get("current_text") or ""
+    body = (f"\n\n현재 파일 전체 내용:\n```\n{current}\n```\n" if current else "")
+    message = (f"검증에서 `{task['path']}` 파일({task['kind']})이 아래 기준을 통과하지 못했습니다.\n{failures}{body}\n"
+               f"이 파일만 고쳐서 같은 경로 `{task['path']}`에 **파일 전체**를 다시 저장하세요(새 리비전, 원본은 보존). "
+               "기존의 제목·문단·표·목록은 한 줄도 지우지 말고 그대로 둔 채, 기준을 만족하는 데 필요한 부분만 추가하거나 고치세요. "
+               "다른 파일은 만들거나 바꾸지 마세요. 사실을 지어내지 마세요.")
     request = AgentRunRequest(agent_id="general-agent", message=message, stream=False,
                               conversation_id=task["conversation_id"], session_id=task["conversation_id"],
                               workspace_id=task["workspace_id"], bind_workspace=True, execution_mode="workspace",

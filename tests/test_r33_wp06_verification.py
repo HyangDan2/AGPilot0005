@@ -215,3 +215,23 @@ def test_a_visual_fail_must_be_reproduced(setup):
     assert flaky["verdict"] == "UNVERIFIED"  # fail, then pass: not a NO-GO
     steady = asyncio.run(svc.run(svc.create(setup.scope, workspace_id=setup.ws, file_id=setup.file_id), setup.scope))
     assert steady["verdict"] == "NO_GO"  # fail twice: confirmed
+
+
+def test_a_correction_that_drops_content_is_rejected(setup):
+    setup.manager.write_file(setup.ws, setup.scope, WorkspaceWriteRequest(path="reports/w.md", content="# 보고\n\n## 지표\n| a | b |\n|---|---|\n| 1 | 2 |\n"))
+    file_id = [f for f in setup.manager.list_files(setup.ws, setup.scope, recursive=True) if f.name == "w.md"][0].file_id
+    seen = {}
+
+    async def corrector(task, scope):
+        seen["text"] = task["current_text"]
+        setup.manager.write_file(task["workspace_id"], scope, WorkspaceWriteRequest(path=task["path"], content="# 보고\n\n## 계획\n- 새 항목\n"))
+        return {"run_id": "r"}
+
+    svc = service(setup, capture=capture_ok(pages=1, checks=[{"id": "non_empty", "status": "pass", "detail": "ok"},
+                                                              {"id": "opens", "status": "pass", "detail": "ok"},
+                                                              {"id": "utf8_text", "status": "pass", "detail": "ok"}]),
+                  judge=judge_with(lambda c: "fail"), corrector=corrector)
+    record = svc.create(setup.scope, workspace_id=setup.ws, file_id=file_id, requirements="계획 절이 있을 것", auto_correct=True)
+    result = asyncio.run(svc.run(record, setup.scope))
+    assert "| 1 | 2 |" in seen["text"]
+    assert result["stop_reason"] == "correction_removed_content" and result["verdict"] == "NO_GO"

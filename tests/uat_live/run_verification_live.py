@@ -18,6 +18,7 @@ import json
 import sys
 import time
 import urllib.parse
+import urllib.request
 import uuid
 from pathlib import Path
 
@@ -256,12 +257,18 @@ def main():
             result = summarise(run)
             result["seconds"] = round(time.time() - started, 1)
             iterations = run.get("iterations", [])
+            req = urllib.request.Request(f"http://127.0.0.1:{stack.ports['agcore']}/api/v1/workspaces/{workspace_id}/files/{file_id}/content",
+                                         headers=stack.headers())
+            with urllib.request.urlopen(req, timeout=60) as response:
+                final_text = response.read().decode("utf-8", errors="replace")
             result["checks"] = {
                 "first_iteration_no_go": bool(iterations) and iterations[0]["verdict"] == "NO_GO",
                 "correction_attempted": bool(iterations) and "correction" in iterations[0],
                 "final_go": run.get("verdict") == "GO",
                 "new_revision_written": (run.get("artifact") or {}).get("final_revision", 1) > (run.get("artifact") or {}).get("original_revision", 1),
+                "original_content_kept": "99.98%" in final_text and "## 요약" in final_text,
             }
+            result["final_text"] = final_text[:600]
             result["pass"] = all(result["checks"].values())
             evidence["scenarios"]["C1_correction"] = result
             print("C1_correction", json.dumps({k: result.get(k) for k in ("verdict", "pass", "seconds", "stop_reason")}, ensure_ascii=False), flush=True)
