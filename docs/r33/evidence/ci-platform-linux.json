@@ -1,0 +1,12 @@
+{
+ "system": "Linux",
+ "release": "7.0.0-1020-azure",
+ "machine": "x86_64",
+ "platform": "Linux-7.0.0-1020-azure-x86_64-with-glibc2.43",
+ "python": "3.12.16 (main, Oct 26 2026, 02:48:44) [GCC 15.2.0]",
+ "revisions": {
+  "AGPilot0005": "c9a3dd2acbc601425426fd50c56af9bf4906e769",
+  "AGPilot0006": "a47761cf1c13d81df1d1f4f4b09658ab3cadd55e",
+  "AGPilot0010": "ec2e675a64212ec647853817f9da8b4a597e06d0"
+ }
+}

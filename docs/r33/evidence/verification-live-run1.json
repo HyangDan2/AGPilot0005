@@ -1,0 +1,945 @@
+{
+ "route": "hd2ai-beta",
+ "vision_model": "nvidia/configured",
+ "started_at": 1796186092.754531,
+ "scenarios": {
+  "V1_pdf_good": {
+   "verdict": "GO",
+   "stop_reason": "verdict_go",
+   "iterations": 1,
+   "artifact": {
+    "name": "revenue.pdf",
+    "original_revision": 1,
+    "final_revision": 1
+   },
+   "render": {
+    "render_mode": "layout",
+    "fidelity": "layout",
+    "renderer": {
+     "name": "pymupdf",
+     "version": "2.2"
+    },
+    "page_count": 2,
+    "captured_pages": 2,
+    "limitation": ""
+   },
+   "vision": {
+    "used": true,
+    "available": true,
+    "model": "nvidia/configured",
+    "capability_source": "gateway:qa-route",
+    "reason": null
+   },
+   "pages_with_images": 2,
+   "criteria": [
+    {
+     "id": "file-opens",
+     "method": "deterministic",
+     "required": true,
+     "status": "pass",
+     "evidence": "4355 bytes; pdf parsed"
+    },
+    {
+     "id": "pages-present",
+     "method": "deterministic",
+     "required": true,
+     "status": "pass",
+     "evidence": "2 pages"
+    },
+    {
+     "id": "pages-legible",
+     "method": "vision",
+     "required": true,
+     "status": "pass",
+     "evidence": "p1: 페이지에 내용이 모두 보이며 깨진 글자나 잘린 표가 없습니다.; p2: 페이지 상단에 제목 텍스트가 선명하게 보이며 빈 페이지나 깨진 글자, 잘린 표는 없습니다."
+    },
+    {
+     "id": "user-1",
+     "method": "vision",
+     "required": true,
+     "status": "pass",
+     "evidence": "p1: 표에 Q1부터 Q4까지 매출 값이 모두 보입니다."
+    }
+   ],
+   "vision_pages": [
+    {
+     "page": 1,
+     "ok": true,
+     "error": null,
+     "issues": []
+    },
+    {
+     "page": 2,
+     "ok": true,
+     "error": null,
+     "issues": [
+      "표가 없어 사용자 요구사항을 만족하지 못합니다."
+     ]
+    }
+   ],
+   "expected": [
+    "GO"
+   ],
+   "seconds": 4.3,
+   "checks": {
+    "verdict_as_expected": true,
+    "evidence_present": true,
+    "real_vision_used": true
+   },
+   "pass": true
+  },
+  "V2_pdf_blank_page": {
+   "verdict": "NO_GO",
+   "stop_reason": "correction_not_requested",
+   "iterations": 1,
+   "artifact": {
+    "name": "revenue-blank.pdf",
+    "original_revision": 1,
+    "final_revision": 1
+   },
+   "render": {
+    "render_mode": "layout",
+    "fidelity": "layout",
+    "renderer": {
+     "name": "pymupdf",
+     "version": "2.2"
+    },
+    "page_count": 2,
+    "captured_pages": 2,
+    "limitation": ""
+   },
+   "vision": {
+    "used": true,
+    "available": true,
+    "model": "nvidia/configured",
+    "capability_source": "gateway:qa-route",
+    "reason": null
+   },
+   "pages_with_images": 2,
+   "criteria": [
+    {
+     "id": "file-opens",
+     "method": "deterministic",
+     "required": true,
+     "status": "pass",
+     "evidence": "4112 bytes; pdf parsed"
+    },
+    {
+     "id": "pages-present",
+     "method": "deterministic",
+     "required": true,
+     "status": "pass",
+     "evidence": "2 pages"
+    },
+    {
+     "id": "pages-legible",
+     "method": "vision",
+     "required": true,
+     "status": "fail",
+     "evidence": "p2: 페이지가 완전히 비어 있어 내용이 전혀 보이지 않음"
+    }
+   ],
+   "vision_pages": [
+    {
+     "page": 1,
+     "ok": true,
+     "error": null,
+     "issues": []
+    },
+    {
+     "page": 2,
+     "ok": true,
+     "error": null,
+     "issues": []
+    }
+   ],
+   "expected": [
+    "NO_GO"
+   ],
+   "seconds": 4.3,
+   "checks": {
+    "verdict_as_expected": true,
+    "evidence_present": true,
+    "real_vision_used": true
+   },
+   "pass": true
+  },
+  "V3_markdown_good": {
+   "verdict": "GO",
+   "stop_reason": "verdict_go",
+   "iterations": 1,
+   "artifact": {
+    "name": "weekly.md",
+    "original_revision": 1,
+    "final_revision": 1
+   },
+   "render": {
+    "render_mode": "export",
+    "fidelity": "export",
+    "renderer": {
+     "name": "agtools-pdf-story",
+     "version": "2.2"
+    },
+    "page_count": 1,
+    "captured_pages": 1,
+    "limitation": ""
+   },
+   "vision": {
+    "used": true,
+    "available": true,
+    "model": "nvidia/configured",
+    "capability_source": "gateway:qa-route",
+    "reason": null
+   },
+   "pages_with_images": 1,
+   "criteria": [
+    {
+     "id": "file-opens",
+     "method": "deterministic",
+     "required": true,
+     "status": "pass",
+     "evidence": "253 bytes; markdown parsed"
+    },
+    {
+     "id": "text-decodes",
+     "method": "deterministic",
+     "required": true,
+     "status": "pass",
+     "evidence": "decodes as UTF-8"
+    },
+    {
+     "id": "rendered-structure",
+     "method": "vision",
+     "required": false,
+     "status": "pass",
+     "evidence": "p1: 제목, 목록, 표가 올바른 구조로 렌더링되어 보임"
+    },
+    {
+     "id": "user-1",
+     "method": "vision",
+     "required": true,
+     "status": "pass",
+     "evidence": "p1: 지표 표에 가용성 99.98%와 평균 지연 120ms가 보임"
+    }
+   ],
+   "vision_pages": [
+    {
+     "page": 1,
+     "ok": true,
+     "error": null,
+     "issues": []
+    }
+   ],
+   "expected": [
+    "GO"
+   ],
+   "seconds": 1.6,
+   "checks": {
+    "verdict_as_expected": true,
+    "evidence_present": true,
+    "real_vision_used": true
+   },
+   "pass": true
+  },
+  "V4_html_good": {
+   "verdict": "GO",
+   "stop_reason": "verdict_go",
+   "iterations": 1,
+   "artifact": {
+    "name": "pricing.html",
+    "original_revision": 1,
+    "final_revision": 1
+   },
+   "render": {
+    "render_mode": "layout",
+    "fidelity": "layout",
+    "renderer": {
+     "name": "chromium",
+     "available": true,
+     "version": "Chromium 155.0.8059.79 built on Debian GNU/Linux 12 (bookworm)",
+     "reason": ""
+    },
+    "page_count": 1,
+    "captured_pages": 1,
+    "limitation": ""
+   },
+   "vision": {
+    "used": true,
+    "available": true,
+    "model": "nvidia/configured",
+    "capability_source": "gateway:qa-route",
+    "reason": null
+   },
+   "pages_with_images": 1,
+   "criteria": [
+    {
+     "id": "file-opens",
+     "method": "deterministic",
+     "required": true,
+     "status": "pass",
+     "evidence": "428 bytes; html parsed"
+    },
+    {
+     "id": "text-decodes",
+     "method": "deterministic",
+     "required": true,
+     "status": "pass",
+     "evidence": "decodes as UTF-8"
+    },
+    {
+     "id": "page-renders",
+     "method": "vision",
+     "required": true,
+     "status": "pass",
+     "evidence": "p1: 제목, 가격표, 안내 문구가 표시되며 텍스트나 표가 상자 밖으로 넘치거나 겹치지 않음"
+    },
+    {
+     "id": "user-1",
+     "method": "vision",
+     "required": true,
+     "status": "pass",
+     "evidence": "p1: 표에 베이직 9,900원과 프로 19,900원이 보임"
+    }
+   ],
+   "vision_pages": [
+    {
+     "page": 1,
+     "ok": true,
+     "error": null,
+     "issues": []
+    }
+   ],
+   "expected": [
+    "GO"
+   ],
+   "seconds": 2.5,
+   "checks": {
+    "verdict_as_expected": true,
+    "evidence_present": true,
+    "real_vision_used": true
+   },
+   "pass": true
+  },
+  "V5_html_clipped": {
+   "verdict": "NO_GO",
+   "stop_reason": "correction_not_requested",
+   "iterations": 1,
+   "artifact": {
+    "name": "pricing-broken.html",
+    "original_revision": 1,
+    "final_revision": 1
+   },
+   "render": {
+    "render_mode": "layout",
+    "fidelity": "layout",
+    "renderer": {
+     "name": "chromium",
+     "available": true,
+     "version": "Chromium 155.0.8059.79 built on Debian GNU/Linux 12 (bookworm)",
+     "reason": ""
+    },
+    "page_count": 1,
+    "captured_pages": 1,
+    "limitation": ""
+   },
+   "vision": {
+    "used": true,
+    "available": true,
+    "model": "nvidia/configured",
+    "capability_source": "gateway:qa-route",
+    "reason": null
+   },
+   "pages_with_images": 1,
+   "criteria": [
+    {
+     "id": "file-opens",
+     "method": "deterministic",
+     "required": true,
+     "status": "pass",
+     "evidence": "668 bytes; html parsed"
+    },
+    {
+     "id": "text-decodes",
+     "method": "deterministic",
+     "required": true,
+     "status": "pass",
+     "evidence": "decodes as UTF-8"
+    },
+    {
+     "id": "page-renders",
+     "method": "vision",
+     "required": true,
+     "status": "fail",
+     "evidence": "p1: 제목 아래 텍스트가 서로 겹쳐 읽기 어렵고 상자 밖으로 넘쳐 보임"
+    },
+    {
+     "id": "user-1",
+     "method": "vision",
+     "required": true,
+     "status": "fail",
+     "evidence": "p1: 여러 줄의 텍스트가 겹쳐 일부 글자가 잘리거나 판독이 어려움"
+    }
+   ],
+   "vision_pages": [
+    {
+     "page": 1,
+     "ok": true,
+     "error": null,
+     "issues": [
+      "제목 아래 단락 텍스트가 서로 겹쳐 레이아웃이 깨짐"
+     ]
+    }
+   ],
+   "expected": [
+    "NO_GO"
+   ],
+   "seconds": 8.3,
+   "checks": {
+    "verdict_as_expected": true,
+    "evidence_present": true,
+    "real_vision_used": true
+   },
+   "pass": true
+  },
+  "V6_image_chart": {
+   "verdict": "GO",
+   "stop_reason": "verdict_go",
+   "iterations": 1,
+   "artifact": {
+    "name": "revenue.png",
+    "original_revision": 1,
+    "final_revision": 1
+   },
+   "render": {
+    "render_mode": "passthrough",
+    "fidelity": "layout",
+    "renderer": {
+     "name": "pillow",
+     "version": "13.0.0"
+    },
+    "page_count": 1,
+    "captured_pages": 1,
+    "limitation": ""
+   },
+   "vision": {
+    "used": true,
+    "available": true,
+    "model": "nvidia/configured",
+    "capability_source": "gateway:qa-route",
+    "reason": null
+   },
+   "pages_with_images": 1,
+   "criteria": [
+    {
+     "id": "file-opens",
+     "method": "deterministic",
+     "required": true,
+     "status": "pass",
+     "evidence": "3626 bytes; image parsed"
+    },
+    {
+     "id": "image-decodes",
+     "method": "deterministic",
+     "required": true,
+     "status": "pass",
+     "evidence": "64x42"
+    },
+    {
+     "id": "user-1",
+     "method": "vision",
+     "required": true,
+     "status": "pass",
+     "evidence": "p1: 막대 4개와 Q1~Q4 라벨이 모두 보임"
+    }
+   ],
+   "vision_pages": [
+    {
+     "page": 1,
+     "ok": true,
+     "error": null,
+     "issues": []
+    }
+   ],
+   "expected": [
+    "GO"
+   ],
+   "seconds": 1.2,
+   "checks": {
+    "verdict_as_expected": true,
+    "evidence_present": true,
+    "real_vision_used": true
+   },
+   "pass": true
+  },
+  "V7_xlsx_formula_error": {
+   "verdict": "NO_GO",
+   "stop_reason": "correction_not_requested",
+   "iterations": 1,
+   "artifact": {
+    "name": "kpi.xlsx",
+    "original_revision": 1,
+    "final_revision": 1
+   },
+   "render": {
+    "render_mode": "layout",
+    "fidelity": "layout",
+    "renderer": {
+     "name": "libreoffice",
+     "available": true,
+     "version": "LibreOffice 7.4.7.2 40(Build:2)",
+     "reason": ""
+    },
+    "page_count": 1,
+    "captured_pages": 1,
+    "limitation": ""
+   },
+   "vision": {
+    "used": true,
+    "available": true,
+    "model": "nvidia/configured",
+    "capability_source": "gateway:qa-route",
+    "reason": null
+   },
+   "pages_with_images": 1,
+   "criteria": [
+    {
+     "id": "file-opens",
+     "method": "deterministic",
+     "required": true,
+     "status": "pass",
+     "evidence": "4912 bytes; xlsx parsed"
+    },
+    {
+     "id": "no-formula-errors",
+     "method": "deterministic",
+     "required": true,
+     "status": "fail",
+     "evidence": "1 cells show a formula error"
+    },
+    {
+     "id": "cells-readable",
+     "method": "vision",
+     "required": false,
+     "status": "pass",
+     "evidence": "p1: 표에 ####이나 잘린 셀 없이 텍스트가 정상적으로 표시됨"
+    }
+   ],
+   "vision_pages": [
+    {
+     "page": 1,
+     "ok": true,
+     "error": null,
+     "issues": []
+    }
+   ],
+   "expected": [
+    "NO_GO"
+   ],
+   "seconds": 2.7,
+   "checks": {
+    "verdict_as_expected": true,
+    "evidence_present": true,
+    "real_vision_used": true
+   },
+   "pass": true
+  },
+  "V8_pptx_overflow": {
+   "verdict": "NO_GO",
+   "stop_reason": "correction_not_requested",
+   "iterations": 1,
+   "artifact": {
+    "name": "status-overflow.pptx",
+    "original_revision": 1,
+    "final_revision": 1
+   },
+   "render": {
+    "render_mode": "layout",
+    "fidelity": "layout",
+    "renderer": {
+     "name": "libreoffice",
+     "available": true,
+     "version": "LibreOffice 7.4.7.2 40(Build:2)",
+     "reason": ""
+    },
+    "page_count": 1,
+    "captured_pages": 1,
+    "limitation": ""
+   },
+   "vision": {
+    "used": true,
+    "available": true,
+    "model": "nvidia/configured",
+    "capability_source": "gateway:qa-route",
+    "reason": null
+   },
+   "pages_with_images": 1,
+   "criteria": [
+    {
+     "id": "file-opens",
+     "method": "deterministic",
+     "required": true,
+     "status": "pass",
+     "evidence": "28431 bytes; pptx parsed"
+    },
+    {
+     "id": "slides-present",
+     "method": "deterministic",
+     "required": true,
+     "status": "pass",
+     "evidence": "1 slides"
+    },
+    {
+     "id": "shapes-within-slide",
+     "method": "deterministic",
+     "required": true,
+     "status": "fail",
+     "evidence": "1 shapes outside the slide"
+    },
+    {
+     "id": "no-visual-overflow",
+     "method": "vision",
+     "required": true,
+     "status": "pass",
+     "evidence": "p1: 모든 텍스트가 슬라이드 내에 완전히 보이며 잘림·겹침·넘침이 없다."
+    }
+   ],
+   "vision_pages": [
+    {
+     "page": 1,
+     "ok": true,
+     "error": null,
+     "issues": []
+    }
+   ],
+   "expected": [
+    "NO_GO"
+   ],
+   "seconds": 3.3,
+   "checks": {
+    "verdict_as_expected": true,
+    "evidence_present": true,
+    "real_vision_used": true
+   },
+   "pass": true
+  },
+  "V9_docx_good": {
+   "verdict": "GO",
+   "stop_reason": "verdict_go",
+   "iterations": 1,
+   "artifact": {
+    "name": "minutes.docx",
+    "original_revision": 1,
+    "final_revision": 1
+   },
+   "render": {
+    "render_mode": "layout",
+    "fidelity": "layout",
+    "renderer": {
+     "name": "libreoffice",
+     "available": true,
+     "version": "LibreOffice 7.4.7.2 40(Build:2)",
+     "reason": ""
+    },
+    "page_count": 1,
+    "captured_pages": 1,
+    "limitation": ""
+   },
+   "vision": {
+    "used": true,
+    "available": true,
+    "model": "nvidia/configured",
+    "capability_source": "gateway:qa-route",
+    "reason": null
+   },
+   "pages_with_images": 1,
+   "criteria": [
+    {
+     "id": "file-opens",
+     "method": "deterministic",
+     "required": true,
+     "status": "pass",
+     "evidence": "36903 bytes; docx parsed"
+    },
+    {
+     "id": "has-content",
+     "method": "deterministic",
+     "required": true,
+     "status": "pass",
+     "evidence": "2 paragraphs, 1 tables"
+    },
+    {
+     "id": "page-layout-clean",
+     "method": "vision",
+     "required": true,
+     "status": "pass",
+     "evidence": "p1: 표와 텍스트가 페이지 경계에서 잘리거나 겹치지 않고 깔끔하게 배치되어 있음"
+    },
+    {
+     "id": "user-1",
+     "method": "vision",
+     "required": true,
+     "status": "pass",
+     "evidence": "p1: 담당, 할 일, 기한 열이 있는 표가 보임"
+    }
+   ],
+   "vision_pages": [
+    {
+     "page": 1,
+     "ok": true,
+     "error": null,
+     "issues": []
+    }
+   ],
+   "expected": [
+    "GO"
+   ],
+   "seconds": 2.7,
+   "checks": {
+    "verdict_as_expected": true,
+    "evidence_present": true,
+    "real_vision_used": true
+   },
+   "pass": true
+  },
+  "V10_pptx_good": {
+   "verdict": "GO",
+   "stop_reason": "verdict_go",
+   "iterations": 1,
+   "artifact": {
+    "name": "status.pptx",
+    "original_revision": 1,
+    "final_revision": 1
+   },
+   "render": {
+    "render_mode": "layout",
+    "fidelity": "layout",
+    "renderer": {
+     "name": "libreoffice",
+     "available": true,
+     "version": "LibreOffice 7.4.7.2 40(Build:2)",
+     "reason": ""
+    },
+    "page_count": 1,
+    "captured_pages": 1,
+    "limitation": ""
+   },
+   "vision": {
+    "used": true,
+    "available": true,
+    "model": "nvidia/configured",
+    "capability_source": "gateway:qa-route",
+    "reason": null
+   },
+   "pages_with_images": 1,
+   "criteria": [
+    {
+     "id": "file-opens",
+     "method": "deterministic",
+     "required": true,
+     "status": "pass",
+     "evidence": "28432 bytes; pptx parsed"
+    },
+    {
+     "id": "slides-present",
+     "method": "deterministic",
+     "required": true,
+     "status": "pass",
+     "evidence": "1 slides"
+    },
+    {
+     "id": "shapes-within-slide",
+     "method": "deterministic",
+     "required": true,
+     "status": "pass",
+     "evidence": "0 shapes outside the slide"
+    },
+    {
+     "id": "no-visual-overflow",
+     "method": "vision",
+     "required": true,
+     "status": "pass",
+     "evidence": "p1: 텍스트가 잘리거나 겹치지 않고 슬라이드 내에 정상적으로 표시됨"
+    }
+   ],
+   "vision_pages": [
+    {
+     "page": 1,
+     "ok": true,
+     "error": null,
+     "issues": []
+    }
+   ],
+   "expected": [
+    "GO"
+   ],
+   "seconds": 3.1,
+   "checks": {
+    "verdict_as_expected": true,
+    "evidence_present": true,
+    "real_vision_used": true
+   },
+   "pass": true
+  },
+  "C1_correction": {
+   "verdict": "NO_GO",
+   "stop_reason": "no_progress_same_failures",
+   "iterations": 2,
+   "artifact": {
+    "name": "weekly-incomplete.md",
+    "original_revision": 1,
+    "final_revision": 2
+   },
+   "render": {
+    "render_mode": "export",
+    "fidelity": "export",
+    "renderer": {
+     "name": "agtools-pdf-story",
+     "version": "2.2"
+    },
+    "page_count": 1,
+    "captured_pages": 1,
+    "limitation": ""
+   },
+   "vision": {
+    "used": true,
+    "available": true,
+    "model": "nvidia/configured",
+    "capability_source": "gateway:qa-route",
+    "reason": null
+   },
+   "pages_with_images": 1,
+   "criteria": [
+    {
+     "id": "file-opens",
+     "method": "deterministic",
+     "required": true,
+     "status": "pass",
+     "evidence": "233 bytes; markdown parsed"
+    },
+    {
+     "id": "text-decodes",
+     "method": "deterministic",
+     "required": true,
+     "status": "pass",
+     "evidence": "decodes as UTF-8"
+    },
+    {
+     "id": "rendered-structure",
+     "method": "vision",
+     "required": false,
+     "status": "pass",
+     "evidence": "p1: 제목, 목록, 표가 올바른 구조로 렌더링되어 보인다"
+    },
+    {
+     "id": "user-1",
+     "method": "vision",
+     "required": true,
+     "status": "fail",
+     "evidence": "p1: '다음 주 계획' 절은 있으나 계획 항목이 목록으로 보이지 않음"
+    }
+   ],
+   "vision_pages": [
+    {
+     "page": 1,
+     "ok": true,
+     "error": null,
+     "issues": [
+      "'다음 주 계획' 아래에 계획 항목이 목록으로 표시되지 않음"
+     ]
+    }
+   ],
+   "seconds": 20.6,
+   "checks": {
+    "first_iteration_no_go": true,
+    "correction_attempted": true,
+    "final_go": false,
+    "new_revision_written": true
+   },
+   "pass": false
+  },
+  "W1_workflow_artifact_verify": {
+   "http": 200,
+   "status": "completed",
+   "verdict": "GO",
+   "step": {
+    "step_id": "s1_verify",
+    "name": "결과물 검증",
+    "capability": "artifact.verify",
+    "status": "completed",
+    "output_key": "s1_verify"
+   },
+   "run": {
+    "run_id": "wfrun_22d8db956da1473c8142",
+    "status": "completed",
+    "error": null
+   },
+   "pass": true
+  }
+ },
+ "capabilities": {
+  "available": true,
+  "renderers": {
+   "libreoffice": {
+    "name": "libreoffice",
+    "available": true,
+    "version": "LibreOffice 7.4.7.2 40(Build:2)",
+    "reason": ""
+   },
+   "chromium": {
+    "name": "chromium",
+    "available": true,
+    "version": "Chromium 155.0.8059.79 built on Debian GNU/Linux 12 (bookworm)",
+    "reason": ""
+   },
+   "pymupdf": {
+    "name": "pymupdf",
+    "available": true
+   }
+  },
+  "vision": {
+   "available": true,
+   "model": "nvidia/configured",
+   "engine": "gateway",
+   "capability_source": "gateway:qa-route",
+   "reason": null
+  },
+  "limits": {
+   "max_iterations": 3,
+   "max_pages": 12,
+   "max_px": 1600,
+   "timeout_seconds": 300
+  },
+  "formats": {
+   "layout": [
+    "pdf",
+    "docx",
+    "xlsx",
+    "pptx",
+    "html",
+    "image"
+   ],
+   "export": [
+    "markdown",
+    "text"
+   ],
+   "viewport": [
+    "web_ui"
+   ]
+  }
+ },
+ "finished_at": 1796186154.9777098,
+ "summary": {
+  "V1_pdf_good": true,
+  "V2_pdf_blank_page": true,
+  "V3_markdown_good": true,
+  "V4_html_good": true,
+  "V5_html_clipped": true,
+  "V6_image_chart": true,
+  "V7_xlsx_formula_error": true,
+  "V8_pptx_overflow": true,
+  "V9_docx_good": true,
+  "V10_pptx_good": true,
+  "C1_correction": false,
+  "W1_workflow_artifact_verify": true
+ }
+}
