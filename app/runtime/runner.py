@@ -1,5 +1,7 @@
 """Agent Runner with Lifecycle, SSE Event Streaming, and Cancellation."""
 import asyncio
+import os
+from types import SimpleNamespace
 import inspect
 from app.tools.registry import registry
 from app.tools.adapters import ContextAdapter
@@ -504,7 +506,50 @@ class AgentRunner:
             from app.knowledge.document_examples import examples_context
 
             examples = [example.model_dump() for example in req.document_examples]
-            messages.append(GatewayMessage(role="user", content=req.message + examples_context(examples)))
+            # WO-R33 WP-02: project / product / session memory rides the user turn as well (override
+            # routes drop system messages); only entries relevant to this message, inside a budget.
+            memory_block = ""
+            memory_used: Dict[str, Any] = {}
+            if os.environ.get("AGCORE_PROJECT_MEMORY_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off"):
+                try:
+                    from app.library.project import get_project_customizations, turn_memory_context
+
+                    memory = turn_memory_context(
+                        get_project_customizations(), caller_scope or SimpleNamespace(
+                            tenant_id=tenant_id, owner_id=owner_id, service_id=service_id),
+                        workspace_id=workspace_id, conversation_id=(req.conversation_id or "").strip() or None,
+                        query=req.message,
+                    )
+                    if memory.get("text"):
+                        memory_block = "\n\n" + memory["text"]
+                        memory_used = memory.get("used") or {}
+                except Exception:  # noqa: BLE001 - memory is advisory; a turn never fails on it
+                    memory_block = ""
+            # WO-R33 WP-07: ``/skill <name> <request>`` applies that skill's instructions (Library or this
+            # workspace's own, never another workspace's) on the user turn; tools stay policy-gated.
+            skill_block = ""
+            skill_match = re.match(r"^/skill\s+([a-z0-9][a-z0-9\-_]{1,63})\b", (req.message or "").strip())
+            if skill_match:
+                engine = getattr(getattr(shared_services, "tool_runtime", None), "skills", None)
+                skill_name = skill_match.group(1)
+                try:
+                    if engine is None:
+                        from app.api.workflow import get_workflow_service
+                        from app.library.scoped import get_scoped_catalog
+
+                        engine = get_scoped_catalog().engine_for(get_workflow_service().runtime.skills, workspace_id,
+                                                                 caller_scope or SimpleNamespace(
+                                                                     tenant_id=tenant_id, owner_id=owner_id, service_id=service_id))
+                    loaded_skill = engine.load_skill(skill_name)
+                    references = "\n".join(f"### {ref}\n{body[:1500]}" for ref, body in loaded_skill.references.items())
+                    skill_block = (f"\n\n[스킬 지침: {loaded_skill.manifest.name} v{loaded_skill.manifest.version}]\n"
+                                   f"{loaded_skill.instructions[:6000]}" + (f"\n\n[스킬 참고]\n{references[:3000]}" if references else ""))
+                except Exception:  # noqa: BLE001 - an unknown skill is said, never guessed
+                    skill_block = (f"\n\n[요청한 스킬 '{skill_name}'을(를) 이 대화에서 찾을 수 없습니다. "
+                                   "사용자에게 그 사실을 알리고, 스킬 없이 진행할지 물어보세요.]")
+            messages.append(GatewayMessage(role="user", content=req.message + examples_context(examples) + memory_block + skill_block))
+            if memory_used:
+                shared_context["memory"] = memory_used
 
             initial_state = AgentState(
                 run_id=run_id,

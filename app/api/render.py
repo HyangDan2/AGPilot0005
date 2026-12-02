@@ -58,7 +58,7 @@ def _call(method: str, path: str, scope: ExecutionScope, **kwargs: Any) -> httpx
 
 def _pdf(response: httpx.Response) -> Response:
     headers = {key: value for key, value in response.headers.items()
-               if key.lower() in ("content-disposition", "x-pdf-pages", "x-pdf-fidelity")}
+               if key.lower() in ("content-disposition", "x-pdf-pages", "x-pdf-fidelity", "x-pdf-content", "x-pdf-range")}
     headers["Cache-Control"] = "no-store"
     headers["X-Content-Type-Options"] = "nosniff"
     return Response(content=response.content, media_type="application/pdf", headers=headers)
@@ -98,15 +98,22 @@ def preview_file(runtime, workspace_id: str, file_id: str, scope: ExecutionScope
     return result
 
 
-def pdf_file(runtime, workspace_id: str, file_id: str, scope: ExecutionScope, revision: Optional[int]) -> Response:
+def pdf_file(runtime, workspace_id: str, file_id: str, scope: ExecutionScope, revision: Optional[int],
+             *, fidelity: str = "auto", sheet: str = "", row_limit: Optional[int] = None) -> Response:
     metadata, data = _file_bytes(runtime, workspace_id, file_id, scope, revision)
     name = metadata.name
     stem = name.rsplit(".", 1)[0]
     ext = PurePosixPath(name).suffix.lower()
     if ext in OFFICE or ext == ".pdf":
+        # WO-R33 WP-08.2: the whole document (or an explicit, stated range) — never the preview's rows.
+        form = {"title": stem, "fidelity": fidelity or "auto"}
+        if sheet:
+            form["sheet"] = sheet
+        if row_limit is not None:
+            form["row_limit"] = str(int(row_limit))
         return _pdf(_call("POST", "/render/pdf/file", scope,
                           files={"file": (name, data, metadata.mime_type or "application/octet-stream")},
-                          data={"title": stem}))
+                          data=form))
     from app.workspace.ingest import _is_textual
 
     if not _is_textual(name, metadata.mime_type):
@@ -173,8 +180,23 @@ def install_workspace_render_routes(workspace_router, get_scope, get_runtime, gu
     @workspace_router.get("/{workspace_id}/files/{file_id}/pdf")
     @guarded
     def file_pdf(workspace_id: str, file_id: str, revision: Optional[int] = Query(default=None),
+                 fidelity: str = Query(default="auto"), sheet: str = Query(default=""),
+                 row_limit: Optional[int] = Query(default=None, ge=1),
                  scope: ExecutionScope = Depends(get_scope), runtime=Depends(get_runtime)) -> Response:
-        return pdf_file(runtime, workspace_id, file_id, scope, revision)
+        return pdf_file(runtime, workspace_id, file_id, scope, revision, fidelity=fidelity, sheet=sheet, row_limit=row_limit)
+
+    @workspace_router.get("/{workspace_id}/files/{file_id}/layout")
+    @guarded
+    def file_layout(workspace_id: str, file_id: str, revision: Optional[int] = Query(default=None),
+                    max_pages: int = Query(default=8, ge=1, le=24),
+                    scope: ExecutionScope = Depends(get_scope), runtime=Depends(get_runtime)) -> Dict[str, Any]:
+        """WO-R33 WP-08.1: layout-faithful page images (labelled) next to the structured preview."""
+        metadata, data = _file_bytes(runtime, workspace_id, file_id, scope, revision)
+        payload = _call("POST", "/render/layout", scope,
+                        files={"file": (metadata.name, data, metadata.mime_type or "application/octet-stream")},
+                        data={"max_pages": str(max_pages)}).json()
+        payload["file_id"], payload["revision"] = file_id, revision or metadata.revision
+        return payload
 
 
 # --------------------------------------------------------------------------- WP-12 examples

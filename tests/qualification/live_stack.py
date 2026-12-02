@@ -608,6 +608,8 @@ class LiveStack:
                 "AGCORE_R3_LEDGER_DB": str(state / "workflow_ledger.db"),
                 "AGCORE_TRAJECTORY_DB_PATH": str(state / "trajectory.db"),
                 "AGCORE_ANALYSIS_DIR": str(state / "analysis"),
+                # WO-R33: Library overlay, product memory, learning proposals, verification evidence
+                "AGCORE_STATE_DIR": str(state),
                 "AGCORE_TOOL_POLICY_FILE": str(state / "tool_policy.json"),
                 "AGCORE_RUNTIME_CONFIG_PATH": str(state / "runtime_config.json"),
                 # the LLM planner is on: the Gateway hop is real, the provider is the stand-in

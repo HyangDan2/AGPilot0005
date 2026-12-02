@@ -1,0 +1,184 @@
+"""WO-R33 WP-07: the unified slash command registry (``GET /api/v1/commands``).
+
+One registry for every client: each command has metadata (group, title, usage, arguments,
+examples), a **real handler** (what the client must call — an agent run, a workflow-library run,
+the verification API, the learning API, the customisation panel…) and an **availability** worked
+out for *this* caller from the same policy the handler is subject to (tool profile, workspace
+binding, renderer/vision capability).  An unavailable command is listed with its reason; nothing
+here grants anything — the handler is still authorised when it runs.
+
+Dynamic discovery: ``/workflow`` lists the workflow definitions this caller can run, ``/skill``
+the skills of the Library plus the bound workspace, ``/mcp`` the servers this caller can see.
+"""
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional
+
+from fastapi import APIRouter, Depends, Query
+
+from app.core.auth import ExecutionScope, require_authenticated_caller
+
+router = APIRouter(tags=["commands"])
+
+COMMANDS: List[Dict[str, Any]] = [
+    # -- execution ------------------------------------------------------------------------
+    {"name": "web", "group": "execution", "title": "웹 검색", "usage": "/web <질문>",
+     "description": "실시간 웹 검색으로 최신 정보를 찾아 출처와 함께 답합니다.",
+     "handler": {"kind": "agent_run", "tools": ["web.search"]}, "requires": {"tools_any": ["web.search"]},
+     "examples": ["/web 오늘 한국 증시 주요 뉴스"]},
+    {"name": "fetch", "group": "execution", "title": "웹 페이지 읽기", "usage": "/fetch <URL> <요청>",
+     "description": "지정한 URL의 본문을 읽어 요약·분석합니다.",
+     "handler": {"kind": "agent_run", "tools": ["web.fetch"]}, "requires": {"tools_any": ["web.fetch"]},
+     "examples": ["/fetch https://example.com 핵심 요약"]},
+    {"name": "doc", "group": "execution", "title": "문서 분석", "usage": "/doc <질문>",
+     "description": "첨부·Workspace 문서의 구조를 읽고 근거와 함께 답합니다.",
+     "handler": {"kind": "agent_run", "tools": ["document.search", "workspace_retrieve"]},
+     "requires": {"tools_any": ["document.search", "document.get_outline", "workspace_retrieve"]},
+     "examples": ["/doc 이 보고서의 매출 추이 요약"]},
+    {"name": "rag", "group": "execution", "title": "근거 검색", "usage": "/rag <주제>",
+     "description": "첨부 문서와 Workspace에서 관련 문단을 검색합니다.",
+     "handler": {"kind": "agent_run", "tools": ["workspace_retrieve", "document.search"]},
+     "requires": {"tools_any": ["workspace_retrieve", "document.search"]}, "examples": ["/rag 계약 위약금 조항"]},
+    {"name": "agent", "group": "execution", "title": "다단계 작업", "usage": "/agent <목표>",
+     "description": "계획을 세우고 승인·체크포인트가 있는 워크플로로 실행합니다.",
+     "handler": {"kind": "agent_run", "execution_mode": "workflow"}, "requires": {"workflow": True},
+     "examples": ["/agent 자료를 비교 분석해 보고서로 저장"]},
+    {"name": "workflow", "group": "execution", "title": "워크플로 실행", "usage": "/workflow <이름>",
+     "description": "저장된 워크플로(기본 제공·프로젝트)를 입력값과 함께 실행합니다.",
+     "handler": {"kind": "workflow_library", "endpoint": "/api/v1/workflow-library/{id}/runs"},
+     "requires": {"workflow": True}, "dynamic": "workflows", "examples": ["/workflow report-generation"]},
+    {"name": "skill", "group": "execution", "title": "스킬 사용", "usage": "/skill <스킬> <요청>",
+     "description": "Library·프로젝트 스킬의 절차를 적용해 요청을 수행합니다.",
+     "handler": {"kind": "agent_run", "skill_argument": True}, "requires": {}, "dynamic": "skills",
+     "examples": ["/skill report-generation 3분기 실적 보고서"]},
+    {"name": "canvas", "group": "execution", "title": "캔버스 문서", "usage": "/canvas <요청>",
+     "description": "캔버스에 편집 가능한 문서를 만듭니다.",
+     "handler": {"kind": "canvas"}, "requires": {"tools_any": ["canvas.create_artifact"]},
+     "examples": ["/canvas 제품 소개 페이지 초안"]},
+    {"name": "zip", "group": "execution", "title": "프로젝트 ZIP", "usage": "/zip <프로젝트명> <요구사항>",
+     "description": "파일 구조를 보존한 프로젝트를 만들어 ZIP으로 내려받습니다.",
+     "handler": {"kind": "agent_run", "post": "zip_bundle"}, "requires": {}, "examples": ["/zip todo-app React 할 일 관리"]},
+    {"name": "verify", "group": "execution", "title": "결과물 검증", "usage": "/verify [요구사항]",
+     "description": "결과물을 실제로 렌더링해 기준별로 GO/NO-GO를 판정하고 증거를 보여 줍니다.",
+     "handler": {"kind": "verification", "endpoint": "/api/v1/verification/runs"},
+     "requires": {"workspace": True, "verification": True}, "examples": ["/verify 표가 슬라이드 밖으로 넘치지 않을 것"]},
+    # -- learning -------------------------------------------------------------------------
+    {"name": "learn", "group": "learning", "title": "스킬로 학습", "usage": "/learn [설명]",
+     "description": "방금 완료한 작업을 이 프로젝트의 스킬로 제안합니다(승인 후 저장).",
+     "handler": {"kind": "learning", "endpoint": "/api/v1/learning/proposals"}, "requires": {"workspace_writable": True},
+     "examples": ["/learn 회의록 작성 절차"]},
+    {"name": "remember", "group": "learning", "title": "기억하기", "usage": "/remember <내용>",
+     "description": "프로젝트 메모리(.agcore/MEMORY.md)나 이 대화에 기억할 내용을 저장합니다.",
+     "handler": {"kind": "memory", "endpoint": "/api/v1/memory/remember"}, "requires": {},
+     "examples": ["/remember 배포는 항상 Beta에서 먼저 검증"]},
+    # -- management -----------------------------------------------------------------------
+    {"name": "memory", "group": "management", "title": "메모리 관리", "usage": "/memory",
+     "description": "프로젝트 메모리를 보고 편집합니다.", "handler": {"kind": "panel", "panel": "customizations", "category": "memory"},
+     "requires": {}, "examples": ["/memory"]},
+    {"name": "rules", "group": "management", "title": "규칙 관리", "usage": "/rules",
+     "description": "Library·프로젝트 규칙과 적용 결과를 봅니다.", "handler": {"kind": "panel", "panel": "customizations", "category": "rules"},
+     "requires": {}, "examples": ["/rules"]},
+    {"name": "hooks", "group": "management", "title": "훅 관리", "usage": "/hooks",
+     "description": "신뢰된 처리기로 동작하는 훅을 봅니다(코드 입력 불가).",
+     "handler": {"kind": "panel", "panel": "customizations", "category": "hooks"}, "requires": {}, "examples": ["/hooks"]},
+    {"name": "mcp", "group": "management", "title": "MCP 서버", "usage": "/mcp",
+     "description": "사용 가능한 MCP 서버와 승인된 연결 정의를 봅니다.",
+     "handler": {"kind": "panel", "panel": "customizations", "category": "mcp"}, "requires": {}, "dynamic": "mcp",
+     "examples": ["/mcp"]},
+    {"name": "tools", "group": "management", "title": "도구 목록", "usage": "/tools",
+     "description": "이 대화에서 쓸 수 있는 도구와 capability를 봅니다.",
+     "handler": {"kind": "panel", "panel": "customizations", "category": "tools"}, "requires": {}, "examples": ["/tools"]},
+    {"name": "help", "group": "management", "title": "도움말", "usage": "/help [명령]",
+     "description": "명령과 도구 사용법을 안내합니다.", "handler": {"kind": "help"}, "requires": {},
+     "aliases": ["tool-guide"], "examples": ["/help", "/help verify"]},
+]
+
+GROUP_TITLES = {"execution": "실행", "learning": "학습", "management": "관리"}
+
+
+def _availability(command: Dict[str, Any], *, allowed_tools: List[str], workspace_bound: bool,
+                  workspace_writable: Optional[bool], workflow: bool, verification: bool) -> Dict[str, Any]:
+    requires = command.get("requires") or {}
+    tools_any = requires.get("tools_any")
+    if tools_any and not any(tool in allowed_tools for tool in tools_any):
+        return {"available": False, "reason": "이 서비스의 도구 정책에서 허용되지 않았습니다."}
+    if requires.get("workspace") and not workspace_bound:
+        return {"available": False, "reason": "Workspace를 연결한 대화에서 사용할 수 있습니다."}
+    if requires.get("workspace_writable") and not workspace_bound:
+        return {"available": False, "reason": "Workspace를 연결한 대화에서 사용할 수 있습니다."}
+    if requires.get("workspace_writable") and workspace_writable is False:
+        return {"available": False, "reason": "읽기 전용 Workspace에는 저장할 수 없습니다."}
+    if requires.get("workflow") and not workflow:
+        return {"available": False, "reason": "이 서비스에서 워크플로가 켜져 있지 않습니다."}
+    if requires.get("verification") and not verification:
+        return {"available": False, "reason": "검증 기능이 꺼져 있습니다."}
+    return {"available": True, "reason": ""}
+
+
+@router.get("/commands")
+async def list_commands(workspace_id: Optional[str] = Query(default=None),
+                        scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
+    import os
+
+    from app.tools.policy import tool_policy
+
+    try:
+        allowed = tool_policy.allowed_tools_for_service(scope.service_id)
+    except Exception:  # noqa: BLE001 - an unreadable policy allows nothing
+        allowed = []
+    # The R3 workflow API is always served by AGCore; a client also applies its own release profile
+    # (Public may hide workflow commands), which is why it is reported rather than assumed.
+    workflow = os.environ.get("AGCORE_WORKFLOW_COMMANDS_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
+    verification = os.environ.get("AGCORE_VERIFICATION_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
+    writable: Optional[bool] = None
+    if workspace_id:
+        try:
+            from app.library.project import get_project_customizations
+
+            writable = bool(get_project_customizations().access(workspace_id, scope)["writable"])
+        except Exception:  # noqa: BLE001 - an inaccessible workspace is "not bound" for availability
+            workspace_id = None
+    commands = []
+    for command in COMMANDS:
+        item = {key: value for key, value in command.items() if key != "requires"}
+        item["command"] = "/" + command["name"]
+        item["aliases"] = ["/" + alias for alias in command.get("aliases", [])]
+        item.update(_availability(command, allowed_tools=allowed, workspace_bound=bool(workspace_id),
+                                  workspace_writable=writable, workflow=workflow, verification=verification))
+        commands.append(item)
+    dynamic = await _dynamic(scope, workspace_id)
+    return {"schema": "agcore.commands/1", "groups": GROUP_TITLES, "commands": commands, "dynamic": dynamic,
+            "allowed_tools": allowed}
+
+
+async def _dynamic(scope: ExecutionScope, workspace_id: Optional[str]) -> Dict[str, List[Dict[str, Any]]]:
+    out: Dict[str, List[Dict[str, Any]]] = {"workflows": [], "skills": [], "mcp": []}
+    try:
+        from app.api.workflows_library import _summary, library_workflows, project_workflows
+
+        items = [*project_workflows(workspace_id, scope), *library_workflows()]
+        out["workflows"] = [{k: v for k, v in _summary(item).items() if k in ("id", "source", "name", "description", "inputs", "valid")}
+                            for item in items]
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from app.api.workflow import peek_workflow_service
+
+        service = peek_workflow_service()
+        if service is not None and service.runtime.skills is not None:
+            engine = service.runtime.skills
+            if workspace_id:
+                from app.library.scoped import get_scoped_catalog
+
+                engine = get_scoped_catalog().engine_for(engine, workspace_id, scope)
+            out["skills"] = [{"name": s.name, "description": s.description, "scope": s.scope, "version": s.version}
+                             for s in engine.discover_skills()]
+            if service.runtime.mcp is not None:
+                from app.workflow.safety import ExecutionContext
+
+                context = ExecutionContext(tenant_id=str(scope.tenant_id or ""), owner_id=str(scope.owner_id or ""),
+                                           service_id=str(scope.service_id) if scope.service_id else None)
+                out["mcp"] = [{"server_id": name} for name in sorted(service.runtime.mcp.servers(context))]
+    except Exception:  # noqa: BLE001
+        pass
+    return out

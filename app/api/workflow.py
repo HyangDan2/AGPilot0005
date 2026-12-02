@@ -280,6 +280,7 @@ class WorkflowService:
         # for the service and the binding can be verified right now.
         self.workspace_policy = workspace_policy or WorkspaceToolPolicy()
         self.last_scope_evidence: Dict[str, Any] = {}
+        self.library = None
         if runtime is not None:
             self.runtime = runtime
             self.office = runtime.office
@@ -320,6 +321,19 @@ class WorkflowService:
             max_context_tokens=stack.budget.max_context_tokens,
             workspace_root=workspace_root,
         )
+        # WO-R33 WP-01: the effective Built-in Library (Git + approved overlay) feeds the shared
+        # skills / hooks / rules; published edits re-apply without a restart.
+        self.library = None
+        if os.environ.get("AGCORE_LIBRARY_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off"):
+            from app.library.runtime import LibraryRuntime, get_library_store
+
+            self.library = LibraryRuntime(get_library_store(), skills=stack.skills, hooks=stack.hooks)
+            self.runtime.library = self.library
+        # WO-R33 WP-06: ``artifact.verify`` is a real capability of this runtime (read-only, no correction).
+        if os.environ.get("AGCORE_VERIFICATION_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off"):
+            from app.api.verification import register_artifact_verify
+
+            register_artifact_verify(stack.registry)
 
     # -- scope helpers ----------------------------------------------------------------
     def execution_context(self, scope: ExecutionScope, request: WorkflowRunRequest) -> ExecutionContext:

@@ -1,0 +1,305 @@
+{
+ "route": "hd2ai-beta",
+ "started_at": 1796186620.2423055,
+ "q": {
+  "Q1_library": {
+   "pass": true,
+   "checks": {
+    "manifest_ok": true,
+    "seven_workflows": true,
+    "six_skills": true,
+    "in_sync": true,
+    "runtime_wired": true
+   },
+   "detail": {
+    "runtime": {
+     "wired": true,
+     "applied": {
+      "skills": {
+       "document-comparison": "sha256:f648643353f6c197b73f2864c987d4530733264cb8d6eba225aa87df56594647",
+       "document-summary": "sha256:8361b1743a2d37d2ccd3756bf8ab23df3a5e31029b2a7146516e93862a5ab5a4",
+       "presentation-generation": "sha256:e3a3df8591eb284cf1b9ba757327f1746b56f28445a965b4d2c446aa70d0895b",
+       "report-generation": "sha256:51ae728c094a394ce988ad4c0c22006dabcbd55fe23ac3d2ea956da565fed81e",
+       "spreadsheet-analysis": "sha256:0a514c5b801298c0cf1bc76650f0e60d410e96939063febec5e148452d370b7d",
+       "workspace-research": "sha256:aec908cadf4d7dc70d4751bec327ff25415edce2299c16230f8689942e382852"
+      },
+      "hooks": {
+       "core-hooks": "sha256:df05f905f7eaddaeb7577b0d4c66b4b0e4687f7a979a357b2f2e5ebcc44a32b4"
+      },
+      "rules": {
+       "core-defaults": "sha256:64266d1b7e855ea6178045a8068a93c0927c1dd8a9598a894f1b100cedd0857d"
+      }
+     },
+     "hooks_registered": [
+      "library:core.audit.session@session_start",
+      "library:core.audit.session@session_end",
+      "library:core.audit.tools@before_tool_call",
+      "library:core.audit.tools@after_tool_call",
+      "library:core.audit.tools@on_error",
+      "library:core.security.write_guard@before_file_write",
+      "library:core.verification.gate@after_file_write",
+      "library:core.verification.gate@workflow_completed",
+      "library:core.approval.notice@on_approval_required"
+     ],
+     "rules": [
+      {
+       "key": "verification.max_iterations",
+       "value": 3
+      },
+      {
+       "key": "verification.max_render_pages",
+       "value": 12
+      },
+      {
+       "key": "verification.max_image_px",
+       "value": 1600
+      },
+      {
+       "key": "verification.timeout_seconds",
+       "value": 300
+      },
+      {
+       "key": "memory.context_budget_tokens",
+       "value": 1500
+      },
+      {
+       "key": "memory.max_entries_per_turn",
+       "value": 4
+      },
+      {
+       "key": "skills.learning_requires_approval",
+       "value": true
+      }
+     ],
+     "rejected": []
+    }
+   }
+  },
+  "Q2_memory_reused": {
+   "pass": true,
+   "checks": {
+    "saved": true,
+    "answer_uses_memory": true
+   },
+   "detail": {
+    "run_id": "run-1f07fa75bada47df",
+    "status": "completed",
+    "answer": "배포 승인 코드는 ORCHID-42입니다. (프로젝트 메모리 기록 기준, 미검증 항목입니다.)",
+    "traces": []
+   }
+  },
+  "Q3_memory_isolated": {
+   "pass": true,
+   "checks": {
+    "other_workspace_does_not_see": true,
+    "no_context_block": true
+   },
+   "detail": {
+    "run_id": "run-2e2bdb94e65a4ff1",
+    "status": "completed",
+    "answer": "어떤 프로젝트와 배포 승인 코드를 말씀하시는지 구체적으로 알려주시면 찾아보겠습니다. 워크스페이스에 관련 문서가 있다면 파일 이름이나 경로를 알려 주세요.",
+    "traces": []
+   }
+  },
+  "Q4_restart_persistence": {
+   "pass": true,
+   "checks": {
+    "context_after_restart": true,
+    "index_has_entry": true
+   },
+   "detail": null
+  },
+  "Q5_project_skill": {
+   "pass": true,
+   "checks": {
+    "registered": true,
+    "model_followed_skill": true,
+    "not_in_other_workspace": true
+   },
+   "detail": {
+    "run_id": "run-1d0d77f3aa20434e",
+    "status": "completed",
+    "answer": "[WB-7731]\n이번 주 배포 2건, 장애 0건입니다.\n배포 승인 코드는 ORCHID-42입니다.",
+    "traces": [
+     {
+      "tool": "workspace_retrieve",
+      "status": "completed"
+     }
+    ]
+   }
+  },
+  "Q6_skill_learning": {
+   "pass": true,
+   "checks": {
+    "run_completed": true,
+    "proposed_valid": true,
+    "approved_and_registered": true,
+    "not_offered_again": true
+   },
+   "detail": {
+    "work": {
+     "run_id": "run-bff4dd8f26ce4072",
+     "status": "completed",
+     "answer": "워크스페이스 파일 목록을 확인한 후 `notes/status.md` 파일을 생성하고 '상태: 정상'을 작성했습니다.",
+     "traces": [
+      {
+       "tool": "workspace_list_files",
+       "status": "failed"
+      },
+      {
+       "tool": "workspace_list_files",
+       "status": "completed"
+      },
+      {
+       "tool": "workspace_create_file",
+       "status": "completed"
+      }
+     ]
+    },
+    "proposal": {
+     "name": "learned-skill",
+     "extractor": "model",
+     "similar": [],
+     "validation": {
+      "errors": [],
+      "warnings": [],
+      "info": {
+       "name": "learned-skill",
+       "version": "1.0.0",
+       "required_capabilities": [
+        "workspace_list_files",
+        "workspace_create_file"
+       ]
+      }
+     }
+    }
+   }
+  },
+  "Q7_workflow_library": {
+   "pass": true,
+   "checks": {
+    "stopped_at_gate": true,
+    "completed": true,
+    "file_written": true
+   },
+   "detail": {
+    "run": {
+     "run_id": "wfrun_955835ab66f940888345",
+     "status": "completed",
+     "error": null
+    }
+   }
+  },
+  "Q9_command_registry": {
+   "pass": true,
+   "checks": {
+    "eighteen": true,
+    "help_alias": true,
+    "no_capture": true,
+    "dynamic_skills": true
+   },
+   "detail": null
+  },
+  "Q10_export_integrity": {
+   "pass": true,
+   "checks": {
+    "layout_complete": true,
+    "structured_complete": true
+   },
+   "detail": {
+    "layout": {
+     "http": 200,
+     "fidelity": "layout",
+     "content": "complete",
+     "last_cell": true,
+     "far_column": true
+    },
+    "structured": {
+     "http": 200,
+     "fidelity": "structured",
+     "content": "complete",
+     "last_cell": true,
+     "far_column": true
+    }
+   }
+  },
+  "Q11_layout_preview": {
+   "pass": true,
+   "checks": {
+    "layout_fidelity": true,
+    "pages": true,
+    "renderer": true
+   },
+   "detail": {
+    "fidelity": "layout",
+    "renderer": {
+     "name": "libreoffice",
+     "available": true,
+     "version": "LibreOffice 7.4.7.2 40(Build:2)",
+     "reason": ""
+    },
+    "page_count": 42,
+    "captured_pages": 2
+   }
+  },
+  "Q12_security": {
+   "pass": true,
+   "checks": {
+    "hook_code_refused": true,
+    "secret_refused": true,
+    "library_write_needs_admin_or_protected": true
+   },
+   "detail": {
+    "hook": {
+     "detail": {
+      "code": "validation_failed",
+      "message": "validation_failed: hook_code_not_allowed: x: command",
+      "retryable": false,
+      "context": {
+       "report": {
+        "errors": [
+         "hook_code_not_allowed: x: command"
+        ],
+        "warnings": [],
+        "info": {
+         "hooks": [
+          {
+           "hook_id": "x",
+           "events": [
+            "session_start"
+           ],
+           "handler": "audit.record",
+           "protected": false
+          }
+         ]
+        }
+       }
+      }
+     }
+    },
+    "secret": {
+     "detail": {
+      "code": "credential_not_allowed",
+      "message": "secret-like content",
+      "retryable": false,
+      "context": {}
+     }
+    }
+   }
+  }
+ },
+ "finished_at": 1796186653.6571584,
+ "summary": {
+  "Q1_library": true,
+  "Q2_memory_reused": true,
+  "Q3_memory_isolated": true,
+  "Q4_restart_persistence": true,
+  "Q5_project_skill": true,
+  "Q6_skill_learning": true,
+  "Q7_workflow_library": true,
+  "Q9_command_registry": true,
+  "Q10_export_integrity": true,
+  "Q11_layout_preview": true,
+  "Q12_security": true
+ }
+}

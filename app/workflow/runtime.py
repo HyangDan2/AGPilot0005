@@ -191,6 +191,12 @@ def _utcnow() -> datetime:
 # --------------------------------------------------------------------------------------
 # Errors
 # --------------------------------------------------------------------------------------
+
+from contextvars import ContextVar as _ContextVar
+
+#: WO-R33: the ExecutionContext of the step being executed (read by AGCore-native capabilities).
+CURRENT_WORKFLOW_CONTEXT: "_ContextVar[Optional[ExecutionContext]]" = _ContextVar("current_workflow_context", default=None)
+
 class WorkflowRuntimeError(RuntimeError):
     """A run could not start, resume or continue under the current state."""
 
@@ -1364,9 +1370,14 @@ class _RunContext:
             "read" if getattr(spec, "is_read_only", False) else "write"
         )
         self.budget.guard_tool_call()
-        value = await self.registry.execute(
-            spec.qualified_name, dict(params), context=self.context, granted_permission=granted,
-        )
+        # WO-R33: an AGCore-native capability (``artifact.verify``) reads the verified run scope here.
+        context_token = CURRENT_WORKFLOW_CONTEXT.set(self.context)
+        try:
+            value = await self.registry.execute(
+                spec.qualified_name, dict(params), context=self.context, granted_permission=granted,
+            )
+        finally:
+            CURRENT_WORKFLOW_CONTEXT.reset(context_token)
         if isinstance(value, MCPToolResult):
             return value.content, "mcp", {"server_id": "", "tool": spec.qualified_name}
         return value, "registry", {}
@@ -1747,6 +1758,7 @@ class WorkflowRuntime:
         self.max_tool_calls = max(0, int(max_tool_calls))
         self.max_context_tokens = max(1, int(max_context_tokens))
         self.workspace_root = workspace_root
+        self.library = None  # WO-R33: set by WorkflowService when the Library is enabled
         self.graph_runs = 0
         self._cancel_events: Dict[str, asyncio.Event] = {}
         self._sinks: Dict[str, Optional[Callable[[Dict[str, Any]], Any]]] = {}
@@ -1769,6 +1781,10 @@ class WorkflowRuntime:
 
         root = request.context.get("workspace_root") or self.workspace_root
         engine = RulesEngine(workspace_root=root)
+        library = getattr(self, "library", None)
+        if library is not None:
+            # WO-R33: Library defaults are system-layer rules (a workspace may tighten, never loosen).
+            library.add_rules_to(engine)
         raw_rules = request.context.get("rules") or ()
         if not isinstance(raw_rules, (list, tuple)):
             raise WorkflowRuntimeError("invalid_rules", "rules must be a list", http_status=400)

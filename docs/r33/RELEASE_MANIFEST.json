@@ -1,0 +1,83 @@
+{
+ "release": "R3.3",
+ "work_order": "WO-R33-FINAL",
+ "date": "2026-12-02",
+ "status": "release candidate — not deployed, not merged",
+ "includes": [
+  "WO-PRERELEASE-01 (not deployed)"
+ ],
+ "baseline": {
+  "AGPilot0005": "1d50c27",
+  "AGPilot0006": "23a232a",
+  "AGPilot0010": "04ca6cd",
+  "AGPilot0011": "2a8141d",
+  "Server-HQ": "5d8c6f9"
+ },
+ "branch": "feature/wo-r33",
+ "components": {
+  "AGCore (AGPilot0005)": {
+   "code": "c9a3dd2acbc601425426fd50c56af9bf4906e769",
+   "docs": "this commit",
+   "archive": "AGPilot0005-c9a3dd2.tar.gz",
+   "sha256": "16e03f4bd4fccc0001b7be194f88f5efea087308df93777a5e14ea71ebf955bf"
+  },
+  "AGTools (AGPilot0006)": {
+   "code": "a47761cf1c13d81df1d1f4f4b09658ab3cadd55e",
+   "archive": "AGPilot0006-a47761c.tar.gz",
+   "sha256": "8f4be3db2176f5a86c6f213b753bc5b9af1b510c3f008738abd8bf146889e8d4"
+  },
+  "AI Gateway (AGPilot0010)": {
+   "code": "ec2e675a64212ec647853817f9da8b4a597e06d0",
+   "runtime_change": false,
+   "note": "CI workflow only; production stays releases/r32-04ca6cd",
+   "archive": "AGPilot0010-ec2e675.tar.gz",
+   "sha256": "39cb25e709a4e35fac224562220b94d7fb3e51a44186f2e40f207582c5278f61"
+  },
+  "HD2AI (AGPilot0011)": {
+   "code": "0542225712ffe0f25205ae58c3ae2fa6df204e39",
+   "archive": "AGPilot0011-0542225.tar.gz",
+   "sha256": "7f00fb54a68bda262bbdedd6cf3f3ede806baf8fbb12218ee195ad9ce6f8a3b7",
+   "release_zips": {
+    "hd2ai-2026.12.02.3.zip": {
+     "channel": "beta",
+     "workflow": true,
+     "sha256": "2bb26366f0bd9078f576e7d16b992d16d1c3040c6d4121619d2b2b6fccd7f5fe"
+    },
+    "hd2ai-2026.12.02.4.zip": {
+     "channel": "public",
+     "workflow": false,
+     "sha256": "09016f1bf73317e9d2a3e0a03ff5c3043aecf0395619c6318992e8433a95eee2"
+    }
+   }
+  },
+  "Server-HQ": {
+   "code": "5d8c6f9",
+   "runtime_change": false,
+   "note": "no change; release builder used as is"
+  }
+ },
+ "library": {
+  "version": "1.0.0",
+  "manifest": "library/manifest.json",
+  "items": 17
+ },
+ "host_changes": {
+  "raspberry_pi": {
+   "libreoffice-nogui 7.4.7": "installed 2026-12-02 with approval",
+   "record": "/var/backups/hd2lab/r33-libreoffice-20261202T131552"
+  }
+ },
+ "deploy_changes": [
+  "new AGCore/AGTools release dirs + 93-r33.conf drop-ins",
+  "tool profile beta-r2 += artifact.verify",
+  "HD2AI Beta assign 2026.12.02.3"
+ ],
+ "qualification": {
+  "ci_run": "https://github.com/HyangDan2/AGPilot0010/actions/runs/46813666717",
+  "ci_gate": "pass",
+  "live_verification": "12/12 x3 (runs 4-6)",
+  "live_q": "Q1-Q12 pass",
+  "workflow_regression": "W1-W5 pass"
+ },
+ "artifacts_dir": "CLDWS/.release/r33"
+}

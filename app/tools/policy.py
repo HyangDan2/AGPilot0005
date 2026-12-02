@@ -55,6 +55,8 @@ BUILTIN_TOOLS = [
     "workspace_move_file",
     "workspace_delete_file",
     "workspace_create_directory",
+    # WO-R33 WP-06: read-only render & judge of a workspace artifact (workflow capability)
+    "artifact.verify",
 ]
 
 WORKSPACE_TOOLS = {
@@ -72,6 +74,7 @@ WORKSPACE_TOOLS = {
     "workspace_move_file",
     "workspace_delete_file",
     "workspace_create_directory",
+    "artifact.verify",
 }
 
 CANVAS_WORKSPACE_TOOLS = {
@@ -147,6 +150,7 @@ DEFAULT_POLICY: Dict[str, Any] = {
                 "canvas.export_artifact",
                 "canvas.save_to_workspace",
                 "canvas.load_from_workspace",
+                "artifact.verify",
             ],
             "max_tool_calls": 16,
         },

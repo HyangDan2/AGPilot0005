@@ -1,0 +1,84 @@
+{
+ "schema": "agcore.workflow/1",
+ "id": "report-generation",
+ "version": "1.0.0",
+ "name": "보고서 작성",
+ "description": "Workspace 리서치 결과로 출처가 있는 보고서를 작성해 저장합니다.",
+ "inputs": [
+  {
+   "name": "topic",
+   "type": "string",
+   "required": true
+  },
+  {
+   "name": "output_path",
+   "type": "string",
+   "required": false,
+   "default": "reports/report.md"
+  }
+ ],
+ "required_capabilities": [
+  "workspace.file.write",
+  "workspace.rag.search"
+ ],
+ "steps": [
+  {
+   "step_id": "s1_search",
+   "name": "자료 수집",
+   "capability": "workspace.rag.search",
+   "input_bindings": {
+    "workspace_id": "$scope.workspace_id",
+    "query": "$context.inputs.topic",
+    "limit": 8
+   },
+   "depends_on": [],
+   "skill_name": "report-generation"
+  },
+  {
+   "step_id": "s2_write",
+   "name": "보고서 저장",
+   "capability": "workspace.file.write",
+   "input_bindings": {
+    "workspace_id": "$scope.workspace_id",
+    "path": "$context.inputs.output_path",
+    "content": {
+     "$template": "# {t}\n\n## 요약\n\n## 근거\n근거 {n}건\n",
+     "vars": {
+      "t": "$context.inputs.topic",
+      "n": "$outputs.s1_search.hit_count"
+     }
+    }
+   },
+   "depends_on": [
+    "s1_search"
+   ],
+   "approval_required": true
+  }
+ ],
+ "approval_gates": [
+  "s2_write"
+ ],
+ "verification": {
+  "criteria": [
+   {
+    "id": "file-saved",
+    "type": "functional",
+    "description": "보고서 파일 저장",
+    "required": true
+   },
+   {
+    "id": "rendered-headings",
+    "type": "visual",
+    "description": "렌더링된 제목과 본문이 잘리지 않음",
+    "required": false
+   }
+  ]
+ },
+ "output": {
+  "kind": "workspace_file"
+ },
+ "recovery": {
+  "max_retries": 1,
+  "replan_on_failure": false
+ }
+}

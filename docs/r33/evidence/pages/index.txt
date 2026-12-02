@@ -1,0 +1,15 @@
+revenue.pdf 1 1 GO /var/tmp/wo-int03-uat01/r33-vrf-state/agcore/verification/vrf_b5866812e9e4432a/i1-p1.png
+revenue.pdf 1 2 GO /var/tmp/wo-int03-uat01/r33-vrf-state/agcore/verification/vrf_b5866812e9e4432a/i1-p2.png
+revenue-blank.pdf 1 1 NO_GO /var/tmp/wo-int03-uat01/r33-vrf-state/agcore/verification/vrf_8cb7383afad64905/i1-p1.png
+revenue-blank.pdf 1 2 NO_GO /var/tmp/wo-int03-uat01/r33-vrf-state/agcore/verification/vrf_8cb7383afad64905/i1-p2.png
+weekly.md 1 1 GO /var/tmp/wo-int03-uat01/r33-vrf-state/agcore/verification/vrf_bd436b99a5364f8f/i1-p1.png
+pricing.html 1 1 GO /var/tmp/wo-int03-uat01/r33-vrf-state/agcore/verification/vrf_c244079d04064b5f/i1-p1.png
+pricing-broken.html 1 1 NO_GO /var/tmp/wo-int03-uat01/r33-vrf-state/agcore/verification/vrf_ea6b7872ca084939/i1-p1.png
+revenue.png 1 1 GO /var/tmp/wo-int03-uat01/r33-vrf-state/agcore/verification/vrf_fd8fd97a8c554e50/i1-p1.png
+kpi.xlsx 1 1 NO_GO /var/tmp/wo-int03-uat01/r33-vrf-state/agcore/verification/vrf_242e884ff95047b6/i1-p1.png
+status-overflow.pptx 1 1 NO_GO /var/tmp/wo-int03-uat01/r33-vrf-state/agcore/verification/vrf_f46555ccda364012/i1-p1.png
+minutes.docx 1 1 GO /var/tmp/wo-int03-uat01/r33-vrf-state/agcore/verification/vrf_d5b91734695b4dbb/i1-p1.png
+status.pptx 1 1 GO /var/tmp/wo-int03-uat01/r33-vrf-state/agcore/verification/vrf_aa16c66ec3fd4978/i1-p1.png
+weekly-incomplete.md 1 1 NO_GO /var/tmp/wo-int03-uat01/r33-vrf-state/agcore/verification/vrf_38e6e95044cd408d/i1-p1.png
+weekly-incomplete.md 2 1 GO /var/tmp/wo-int03-uat01/r33-vrf-state/agcore/verification/vrf_38e6e95044cd408d/i2-p1.png
+weekly-wf.md 1 1 GO /var/tmp/wo-int03-uat01/r33-vrf-state/agcore/verification/vrf_e71f4f5134134ea4/i1-p1.png

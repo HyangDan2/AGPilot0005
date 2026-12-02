@@ -1,0 +1,12 @@
+{
+ "system": "Windows",
+ "release": "2025Server",
+ "machine": "AMD64",
+ "platform": "Windows-2025Server-10.0.26100-SP0",
+ "python": "3.12.10 (tags/v3.12.10:0cc8128, Apr  8 2025, 12:21:36) [MSC v.1943 64 bit (AMD64)]",
+ "revisions": {
+  "AGPilot0005": "c9a3dd2acbc601425426fd50c56af9bf4906e769",
+  "AGPilot0006": "a47761cf1c13d81df1d1f4f4b09658ab3cadd55e",
+  "AGPilot0010": "ec2e675a64212ec647853817f9da8b4a597e06d0"
+ }
+}

@@ -1,0 +1,12 @@
+{
+  "id": "core-hooks",
+  "version": "1.0.0",
+  "description": "Trusted hook handlers bundled with AGCore. Definitions select a handler by id; no code or shell runs from configuration.",
+  "hooks": [
+    {"hook_id": "core.audit.session", "events": ["session_start", "session_end"], "handler": "audit.record", "failure_policy": "fail_open", "enabled": true, "protected": false, "description": "Record session lifecycle in the run trace."},
+    {"hook_id": "core.audit.tools", "events": ["before_tool_call", "after_tool_call", "on_error"], "handler": "audit.record", "failure_policy": "fail_open", "enabled": true, "protected": false, "description": "Record tool calls and errors in the run trace."},
+    {"hook_id": "core.security.write_guard", "events": ["before_file_write"], "handler": "security.write_guard", "failure_policy": "fail_closed", "enabled": true, "protected": true, "required": true, "description": "Refuse writes that would store credentials or escape the workspace customization area rules."},
+    {"hook_id": "core.verification.gate", "events": ["after_file_write", "workflow_completed"], "handler": "verification.request", "failure_policy": "fail_open", "enabled": true, "protected": true, "description": "Ask for result verification when a renderable artifact was produced."},
+    {"hook_id": "core.approval.notice", "events": ["on_approval_required"], "handler": "audit.record", "failure_policy": "fail_open", "enabled": true, "protected": true, "required": true, "description": "Record every approval request."}
+  ]
+}

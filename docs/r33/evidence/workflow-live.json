@@ -1,0 +1,352 @@
+{
+ "started_at": 1796185946.9226623,
+ "route": "hd2ai-beta",
+ "scenarios": {
+  "W1 real-model plan": {
+   "pass": true,
+   "checks": {
+    "http_200": true,
+    "planner_source_llm": true,
+    "multi_step": true,
+    "capabilities_in_scope": true
+   },
+   "detail": {
+    "planner_source": "llm",
+    "planner_error": null,
+    "plan": {
+     "plan_id": "plan_d2a34536c1d54692",
+     "version": 1,
+     "parent_plan_id": null,
+     "goal": "spec.pdf 성능 수치와 sales.xlsx 분기 매출을 분석하여 요약 보고서를 reports/plan.md로 작성",
+     "step_count": 3,
+     "steps": [
+      "search_spec",
+      "analyze_sales",
+      "write_report"
+     ],
+     "capabilities": [
+      "workspace.rag.search",
+      "office.xlsx.analyze",
+      "workspace.file.write"
+     ],
+     "parallel_groups": {},
+     "max_steps": 10,
+     "max_retries": 2,
+     "estimated_tokens": 355,
+     "replan_on_failure": true
+    },
+    "route": "workflow",
+    "reason": "llm_planned"
+   }
+  },
+  "W2 model-planned run executes": {
+   "pass": true,
+   "checks": {
+    "planned_by_llm": true,
+    "completed": true,
+    "steps_completed": true,
+    "memo_written": true
+   },
+   "detail": {
+    "run": {
+     "status": "completed",
+     "run_id": "wfrun_18076907a879472b873c",
+     "error": null,
+     "planner_source": null,
+     "steps": [
+      {
+       "step_id": "search_spec",
+       "capability": "workspace.rag.search",
+       "status": "completed",
+       "error": null
+      },
+      {
+       "step_id": "write_memo",
+       "capability": "workspace.file.write",
+       "status": "completed",
+       "error": null
+      }
+     ],
+     "artifacts": [
+      {
+       "kind": "file",
+       "artifact_id": "reports/llm-memo.md",
+       "sha256": null
+      }
+     ]
+    },
+    "approvals": 1,
+    "files": [
+     "reports/llm-memo.md",
+     "sales.xlsx",
+     "spec.pdf"
+    ]
+   }
+  },
+  "W3 approval gate survives restart": {
+   "pass": true,
+   "checks": {
+    "stopped_at_gate": true,
+    "first_steps_done": true,
+    "gate_restored_after_restart": true
+   },
+   "detail": {
+    "run": {
+     "status": "awaiting_approval",
+     "run_id": "wfrun_a51ce67a8dff4649a550",
+     "error": null,
+     "planner_source": null,
+     "steps": [
+      {
+       "step_id": "s1_research",
+       "capability": "workspace.rag.search",
+       "status": "completed",
+       "error": null
+      },
+      {
+       "step_id": "s2_analyze",
+       "capability": "office.xlsx.analyze",
+       "status": "completed",
+       "error": null
+      },
+      {
+       "step_id": "s3_deck",
+       "capability": "office.pptx.generate",
+       "status": "pending",
+       "error": null
+      },
+      {
+       "step_id": "s4_note",
+       "capability": "workspace.file.write",
+       "status": "pending",
+       "error": null
+      }
+     ],
+     "artifacts": []
+    },
+    "checkpoint": {
+     "run_id": "wfrun_a51ce67a8dff4649a550",
+     "status": "awaiting_approval",
+     "scope": {
+      "conversation_id": null,
+      "owner_id": "uat-owner",
+      "service_id": "hd2ai-beta",
+      "session_id": null,
+      "tenant_id": "default_tenant",
+      "workspace_id": "ws_6cb72de4a14d"
+     },
+     "plan_id": "plan_414f85951be04138",
+     "plan_version": 1,
+     "completed_steps": [
+      "s1_research",
+      "s2_analyze"
+     ],
+     "step_count": 4,
+     "pending_approval_id": "apreq_wfrun_a51ce67a8dff4649a550_s3_deck",
+     "failures": [],
+     "replans": 0,
+     "created_at": "2026-12-02T04:32:36.090389+00:00",
+     "updated_at": "2026-12-02T04:32:36.462238+00:00",
+     "sources": [],
+     "evidence_coverage": {},
+     "partial": false,
+     "partial_reasons": {},
+     "missing_references": []
+    }
+   }
+  },
+  "W4 ambiguous side effect holds for recovery": {
+   "pass": true,
+   "checks": {
+    "resume_answered": true,
+    "recovery_required": true,
+    "no_automatic_retry": true,
+    "deck_step_named": true
+   },
+   "detail": {
+    "resume": {
+     "status": "recovery_required",
+     "run_id": "wfrun_a51ce67a8dff4649a550",
+     "error": {
+      "code": "recovery_required",
+      "message": "step s3_deck (office.pptx.generate) outcome is unknown: tool_timeout",
+      "step_id": "s3_deck",
+      "capability": "office.pptx.generate"
+     },
+     "planner_source": null,
+     "steps": [
+      {
+       "step_id": "s1_research",
+       "capability": "workspace.rag.search",
+       "status": "completed",
+       "error": null
+      },
+      {
+       "step_id": "s2_analyze",
+       "capability": "office.xlsx.analyze",
+       "status": "completed",
+       "error": null
+      },
+      {
+       "step_id": "s3_deck",
+       "capability": "office.pptx.generate",
+       "status": "pending",
+       "error": null
+      },
+      {
+       "step_id": "s4_note",
+       "capability": "workspace.file.write",
+       "status": "pending",
+       "error": null
+      }
+     ],
+     "artifacts": []
+    },
+    "checkpoint": {
+     "run_id": "wfrun_a51ce67a8dff4649a550",
+     "status": "recovery_required",
+     "scope": {
+      "conversation_id": null,
+      "owner_id": "uat-owner",
+      "service_id": "hd2ai-beta",
+      "session_id": null,
+      "tenant_id": "default_tenant",
+      "workspace_id": "ws_6cb72de4a14d"
+     },
+     "plan_id": "plan_414f85951be04138",
+     "plan_version": 1,
+     "completed_steps": [
+      "s1_research",
+      "s2_analyze"
+     ],
+     "step_count": 4,
+     "pending_approval_id": null,
+     "failures": [
+      {
+       "attempts": 1,
+       "capability": "office.pptx.generate",
+       "cause_type": "TimeoutError",
+       "code": "tool_timeout",
+       "message": "timeout after 20.0s",
+       "replanned": false,
+       "source": "adapter",
+       "step_id": "s3_deck"
+      }
+     ],
+     "replans": 0,
+     "created_at": "2026-12-02T04:32:36.090389+00:00",
+     "updated_at": "2026-12-02T04:32:59.018901+00:00",
+     "sources": [],
+     "evidence_coverage": {},
+     "partial": false,
+     "partial_reasons": {},
+     "missing_references": []
+    }
+   }
+  },
+  "W5 human retry completes the run": {
+   "pass": true,
+   "checks": {
+    "recovery_accepted": true,
+    "completed": true,
+    "deck_reopens": true,
+    "dependent_step_ran": true
+   },
+   "detail": {
+    "recovery": {
+     "run_id": "wfrun_a51ce67a8dff4649a550",
+     "checkpoint": {
+      "run_id": "wfrun_a51ce67a8dff4649a550",
+      "status": "running",
+      "scope": {
+       "conversation_id": null,
+       "owner_id": "uat-owner",
+       "service_id": "hd2ai-beta",
+       "session_id": null,
+       "tenant_id": "default_tenant",
+       "workspace_id": "ws_6cb72de4a14d"
+      },
+      "plan_id": "plan_414f85951be04138",
+      "plan_version": 1,
+      "completed_steps": [
+       "s1_research",
+       "s2_analyze"
+      ],
+      "step_count": 4,
+      "pending_approval_id": null,
+      "failures": [
+       {
+        "attempts": 1,
+        "capability": "office.pptx.generate",
+        "cause_type": "TimeoutError",
+        "code": "tool_timeout",
+        "message": "timeout after 20.0s",
+        "replanned": false,
+        "source": "adapter",
+        "step_id": "s3_deck"
+       }
+      ],
+      "replans": 0,
+      "created_at": "2026-12-02T04:32:36.090389+00:00",
+      "updated_at": "2026-12-02T04:33:04.063272+00:00",
+      "sources": [],
+      "evidence_coverage": {},
+      "partial": false,
+      "partial_reasons": {},
+      "missing_references": []
+     },
+     "next": "POST /agent/workflows/runs/{run_id}/resume"
+    },
+    "final": {
+     "status": "completed",
+     "run_id": "wfrun_a51ce67a8dff4649a550",
+     "error": null,
+     "planner_source": null,
+     "steps": [
+      {
+       "step_id": "s1_research",
+       "capability": "workspace.rag.search",
+       "status": "completed",
+       "error": null
+      },
+      {
+       "step_id": "s2_analyze",
+       "capability": "office.xlsx.analyze",
+       "status": "completed",
+       "error": null
+      },
+      {
+       "step_id": "s3_deck",
+       "capability": "office.pptx.generate",
+       "status": "completed",
+       "error": null
+      },
+      {
+       "step_id": "s4_note",
+       "capability": "workspace.file.write",
+       "status": "completed",
+       "error": null
+      }
+     ],
+     "artifacts": [
+      {
+       "kind": "pptx",
+       "artifact_id": "kd_65cbf98e836f450c",
+       "sha256": "sha256:1839b98a26db35d860b611735a6b2d63777d83a5e355dda6d6fc2196dc0a7e36"
+      },
+      {
+       "kind": "file",
+       "artifact_id": "reports/deck-note.md",
+       "sha256": null
+      }
+     ]
+    },
+    "titles": [
+     "요약"
+    ],
+    "agtools_documents_created": 2
+   }
+  }
+ },
+ "finished_at": 1796185985.0767074
+}

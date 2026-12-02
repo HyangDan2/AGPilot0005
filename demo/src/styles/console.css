@@ -689,3 +689,43 @@ input[type="range"]::-moz-range-track {
 .markdown-body { min-width: 0; overflow-wrap: anywhere; }
 .markdown-body pre { max-width: 100%; overflow-x: auto; }
 .markdown-body table { display: block; max-width: 100%; overflow-x: auto; }
+
+/* WO-R33 WP-01: Built-in Library management */
+.console-tabs { display: inline-flex; gap: 4px; margin-right: 8px; }
+.console-tabs button { border: 1px solid var(--border, #d6d0e4); background: transparent; color: inherit; padding: 6px 10px; border-radius: 8px; cursor: pointer; font-size: 13px; }
+.console-tabs button.is-active { background: var(--accent-soft, rgba(196, 181, 233, .25)); border-color: var(--accent, #8a7bb8); }
+.library-manager .helper-text code { font-size: 12px; }
+.library-drift { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border-radius: 8px; margin: 8px 0 12px; font-size: 13px; }
+.library-drift.is-ok { background: rgba(80, 160, 110, .12); }
+.library-drift.is-warn { background: rgba(214, 150, 40, .16); }
+.library-drift-actions { display: inline-flex; gap: 6px; }
+.library-import { position: relative; overflow: hidden; display: inline-flex; align-items: center; }
+.library-import input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+.library-toolbar { display: grid; grid-template-columns: 1fr 160px; gap: 8px; margin-bottom: 8px; }
+.library-msg { font-size: 13px; margin: 4px 0 8px; }
+.library-msg.is-error { color: #c0392b; }
+.library-layout { display: grid; grid-template-columns: minmax(240px, 34%) 1fr; gap: 12px; min-height: 420px; }
+.library-list { list-style: none; margin: 0; padding: 0; max-height: 640px; overflow: auto; border: 1px solid var(--border, #d6d0e4); border-radius: 8px; }
+.library-list button { display: grid; gap: 2px; width: 100%; text-align: left; padding: 8px 10px; border: 0; border-bottom: 1px solid var(--border, #eee); background: transparent; color: inherit; cursor: pointer; }
+.library-list button.is-active, .library-list button:hover { background: var(--accent-soft, rgba(196, 181, 233, .18)); }
+.library-kind { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; opacity: .7; }
+.library-sub { font-size: 12px; opacity: .75; }
+.library-tags { display: flex; flex-wrap: wrap; gap: 4px; }
+.library-tags em { font-style: normal; font-size: 11px; padding: 1px 6px; border-radius: 6px; background: rgba(127, 127, 127, .14); }
+.library-tags em.warn { background: rgba(214, 150, 40, .2); }
+.library-detail { display: grid; gap: 8px; align-content: start; }
+.library-detail header h3 { margin: 0; font-size: 15px; }
+.library-empty { place-items: center; opacity: .7; }
+.library-files { display: flex; flex-wrap: wrap; gap: 4px; }
+.library-files button { font-size: 12px; padding: 3px 8px; border-radius: 6px; border: 1px solid var(--border, #d6d0e4); background: transparent; color: inherit; cursor: pointer; }
+.library-files button.is-active { border-color: var(--accent, #8a7bb8); }
+.library-editor { min-height: 280px; font-size: 12.5px; line-height: 1.5; resize: vertical; }
+.library-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.library-report { font-size: 12.5px; padding: 8px 10px; border-radius: 8px; }
+.library-report.is-ok { background: rgba(80, 160, 110, .12); }
+.library-report.is-error { background: rgba(192, 57, 43, .1); }
+.library-diff { font-size: 12px; max-height: 260px; overflow: auto; background: rgba(127, 127, 127, .08); padding: 8px; border-radius: 8px; white-space: pre; }
+.library-revisions { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.library-revisions th, .library-revisions td { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--border, #eee); }
+.library-row-actions { display: flex; gap: 4px; }
+@media (max-width: 860px) { .library-layout { grid-template-columns: 1fr; } }

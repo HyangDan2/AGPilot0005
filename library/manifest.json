@@ -1,0 +1,148 @@
+{
+ "schema": "agcore.library-manifest/1",
+ "library_version": "1.0.0",
+ "items": [
+  {
+   "kind": "hooks",
+   "id": "core-hooks",
+   "files": [
+    "core-hooks.json"
+   ],
+   "checksum": "sha256:df05f905f7eaddaeb7577b0d4c66b4b0e4687f7a979a357b2f2e5ebcc44a32b4"
+  },
+  {
+   "kind": "mcp",
+   "id": "mcp",
+   "files": [
+    "mcp.json"
+   ],
+   "checksum": "sha256:c2f1f6f9818b4544ef1d0a8bd8d8499888e72c6845335f1dc6d72b4ab98ea375"
+  },
+  {
+   "kind": "rules",
+   "id": "core-defaults",
+   "files": [
+    "core-defaults.json"
+   ],
+   "checksum": "sha256:64266d1b7e855ea6178045a8068a93c0927c1dd8a9598a894f1b100cedd0857d"
+  },
+  {
+   "kind": "skills",
+   "id": "document-comparison",
+   "files": [
+    "SKILL.md",
+    "references/diff-taxonomy.md"
+   ],
+   "checksum": "sha256:f648643353f6c197b73f2864c987d4530733264cb8d6eba225aa87df56594647"
+  },
+  {
+   "kind": "skills",
+   "id": "document-summary",
+   "files": [
+    "SKILL.md",
+    "references/citation-style.md"
+   ],
+   "checksum": "sha256:8361b1743a2d37d2ccd3756bf8ab23df3a5e31029b2a7146516e93862a5ab5a4"
+  },
+  {
+   "kind": "skills",
+   "id": "presentation-generation",
+   "files": [
+    "SKILL.md",
+    "references/slide-budget.md"
+   ],
+   "checksum": "sha256:e3a3df8591eb284cf1b9ba757327f1746b56f28445a965b4d2c446aa70d0895b"
+  },
+  {
+   "kind": "skills",
+   "id": "report-generation",
+   "files": [
+    "SKILL.md",
+    "references/report-outline.md"
+   ],
+   "checksum": "sha256:51ae728c094a394ce988ad4c0c22006dabcbd55fe23ac3d2ea956da565fed81e"
+  },
+  {
+   "kind": "skills",
+   "id": "spreadsheet-analysis",
+   "files": [
+    "SKILL.md",
+    "references/stats-checklist.md"
+   ],
+   "checksum": "sha256:0a514c5b801298c0cf1bc76650f0e60d410e96939063febec5e148452d370b7d"
+  },
+  {
+   "kind": "skills",
+   "id": "workspace-research",
+   "files": [
+    "SKILL.md",
+    "references/query-recipes.md"
+   ],
+   "checksum": "sha256:aec908cadf4d7dc70d4751bec327ff25415edce2299c16230f8689942e382852"
+  },
+  {
+   "kind": "tools",
+   "id": "platform",
+   "files": [
+    "platform.json"
+   ],
+   "checksum": "sha256:7a9cf0da1ccfd88dab28f13c1e9177191ae80a048a70126850d2cc49fd91bdde"
+  },
+  {
+   "kind": "workflows",
+   "id": "artifact-verification",
+   "files": [
+    "artifact-verification.json"
+   ],
+   "checksum": "sha256:36d4b9b010b5290c5a4feca447209f226beb51f3d2fe1f78fd67593dfa5b2c2a"
+  },
+  {
+   "kind": "workflows",
+   "id": "document-analysis",
+   "files": [
+    "document-analysis.json"
+   ],
+   "checksum": "sha256:e242b41a93cb92d112e10ab591c94c0a9de25625716819f2033b2c042c5b3341"
+  },
+  {
+   "kind": "workflows",
+   "id": "document-comparison",
+   "files": [
+    "document-comparison.json"
+   ],
+   "checksum": "sha256:8b57944e125f4b9722c12b407c06cb0b402bca278d0fa2c086405680a8efcc64"
+  },
+  {
+   "kind": "workflows",
+   "id": "presentation-generation",
+   "files": [
+    "presentation-generation.json"
+   ],
+   "checksum": "sha256:803d7a08336189b54fe4159f787145dc71a9699eb634a0637caa2dfb182e4fd0"
+  },
+  {
+   "kind": "workflows",
+   "id": "report-generation",
+   "files": [
+    "report-generation.json"
+   ],
+   "checksum": "sha256:8d0a78dd425deac5e52a3c3fedba29da124414d63317cb625a64626e1e058ccd"
+  },
+  {
+   "kind": "workflows",
+   "id": "spreadsheet-analysis",
+   "files": [
+    "spreadsheet-analysis.json"
+   ],
+   "checksum": "sha256:a7193fc48c5800c0e2b3fe465a65e44e2fe20ab063559f36ee9edddb450be065"
+  },
+  {
+   "kind": "workflows",
+   "id": "workspace-research",
+   "files": [
+    "workspace-research.json"
+   ],
+   "checksum": "sha256:c939c5e81c0e12c76411b6bbb6697db819881b05d24fe38b9513e13cb5add2d4"
+  }
+ ]
+}

@@ -1,0 +1,82 @@
+{
+ "schema": "agcore.workflow/1",
+ "id": "spreadsheet-analysis",
+ "version": "1.0.0",
+ "name": "스프레드시트 분석",
+ "description": "XLSX의 구조와 통계를 분석해 결과를 저장합니다.",
+ "inputs": [
+  {
+   "name": "file_ref",
+   "type": "document_id",
+   "required": true,
+   "description": "분석할 통합 문서"
+  },
+  {
+   "name": "sheet",
+   "type": "string",
+   "required": false
+  },
+  {
+   "name": "output_path",
+   "type": "string",
+   "required": false,
+   "default": "reports/spreadsheet-analysis.md"
+  }
+ ],
+ "required_capabilities": [
+  "office.xlsx.analyze",
+  "workspace.file.write"
+ ],
+ "steps": [
+  {
+   "step_id": "s1_analyze",
+   "name": "시트 분석",
+   "capability": "office.xlsx.analyze",
+   "input_bindings": {
+    "file_ref": "$context.inputs.file_ref",
+    "operations": [
+     "summary"
+    ],
+    "sheet": "$context.inputs.sheet"
+   },
+   "depends_on": [],
+   "skill_name": "spreadsheet-analysis"
+  },
+  {
+   "step_id": "s2_write",
+   "name": "분석 결과 저장",
+   "capability": "workspace.file.write",
+   "input_bindings": {
+    "workspace_id": "$scope.workspace_id",
+    "path": "$context.inputs.output_path",
+    "content": {
+     "$template": "# 스프레드시트 분석\n\n행 {rows}\n",
+     "vars": {
+      "rows": "$outputs.s1_analyze.row_count"
+     }
+    }
+   },
+   "depends_on": [
+    "s1_analyze"
+   ]
+  }
+ ],
+ "approval_gates": [],
+ "verification": {
+  "criteria": [
+   {
+    "id": "numbers-from-sheet",
+    "type": "numerical",
+    "description": "보고한 수치가 시트 통계와 일치",
+    "required": true
+   }
+  ]
+ },
+ "output": {
+  "kind": "workspace_file"
+ },
+ "recovery": {
+  "max_retries": 1,
+  "replan_on_failure": false
+ }
+}

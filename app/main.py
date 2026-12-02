@@ -1,5 +1,6 @@
 """AGCore Platform FastAPI Application Entrypoint."""
 import asyncio
+import logging
 import os
 import time
 from pathlib import Path
@@ -43,6 +44,16 @@ async def lifespan(_app: FastAPI):
         if is_workspace_enabled():
             workspace = await asyncio.to_thread(get_workspace_runtime)
             workspace.start_workers()
+        # WO-R33: the shared workflow stack is what applies the Built-in Library (skills, hooks, rules)
+        # and serves artifact.verify; build it at boot so chat and workflow runs see it from the first
+        # request (a broken stack is logged and the service still starts, as before).
+        if os.environ.get("AGCORE_LIBRARY_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off"):
+            try:
+                from app.api.workflow import get_workflow_service
+
+                await asyncio.to_thread(get_workflow_service)
+            except Exception:  # noqa: BLE001
+                logging.getLogger("agcore.library").exception("workflow stack could not be built at startup")
         yield
     finally:
         if workspace is not None:
@@ -142,6 +153,24 @@ app.include_router(demo_router, prefix="/api/v1")
 from app.api.render import router as render_router  # noqa: E402
 
 app.include_router(render_router, prefix="/api/v1")
+# WO-R33: Built-in Library, project customisations, workflow library, verification, slash commands.
+from app.api.library import router as library_router  # noqa: E402
+
+app.include_router(library_router, prefix="/api/v1")
+from app.api.customizations import router as customizations_router  # noqa: E402
+from app.api.workflows_library import router as workflows_library_router  # noqa: E402
+
+app.include_router(customizations_router, prefix="/api/v1")
+app.include_router(workflows_library_router, prefix="/api/v1")
+from app.api.learning import router as learning_router  # noqa: E402
+
+app.include_router(learning_router, prefix="/api/v1")
+from app.api.verification import router as verification_router  # noqa: E402
+
+app.include_router(verification_router, prefix="/api/v1")
+from app.api.commands import router as commands_router  # noqa: E402
+
+app.include_router(commands_router, prefix="/api/v1")
 
 # Mount built demo console frontend if dist directory exists
 demo_dist = BASE_PATH / "demo" / "dist"
