@@ -164,7 +164,7 @@ SCENARIOS = [
     ("V6_image_chart", "charts/revenue.png", chart_png, "막대 4개와 Q1~Q4 라벨이 보일 것", ["GO"]),
     ("V7_xlsx_formula_error", "data/kpi.xlsx", xlsx_with_error, "", ["NO_GO"]),
     ("V8_pptx_overflow", "slides/status-overflow.pptx", lambda: pptx(True), "", ["NO_GO"]),
-    ("V9_docx_good", "docs/minutes.docx", docx_good, "실행 항목 표가 보일 것", ["GO"]),
+    ("V9_docx_good", "docs/minutes.docx", docx_good, "담당·할 일·기한 열이 있는 표가 보일 것", ["GO"]),
     ("V10_pptx_good", "slides/status.pptx", lambda: pptx(False), "", ["GO"]),
 ]
 

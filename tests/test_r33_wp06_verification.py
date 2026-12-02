@@ -149,11 +149,14 @@ def test_no_progress_side_effects_and_max_iterations(setup):
         setup.manager.write_file(task["workspace_id"], scope, WorkspaceWriteRequest(path=task["path"], content=f"try-{counter['n']}"))
         return {"run_id": "r", "status": "completed"}
 
-    flip = iter(["fail-a", "fail-b", "fail-a", "fail-b"])
-
     async def judge(pages, criteria, total, scope):
-        tag = next(flip)
-        failing = criteria[0]["id"] if tag == "fail-a" else criteria[-1]["id"]
+        # alternate the failing criterion with the artifact's content (stable across confirmation calls)
+        content = setup.manager.read_file(setup.ws, setup.file_id, setup.scope).bytes
+        tag = "fail-b" if content in (b"try-1", b"try-3") else "fail-a"
+        ids = [c["id"] for c in criteria]
+        failing = (["no-visual-overflow"] if tag == "fail-a" else ["user-1"])[0]
+        if failing not in ids:
+            failing = ids[0]
         return {"available": True, "model": "m", "pages": [{"page": 1, "verdicts": [
             {"id": c["id"], "verdict": "fail" if c["id"] == failing else "pass", "evidence": tag} for c in criteria]}]}
 
@@ -196,3 +199,19 @@ def test_content_requirement_shown_on_one_page_passes_the_document(setup):
     record = svc.create(setup.scope, workspace_id=setup.ws, file_id=setup.file_id, requirements="표에 Q1~Q4 매출이 보일 것")
     result = asyncio.run(svc.run(record, setup.scope))
     assert result["verdict"] == "GO"
+
+
+def test_a_visual_fail_must_be_reproduced(setup):
+    answers = iter(["fail", "pass", "fail", "fail"])
+
+    async def judge(pages, criteria, total, scope):
+        verdict = next(answers)
+        return {"available": True, "model": "m", "pages": [{"page": p["page"], "verdicts": [
+            {"id": c["id"], "verdict": verdict, "evidence": verdict} for c in criteria if c["id"] == "no-visual-overflow"]}
+            for p in pages]}
+
+    svc = service(setup, capture=capture_ok(pages=1), judge=judge)
+    flaky = asyncio.run(svc.run(svc.create(setup.scope, workspace_id=setup.ws, file_id=setup.file_id), setup.scope))
+    assert flaky["verdict"] == "UNVERIFIED"  # fail, then pass: not a NO-GO
+    steady = asyncio.run(svc.run(svc.create(setup.scope, workspace_id=setup.ws, file_id=setup.file_id), setup.scope))
+    assert steady["verdict"] == "NO_GO"  # fail twice: confirmed

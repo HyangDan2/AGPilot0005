@@ -307,6 +307,9 @@ class VerificationService:
             payload_pages = [{"page": page["page"], "sha256": page["sha256"], "png_base64": raw["png_base64"]}
                              for page, raw in zip(pages, captured.get("pages") or []) if raw.get("png_base64")]
             judged = await self._judge(payload_pages, vision_criteria, int(render.get("page_count") or len(pages)), scope)
+            if judged.get("available"):
+                await self._confirm_fails(judged, payload_pages, vision_criteria, int(render.get("page_count") or len(pages)),
+                                          scope, record, index)
             vision = {"used": bool(judged.get("available")), "available": bool(judged.get("available")),
                       "model": judged.get("model"), "capability_source": judged.get("capability_source"),
                       "reason": judged.get("reason"), "pages": judged.get("pages") or []}
@@ -322,6 +325,34 @@ class VerificationService:
         return {"iteration": index, "artifact": evidence_artifact, "render": render, "pages": pages,
                 "checks": list(checks.values()), "vision": {k: v for k, v in vision.items() if k != "pages"},
                 "vision_pages": vision.get("pages", []), "criteria": results, "verdict": verdict}
+
+    async def _confirm_fails(self, judged: Dict[str, Any], pages: List[Dict[str, Any]], criteria: List[Dict[str, Any]],
+                             total: int, scope: Any, record: Dict[str, Any], index: int) -> None:
+        """A visual ``fail`` must be reproduced once: a single noisy model sample never makes a NO-GO.
+
+        Each page with a failing criterion is judged again for those criteria only; a fail that is not
+        repeated becomes ``unclear`` (the run then reports UNVERIFIED for it, never GO)."""
+        by_page = {page["page"]: page for page in judged.get("pages") or []}
+        for number, page in by_page.items():
+            failing = [item["id"] for item in page.get("verdicts") or [] if item.get("verdict") == "fail"]
+            if not failing:
+                continue
+            image = next((item for item in pages if item["page"] == number), None)
+            if image is None:
+                continue
+            again = await self._judge([image], [c for c in criteria if c["id"] in failing], total, scope)
+            second = {item.get("id"): item for p in again.get("pages") or [] for item in p.get("verdicts") or []}
+            confirmed = []
+            for item in page["verdicts"]:
+                if item.get("verdict") != "fail":
+                    continue
+                if (second.get(item["id"]) or {}).get("verdict") == "fail":
+                    confirmed.append(item["id"])
+                else:
+                    item["verdict"] = "unclear"
+                    item["evidence"] = f"판정이 엇갈림(1차 fail: {item.get('evidence', '')[:120]} / 2차 {(second.get(item['id']) or {}).get('verdict', '응답 없음')})"
+            page["confirmation"] = {"checked": failing, "confirmed": confirmed}
+            self._event(record, "vision_confirmed", f"p{number}: 실패 {len(failing)}건 재확인, {len(confirmed)}건 확정", iteration=index)
 
     @staticmethod
     def _decide(criterion: Mapping[str, Any], checks: Mapping[str, Any], vision: Mapping[str, Any],
