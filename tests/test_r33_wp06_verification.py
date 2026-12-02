@@ -184,3 +184,15 @@ def test_required_content_missing_on_every_page_is_a_fail(setup):
     result = asyncio.run(svc.run(record, setup.scope))
     user = [c for c in result["iterations"][0]["criteria"] if c["id"] == "user-1"][0]
     assert user["status"] == "fail" and result["verdict"] == "NO_GO"
+
+
+def test_content_requirement_shown_on_one_page_passes_the_document(setup):
+    async def judge(pages, criteria, total, scope):
+        return {"available": True, "model": "m", "pages": [{"page": p["page"], "verdicts": [
+            {"id": c["id"], "verdict": ("pass" if p["page"] == 1 else "fail") if c["id"].startswith("user-") else "pass",
+             "evidence": "표" } for c in criteria]} for p in pages]}
+
+    svc = service(setup, capture=capture_ok(pages=2), judge=judge)
+    record = svc.create(setup.scope, workspace_id=setup.ws, file_id=setup.file_id, requirements="표에 Q1~Q4 매출이 보일 것")
+    result = asyncio.run(svc.run(record, setup.scope))
+    assert result["verdict"] == "GO"

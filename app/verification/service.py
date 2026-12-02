@@ -351,6 +351,11 @@ class VerificationService:
                     verdicts.append({"page": page["page"], "verdict": item.get("verdict"), "evidence": item.get("evidence", "")})
         fails = [item for item in verdicts if item["verdict"] == "fail"]
         passes = [item for item in verdicts if item["verdict"] == "pass"]
+        if criterion.get("type") == "content" and passes:
+            # a content requirement is about the document: one page that shows it satisfies it (other
+            # pages answering "not on this page" are not a failure of the document)
+            return {**base, "status": "pass", "source": "vision", "pages": [item["page"] for item in passes],
+                    "evidence": "; ".join(f"p{item['page']}: {item['evidence']}" for item in passes[:3])[:500]}
         if fails:
             return {**base, "status": "fail", "source": "vision", "pages": [item["page"] for item in fails],
                     "evidence": "; ".join(f"p{item['page']}: {item['evidence']}" for item in fails)[:500]}

@@ -29,13 +29,13 @@ _DETERMINISTIC: Dict[str, List[Dict[str, Any]]] = {
         {"id": "shapes-within-slide", "type": "structural", "method": "deterministic", "checks": ["shapes_within_slide"],
          "required": True, "description": "모든 도형이 슬라이드 영역 안에 있다"},
         {"id": "no-visual-overflow", "type": "visual", "method": "vision", "required": True,
-         "description": "텍스트·표·이미지가 잘리거나 겹치거나 슬라이드 밖으로 넘치지 않는다"},
+         "description": "텍스트·표·이미지가 잘리거나 서로 겹치거나 슬라이드 밖으로 넘치지 않는다"},
     ],
     "docx": [
         {"id": "has-content", "type": "structural", "method": "deterministic", "checks": ["has_text"],
          "required": True, "description": "본문 텍스트나 표가 있다"},
         {"id": "page-layout-clean", "type": "visual", "method": "vision", "required": True,
-         "description": "페이지에서 표·텍스트가 잘리거나 겹치지 않고 빈 페이지가 없다"},
+         "description": "표와 텍스트가 페이지 경계에서 잘리거나 서로 겹치지 않는다 (내용이 짧아 남는 여백은 문제가 아님)"},
     ],
     "xlsx": [
         {"id": "no-formula-errors", "type": "numerical", "method": "deterministic", "checks": ["no_formula_errors"],
@@ -47,7 +47,7 @@ _DETERMINISTIC: Dict[str, List[Dict[str, Any]]] = {
         {"id": "pages-present", "type": "structural", "method": "deterministic", "checks": ["pages_present"],
          "required": True, "description": "페이지가 1쪽 이상 있다"},
         {"id": "pages-legible", "type": "visual", "method": "vision", "required": True,
-         "description": "빈 페이지·깨진 글자·잘린 표가 없다"},
+         "description": "내용이 전혀 없는 빈 페이지, 깨진 글자, 잘린 표가 없다 (내용이 짧아 남는 여백은 문제가 아님)"},
     ],
     "markdown": [
         {"id": "text-decodes", "type": "structural", "method": "deterministic", "checks": ["utf8_text"],
@@ -59,7 +59,7 @@ _DETERMINISTIC: Dict[str, List[Dict[str, Any]]] = {
         {"id": "text-decodes", "type": "structural", "method": "deterministic", "checks": ["utf8_text"],
          "required": True, "description": "UTF-8 텍스트로 읽힌다"},
         {"id": "page-renders", "type": "visual", "method": "vision", "required": True,
-         "description": "페이지가 비어 있지 않고 레이아웃이 깨지지 않는다"},
+         "description": "내용이 표시되고, 텍스트가 상자 밖으로 넘치거나 다른 요소와 겹치지 않는다"},
     ],
     "image": [
         {"id": "image-decodes", "type": "structural", "method": "deterministic", "checks": ["image_decodes"],

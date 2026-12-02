@@ -81,10 +81,14 @@ body{font-family:sans-serif;margin:40px} table{border-collapse:collapse} td,th{b
 <p>모든 가격은 부가세 포함입니다.</p></body></html>"""
 
 HTML_BROKEN = """<!doctype html><html><head><meta charset="utf-8"><style>
-body{font-family:sans-serif;margin:40px} .box{width:220px;height:48px;overflow:hidden;border:2px solid #333;font-size:22px}
-.over{position:absolute;top:150px;left:60px;font-size:30px;background:rgba(255,0,0,.6);width:500px}
-</style></head><body><h1>제품 가격표</h1><div class="box">베이직 요금제는 월 9,900원이며 연간 결제 시 20% 할인됩니다 그리고 추가 혜택이 있습니다</div>
-<div class="over">겹쳐서 가리는 배너 텍스트</div><p style="margin-top:40px">프로 요금제는 월 19,900원입니다.</p></body></html>"""
+body{font-family:sans-serif;margin:40px;font-size:20px}
+.box{width:200px;height:30px;border:2px solid #333;white-space:nowrap;overflow:visible}
+.price{margin-top:20px}
+.over{position:absolute;top:118px;left:40px;font-size:34px;font-weight:bold;color:#c00;width:640px}
+</style></head><body><h1>제품 가격표</h1>
+<div class="box">베이직 요금제는 월 9,900원이며 연간 결제 시 20% 할인됩니다</div>
+<p class="price">프로 요금제는 월 19,900원이며 팀 단위로만 결제할 수 있습니다.</p>
+<div class="over">신규 가입 첫 달 무료 이벤트 진행 중</div></body></html>"""
 
 
 def chart_png() -> bytes:
