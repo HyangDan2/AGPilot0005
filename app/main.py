@@ -1,5 +1,6 @@
 """AGCore Platform FastAPI Application Entrypoint."""
 import asyncio
+import logging
 import os
 import time
 from pathlib import Path
@@ -43,6 +44,16 @@ async def lifespan(_app: FastAPI):
         if is_workspace_enabled():
             workspace = await asyncio.to_thread(get_workspace_runtime)
             workspace.start_workers()
+        # WO-R33: the shared workflow stack is what applies the Built-in Library (skills, hooks, rules)
+        # and serves artifact.verify; build it at boot so chat and workflow runs see it from the first
+        # request (a broken stack is logged and the service still starts, as before).
+        if os.environ.get("AGCORE_LIBRARY_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off"):
+            try:
+                from app.api.workflow import get_workflow_service
+
+                await asyncio.to_thread(get_workflow_service)
+            except Exception:  # noqa: BLE001
+                logging.getLogger("agcore.library").exception("workflow stack could not be built at startup")
         yield
     finally:
         if workspace is not None:
