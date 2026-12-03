@@ -6,13 +6,13 @@
     "AGCore": {
       "repo": "HyangDan2/AGPilot0005",
       "branch": "codex/wo-r34-sanitized",
-      "code_sha": "99b41cee40255045a935aee4c21f5ed9b7b59a2f",
+      "code_sha": "78de0dbedfdafa0ebbb92f1b31f8a5a270e40fb4",
       "draft_pr": 12
     },
     "Gateway": {
       "repo": "HyangDan2/AGPilot0010",
       "branch": "feature/wo-r34",
-      "code_sha": "3c67f7281075df587c569f1b84a619410f3ab816",
+      "code_sha": "08f27ec36285535f9b51fd63105cd1dea9cf9e04",
       "draft_pr": 7
     },
     "HD2AI": {
@@ -23,7 +23,8 @@
     },
     "AGTools": {
       "repo": "HyangDan2/AGPilot0006",
-      "qa_pin": "fd12642dfe07942d82ed085afb2d0e7c176b6d8c"
+      "qa_pin": "fd12642dfe07942d82ed085afb2d0e7c176b6d8c",
+      "revised_ci_pin": "a47761cf1c13d81df1d1f4f4b09658ab3cadd55e"
     }
   },
   "sha_mapping": {
@@ -162,7 +163,7 @@
   "known_limitations": "KNOWN_LIMITATIONS.md",
   "r4_guide": "R4_INTEGRATION_GUIDE.md",
   "qualification": {
-    "gateway_ci_run": "https://github.com/HyangDan2/AGPilot0010/actions/runs/47045640195",
+    "gateway_ci_run": "https://github.com/HyangDan2/AGPilot0010/actions/runs/47046274420",
     "pi_archive_recheck": {
       "status": "PASS",
       "seconds": 7.8
@@ -171,6 +172,25 @@
       "status": "PASS",
       "seconds": 7.59,
       "agtools_alternate_pin": "a47761cf1c13d81df1d1f4f4b09658ab3cadd55e"
+    },
+    "initial_gateway_ci_run": "https://github.com/HyangDan2/AGPilot0010/actions/runs/47045640195",
+    "hosted_ci_agcore_pin": "52efe26b8c1caa09244b9ff7b1a76008e8ac5018",
+    "macos_capability_denial_recheck": {
+      "status": "PASS",
+      "tests": 1
+    },
+    "macos_browser_and_transaction_recheck": {
+      "status": "PASS",
+      "tests": 23
+    },
+    "hosted_ocr_agtools_unit_tests": {
+      "status": "PASS",
+      "tests": 5
+    },
+    "hosted_ocr_portable_contracts": {
+      "RAG": "PASS",
+      "OCR": "PASS",
+      "Office": "FAIL"
     }
   }
 }
