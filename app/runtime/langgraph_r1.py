@@ -819,9 +819,9 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
             if tstat == "completed" and (st.pending_tool_calls or not (st.final_answer or "").strip()):
                 tstat = "failed"
             # WO-R21-ADD-01: an answer with requested references still unread is `partial`, not `completed`.
-            verification = ((st.content_first or {}).get("result") or {}).get("verification") or {}
-            failed_gate = verification.get("verdict") in {"UNVERIFIED", "NO_GO"}
-            if tstat == "completed" and (failed_gate or (st.evidence is not None and st.evidence.incomplete)):
+            if tstat == "completed" and (
+                st.verification_partial_reasons or (st.evidence is not None and st.evidence.incomplete)
+            ):
                 tstat = "partial"
             terminal_status = tstat
             if tstat == "completed":

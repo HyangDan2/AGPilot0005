@@ -79,6 +79,23 @@ class AgentState(BaseModel):
     model_config = {"arbitrary_types_allowed": True}
 
     @property
+    def verification_partial_reasons(self) -> Dict[str, str]:
+        """Expose outstanding verification failures from the canonical write paths."""
+        verification = ((self.content_first or {}).get("result") or {}).get("verification") or {}
+        failures = set()
+        for trace in self.traces:
+            args = trace.arguments
+            target = args.get("output_path") or args.get("path") or args.get("file_id")
+            key = (trace.tool_name, str(args.get("workspace_id") or ""), str(target or trace.tool_call_id))
+            if trace.error_code == "artifact_verification_required":
+                failures.add(key)
+            elif trace.status == "completed":
+                failures.discard(key)
+        if failures or verification.get("verdict") in {"UNVERIFIED", "NO_GO"}:
+            return {"artifact_verification_required": "a candidate could not pass verification and was not saved"}
+        return {}
+
+    @property
     def workspace_binding(self) -> Optional[ConversationWorkspace]:
         if not self.workspace_bound or self.conversation_id is None:
             return None

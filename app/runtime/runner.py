@@ -792,8 +792,12 @@ class AgentRunner:
                 if coverage is not None:
                     terminal_payload["evidence_coverage"] = coverage.for_report()
                     terminal_payload["missing_references"] = coverage.missing_references()
-                    terminal_payload["partial_reasons"] = coverage.reasons()
                     terminal_payload["budget"] = coverage.budget.model_dump(mode="json")
+                if coverage is not None or state.verification_partial_reasons:
+                    terminal_payload["partial_reasons"] = {
+                        **(coverage.reasons() if coverage is not None else {}),
+                        **state.verification_partial_reasons,
+                    }
                 archived = _archive_assistant(state, "complete", state.final_answer or "")
                 if archived is not None:
                     terminal_payload["conversation"] = archived

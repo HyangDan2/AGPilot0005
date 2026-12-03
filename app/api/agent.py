@@ -370,6 +370,7 @@ async def get_agent_run(run_id: str, request: Request):
         missing_references=coverage.get("missing_references", []) if coverage else [],
         partial_reasons={
             **(coverage.get("reasons", {}) if coverage else {}),
+            **state.verification_partial_reasons,
             # WO-R3.1 WO-03: runtime claim checks surface as partial reasons.
             **{check["code"]: "the answer claimed a result this run did not verify" for check in state.claim_checks},
         },

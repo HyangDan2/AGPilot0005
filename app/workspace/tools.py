@@ -1210,6 +1210,9 @@ class WorkspaceToolAdapter:
 
     def _workspace_patch_file(self, arguments: Dict[str, Any], context: ToolInvocationContext) -> Dict[str, Any]:
         workspace_id = self._require(arguments, "workspace_id")
+        return self._commit_patch(workspace_id, context, self._prepare_patch(workspace_id, arguments, context))
+
+    def _prepare_patch(self, workspace_id: str, arguments: Dict[str, Any], context: ToolInvocationContext):
         identity = resolve_file(
             self.manager,
             workspace_id,
@@ -1261,6 +1264,10 @@ class WorkspaceToolAdapter:
             replacements += 1
         if not edits and arguments.get("section") is None:
             raise ValueError("edits or section is required")
+        return identity, text, updated, previous_revision, previous_hash, replacements
+
+    def _commit_patch(self, workspace_id: str, context: ToolInvocationContext, staged) -> Dict[str, Any]:
+        identity, text, updated, previous_revision, previous_hash, replacements = staged
         if updated == text:
             return {
                 "file": self._entry(identity),
@@ -1483,7 +1490,7 @@ def install_workspace_tools(tool_registry: Any) -> List[str]:
             installed.append(tool_name)
             continue
 
-        def _make_handler(tname: str):
+        def _make_handler(tname: str, side_effects: str):
             async def _handler(**kwargs: Any) -> Dict[str, Any]:
                 scope = current_execution_scope.get()
                 if scope is None or not getattr(scope, "authenticated", False):
@@ -1515,7 +1522,9 @@ def install_workspace_tools(tool_registry: Any) -> List[str]:
                             "code": "destructive_tool_disabled",
                             "message": "workspace_delete_file is temporarily disabled in Beta deployment.",
                         }
-                    if tname == "workspace_create_file" and (safe_args.get("overwrite") or safe_args.get("confirm_overwrite")):
+                    if tname in {"workspace_create_file", "workspace_create_document", "workspace_update_document"} and (
+                        safe_args.get("overwrite") or safe_args.get("confirm_overwrite")
+                    ):
                         return {
                             "error": True,
                             "status": "error",
@@ -1545,9 +1554,9 @@ def install_workspace_tools(tool_registry: Any) -> List[str]:
                             target_path = safe_args.get("file_id")
                     if has_user_approval(run_approvals, tool_name=tname, action="delete", target_path=target_path):
                         safe_args["confirm"] = True
-                elif tname == "workspace_create_file":
+                elif tname in {"workspace_create_file", "workspace_create_document", "workspace_update_document"}:
                     safe_args["confirm_overwrite"] = False
-                    target_path = safe_args.get("path")
+                    target_path = safe_args.get("output_path") or safe_args.get("path")
                     if has_user_approval(run_approvals, tool_name=tname, action="overwrite", target_path=target_path):
                         safe_args["overwrite"] = True
                         safe_args["confirm_overwrite"] = True
@@ -1562,32 +1571,83 @@ def install_workspace_tools(tool_registry: Any) -> List[str]:
 
                 path = str(safe_args.get("path") or "")
                 verification = None
-                if tname == "workspace_create_document":
+                if tname in {"workspace_create_document", "workspace_update_document"}:
                     from app.workspace.artifacts import ArtifactError
 
-                    workspace = rt.manager.ensure_open(safe_args["workspace_id"], scope)
+                    workspace_id = rt.tools._require(safe_args, "workspace_id")
+                    workspace = rt.manager.ensure_open(workspace_id, scope)
                     if workspace.root.read_only or not workspace.root.server_side_path_access:
                         return {"error": True, "code": "workspace_not_writable_on_server", "saved": False}
 
                     lifecycle = rt.tools._artifacts()
+                    overwrite = bool(safe_args.get("overwrite"))
+                    confirmed = bool(safe_args.get("confirm_overwrite"))
                     try:
-                        staged = await asyncio.to_thread(lifecycle.prepare_create, safe_args["workspace_id"], scope,
-                                                         path=path, blocks=safe_args.get("blocks") or [],
-                                                         sheet_name=safe_args.get("sheet_name"))
+                        if tname == "workspace_create_document":
+                            blocks = safe_args.get("blocks")
+                            if not isinstance(blocks, list) or not blocks:
+                                raise ValueError("blocks must be a non-empty list")
+                            staged = await asyncio.to_thread(
+                                lifecycle.prepare_create, workspace_id, scope, path=path, blocks=blocks,
+                                sheet_name=safe_args.get("sheet_name"), overwrite=overwrite,
+                                confirm_overwrite=confirmed,
+                            )
+                        else:
+                            operations = safe_args.get("operations")
+                            if not isinstance(operations, list) or not operations:
+                                raise ValueError("operations must be a non-empty list")
+                            staged = await asyncio.to_thread(
+                                lifecycle.prepare_update, workspace_id, scope,
+                                file_id=safe_args.get("file_id"), path=safe_args.get("path"),
+                                operations=operations, expected_revision=safe_args.get("expected_revision"),
+                                output_path=safe_args.get("output_path"), overwrite=overwrite,
+                                confirm_overwrite=confirmed,
+                            )
                     except (WorkspaceFailure, ArtifactError, ValueError) as exc:
-                        code = getattr(exc, "code", "artifact_stage_failed")
+                        context = getattr(getattr(exc, "error", None), "context", None) or {}
+                        code = getattr(exc, "code", None) or context.get("reason") or "artifact_stage_failed"
                         return {"error": True, "code": code, "message": str(exc), "saved": False}
                     verification = await get_verification_service().check_candidate(scope, staged[0], staged[2])
                     if verification["verdict"] != "GO":
                         return {"error": True, "code": "artifact_verification_required", "saved": False,
                                 "verification": verification}
                     try:
-                        saved = await asyncio.to_thread(lifecycle.commit_create, safe_args["workspace_id"], scope,
-                                                        staged, verification=verification)
+                        saved = await asyncio.to_thread(
+                            lifecycle.commit_candidate, workspace_id, scope, staged, verification=verification,
+                        )
                     except (WorkspaceFailure, ArtifactError, ValueError) as exc:
                         return {"error": True, "code": "artifact_commit_failed", "message": str(exc), "saved": False,
                                 "verification": verification}
                     return {"status": "ok", "result": saved}
+                if tname == "workspace_patch_file":
+                    started = time.monotonic()
+                    try:
+                        rt.tools._check_capability(tname, ctx)
+                        arguments, path_notes = rt.tools._normalize_paths(safe_args, ctx)
+                        workspace_id = rt.tools._require(arguments, "workspace_id")
+                        staged = await asyncio.to_thread(rt.tools._prepare_patch, workspace_id, arguments, ctx)
+                        identity, original, candidate, *_ = staged
+                        target = relative_path_of(identity)
+                        if candidate != original and artifact_verification_applies(target):
+                            verification = await get_verification_service().check_candidate(
+                                scope, target, candidate.encode("utf-8"),
+                            )
+                            if verification["verdict"] != "GO":
+                                return {"error": True, "code": "artifact_verification_required", "saved": False,
+                                        "verification": verification}
+                        result = await asyncio.to_thread(rt.tools._commit_patch, workspace_id, ctx, staged)
+                    except WorkspaceFailure as exc:
+                        return {"tool": tname, "status": "error", "error": exc.error.model_dump(mode="json")}
+                    except (ValueError, TypeError) as exc:
+                        return {"tool": tname, "status": "error",
+                                "error": {"code": "invalid_request", "message": str(exc)[:300]}}
+                    if verification is not None:
+                        result["verification"] = verification
+                    if path_notes:
+                        result["path_normalized"] = path_notes
+                    return {"status": "ok", "tool": tname, "side_effects": side_effects,
+                            "duration_ms": int((time.monotonic()-started)*1000), "result": result}
+
                 if tname == "workspace_create_file" and artifact_verification_applies(path):
                     content = safe_args.get("content")
                     if isinstance(content, str):
@@ -1637,7 +1697,7 @@ def install_workspace_tools(tool_registry: Any) -> List[str]:
             name=tool_name,
             description=spec["description"],
             parameters=spec["input_schema"],
-            handler=_make_handler(tool_name),
+            handler=_make_handler(tool_name, spec.get("side_effects", "none")),
             is_read_only=(tool_name in READ_TOOLS),
             requires_workspace_context=True,
             context_inputs=("workspace_id",),

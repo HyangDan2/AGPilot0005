@@ -96,7 +96,7 @@ class ArtifactLifecycle:
                confirm_overwrite: bool = False) -> Dict[str, Any]:
         staged = self.prepare_create(workspace_id, scope, path=path, blocks=blocks, sheet_name=sheet_name,
                                      overwrite=overwrite, confirm_overwrite=confirm_overwrite)
-        return self.commit_create(workspace_id, scope, staged)
+        return self.commit_candidate(workspace_id, scope, staged)
 
     def prepare_create(self, workspace_id: str, scope, *, path: str, blocks: List[Dict[str, Any]],
                        sheet_name: Optional[str] = None, overwrite: bool = False,
@@ -141,7 +141,7 @@ class ArtifactLifecycle:
             extra["template_document_id"] = template_id
         return rel, mime, data, existing, extra
 
-    def commit_create(self, workspace_id: str, scope, staged, *, verification=None):
+    def commit_candidate(self, workspace_id: str, scope, staged, *, verification=None):
         rel, mime, data, existing, extra = staged
         if verification is not None:
             extra = {**extra, "verification": verification}
@@ -151,6 +151,17 @@ class ArtifactLifecycle:
                operations: List[Dict[str, Any]], expected_revision: Optional[int] = None,
                output_path: Optional[str] = None, overwrite: bool = False,
                confirm_overwrite: bool = False) -> Dict[str, Any]:
+        staged = self.prepare_update(
+            workspace_id, scope, file_id=file_id, path=path, operations=operations,
+            expected_revision=expected_revision, output_path=output_path,
+            overwrite=overwrite, confirm_overwrite=confirm_overwrite,
+        )
+        return self.commit_candidate(workspace_id, scope, staged)
+
+    def prepare_update(self, workspace_id: str, scope, *, file_id: Optional[str], path: Optional[str],
+                       operations: List[Dict[str, Any]], expected_revision: Optional[int] = None,
+                       output_path: Optional[str] = None, overwrite: bool = False,
+                       confirm_overwrite: bool = False):
         identity = self._resolve(workspace_id, scope, file_id, path)
         rel_source = self._rel(getattr(identity, "relative_path", None) or identity.path)
         mime = office_mime(rel_source)
@@ -195,17 +206,15 @@ class ArtifactLifecycle:
             data = self.engine.download(doc_id, tenant=tenant, owner=owner)
         finally:
             self._cleanup(doc_id, tenant, owner)
-        return self._save(
-            workspace_id, scope, target_rel, mime, data, existing=target, overwrite=target is not None,
-            extra={
-                "operation": "update",
-                "source": {"file_id": identity.file_id, "revision": identity.revision, "content_hash": identity.content_hash},
-                "applied": list(response.get("applied") or []),
-                "skipped": skipped,
-                "engine_warnings": list(response.get("warnings") or []),
-                "diff_summary": response.get("diff_summary") or "",
-            },
-        )
+        extra = {
+            "operation": "update",
+            "source": {"file_id": identity.file_id, "revision": identity.revision, "content_hash": identity.content_hash},
+            "applied": list(response.get("applied") or []),
+            "skipped": skipped,
+            "engine_warnings": list(response.get("warnings") or []),
+            "diff_summary": response.get("diff_summary") or "",
+        }
+        return target_rel, mime, data, target, extra
 
     # ------------------------------------------------------------------ steps
     def _save(self, workspace_id, scope, rel, mime, data: bytes, *, existing, overwrite: bool,

@@ -1585,3 +1585,42 @@ async def test_session_attachment_workspace_and_parser_scope(monkeypatch, tmp_pa
 # ``tests/test_r3_fix05_closure.py`` (R2.1 attachment binding + source_refs +
 # evidence_coverage/partial_reasons).  Keeping an expected-failure marker next to a
 # contract that is now enforced would hide a regression instead of catching one.
+
+
+@pytest.mark.asyncio
+async def test_blocked_artifact_verification_is_partial_and_does_not_write(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    args = {"path": "report.html", "content": "<h1>Validated report</h1>"}
+    call = ToolCall(id="verification-call", function=FunctionCall(
+        name="workspace_create_file", arguments="{}",
+    ))
+    gateway = ScriptedGateway([
+        {"tool_calls": [call]}, {"content": "I could not verify the report, so I left it unsaved."},
+    ])
+    rt, _ = _setup_r2_env(monkeypatch, tmp_path, gateway)
+    scope = _scope()
+    workspace = rt.manager.create_workspace(scope, "verification gate")
+    args["workspace_id"] = workspace.workspace_id
+    call.function.arguments = json.dumps(args)
+
+    async def blocked(actual_scope, path, candidate):
+        assert path == args["path"] and candidate == args["content"].encode()
+        assert actual_scope.owner_id == scope.owner_id
+        return {"verdict": "UNVERIFIED", "reason": "vision_grant_unavailable"}
+
+    monkeypatch.setattr("app.verification.service.get_verification_service",
+                        lambda: SimpleNamespace(check_candidate=blocked))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/api/v1/agent/runs", headers=_proxy_headers(), json={
+            "message": "Write the report to the workspace", "workspace_id": workspace.workspace_id, "stream": False,
+        })
+        assert response.status_code == 202, response.text
+        result = await _wait_terminal(client, response.json()["run_id"], _proxy_headers())
+        assert result["status"] == "partial"
+        assert "artifact_verification_required" in result["partial_reasons"]
+        events = await client.get(f"/api/v1/agent/runs/{result['run_id']}/events", headers=_proxy_headers())
+        terminal = next(event["data"] for event in _parse_sse(events.text) if event["event"] == "run.completed")
+        assert terminal["terminal_status"] == "partial"
+        assert terminal["partial_reasons"] == result["partial_reasons"]
+        assert not rt.manager.list_files(workspace.workspace_id, scope)
