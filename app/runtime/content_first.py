@@ -252,7 +252,7 @@ def verify_commit(candidate: Dict[str, Any], tool_content: str, *, is_error: boo
         payload = {}
     result = payload.get("result") if isinstance(payload.get("result"), dict) else payload
     file_info = result.get("file") if isinstance(result.get("file"), dict) else {}
-    facts = {k: result.get(k) for k in ("file_id", "revision", "content_hash", "saved") if k in result}
+    facts = {k: result.get(k) for k in ("file_id", "revision", "content_hash", "saved", "created") if k in result}
     facts.setdefault("file_id", file_info.get("file_id"))
     if is_error or result.get("error") or payload.get("error"):
         facts["reason"] = result.get("code") or payload.get("code") or result.get("error") or "tool_failed"
@@ -286,6 +286,25 @@ def file_id_of(tool_content: str) -> Optional[str]:
     file_info = result.get("file") if isinstance(result.get("file"), dict) else {}
     value = result.get("file_id") or file_info.get("file_id")
     return str(value) if value else None
+
+
+def rollback_created(manager: Any, workspace_id: str, scope: Any, facts: Dict[str, Any]) -> str:
+    """Post-write verification failed: remove the file *this candidate created* (never anything else).
+
+    Pre-commit safety is separate and comes first: the candidate is validated before any write and the
+    commit tool is create-only, so an existing file's revision is never touched by a candidate. This
+    covers the remaining case — a new file whose stored bytes do not match the candidate's hash — so no
+    unverified artifact is left behind. Returns ``rolled_back`` / ``not_created`` / ``rollback_failed:…``.
+    """
+
+    file_id = facts.get("file_id")
+    if not file_id or facts.get("created") is not True or str(facts.get("revision") or "1") not in ("1", "None"):
+        return "not_created"
+    try:
+        manager.delete_file(workspace_id, str(file_id), scope)
+    except Exception as exc:  # noqa: BLE001 - reported, the candidate stays "not committed" either way
+        return f"rollback_failed:{getattr(exc, 'code', type(exc).__name__)}"
+    return "rolled_back"
 
 
 def new_candidate_id() -> str:

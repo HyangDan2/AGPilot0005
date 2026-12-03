@@ -145,6 +145,9 @@ class WorkspaceSettings:
     # and dimension come from the route's embedding profile (GET /internal/{route}/embedding-profile).
     embedding_gateway_socket: str = field(default_factory=lambda: _env("EMBEDDING_GATEWAY_SOCKET", ""))
     embedding_gateway_token_file: str = field(default_factory=lambda: _env("EMBEDDING_GATEWAY_TOKEN_FILE", ""))
+    # WO-R34 D2: query-side template for instruction-tuned embedding models ("…{query}"); the Gateway
+    # embedding profile's own ``query_template`` takes precedence. Documents are embedded as-is.
+    embedding_query_template: str = field(default_factory=lambda: _env("EMBEDDING_QUERY_TEMPLATE", ""))
 
     # Retrieval / context
     search_default_top_k: int = field(default_factory=lambda: _env_int("SEARCH_DEFAULT_TOP_K", 8))

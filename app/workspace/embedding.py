@@ -301,6 +301,8 @@ class GatewayEmbeddingProvider:
             elif self.profile is not None and self.profile.get("state") not in ("unreachable", "invalid"):
                 # the Gateway answered: this route has no (enabled) embedding grant
                 self.capability_source = f"embedding_profile_{self.profile.get('state') or 'unavailable'}"
+        template = str((self.profile or {}).get("query_template") or getattr(settings, "embedding_query_template", "") or "")
+        self.query_template = template if "{query}" in template else ""
         self.unavailable_reason = self._why_unavailable()
         self.available = self.unavailable_reason is None
         self.index_key = f"{self.model_id}:{self.dimension}"
@@ -387,7 +389,9 @@ class GatewayEmbeddingProvider:
         return vectors
 
     def embed_query(self, text: str) -> List[float]:
-        vectors = self.embed_documents([text])
+        # instruction-tuned models (e.g. Qwen3-Embedding) expect the task instruction on the query only
+        query = self.query_template.replace("{query}", text) if getattr(self, "query_template", "") else text
+        vectors = self.embed_documents([query])
         if not vectors:
             raise EmbeddingUnavailable("empty_embedding")
         return vectors[0]

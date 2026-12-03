@@ -139,6 +139,9 @@ _KO_SUFFIXES = sorted([
 ], key=len, reverse=True)
 
 
+_EN_SUFFIXES = ("ations", "ation", "ments", "ment", "ings", "ing", "ions", "ion", "ies", "ied", "ly", "ed", "es", "s")
+
+
 def evidence_terms(text: str) -> List[str]:
     out: List[str] = []
     for word in _WORD_RE.findall(text.lower()):
@@ -153,6 +156,13 @@ def evidence_terms(text: str) -> List[str]:
                 continue
         elif len(word) < 3 and not word.isdigit():
             continue
+        elif re.match(r"^[a-z]+$", word):
+            # light inflection stripping (stem ≥ 4, matched as a substring): "quarterly" ~ "every quarter",
+            # "inspection" ~ "inspects" — the Latin-script counterpart of the Korean particle stripping
+            for suffix in _EN_SUFFIXES:
+                if word.endswith(suffix) and len(word) - len(suffix) >= 4:
+                    word = word[: -len(suffix)]
+                    break
         if word not in out:
             out.append(word)
     return out

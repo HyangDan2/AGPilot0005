@@ -43,6 +43,9 @@ def main():
     parser.add_argument("--gateway-socket", default="")
     parser.add_argument("--gateway-route", default="")
     parser.add_argument("--gateway-token-file", default="")
+    parser.add_argument("--query-templates", default="",
+                        help="'||'-separated query templates containing {query} to compare on one index (dev only)")
+    parser.add_argument("--variant-modes", default="hybrid,vector", help="modes evaluated per query template")
     parser.add_argument("--calibrate", action="store_true",
                         help="index once with no evidence gate; report recall/no-answer over a threshold grid")
     args = parser.parse_args()
@@ -90,28 +93,48 @@ def main():
             pass
         embed_after = dict(getattr(env.indexer, "embedding_stats", {}))
         reembed = {"initial": embed_first, "after_one_file_edit": {k: embed_after.get(k, 0) - embed_first.get(k, 0) for k in embed_after}}
+        def run_queries(mode):
+            rows, timings, response = [], [], None
+            for item in items:
+                t = time.perf_counter()
+                response = env.retriever.search(ws, item["query"], mode=mode, top_k=10)
+                timings.append((time.perf_counter() - t) * 1000)
+                results = list(getattr(response, "results", response) or [])
+                ranked = [path_of.get(r.file_id) for r in results]
+                ev = getattr(response, "evidence", None) or {}
+                row = {"id": item["id"], "kind": item["kind"], "n_results": len(ranked),
+                       "best_term_coverage": ev.get("best_term_coverage"), "best_similarity": ev.get("best_similarity")}
+                if item["kind"] == "no_answer":
+                    row["correct"] = len(ranked) == 0 or bool(getattr(response, "no_answer", False))
+                else:
+                    gold = set(item["gold"]["docs"])
+                    rank = next((i + 1 for i, p in enumerate(ranked) if p in gold), None)
+                    row.update({"hit10": rank is not None, "rank": rank})
+                rows.append(row)
+            return rows, timings, response
+
+        variants = []
+        args.query_templates = args.query_templates.replace("\\n", "\n")  # CLI-friendly newline
+        for template in [t for t in args.query_templates.split("||") if t.strip()]:
+            env.embedder.query_template = template
+            for mode_name in args.variant_modes.split(","):
+                vrows, vtimes, _ = run_queries(SearchMode(mode_name))
+                retr = [r for r in vrows if r["kind"] in RETRIEVAL_KINDS]
+                variants.append({"query_template": template, "mode": mode_name,
+                                 "recall@10": round(sum(r["hit10"] for r in retr) / max(1, len(retr)), 4),
+                                 "by_kind": {k: round(sum(r["hit10"] for r in vrows if r["kind"] == k) /
+                                                      max(1, sum(1 for r in vrows if r["kind"] == k)), 4) for k in RETRIEVAL_KINDS},
+                                 "latency_p95_ms": pct(vtimes, 0.95),
+                                 "calibration": calibrate(vrows, semantic=True) if args.calibrate else None})
+                print("variant", json.dumps({k: v for k, v in variants[-1].items() if k != "calibration"}, ensure_ascii=False), flush=True)
+        env.embedder.query_template = args.query_templates.split("||")[0] if args.query_templates.strip() else getattr(env.embedder, "query_template", "")
         mode = SearchMode(args.mode)
-        rows, timings = [], []
-        for item in items:
-            t = time.perf_counter()
-            response = env.retriever.search(ws, item["query"], mode=mode, top_k=10)
-            timings.append((time.perf_counter() - t) * 1000)
-            results = list(getattr(response, "results", response) or [])
-            ranked = [path_of.get(r.file_id) for r in results]
-            ev = getattr(response, "evidence", None) or {}
-            row = {"id": item["id"], "kind": item["kind"], "n_results": len(ranked),
-                   "best_term_coverage": ev.get("best_term_coverage"), "best_similarity": ev.get("best_similarity")}
-            if item["kind"] == "no_answer":
-                row["correct"] = len(ranked) == 0 or bool(getattr(response, "no_answer", False))
-            else:
-                gold = set(item["gold"]["docs"])
-                rank = next((i + 1 for i, p in enumerate(ranked) if p in gold), None)
-                row.update({"hit10": rank is not None, "rank": rank})
-            rows.append(row)
+        rows, timings, response = run_queries(mode)
         degraded = getattr(response, "degraded", None)
     out = {"split": args.split, "mode": args.mode, "min_coverage": env.settings.search_evidence_min_coverage,
            "min_similarity": env.settings.search_evidence_min_similarity, "embedding": args.embedding, "embedder_key": getattr(env.embedder, "index_key", None),
            "semantic": bool(getattr(env.embedder, "semantic", False)), "reembedding": reembed,
+           "query_template": getattr(env.embedder, "query_template", None), "variants": variants,
            "degraded": degraded, "index_s": index_s, "corpus_files": len(path_of), "by_kind": {}}
     if args.calibrate:
         out["calibration"] = calibrate(rows, semantic=out["semantic"])

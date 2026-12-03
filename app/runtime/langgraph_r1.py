@@ -213,6 +213,15 @@ async def _content_first_commit(ctx: "_RunContext", st: AgentState, tool_msgs, t
             "file_id": facts.get("file_id"), "revision": facts.get("revision"), "verified": True})
     else:
         reason = facts.get("reason") or "not_saved"
+        if not is_error and facts.get("file_id") and st.workspace_id and st.execution_scope is not None:
+            try:
+                from app.workspace.runtime import get_runtime
+
+                facts["rollback"] = cf_mode.rollback_created(get_runtime().manager, st.workspace_id,
+                                                             st.execution_scope, facts)
+            except Exception as exc:  # noqa: BLE001
+                facts["rollback"] = f"rollback_failed:{type(exc).__name__}"
+            cf_state["result"]["rollback"] = facts["rollback"]
         line = (f"\n\n문서를 저장하지 못했습니다({reason}). 같은 경로에 파일이 있으면 덮어쓰기 승인이 필요합니다. "
                 "화면의 초안은 저장되지 않은 미리보기입니다.")
         await _emit_with_fence(ctx, "artifact.discarded", {"candidate_id": candidate["candidate_id"], "reason": reason,

@@ -12,6 +12,7 @@ from app.runtime import langgraph_r1
 from app.runtime.langgraph_r1 import LangGraphR1Runtime
 from app.runtime.policy.constraints import ConstraintSpec
 from app.runtime.state import AgentState
+from tests.test_wo_uat01_reader import env  # noqa: F401,E402  (fixture)
 from app.schemas.gateway import GatewayMessage
 
 BODY = "# 주간 회의록\n\n- 참석자: 4명\n\n| 담당 | 기한 |\n|---|---|\n| 김 | 12/10 |"
@@ -203,3 +204,61 @@ def test_verify_commit_reads_the_executor_envelope_and_prefers_the_store_read_ba
     # no hash anywhere: never assumed saved
     assert cf.verify_commit(candidate, json.dumps({"result": {"file": {"file_id": "wf_1"}}}), is_error=False)[1]["reason"] \
         == "content_hash_missing"
+
+
+# -- pre-commit transaction safety vs post-write hash verification (real workspace tool + store) ----
+
+def _real(env):
+    from app.workspace.tools import ToolInvocationContext
+    from tests.test_wo_uat01_reader import Scope
+
+    manager, tools, ws, _, _ = env
+
+    def commit(candidate):
+        name, args = cf.tool_call(candidate, ws)
+        out = tools.invoke(name, args, ToolInvocationContext(scope=Scope(), context_budget=32000))
+        return out, json.dumps(out, ensure_ascii=False)
+    return manager, ws, Scope(), commit
+
+
+def _candidate(path, body):
+    splitter = cf.StreamSplitter()
+    splitter.feed(f'<artifact path="{path}">\n{body}\n</artifact>')
+    candidate, reason = cf.validate_candidate(splitter, "cand_t")
+    assert reason is None
+    return candidate
+
+
+def test_pre_commit_a_candidate_never_changes_an_existing_revision(env):
+    from app.workspace.contracts import WorkspaceWriteRequest
+
+    manager, ws, scope, commit = _real(env)
+    live = manager.write_file(ws, scope, WorkspaceWriteRequest(path="reports/minutes.md", content="# 확정본\n승인된 내용"))
+    out, content = commit(_candidate("reports/minutes.md", BODY))
+    verified, facts = cf.verify_commit(_candidate("reports/minutes.md", BODY), content, is_error=out.get("status") != "ok")
+    after = manager.get_file_metadata(ws, live.file.file_id, scope)
+    assert verified is False and out["status"] == "approval_required"
+    assert after.revision == live.revision and after.content_hash == live.content_hash
+    assert cf.rollback_created(manager, ws, scope, facts) == "not_created"  # nothing of the user's is removed
+    assert manager.get_file_metadata(ws, live.file.file_id, scope).content_hash == live.content_hash
+
+
+def test_post_write_a_hash_mismatch_rolls_back_only_the_file_the_candidate_created(env):
+    manager, ws, scope, commit = _real(env)
+    written = _candidate("reports/new.md", BODY)
+    out, content = commit(written)
+    assert out["status"] == "ok"
+    # the store holds the written bytes; a candidate whose hash differs must not be promoted
+    tampered = {**written, "sha256": "f" * 64}
+    file_id = cf.file_id_of(content)
+    read_back = {"file_id": file_id, "content_hash": manager.get_file_metadata(ws, file_id, scope).content_hash}
+    verified, facts = cf.verify_commit(tampered, content, is_error=False, read_back=read_back)
+    assert verified is False and facts["reason"] == "content_hash_mismatch" and facts["created"] is True
+    assert cf.rollback_created(manager, ws, scope, facts) == "rolled_back"
+    assert all(f.file_id != file_id for f in manager.list_files(ws, scope, recursive=True))
+    # the genuine candidate verifies against the store
+    again, content = commit(_candidate("reports/new2.md", BODY))
+    fid = cf.file_id_of(content)
+    ok, _ = cf.verify_commit(_candidate("reports/new2.md", BODY), content, is_error=False,
+                             read_back={"content_hash": manager.get_file_metadata(ws, fid, scope).content_hash})
+    assert ok is True
