@@ -6,7 +6,8 @@
     "AGCore": {
       "repo": "HyangDan2/AGPilot0005",
       "branch": "codex/wo-r34-sanitized",
-      "code_sha": "99b41cee40255045a935aee4c21f5ed9b7b59a2f"
+      "code_sha": "99b41cee40255045a935aee4c21f5ed9b7b59a2f",
+      "draft_pr": 12
     },
     "Gateway": {
       "repo": "HyangDan2/AGPilot0010",
@@ -159,5 +160,17 @@
   },
   "evidence_index": "evidence/README.md",
   "known_limitations": "KNOWN_LIMITATIONS.md",
-  "r4_guide": "R4_INTEGRATION_GUIDE.md"
+  "r4_guide": "R4_INTEGRATION_GUIDE.md",
+  "qualification": {
+    "gateway_ci_run": "https://github.com/HyangDan2/AGPilot0010/actions/runs/47045640195",
+    "pi_archive_recheck": {
+      "status": "PASS",
+      "seconds": 7.8
+    },
+    "pi_attachment_recheck": {
+      "status": "PASS",
+      "seconds": 7.59,
+      "agtools_alternate_pin": "a47761cf1c13d81df1d1f4f4b09658ab3cadd55e"
+    }
+  }
 }
