@@ -10,6 +10,10 @@ class AgentState(BaseModel):
     run_id: str
     session_id: Optional[str] = None
     conversation_id: Optional[str] = None
+    #: WO-R34 WP-01: archive position of this run's user turn ``{"key", "branch_id", "message_id"}``
+    archive_ref: Optional[Dict[str, Any]] = None
+    #: WO-R34 WP-05: context report (per-component tokens, archive/summary state, stage latencies)
+    context_report: Optional[Dict[str, Any]] = None
     service_id: Optional[str] = None
     owner_id: str = "default_user"
     tenant_id: str = "default_tenant"

@@ -108,6 +108,41 @@ def require_attachment_telemetry_session(run_id: str, request: Request) -> None:
             raise HTTPException(404, "SESSION_NOT_FOUND")
         require_run_session(session, request)
 
+async def _apply_conversation_sync(req: AgentRunRequest, scope) -> Optional[JSONResponse]:
+    """WO-R34 WP-01: store the new turn in the server archive (idempotent) before the run starts.
+
+    A conflict or a missing history is answered with 409 and nothing is run; an exact retry of a
+    turn that already has a stored reply returns that reply instead of generating it again.
+    """
+
+    if req.sync is None:
+        return None
+    from app.runtime import conversation_archive as ca
+    from app.runtime.conversation_state import scope_key
+
+    if not ca.sync_enabled():
+        raise HTTPException(409, {"code": "sync_disabled"})
+    key = scope_key(scope.tenant_id, scope.owner_id, scope.service_id, (req.conversation_id or "").strip() or None)
+    if key is None:
+        raise HTTPException(422, "sync_conversation_required")
+    store = ca.archive()
+    sync = req.sync.model_dump()
+    try:
+        result = await run_in_threadpool(store.sync_turn, key, sync, req.message)
+    except ca.SyncError as exc:
+        raise HTTPException(exc.status, exc.detail) from exc
+    if req.sync.migration_complete:
+        await run_in_threadpool(store.mark_migration_complete, key)
+    assistant = result.get("assistant")
+    if result["replayed"] and assistant and assistant.get("status") == "complete":
+        return JSONResponse({"replayed": True, "conversation": {"user_message_id": result["message_id"],
+                             "branch_id": result["branch_id"], **{k: assistant[k] for k in ("message_id", "server_seq")}},
+                             "answer": assistant["content"]})
+    req._archive_ref = {"key": list(key), "branch_id": result["branch_id"], "message_id": result["message_id"],
+                        "assistant_message_id": req.sync.assistant_message_id}
+    return None
+
+
 @router.post("/runs")
 async def create_agent_run(req: AgentRunRequest, request: Request):
     """Initiates an agent run session with verified Caller ExecutionScope (FIX-201 / FIX-202)."""
@@ -119,6 +154,9 @@ async def create_agent_run(req: AgentRunRequest, request: Request):
 
     if req.conversation_id or req.bind_workspace:
         req = await run_in_threadpool(resolve_run_binding, req, scope)
+    replay = await _apply_conversation_sync(req, scope)
+    if replay is not None:
+        return replay
     explicit_attachments = [ref.id for ref in req.source_refs if ref.kind == "session_attachment"]
     if any(not is_session_attachment(ref) for ref in explicit_attachments):
         raise HTTPException(422, "invalid_attachment_reference")

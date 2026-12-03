@@ -1,6 +1,6 @@
 """Agent Execution REST API Request/Response Schemas."""
 from typing import Any, Dict, List, Literal, Optional
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator
 
 class AgentRunOptions(BaseModel):
     reasoning_effort: Optional[Literal['off', 'on', 'low', 'medium', 'high', 'default']] = None
@@ -34,6 +34,31 @@ class SourceResult(SourceReference):
     reason: Optional[str] = None
 
 
+class SyncMessage(BaseModel):
+    """One archived message sent by the client only when the server asked for it (backfill)."""
+
+    client_message_id: str = Field(max_length=128)
+    role: Literal["user", "assistant"]
+    content: str
+    client_seq: Optional[int] = None
+    parent_message_id: Optional[str] = Field(default=None, max_length=128)
+    status: Literal["complete", "failed"] = "complete"
+
+
+class ConversationSync(BaseModel):
+    """WO-R34 WP-01 ``agcore.conversation-sync/1``: one new turn plus the client's cursor."""
+
+    branch_id: str = Field(default="main", max_length=128)
+    parent_message_id: Optional[str] = Field(default=None, max_length=128)
+    last_synced_message_id: Optional[str] = Field(default=None, max_length=128)
+    client_message_id: str = Field(max_length=128)
+    #: the client's id for this turn's reply placeholder; the stored reply uses it
+    assistant_message_id: Optional[str] = Field(default=None, max_length=128)
+    client_seq: Optional[int] = None
+    backfill: List[SyncMessage] = Field(default_factory=list, max_length=64)
+    migration_complete: bool = False
+
+
 class AgentRunRequest(BaseModel):
     agent_id: str = "general-agent"
     message: str
@@ -44,6 +69,10 @@ class AgentRunRequest(BaseModel):
     stream: bool = False
     options: Optional[AgentRunOptions] = None
     history: List[Dict[str, str]] = Field(default_factory=list, max_length=16)
+    #: WO-R34: when present the server archive supplies the history; ``history`` is then ignored
+    sync: Optional[ConversationSync] = None
+    #: set by the server after the sync write, never from client input
+    _archive_ref: Optional[Dict[str, Any]] = PrivateAttr(default=None)
     analysis_refs: List[str] = Field(default_factory=list, max_length=10)
     workspace_id: Optional[str] = None
     bind_workspace: bool = False
