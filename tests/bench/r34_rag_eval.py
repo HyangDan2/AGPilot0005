@@ -40,6 +40,11 @@ def main():
     parser.add_argument("--out", required=True)
     parser.add_argument("--min-coverage", type=float, default=None)
     parser.add_argument("--min-similarity", type=float, default=None)
+    parser.add_argument("--gateway-socket", default="")
+    parser.add_argument("--gateway-route", default="")
+    parser.add_argument("--gateway-token-file", default="")
+    parser.add_argument("--calibrate", action="store_true",
+                        help="index once with no evidence gate; report recall/no-answer over a threshold grid")
     args = parser.parse_args()
     from app.workspace.contracts import SearchMode, WorkspaceWriteRequest
 
@@ -49,8 +54,18 @@ def main():
     items = [json.loads(line) for line in (qset / "queries.jsonl").read_text(encoding="utf-8").splitlines() if line]
     items = [i for i in items if i["id"] in wanted and i["kind"] in (*RETRIEVAL_KINDS, "no_answer")]
     with tempfile.TemporaryDirectory() as tmp:
-        env = workspace_env(Path(tmp))
-        env.settings.embedding_provider = args.embedding
+        overrides = {"embedding_provider": args.embedding}
+        if args.embedding == "gateway":
+            overrides.update(embedding_gateway_socket=args.gateway_socket, embedding_gateway_route=args.gateway_route,
+                             embedding_gateway_token_file=args.gateway_token_file)
+        # (R34 fix: the provider used to be set after the embedder was built, so "gateway" silently
+        # stayed on local hashing; it is now applied before construction and the key is reported.)
+        env = workspace_env(Path(tmp), overrides)
+        if args.embedding != "local" and not getattr(env.embedder, "semantic", False):
+            raise SystemExit(f"embedder is not semantic: {getattr(env.embedder, 'index_key', None)} "
+                             f"({getattr(env.embedder, 'unavailable_reason', '')})")
+        if args.calibrate:
+            args.min_coverage, args.min_similarity = 0.0, -1.0
         if args.min_coverage is not None:
             env.settings.search_evidence_min_coverage = args.min_coverage
         if args.min_similarity is not None:
@@ -65,6 +80,16 @@ def main():
         while env.indexer.run_pending(limit=50, workspace_id=ws):
             pass
         index_s = round(time.perf_counter() - started, 1)
+        embed_first = dict(getattr(env.indexer, "embedding_stats", {}))
+        # unchanged chunks must not be re-embedded: edit one file (append a paragraph) and re-index
+        first_doc = sorted(corpus.rglob("*.md"))[0]
+        env.manager.write_file(ws, env.scope, WorkspaceWriteRequest(
+            path=str(first_doc.relative_to(corpus)), content=first_doc.read_text(encoding="utf-8") + "\n\n추가 문단: 재색인 확인.\n",
+            overwrite=True))
+        while env.indexer.run_pending(limit=50, workspace_id=ws):
+            pass
+        embed_after = dict(getattr(env.indexer, "embedding_stats", {}))
+        reembed = {"initial": embed_first, "after_one_file_edit": {k: embed_after.get(k, 0) - embed_first.get(k, 0) for k in embed_after}}
         mode = SearchMode(args.mode)
         rows, timings = [], []
         for item in items:
@@ -73,7 +98,9 @@ def main():
             timings.append((time.perf_counter() - t) * 1000)
             results = list(getattr(response, "results", response) or [])
             ranked = [path_of.get(r.file_id) for r in results]
-            row = {"id": item["id"], "kind": item["kind"], "n_results": len(ranked)}
+            ev = getattr(response, "evidence", None) or {}
+            row = {"id": item["id"], "kind": item["kind"], "n_results": len(ranked),
+                   "best_term_coverage": ev.get("best_term_coverage"), "best_similarity": ev.get("best_similarity")}
             if item["kind"] == "no_answer":
                 row["correct"] = len(ranked) == 0 or bool(getattr(response, "no_answer", False))
             else:
@@ -84,7 +111,10 @@ def main():
         degraded = getattr(response, "degraded", None)
     out = {"split": args.split, "mode": args.mode, "min_coverage": env.settings.search_evidence_min_coverage,
            "min_similarity": env.settings.search_evidence_min_similarity, "embedding": args.embedding, "embedder_key": getattr(env.embedder, "index_key", None),
+           "semantic": bool(getattr(env.embedder, "semantic", False)), "reembedding": reembed,
            "degraded": degraded, "index_s": index_s, "corpus_files": len(path_of), "by_kind": {}}
+    if args.calibrate:
+        out["calibration"] = calibrate(rows, semantic=out["semantic"])
     for kind in (*RETRIEVAL_KINDS, "no_answer"):
         sel = [r for r in rows if r["kind"] == kind]
         if not sel:
@@ -100,6 +130,25 @@ def main():
     out["rows"] = rows
     Path(args.out).write_text(json.dumps(out, ensure_ascii=False, indent=1))
     print(json.dumps({k: v for k, v in out.items() if k != "rows"}, ensure_ascii=False))
+
+
+def calibrate(rows, *, semantic):
+    """Offline evidence-gate grid from one ungated run: an item is "found" when its best term
+    coverage ≥ c, or (semantic) its best similarity ≥ s. Recall counts a gold hit only if found."""
+
+    grid = []
+    for c in (0.34, 0.5, 0.6, 0.67, 0.75, 0.8, 1.01):
+        for sim in ((0.3, 0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7, 2.0) if semantic else (2.0,)):
+            def found(r):
+                return ((r.get("best_term_coverage") or 0) >= c) or (semantic and (r.get("best_similarity") is not None)
+                                                                      and r["best_similarity"] >= sim)
+            retr = [r for r in rows if r["kind"] in RETRIEVAL_KINDS]
+            noans = [r for r in rows if r["kind"] == "no_answer"]
+            recall = sum(1 for r in retr if r.get("hit10") and found(r)) / max(1, len(retr))
+            accuracy = sum(1 for r in noans if not found(r)) / max(1, len(noans))
+            grid.append({"min_coverage": c, "min_similarity": sim, "recall@10": round(recall, 4),
+                         "no_answer_accuracy": round(accuracy, 4), "n_retrieval": len(retr), "n_no_answer": len(noans)})
+    return grid
 
 
 if __name__ == "__main__":

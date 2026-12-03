@@ -81,7 +81,7 @@ class Scope:
     tenant_id, owner_id, service_id = "tenant_b", "owner_b", "bench"
 
 
-def workspace_env(tmp: Path):
+def workspace_env(tmp: Path, overrides=None):
     from app.workspace.config import WorkspaceSettings
     from app.workspace.embedding import build_embedder
     from app.workspace.indexer import WorkspaceIndexer
@@ -98,6 +98,8 @@ def workspace_env(tmp: Path):
     settings.max_files_per_workspace = 1_000_000
     settings.max_workspace_bytes = 10 ** 12
     settings.max_file_bytes = 20 * 1024 * 1024
+    for key, value in (overrides or {}).items():  # applied before the embedder is built
+        setattr(settings, key, value)
     store = WorkspaceStore(settings.resolved_db_path())
     storage = WorkspaceStorage(settings.resolved_storage_root(), max_file_bytes=settings.max_file_bytes)
     manager = WorkspaceManager(store, storage, settings)
