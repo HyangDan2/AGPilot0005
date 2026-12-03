@@ -174,3 +174,32 @@ async def test_incomplete_block_executes_nothing(monkeypatch):
     discarded = [data for name, data in events if name == "artifact.discarded"]
     assert discarded and discarded[0]["reason"] == "artifact_incomplete"
     assert "저장하지 않았습니다" in st.final_answer and st.status == "completed"
+
+
+@pytest.mark.asyncio
+async def test_every_content_first_event_is_a_valid_sse_event(monkeypatch):
+    """The real SSE envelope rejects unknown names: every emitted event must be in the contract."""
+    from typing import get_args
+
+    from app.schemas.events import EventType
+
+    sha = hashlib.sha256(BODY.encode()).hexdigest()
+    _, _, _, events = await _run(
+        monkeypatch, STREAM, lambda args: ({"file": {"file_id": "wf_1"}, "content_hash": "sha256:" + sha}, False))
+    _, _, _, discarded = await _run(monkeypatch, STREAM[:4], lambda args: ({}, False))
+    unknown = {name for name, _ in events + discarded} - set(get_args(EventType))
+    assert not unknown, unknown
+
+
+def test_verify_commit_reads_the_executor_envelope_and_prefers_the_store_read_back():
+    """Live R34: the executor wraps results as {"result": {...}}; the store's hash is authoritative."""
+    candidate = {"format": "md", "sha256": hashlib.sha256(b"x").hexdigest()}
+    wrapped = json.dumps({"result": {"file": {"file_id": "wf_1"}, "content_hash": "sha256:" + candidate["sha256"]}})
+    assert cf.file_id_of(wrapped) == "wf_1"
+    assert cf.verify_commit(candidate, wrapped, is_error=False)[0] is True
+    # the tool echoes the right hash but the store holds something else: not promoted
+    ok, facts = cf.verify_commit(candidate, wrapped, is_error=False, read_back={"content_hash": "sha256:" + "1" * 64})
+    assert ok is False and facts["reason"] == "content_hash_mismatch" and facts["read_back"] is True
+    # no hash anywhere: never assumed saved
+    assert cf.verify_commit(candidate, json.dumps({"result": {"file": {"file_id": "wf_1"}}}), is_error=False)[1]["reason"] \
+        == "content_hash_missing"

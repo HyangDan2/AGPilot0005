@@ -235,29 +235,57 @@ def tool_call(candidate: Dict[str, Any], workspace_id: str) -> Tuple[str, Dict[s
                                      "content": candidate["body"]}
 
 
-def verify_commit(candidate: Dict[str, Any], tool_content: str, *, is_error: bool) -> Tuple[bool, Dict[str, Any]]:
-    """Did the write tool store exactly the candidate? Returns ``(verified, facts)``."""
+def verify_commit(candidate: Dict[str, Any], tool_content: str, *, is_error: bool,
+                  read_back: Optional[Dict[str, Any]] = None) -> Tuple[bool, Dict[str, Any]]:
+    """Did the write tool store exactly the candidate? Returns ``(verified, facts)``.
+
+    The tool executor wraps a provider result as ``{"result": {...}}``; both shapes are accepted.
+    ``read_back`` is the store's own metadata for the written file (authoritative): when given, its
+    ``content_hash`` is what is compared, never the tool's echo of it.
+    """
 
     try:
-        result = json.loads(tool_content or "{}")
+        payload = json.loads(tool_content or "{}")
     except Exception:
-        result = {}
-    if not isinstance(result, dict):
-        result = {}
-    facts = {k: result.get(k) for k in ("file_id", "revision", "content_hash", "saved") if k in result}
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    result = payload.get("result") if isinstance(payload.get("result"), dict) else payload
     file_info = result.get("file") if isinstance(result.get("file"), dict) else {}
+    facts = {k: result.get(k) for k in ("file_id", "revision", "content_hash", "saved") if k in result}
     facts.setdefault("file_id", file_info.get("file_id"))
-    if is_error or result.get("error"):
-        facts["reason"] = result.get("code") or result.get("error") or "tool_failed"
+    if is_error or result.get("error") or payload.get("error"):
+        facts["reason"] = result.get("code") or payload.get("code") or result.get("error") or "tool_failed"
         return False, facts
+    if read_back:
+        facts.update({k: read_back[k] for k in ("file_id", "revision", "content_hash") if read_back.get(k) is not None})
+        facts["read_back"] = True
     if candidate["format"] in DOC_EXT:
-        return bool(result.get("saved")), facts
-    stored = str(result.get("content_hash") or file_info.get("content_hash") or "")
+        ok = bool(result.get("saved")) or bool(read_back)
+        if not ok:
+            facts["reason"] = "not_saved"
+        return ok, facts
+    stored = str((read_back or {}).get("content_hash") or result.get("content_hash") or file_info.get("content_hash") or "")
     expected = candidate["sha256"]
-    ok = stored.endswith(expected)
+    ok = bool(stored) and stored.endswith(expected)
     if not ok:
-        facts["reason"] = "content_hash_mismatch"
+        facts["reason"] = "content_hash_mismatch" if stored else "content_hash_missing"
+        facts["stored_hash"] = stored[-64:][:12] or None
+        facts["expected_hash"] = expected[:12]
     return ok, facts
+
+
+def file_id_of(tool_content: str) -> Optional[str]:
+    try:
+        payload = json.loads(tool_content or "{}")
+    except Exception:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    result = payload.get("result") if isinstance(payload.get("result"), dict) else payload
+    file_info = result.get("file") if isinstance(result.get("file"), dict) else {}
+    value = result.get("file_id") or file_info.get("file_id")
+    return str(value) if value else None
 
 
 def new_candidate_id() -> str:

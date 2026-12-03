@@ -175,6 +175,21 @@ _CF_REASONS = {
 }
 
 
+def _read_back(st: AgentState, tool_content: str) -> Optional[Dict[str, Any]]:
+    """The store's own metadata for the file the commit tool wrote (None if it cannot be read)."""
+
+    file_id = cf_mode.file_id_of(tool_content)
+    if not file_id or not st.workspace_id or st.execution_scope is None:
+        return None
+    try:
+        from app.workspace.runtime import get_runtime
+
+        identity = get_runtime().manager.get_file_metadata(st.workspace_id, file_id, st.execution_scope)
+    except Exception:  # noqa: BLE001 - unreadable in this scope: verified from the tool result only
+        return None
+    return {"file_id": identity.file_id, "revision": identity.revision, "content_hash": identity.content_hash}
+
+
 async def _content_first_commit(ctx: "_RunContext", st: AgentState, tool_msgs, traces) -> None:
     """WO-R34 D3: verify the committed candidate (stored hash / read-back) and close the run's answer."""
 
@@ -186,8 +201,9 @@ async def _content_first_commit(ctx: "_RunContext", st: AgentState, tool_msgs, t
         return
     trace = next((t for t in traces if t.tool_call_id == cf_state["tool_call_id"]), None)
     candidate = cf_state["candidate"]
-    verified, facts = cf_mode.verify_commit(candidate, message.content or "",
-                                            is_error=bool(trace is not None and trace.status == "failed"))
+    is_error = bool(trace is not None and trace.status == "failed")
+    verified, facts = cf_mode.verify_commit(candidate, message.content or "", is_error=is_error,
+                                            read_back=None if is_error else _read_back(st, message.content or ""))
     cf_state["done"] = True
     cf_state["result"] = {"committed": verified, **facts}
     if verified:
@@ -199,7 +215,8 @@ async def _content_first_commit(ctx: "_RunContext", st: AgentState, tool_msgs, t
         reason = facts.get("reason") or "not_saved"
         line = (f"\n\n문서를 저장하지 못했습니다({reason}). 같은 경로에 파일이 있으면 덮어쓰기 승인이 필요합니다. "
                 "화면의 초안은 저장되지 않은 미리보기입니다.")
-        await _emit_with_fence(ctx, "artifact.discarded", {"candidate_id": candidate["candidate_id"], "reason": reason})
+        await _emit_with_fence(ctx, "artifact.discarded", {"candidate_id": candidate["candidate_id"], "reason": reason,
+                                                             "facts": {k: v for k, v in facts.items() if k != "reason"}})
     st.final_answer = (st.final_answer or "") + line
     await _emit_with_fence(ctx, "answer.delta", {"delta": line, "step": st.step_count})
 

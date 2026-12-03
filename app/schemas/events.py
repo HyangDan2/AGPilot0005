@@ -27,6 +27,11 @@ EventType = Literal[
     "artifact.edit.rejected",
     "artifact.error",
     "artifact.file",
+    # R3.4 content-first document mode (additive; WO-R34 D3)
+    "artifact.draft.started",
+    "artifact.candidate",
+    "artifact.committed",
+    "artifact.discarded",
     # R3 Workflow events (additive; WO-R3-PREDEV WP-02/WP-09)
     "workflow.started",
     "workflow.plan.created",
