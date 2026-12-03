@@ -57,7 +57,19 @@ def test_xlsx_update_to_a_new_file_with_the_real_engine(live):
 
 
 def test_docx_and_pptx_create_then_edit_with_the_real_engine(live):
+    from docx import Document
+
     manager, tools, ws = live
+    report = _call(
+        tools, "workspace_create_document", workspace_id=ws, path="report.docx",
+        blocks=[{"kind": "heading", "text": "Quarterly review"},
+                {"kind": "paragraph", "text": "Approved quantity: eight."}],
+    )
+    assert report["status"] == "ok", report
+    report_id = report["result"]["file_id"]
+    report_content = _bytes(manager, ws, report_id)
+    assert any("Approved quantity: eight." in p.text for p in Document(io.BytesIO(report_content)).paragraphs)
+
     made = _call(tools, "workspace_create_document", workspace_id=ws, path="deck.pptx",
                  blocks=[{"kind": "heading", "text": "R3.1 개요"}, {"kind": "paragraph", "text": "요약"},
                          {"kind": "heading", "text": "다음 단계"}, {"kind": "paragraph", "text": "R4"}])
