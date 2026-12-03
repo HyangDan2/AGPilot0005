@@ -38,6 +38,8 @@ def main():
     parser.add_argument("--mode", default="hybrid")
     parser.add_argument("--embedding", default="local")
     parser.add_argument("--out", required=True)
+    parser.add_argument("--min-coverage", type=float, default=None)
+    parser.add_argument("--min-similarity", type=float, default=None)
     args = parser.parse_args()
     from app.workspace.contracts import SearchMode, WorkspaceWriteRequest
 
@@ -49,6 +51,10 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         env = workspace_env(Path(tmp))
         env.settings.embedding_provider = args.embedding
+        if args.min_coverage is not None:
+            env.settings.search_evidence_min_coverage = args.min_coverage
+        if args.min_similarity is not None:
+            env.settings.search_evidence_min_similarity = args.min_similarity
         ws = env.manager.create_workspace(env.scope, "r34-eval").workspace_id
         path_of = {}
         started = time.perf_counter()
@@ -76,7 +82,8 @@ def main():
                 row.update({"hit10": rank is not None, "rank": rank})
             rows.append(row)
         degraded = getattr(response, "degraded", None)
-    out = {"split": args.split, "mode": args.mode, "embedding": args.embedding, "embedder_key": getattr(env.embedder, "index_key", None),
+    out = {"split": args.split, "mode": args.mode, "min_coverage": env.settings.search_evidence_min_coverage,
+           "min_similarity": env.settings.search_evidence_min_similarity, "embedding": args.embedding, "embedder_key": getattr(env.embedder, "index_key", None),
            "degraded": degraded, "index_s": index_s, "corpus_files": len(path_of), "by_kind": {}}
     for kind in (*RETRIEVAL_KINDS, "no_answer"):
         sel = [r for r in rows if r["kind"] == kind]

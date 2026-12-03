@@ -141,12 +141,22 @@ class WorkspaceSettings:
         default_factory=lambda: _env("EMBEDDING_GATEWAY_TOKEN", os.environ.get("AGCORE_GATEWAY_TOKEN", ""))
     )
     embedding_capability_file: str = field(default_factory=lambda: _env("EMBEDDING_CAPABILITY_FILE", ""))
+    # WO-R34 D2: the Gateway is reached over its unix socket like the chat client; the model identity
+    # and dimension come from the route's embedding profile (GET /internal/{route}/embedding-profile).
+    embedding_gateway_socket: str = field(default_factory=lambda: _env("EMBEDDING_GATEWAY_SOCKET", ""))
+    embedding_gateway_token_file: str = field(default_factory=lambda: _env("EMBEDDING_GATEWAY_TOKEN_FILE", ""))
 
     # Retrieval / context
     search_default_top_k: int = field(default_factory=lambda: _env_int("SEARCH_DEFAULT_TOP_K", 8))
     search_max_top_k: int = field(default_factory=lambda: _env_int("SEARCH_MAX_TOP_K", 50))
     search_rrf_k: int = field(default_factory=lambda: _env_int("SEARCH_RRF_K", 60))
     search_min_score: float = field(default_factory=lambda: _env_float("SEARCH_MIN_SCORE", 0.0))
+    # WO-R34 WP-04: retrieval-stage evidence floor. A result counts as evidence when enough of the
+    # query's terms occur in it, or (semantic embedder only) its cosine similarity is high enough.
+    # No result above either floor → ``no_answer``. Calibrated on the benchmark *dev* split.
+    search_evidence_min_coverage: float = field(default_factory=lambda: _env_float("SEARCH_EVIDENCE_MIN_COVERAGE", 0.5))
+    search_evidence_min_similarity: float = field(default_factory=lambda: _env_float("SEARCH_EVIDENCE_MIN_SIMILARITY", 0.55))
+    vector_cache_max_bytes: int = field(default_factory=lambda: _env_int("VECTOR_CACHE_MAX_BYTES", 256 * 1024 * 1024))
     context_budget_tokens: int = field(
         default_factory=lambda: _env_int(
             "CONTEXT_BUDGET_TOKENS", int(os.environ.get("AGCORE_CONTEXT_BUDGET_TOKENS", "4096") or 4096)

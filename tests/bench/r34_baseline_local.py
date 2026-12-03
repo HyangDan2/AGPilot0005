@@ -174,13 +174,21 @@ def bench_rag(sizes, out, via_indexer_max=10_000):
             index_s = round(time.perf_counter() - started, 1)
             chunks = env.store.count_chunks(ws)
             row = {"target_chunks": size, "chunks": chunks, "load": method, "index_s": index_s}
+            try:
+                from app.workspace import vector_index
+                vector_index.default_cache().invalidate()
+            except Exception:  # R3.3 code has no cache
+                pass
             for mode in (SearchMode.KEYWORD, SearchMode.VECTOR, SearchMode.HYBRID):
+                t = time.perf_counter()
+                env.retriever.search(ws, "cold " + queries[0], mode=mode, top_k=8)
+                cold_ms = round((time.perf_counter() - t) * 1000, 1)
                 timings = []
                 for q in (queries if size <= via_indexer_max else queries[:8]):  # 100K: 8 queries (O(N) scan)
                     t = time.perf_counter()
                     env.retriever.search(ws, q, mode=mode, top_k=8)
                     timings.append((time.perf_counter() - t) * 1000)
-                row[mode.value] = {"p50_ms": pct(timings, 0.5), "p95_ms": pct(timings, 0.95)}
+                row[mode.value] = {"cold_ms": cold_ms, "p50_ms": pct(timings, 0.5), "p95_ms": pct(timings, 0.95)}
             row["rss_peak_mb"] = rss_mb()
             results.append(row)
             print("rag", row, flush=True)

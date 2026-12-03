@@ -54,6 +54,7 @@ class WorkspaceIndexer:
         self.store = manager.store
         self.storage = manager.storage
         self.settings = settings
+        self.embedding_stats = {"embedded": 0, "reused": 0}
         self.ingestor = ingestor
         self.embedder = embedder
         self.clock = clock
@@ -243,6 +244,7 @@ class WorkspaceIndexer:
                 parser_version=result.parser_version,
                 chunking_version=result.chunking_version,
             )
+            reusable = self._reusable_vectors(workspace_id, chunk_rows)  # before the old chunks are replaced
             written = self.store.replace_chunks_if_current(
                 workspace_id, file_id, revision, chunk_rows, active_job_id=job["job_id"],
             )
@@ -252,7 +254,7 @@ class WorkspaceIndexer:
 
             embedding_error: Optional[str] = None
             if self.embedder is not None:
-                embedding_error = self._embed_chunks(workspace_id, file_id, revision, chunk_rows)
+                embedding_error = self._embed_chunks(workspace_id, file_id, revision, chunk_rows, reusable)
 
             finished = self.clock()
             if not self.store.finish_job(job["job_id"], IndexState.READY.value, at=finished, error_code=embedding_error):
@@ -320,8 +322,21 @@ class WorkspaceIndexer:
             )
         return rows
 
+    def _reusable_vectors(self, workspace_id: str, rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+        embedder = self.embedder
+        if embedder is None or not getattr(embedder, "available", False) or not hasattr(self.store, "vectors_for_hashes"):
+            return {}
+        index_key = getattr(embedder, "index_key", None)
+        if not index_key:
+            return {}
+        try:
+            return {"index_key": index_key, "vectors": self.store.vectors_for_hashes(workspace_id, index_key, [row["content_hash"] for row in rows])}
+        except Exception:  # reuse is an optimisation; never fail indexing for it
+            return {}
+
     def _embed_chunks(
-        self, workspace_id: str, file_id: str, revision: int, rows: List[Dict[str, Any]]
+        self, workspace_id: str, file_id: str, revision: int, rows: List[Dict[str, Any]],
+        reusable: Optional[Dict[str, Any]] = None,
     ) -> Optional[str]:
         embedder = self.embedder
         if embedder is None:
@@ -329,11 +344,29 @@ class WorkspaceIndexer:
         if not getattr(embedder, "available", False):
             return "embedding_unavailable"
         try:
-            texts = [row["content"] for row in rows]
-            vectors: List[List[float]] = []
+            reuse = (reusable or {}).get("vectors") or {}
+            if reuse and (reusable or {}).get("index_key") != getattr(embedder, "index_key", None):
+                reuse = {}
+            # WO-R34: chunks whose exact text was already embedded under this index key are reused
+            missing = [i for i, row in enumerate(rows) if row["content_hash"] not in reuse]
+            texts = [rows[i]["content"] for i in missing]
+            fresh: List[List[float]] = []
             batch_size = max(1, int(getattr(embedder, "batch_size", 32)))
             for start in range(0, len(texts), batch_size):
-                vectors.extend(embedder.embed_documents(texts[start : start + batch_size]))
+                fresh.extend(embedder.embed_documents(texts[start : start + batch_size]))
+            if len(fresh) != len(missing):
+                return "embedding_dimension_mismatch"
+            self.embedding_stats["embedded"] += len(missing)
+            self.embedding_stats["reused"] += len(rows) - len(missing)
+            vectors: List[List[float]] = [None] * len(rows)  # type: ignore[list-item]
+            for i, vector in zip(missing, fresh):
+                vectors[i] = vector
+            for i, row in enumerate(rows):
+                if vectors[i] is None:
+                    _dim, blob = reuse[row["content_hash"]]
+                    restored = _array.array("f")
+                    restored.frombytes(blob)
+                    vectors[i] = list(restored)
             # A provider may learn its dimension from the first response (the Gateway reports it),
             # so the index key and dimension are taken after embedding rather than before.
             index_key = getattr(embedder, "index_key", None) or f"{embedder.model_id}:{embedder.dimension}"
@@ -353,6 +386,9 @@ class WorkspaceIndexer:
                 buf = _array.array("f", vals).tobytes()
                 prepared.append((row["chunk_id"], workspace_id, index_key, dim, buf))
             self.store.upsert_vectors_if_current(file_id, revision, prepared)
+            if hasattr(self.store, "remember_embeddings"):
+                by_id = {row["chunk_id"]: row["content_hash"] for row in rows}
+                self.store.remember_embeddings(workspace_id, index_key, [(by_id[cid], d, blob) for cid, _w, _k, d, blob in prepared if cid in by_id])
             return None
         except Exception:
             return "embedding_failed"

@@ -15,7 +15,8 @@ from app.workspace.contracts import (
 )
 from app.workspace.embedding import EmbeddingProvider, EmbeddingUnavailable
 from app.workspace.store import WorkspaceStore
-from app.workspace.textutil import coverage, excerpt, fts_query, query_terms
+from app.workspace.textutil import coverage, evidence_coverage, evidence_terms, excerpt, fts_query, query_terms
+from app.workspace import vector_index
 
 
 class WorkspaceRetriever:
@@ -28,6 +29,8 @@ class WorkspaceRetriever:
         self.store = store
         self.settings = settings
         self.embedder = embedder
+        self.vector_cache = vector_index.default_cache()
+        self.vector_cache.max_bytes = int(getattr(settings, "vector_cache_max_bytes", self.vector_cache.max_bytes))
 
     # ------------------------------------------------------------------ helpers
     @staticmethod
@@ -77,6 +80,7 @@ class WorkspaceRetriever:
         if not rows:
             return []
         terms = query_terms(query)
+        ev_terms = evidence_terms(query)
         strengths = [max(0.0, -float(row.get("rank") or 0.0)) for row in rows]
         peak = max(strengths) if strengths else 0.0
         scored: List[Tuple[float, Dict[str, Any]]] = []
@@ -104,6 +108,7 @@ class WorkspaceRetriever:
                     keyword_score=round(score, 6),
                     vector_score=None,
                     matched_by=["keyword"],
+                    term_coverage=round(evidence_coverage(row["content"], ev_terms), 4) if ev_terms else None,
                 )
             )
         return results
@@ -122,45 +127,37 @@ class WorkspaceRetriever:
         if not self.embedder_available():
             return []
         index_key = getattr(self.embedder, "index_key", f"{self.embedder.model_id}:{self.embedder.dimension}")
-        rows = self.store.load_vectors(workspace_id, index_key)
-        if not rows:
-            return []
         files = self._file_map(workspace_id, file_ids)
-        if not files:
-            return []
-        if mime_types:
+        if mime_types and files:
             allowed_mimes = {mime.lower() for mime in mime_types}
             files = {
                 file_id: row
                 for file_id, row in files.items()
                 if (row.get("mime_type") or "").lower() in allowed_mimes
             }
-            if not files:
+        if not files:
+            return []
+        if vector_index.available():
+            entry = self.vector_cache.get(self.store, workspace_id, index_key)
+            if entry is None:
                 return []
-        filtered = [row for row in rows if row["file_id"] in files]
-        if not filtered:
-            return []
-        q_vals = [float(v) for v in self.embedder.embed_query(query)]
-        query_norm = math.sqrt(sum(v * v for v in q_vals))
-        if query_norm <= 0:
-            return []
-        q_unit = [v / query_norm for v in q_vals]
-        q_dim = len(q_unit)
-        candidates: List[Tuple[float, Dict[str, Any]]] = []
-        for row in filtered:
-            vec = float_array("f")
-            vec.frombytes(row["vector"])
-            if len(vec) != q_dim:
-                continue
-            norm = math.sqrt(sum(v * v for v in vec))
-            if norm <= 0:
-                continue
-            similarity = sum(a * b for a, b in zip(vec, q_unit)) / norm
-            score = float(max(0.0, min(1.0, (similarity + 1.0) / 2.0)))
-            if score < min_score:
-                continue
-            candidates.append((score, row))
+            q_vals = [float(v) for v in self.embedder.embed_query(query)]
+            approx = vector_index.top_candidates(entry, q_vals, set(files), max(top_k * 4, 40))
+            rows = self.store.vector_rows_by_ids(workspace_id, index_key, [chunk_id for chunk_id, _ in approx])
+            candidates: List[Tuple[float, Dict[str, Any]]] = []
+            for row in rows:
+                similarity = vector_index.exact_cosine(q_vals, row["vector"])
+                if similarity is None or row["file_id"] not in files:
+                    continue
+                score = float(max(0.0, min(1.0, (similarity + 1.0) / 2.0)))
+                if score < min_score:
+                    continue
+                row["_cosine"] = similarity
+                candidates.append((score, row))
+        else:
+            candidates = self._scan_vectors(workspace_id, index_key, query, files, min_score)
         candidates.sort(key=lambda item: -item[0])
+        ev_terms = evidence_terms(query)
         results: List[SearchResult] = []
         for score, row in candidates[:top_k]:
             file_row = files.get(row["file_id"]) or {}
@@ -178,9 +175,38 @@ class WorkspaceRetriever:
                     keyword_score=None,
                     vector_score=round(score, 6),
                     matched_by=["vector"],
+                    term_coverage=round(evidence_coverage(content, ev_terms), 4) if ev_terms else None,
                 )
             )
         return results
+
+    def _scan_vectors(self, workspace_id, index_key, query, files, min_score):
+        """Exact pure-Python scan (R3.3 path), used only when numpy is unavailable."""
+
+        rows = [row for row in self.store.load_vectors(workspace_id, index_key) if row["file_id"] in files]
+        if not rows:
+            return []
+        q_vals = [float(v) for v in self.embedder.embed_query(query)]
+        query_norm = math.sqrt(sum(v * v for v in q_vals))
+        if query_norm <= 0:
+            return []
+        q_unit = [v / query_norm for v in q_vals]
+        candidates: List[Tuple[float, Dict[str, Any]]] = []
+        for row in rows:
+            vec = float_array("f")
+            vec.frombytes(row["vector"])
+            if len(vec) != len(q_unit):
+                continue
+            norm = math.sqrt(sum(v * v for v in vec))
+            if norm <= 0:
+                continue
+            similarity = sum(a * b for a, b in zip(vec, q_unit)) / norm
+            score = float(max(0.0, min(1.0, (similarity + 1.0) / 2.0)))
+            if score < min_score:
+                continue
+            row["_cosine"] = similarity
+            candidates.append((score, row))
+        return candidates
 
     # ------------------------------------------------------------------ hybrid
     @staticmethod
@@ -334,6 +360,15 @@ class WorkspaceRetriever:
             results = self._rrf_fuse([keyword_results, vector_results], k=self.settings.search_rrf_k)
             results = self._suppress_adjacent(results, limit)
         results = results[:limit]
+        semantic = bool(embedding_ready and getattr(self.embedder, "semantic", False) and effective is not SearchMode.KEYWORD)
+        if embedding_ready and not getattr(self.embedder, "semantic", False):
+            provider_status.embedding = "local_hash"  # lexical hashing, stated (not a semantic model)
+        evidence = self._evidence(results, semantic)
+        # Open searches drop unrelated filler when nothing is evidence; a search scoped to files the
+        # user explicitly referenced keeps its results (the reference itself is the relevance signal).
+        evidence["gated"] = not file_ids
+        if not evidence["found"] and not file_ids:
+            results = []
         return SearchResponse(
             workspace_id=workspace_id,
             query=cleaned,
@@ -344,4 +379,21 @@ class WorkspaceRetriever:
             provider_status=provider_status,
             total_matches=len(results),
             results=results,
+            no_answer=not evidence["found"] and not file_ids,
+            evidence=evidence,
+            semantic=semantic,
         )
+
+    def _evidence(self, results: Sequence[SearchResult], semantic: bool) -> Dict[str, Any]:
+        """Retrieval-stage evidence decision (WO-R34 WP-04): is anything here actually about the query?"""
+
+        min_cov = float(getattr(self.settings, "search_evidence_min_coverage", 0.0))
+        min_sim = float(getattr(self.settings, "search_evidence_min_similarity", 1.0))
+        best_cov = max((r.term_coverage or 0.0 for r in results), default=0.0)
+        best_sim = max(((2.0 * r.vector_score - 1.0) for r in results if r.vector_score is not None), default=None)
+        by_terms = best_cov >= min_cov
+        by_meaning = bool(semantic and best_sim is not None and best_sim >= min_sim)
+        return {"found": bool(results) and (by_terms or by_meaning), "best_term_coverage": round(best_cov, 4),
+                "best_similarity": None if best_sim is None else round(best_sim, 4),
+                "min_term_coverage": min_cov, "min_similarity": min_sim if semantic else None,
+                "basis": "terms" if by_terms else ("meaning" if by_meaning else "none")}

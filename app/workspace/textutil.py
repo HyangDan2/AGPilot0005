@@ -120,3 +120,46 @@ def excerpt(text: str, query: str, *, max_chars: int = 480) -> str:
     prefix = "…" if start > 0 else ""
     suffix = "…" if end < len(cleaned) else ""
     return prefix + cleaned[start:end].strip() + suffix
+
+
+# --- WO-R34 WP-04: evidence coverage (retrieval-stage no-answer decision) ----------------------
+_EVIDENCE_STOP = {
+    "what", "which", "who", "whom", "whose", "when", "where", "why", "how", "does", "do", "did", "is", "are",
+    "was", "were", "the", "a", "an", "of", "in", "on", "for", "to", "and", "or", "with", "by", "from", "at",
+    "be", "it", "its", "that", "this", "these", "those", "can", "could", "should", "would", "will", "use",
+    "used", "using", "about", "into", "than", "then", "there", "their", "they", "you", "your", "default",
+    "무엇", "무엇인가", "무엇인가요", "무엇입니까", "어떤", "어떻게", "어느", "언제", "어디", "왜", "누가", "누구",
+    "몇", "얼마", "있는", "있나요", "인가", "인가요", "입니까", "합니까", "하나요", "하는", "되는", "대한", "관련",
+    "경우", "때", "것", "수", "등", "및", "또는", "그리고", "기본", "기본값", "기본으로",
+}
+_KO_SUFFIXES = sorted([
+    "에서는", "으로는", "이라는", "에게서", "까지는", "에서도", "으로도", "인가요", "입니까", "이나요", "하나요", "되나요",
+    "나요", "에서", "으로", "에게", "까지", "부터", "보다", "처럼", "이란", "라는", "이며", "이고", "에는", "에도",
+    "은", "는", "이", "가", "을", "를", "의", "에", "로", "와", "과", "도", "만", "요",
+], key=len, reverse=True)
+
+
+def evidence_terms(text: str) -> List[str]:
+    out: List[str] = []
+    for word in _WORD_RE.findall(text.lower()):
+        if word in _EVIDENCE_STOP:
+            continue
+        if re.match(rf"^[{_HANGUL}]+$", word):
+            for suffix in _KO_SUFFIXES:
+                if word.endswith(suffix) and len(word) - len(suffix) >= 2:
+                    word = word[: -len(suffix)]
+                    break
+            if len(word) < 2 or word in _EVIDENCE_STOP:
+                continue
+        elif len(word) < 3 and not word.isdigit():
+            continue
+        if word not in out:
+            out.append(word)
+    return out
+
+
+def evidence_coverage(text: str, terms: Sequence[str]) -> float:
+    if not terms:
+        return 0.0
+    lowered = text.lower()
+    return sum(1 for term in terms if term in lowered) / len(terms)

@@ -588,6 +588,8 @@ class SearchResult(BaseModel):
     keyword_score: Optional[float] = None
     vector_score: Optional[float] = None
     matched_by: List[str] = Field(default_factory=list)
+    # WO-R34 WP-04: share of the query's terms found in the chunk (keyword evidence strength)
+    term_coverage: Optional[float] = None
 
 
 class ProviderStatus(BaseModel):
@@ -607,6 +609,10 @@ class SearchResponse(BaseModel):
     provider_status: ProviderStatus = Field(default_factory=ProviderStatus)
     total_matches: int = 0
     results: List[SearchResult] = Field(default_factory=list)
+    # WO-R34 WP-04: retrieval-stage evidence decision (not the agent's final answer)
+    no_answer: bool = False
+    evidence: Optional[Dict[str, Any]] = None
+    semantic: Optional[bool] = None
 
 
 class ContextRequest(BaseModel):

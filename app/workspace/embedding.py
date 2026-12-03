@@ -70,6 +70,7 @@ class LocalHashEmbeddingProvider:
     """
 
     provider_name = "local"
+    semantic = False  # WO-R34: lexical feature hashing, not a semantic model
 
     def __init__(self, settings: WorkspaceSettings) -> None:
         self.model_id = settings.embedding_model if settings.embedding_provider == "local" else "local-hash-v1"
@@ -113,6 +114,7 @@ class RemoteEmbeddingProvider:
     """OpenAI-compatible (`/v1/embeddings`) or Ollama (`/api/embed`) HTTP embedding provider."""
 
     provider_name = "remote"
+    semantic = True
 
     def __init__(
         self,
@@ -263,6 +265,7 @@ class GatewayEmbeddingProvider:
     """
 
     provider_name = "gateway"
+    semantic = True
 
     def __init__(
         self,
@@ -271,9 +274,10 @@ class GatewayEmbeddingProvider:
         client: Optional[httpx.Client] = None,
         capability: Optional[Dict[str, Any]] = None,
     ) -> None:
-        self.base_url = (settings.embedding_gateway_url or "").strip().rstrip("/")
+        self.socket_path = (getattr(settings, "embedding_gateway_socket", "") or "").strip()
+        self.base_url = (settings.embedding_gateway_url or "").strip().rstrip("/") or ("http://gateway" if self.socket_path else "")
         self.route = (settings.embedding_gateway_route or "").strip()  # WO-R3.2: no built-in route
-        self.token = settings.embedding_gateway_token or ""
+        self.token = settings.embedding_gateway_token or _read_token(getattr(settings, "embedding_gateway_token_file", ""))
         self.batch_size = max(1, min(int(settings.embedding_batch_size), GATEWAY_MAX_BATCH))
         self.max_input_tokens = int(settings.embedding_max_input_tokens)
         self.timeout = float(settings.embedding_timeout_seconds)
@@ -285,6 +289,18 @@ class GatewayEmbeddingProvider:
         self.capability_source = source
         self.dimension = int(settings.embedding_dimension)
         self._client = client
+        self.profile: Optional[Dict[str, Any]] = None
+        if not self.model_id and self.base_url and self.route and self.token:
+            # WO-R34 D2: identity + dimension from the route's Gateway embedding profile (one call at build)
+            self.profile = self._discover_profile()
+            if self.profile and self.profile.get("available"):
+                self.model_id = str(self.profile.get("model") or "")
+                self.dimension = int(self.profile.get("dimensions") or self.dimension)
+                self.batch_size = max(1, min(self.batch_size, int(self.profile.get("max_batch") or self.batch_size)))
+                self.capability_source = "gateway_embedding_profile"
+            elif self.profile is not None and self.profile.get("state") not in ("unreachable", "invalid"):
+                # the Gateway answered: this route has no (enabled) embedding grant
+                self.capability_source = f"embedding_profile_{self.profile.get('state') or 'unavailable'}"
         self.unavailable_reason = self._why_unavailable()
         self.available = self.unavailable_reason is None
         self.index_key = f"{self.model_id}:{self.dimension}"
@@ -299,6 +315,29 @@ class GatewayEmbeddingProvider:
         if not self.model_id:
             return self.capability_source
         return None
+
+    def _http_client(self) -> httpx.Client:
+        if self.socket_path:
+            return httpx.Client(transport=httpx.HTTPTransport(uds=self.socket_path), timeout=self.timeout, trust_env=False)
+        return httpx.Client(timeout=self.timeout, trust_env=False)
+
+    def _discover_profile(self) -> Optional[Dict[str, Any]]:
+        client = self._client or self._http_client()
+        try:
+            response = client.get(f"{self.base_url}/internal/{self.route}/embedding-profile",
+                                  headers={"Authorization": f"Bearer {self.token}"})
+        except httpx.HTTPError:
+            return {"available": False, "state": "unreachable"}
+        finally:
+            if self._client is None:
+                client.close()
+        if response.status_code == 404:
+            return None  # older Gateway without profiles: keep the capability path
+        try:
+            payload = response.json()
+        except ValueError:
+            return {"available": False, "state": "invalid"}
+        return payload if isinstance(payload, dict) else {"available": False, "state": "invalid"}
 
     def _endpoint(self) -> str:
         return f"{self.base_url}/internal/{self.route}/embeddings"
@@ -329,9 +368,7 @@ class GatewayEmbeddingProvider:
     def embed_documents(self, texts: Sequence[str]) -> List[List[float]]:
         if not self.available:
             raise EmbeddingUnavailable(self.unavailable_reason or "gateway_unavailable")
-        client, owned = (self._client, False) if self._client is not None else (
-            httpx.Client(timeout=self.timeout, trust_env=False), True
-        )
+        client, owned = (self._client, False) if self._client is not None else (self._http_client(), True)
         vectors: List[List[float]] = []
         try:
             for start in range(0, len(texts), self.batch_size):
@@ -354,6 +391,15 @@ class GatewayEmbeddingProvider:
         if not vectors:
             raise EmbeddingUnavailable("empty_embedding")
         return vectors[0]
+
+
+def _read_token(path: str) -> str:
+    if not path:
+        return ""
+    try:
+        return Path(path).read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
 
 
 def _vectors_from_payload(payload: Any) -> List[List[float]]:
