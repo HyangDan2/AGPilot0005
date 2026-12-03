@@ -30,7 +30,7 @@ import pytest
 pytest_plugins = ("qualification.wp0507_plugin",)
 
 from qualification.helpers import Agcore, raise_for_status
-from qualification.wp0507_stack import AGCORE_OFFICE_TOKEN, OTHER_OWNER, OWNER, SERVICE, TENANT, Stack
+from qualification.wp0507_stack import AGCORE_OFFICE_TOKEN, OTHER_OWNER, OTHER_SERVICE, OWNER, SERVICE, TENANT, Stack
 
 from app.workspace.rootfs import AllowedRoot, AllowedRootPolicy, RootPolicyError
 from app.workspace.storage import StorageError, WorkspaceStorage
@@ -338,7 +338,7 @@ class TestWp06ApprovalAndCapabilityBypass:
                      "input_bindings": {"workspace_id": workspace_id, "path": "x.md", "content": "x"}}
                 ],
             },
-            headers=stack.user_headers(service="hd2ai-public"),
+            headers=stack.user_headers(service=OTHER_SERVICE),
         )
         assert response.status_code in (403, 422), response.text[:300]
         assert response.json()["detail"]["code"] in (

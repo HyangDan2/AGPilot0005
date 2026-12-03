@@ -1592,21 +1592,23 @@ def install_workspace_tools(tool_registry: Any) -> List[str]:
                     content = safe_args.get("content")
                     if isinstance(content, str):
                         workspace = rt.manager.ensure_open(safe_args["workspace_id"], scope)
-                        if workspace.root.read_only or not workspace.root.server_side_path_access:
-                            return {"error": True, "code": "workspace_not_writable_on_server", "saved": False}
-                        try:
-                            cleaned, _ = rt.tools._normalize_paths(safe_args, ctx)
-                            rel = validate_relative_path(cleaned["path"])
-                        except InvalidRelativePath:
-                            return {"error": True, "code": "invalid_path", "saved": False}
-                        previous = rt.tools._find_rel(safe_args["workspace_id"], scope, rel)
-                        if previous is not None and not safe_args.get("confirm_overwrite"):
-                            return {"error": True, "code": "approval_required", "saved": False}
-                        ctx.extra["candidate_base_hash"] = previous.content_hash if previous else None
-                        verification = await get_verification_service().check_candidate(scope, path, content.encode("utf-8"))
-                        if verification["verdict"] != "GO":
-                            return {"error": True, "code": "artifact_verification_required", "saved": False,
-                                    "verification": verification}
+                        # Browser-backed writes must return the existing client-write handoff.
+                        if workspace.root.server_side_path_access:
+                            if workspace.root.read_only:
+                                return {"error": True, "code": "workspace_not_writable_on_server", "saved": False}
+                            try:
+                                cleaned, _ = rt.tools._normalize_paths(safe_args, ctx)
+                                rel = validate_relative_path(cleaned["path"])
+                            except InvalidRelativePath:
+                                return {"error": True, "code": "invalid_path", "saved": False}
+                            previous = rt.tools._find_rel(safe_args["workspace_id"], scope, rel)
+                            if previous is not None and not safe_args.get("confirm_overwrite"):
+                                return {"error": True, "code": "approval_required", "saved": False}
+                            ctx.extra["candidate_base_hash"] = previous.content_hash if previous else None
+                            verification = await get_verification_service().check_candidate(scope, path, content.encode("utf-8"))
+                            if verification["verdict"] != "GO":
+                                return {"error": True, "code": "artifact_verification_required", "saved": False,
+                                        "verification": verification}
 
                 out = rt.tools.invoke(tname, safe_args, ctx)
                 if verification is not None and out.get("status") == "ok" and isinstance(out.get("result"), dict):
