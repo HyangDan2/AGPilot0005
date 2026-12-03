@@ -6,7 +6,7 @@
     "AGCore": {
       "repo": "HyangDan2/AGPilot0005",
       "branch": "codex/wo-r34-sanitized",
-      "code_sha": "93e208263b4dfabcba40372276d6ce10efd051f4"
+      "code_sha": "99b41cee40255045a935aee4c21f5ed9b7b59a2f"
     },
     "Gateway": {
       "repo": "HyangDan2/AGPilot0010",
@@ -127,7 +127,35 @@
       "n": 8,
       "p95_ms": 424.7
     },
-    "infrastructure": "isolated-synthetic-only"
+    "infrastructure": "isolated-synthetic-only",
+    "archive_context_alternatives": {
+      "turns": [
+        50,
+        100,
+        200,
+        500
+      ],
+      "cited_hits": [
+        6,
+        10,
+        20,
+        51
+      ],
+      "summary_only_hits": [
+        6,
+        4,
+        6,
+        16
+      ],
+      "probes_total": [
+        6,
+        10,
+        20,
+        51
+      ],
+      "stale_present_at_500": 8,
+      "live_model": false
+    }
   },
   "evidence_index": "evidence/README.md",
   "known_limitations": "KNOWN_LIMITATIONS.md",
