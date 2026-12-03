@@ -36,7 +36,10 @@ import difflib
 import hashlib
 import json
 import re
+import sqlite3
+import heapq
 import threading
+from collections import OrderedDict
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -182,32 +185,42 @@ def render_index(existing: str, entries: Mapping[str, List[MemoryEntry]]) -> str
 # --------------------------------------------------------------------------------------
 # Session / product memory (server-side scopes)
 # --------------------------------------------------------------------------------------
+SessionMemoryKey = Tuple[str, str, str, str, str, str]
+
+
+def session_memory_key(scope: Any, conversation_id: str, *, workspace_id: Optional[str],
+                       branch_id: str = "main") -> SessionMemoryKey:
+    return (str(scope.tenant_id or ""), str(scope.owner_id or ""), str(scope.service_id or ""),
+            conversation_id, workspace_id or "", branch_id)
+
+
 class SessionMemory:
-    """Per-conversation notes: bounded, in-process, never written to disk."""
+    """Bounded, restart-safe notes in the existing conversation archive."""
 
     def __init__(self, max_entries: int = 50) -> None:
-        self._data: Dict[Tuple[str, str, str], List[MemoryEntry]] = {}
-        self._lock = threading.Lock()
         self.max_entries = max_entries
 
-    def add(self, key: Tuple[str, str, str], entry: MemoryEntry) -> MemoryEntry:
+    def add(self, key: SessionMemoryKey, entry: MemoryEntry, *, supersedes_id: Optional[str] = None) -> MemoryEntry:
+        from app.runtime.conversation_archive import archive
+
         entry.scope = "session"
-        with self._lock:
-            items = self._data.setdefault(key, [])
-            items.append(entry)
-            del items[:-self.max_entries]
+        archive().remember(key, entry.id, entry.as_dict(), self.max_entries, supersedes_id=supersedes_id)
         return entry
 
-    def list(self, key: Tuple[str, str, str]) -> List[MemoryEntry]:
-        with self._lock:
-            return list(self._data.get(key, []))
+    def list(self, key: SessionMemoryKey, *, limit: int = -1) -> List[MemoryEntry]:
+        from app.runtime.conversation_archive import archive
 
-    def delete(self, key: Tuple[str, str, str], entry_id: str) -> bool:
-        with self._lock:
-            items = self._data.get(key, [])
-            kept = [entry for entry in items if entry.id != entry_id]
-            self._data[key] = kept
-            return len(kept) != len(items)
+        return [MemoryEntry(**row) for row in archive().session_notes(key, limit)]
+
+    def history(self, key: SessionMemoryKey) -> List[Dict[str, Any]]:
+        from app.runtime.conversation_archive import archive
+
+        return archive().session_note_history(key)
+
+    def delete(self, key: SessionMemoryKey, entry_id: str) -> bool:
+        from app.runtime.conversation_archive import archive
+
+        return archive().forget(key, entry_id)
 
 
 class ProductMemory:
@@ -254,6 +267,10 @@ class ProjectCustomizations:
         self.sessions = SessionMemory()
         self._product = product_memory
         self.listeners: List[Any] = []
+        # WO-R34 WP-03 fast path: parsed memory + inverted index per workspace, keyed by file revisions
+        self._snapshots: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+        self._snapshot_lock = threading.Lock()
+        self.snapshot_stats = {"hits": 0, "builds": 0, "parse_files": 0}
 
     @property
     def product(self) -> ProductMemory:
@@ -315,7 +332,9 @@ class ProjectCustomizations:
         item = self._files(workspace_id, scope).get(rel)
         if item is None:
             return None
-        content = self.manager().read_file(workspace_id, item.file_id, scope, revision=revision, max_bytes=512 * 1024)
+        manager = self.manager()
+        cap = int(getattr(getattr(manager, "settings", None), "max_file_bytes", 0) or 0) or 512 * 1024
+        content = manager.read_file(workspace_id, item.file_id, scope, revision=revision, max_bytes=cap)
         text = content.text if content.text is not None else content.bytes.decode("utf-8", errors="replace")
         return {"path": rel, "file_id": item.file_id, "text": text, "content_hash": content.content_hash,
                 "revision": content.revision}
@@ -551,19 +570,83 @@ class ProjectCustomizations:
         self._save_category(workspace_id, scope, category, preamble, entries, digest)
         return {"deleted": removed.id}
 
+    # -- WO-R34 WP-03: memory fast path ------------------------------------------------------
+    def _memory_file_records(self, workspace_id: str, scope: Any) -> Optional[Dict[str, Optional[Dict[str, Any]]]]:
+        """The memory/settings file rows by path (a few indexed lookups, no workspace listing)."""
+
+        manager = self.manager()
+        store = getattr(manager, "store", None)
+        if store is None or not hasattr(store, "find_file_by_name"):
+            return None
+        manager.get_workspace(workspace_id, scope)  # access check (scope isolation)
+        root = store.find_file_by_name(workspace_id, None, ROOT)
+        records: Dict[str, Optional[Dict[str, Any]]] = {}
+        if root is None:
+            return records
+        records[f"{ROOT}/settings.json"] = store.find_file_by_name(workspace_id, root["file_id"], "settings.json")
+        folder = store.find_file_by_name(workspace_id, root["file_id"], "memory")
+        for category in MEMORY_CATEGORIES:
+            records[f"{ROOT}/memory/{category}.md"] = (
+                store.find_file_by_name(workspace_id, folder["file_id"], f"{category}.md") if folder else None)
+        return records
+
+    def _memory_snapshot(self, workspace_id: str, scope: Any) -> Dict[str, Any]:
+        records = self._memory_file_records(workspace_id, scope)
+        if records is None:  # manager without a store (tests/fakes): parse every turn as before
+            memory = self._memory(workspace_id, scope)
+            return _build_snapshot(None, self.settings(workspace_id, scope), memory, [])
+        token = tuple(sorted((rel, (row or {}).get("file_id"), (row or {}).get("revision"), (row or {}).get("content_hash"))
+                             for rel, row in records.items()))
+        with self._snapshot_lock:
+            cached = self._snapshots.get(workspace_id)
+            if cached is not None and cached["token"] == token:
+                self._snapshots.move_to_end(workspace_id)
+                self.snapshot_stats["hits"] += 1
+                return {**cached, "_hit": True}
+        errors: List[str] = []
+        memory: Dict[str, Tuple[str, List[MemoryEntry], Optional[str]]] = {}
+        for category in MEMORY_CATEGORIES:
+            rel = f"{ROOT}/memory/{category}.md"
+            text, digest = "", None
+            if records.get(rel):
+                try:
+                    found = self.read(workspace_id, scope, rel)
+                    text, digest = (found["text"], found["content_hash"]) if found else ("", None)
+                    self.snapshot_stats["parse_files"] += 1
+                except Exception as exc:  # noqa: BLE001 - reported, never silent
+                    errors.append(f"{category}:{getattr(exc, 'code', type(exc).__name__)}")
+            preamble, entries = parse_memory_file(category, text)
+            memory[category] = (preamble, entries, digest)
+        snapshot = _build_snapshot(token, self.settings(workspace_id, scope), memory, errors)
+        with self._snapshot_lock:
+            self._snapshots[workspace_id] = snapshot
+            self._snapshots.move_to_end(workspace_id)
+            while len(self._snapshots) > 64:
+                self._snapshots.popitem(last=False)
+            self.snapshot_stats["builds"] += 1
+        return snapshot
+
     def memory_context(self, workspace_id: str, scope: Any, query: str, *, budget_tokens: Optional[int] = None,
                        max_entries: Optional[int] = None) -> Dict[str, Any]:
-        """The memory block for one turn: index headline + only the relevant entries, within budget."""
-        settings = self.settings(workspace_id, scope).get("memory", {})
+        """The memory block for one turn: index headline + only the relevant entries, within budget.
+
+        WO-R34: parsed once per file revision (cached), candidates from an inverted token index,
+        top-N by heap; no model call. Read/parse failures are reported in ``status``.
+        """
+        snapshot = self._memory_snapshot(workspace_id, scope)
+        settings = snapshot["settings"].get("memory", {})
+        status = {"entries_total": len(snapshot["entries"]), "errors": list(snapshot["errors"]),
+                  "cache": "hit" if snapshot.get("_hit") else "built"}
         if settings.get("enabled") is False:
-            return {"text": "", "entries": [], "tokens": 0, "reason": "memory_disabled"}
+            return {"text": "", "entries": [], "tokens": 0, "reason": "memory_disabled", "status": status}
         budget = int(budget_tokens or settings.get("context_budget_tokens") or 1500)
         limit = int(max_entries or settings.get("max_entries_per_turn") or 4)
-        memory = self._memory(workspace_id, scope)
-        entries = [entry for _, items, _ in memory.values() for entry in items]
+        entries: List[MemoryEntry] = snapshot["entries"]
         if not entries:
-            return {"text": "", "entries": [], "tokens": 0, "reason": "no_memory"}
-        scored = sorted(((self._score(query, entry), entry) for entry in entries), key=lambda pair: -pair[0])
+            return {"text": "", "entries": [], "tokens": 0,
+                    "reason": "memory_unreadable" if snapshot["errors"] else "no_memory", "status": status}
+        scored = _rank(snapshot, query, max(limit * 8, 32))
+        status["candidates"] = len(scored)
         chosen: List[MemoryEntry] = []
         header = (f"[프로젝트 메모리] 이 프로젝트의 .agcore/MEMORY.md에 기록된 항목 {len(entries)}개 중 이번 요청과 관련된 것만 "
                   "아래에 싣습니다. 미검증 항목은 사실로 단정하지 말고, 현재 파일·근거와 다르면 현재 근거를 따르세요.")
@@ -581,8 +664,9 @@ class ProjectCustomizations:
             used += cost
             chosen.append(entry)
         if not chosen:
-            return {"text": "", "entries": [], "tokens": 0, "reason": "no_relevant_entry"}
-        return {"text": "\n".join(lines), "entries": [entry.id for entry in chosen], "tokens": used, "budget": budget}
+            return {"text": "", "entries": [], "tokens": 0, "reason": "no_relevant_entry", "status": status}
+        return {"text": "\n".join(lines), "entries": [entry.id for entry in chosen], "tokens": used, "budget": budget,
+                "status": status}
 
     # -- typed items (skills / rules / hooks / workflows / mcp) ----------------------------
     def item_path(self, kind: str, item_id: str, *, suffix: str = ".json") -> str:
@@ -670,16 +754,66 @@ class ProjectCustomizations:
         return {"written": written, "skipped": skipped, "failed": failed}
 
 
+def _build_snapshot(token: Any, settings: Dict[str, Any], memory: Mapping[str, Tuple[str, List[MemoryEntry], Optional[str]]],
+                    errors: List[str]) -> Dict[str, Any]:
+    entries = [entry for _, items, _ in memory.values() for entry in items]
+    title_tokens, body_tokens, titles = [], [], []
+    postings: Dict[str, List[int]] = {}
+    for index, entry in enumerate(entries):
+        t, b = set(_tokens(entry.title)), set(_tokens(entry.body))
+        title_tokens.append(t)
+        body_tokens.append(b)
+        titles.append(entry.title.lower())
+        for term in t | b:
+            postings.setdefault(term, []).append(index)
+    return {"token": token, "settings": settings, "entries": entries, "errors": errors, "title_tokens": title_tokens,
+            "body_tokens": body_tokens, "titles": titles, "postings": postings}
+
+
+def _rank(snapshot: Mapping[str, Any], query: str, keep: int) -> List[Tuple[float, MemoryEntry]]:
+    """Same score as :meth:`ProjectCustomizations._score`, computed only for candidate entries."""
+
+    q_tokens = set(_tokens(query))
+    lowered = query.lower()
+    words = [word for word in lowered.split() if len(word) > 2]
+    candidates: set = set()
+    for token in q_tokens:
+        candidates.update(snapshot["postings"].get(token, ()))
+    # exact-title rule: an entry whose title occurs in the query, or shares a long query word
+    for index, title in enumerate(snapshot["titles"]):
+        if index not in candidates and (title in lowered or any(word in title for word in words)):
+            candidates.add(index)
+    entries = snapshot["entries"]
+
+    def jaccard(left: set, right: set) -> float:
+        if not left or not right:
+            return 0.0
+        return len(left & right) / len(left | right)
+
+    scored = []
+    for index in candidates:
+        title = snapshot["titles"][index]
+        exact = 0.5 if title in lowered or any(word in title for word in words) else 0.0
+        score = round(2 * jaccard(q_tokens, snapshot["title_tokens"][index]) + jaccard(q_tokens, snapshot["body_tokens"][index]) + exact, 4)
+        scored.append((score, index))
+    best = heapq.nlargest(keep, scored, key=lambda pair: (pair[0], -pair[1]))
+    return [(score, entries[index]) for score, index in best]
+
+
 def turn_memory_context(service: "ProjectCustomizations", scope: Any, *, workspace_id: Optional[str],
-                        conversation_id: Optional[str], query: str) -> Dict[str, Any]:
+                        conversation_id: Optional[str], query: str, branch_id: str = "main") -> Dict[str, Any]:
     """Memory for one agent turn: session + product + workspace, each only when relevant (fail-open)."""
     blocks: List[str] = []
     used: Dict[str, List[str]] = {"session": [], "product": [], "workspace": []}
     tenant = str(getattr(scope, "tenant_id", "") or "")
-    owner = str(getattr(scope, "owner_id", "") or "")
     service_id = str(getattr(scope, "service_id", "") or "")
     if conversation_id:
-        notes = service.sessions.list((tenant, owner, conversation_id))
+        try:
+            notes = service.sessions.list(session_memory_key(scope, conversation_id, workspace_id=workspace_id,
+                                                              branch_id=branch_id), limit=6)
+        except (OSError, sqlite3.Error):
+            notes = []
+            used["session_unavailable"] = []
         if notes:
             blocks.append("[이 대화에서 기억할 내용] " + " / ".join(f"{n.title}: {n.body[:300]}" for n in notes[-6:]))
             used["session"] = [n.id for n in notes[-6:]]

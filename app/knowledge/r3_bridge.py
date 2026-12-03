@@ -99,7 +99,7 @@ def _envelope(capability: str, data: Dict[str, Any]) -> Dict[str, Any]:
 
 
 @router.post("/workspace/files")
-def write_workspace_file(
+async def write_workspace_file(
     payload: Dict[str, Any],
     scope: ExecutionScope = Depends(get_scope),
     runtime: WorkspaceRuntime = Depends(get_workspace_runtime),
@@ -139,8 +139,17 @@ def write_workspace_file(
     overwrite = bool(params.get("overwrite", False))
 
     from app.workspace.manager import WorkspaceFailure
+    from app.verification.service import artifact_verification_applies, get_verification_service
 
+    verification = None
     try:
+        workspace = runtime.manager.ensure_open(workspace_id, scope)
+        if artifact_verification_applies(path) and not workspace.root.read_only:
+            if not isinstance(content, str):
+                raise HTTPException(422, detail={"code": "invalid_request", "message": "content"})
+            verification = await get_verification_service().check_candidate(scope, path, content.encode("utf-8"))
+            if verification["verdict"] != "GO":
+                raise HTTPException(422, detail={"code": "artifact_verification_required", "verification": verification})
         result = runtime.manager.write_file(
             workspace_id,
             scope,
@@ -163,4 +172,6 @@ def write_workspace_file(
     data.setdefault("path", path)
     data.setdefault("overwritten", overwrite)
     data.setdefault("created", not overwrite)
+    if verification is not None:
+        data["verification"] = verification
     return _envelope("workspace.file.write", data)

@@ -30,7 +30,7 @@ import pytest
 pytest_plugins = ("qualification.wp0507_plugin",)
 
 from qualification.helpers import Agcore, raise_for_status
-from qualification.wp0507_stack import AGCORE_OFFICE_TOKEN, OTHER_OWNER, OWNER, SERVICE, TENANT, Stack
+from qualification.wp0507_stack import AGCORE_OFFICE_TOKEN, OTHER_OWNER, OTHER_SERVICE, OWNER, SERVICE, TENANT, Stack
 
 from app.workspace.rootfs import AllowedRoot, AllowedRootPolicy, RootPolicyError
 from app.workspace.storage import StorageError, WorkspaceStorage
@@ -338,7 +338,7 @@ class TestWp06ApprovalAndCapabilityBypass:
                      "input_bindings": {"workspace_id": workspace_id, "path": "x.md", "content": "x"}}
                 ],
             },
-            headers=stack.user_headers(service="hd2ai-public"),
+            headers=stack.user_headers(service=OTHER_SERVICE),
         )
         assert response.status_code in (403, 422), response.text[:300]
         assert response.json()["detail"]["code"] in (
@@ -481,7 +481,8 @@ class TestWp06FilePathSecurity:
         assert identity["size_bytes"] == len(payload)
 
         state = ag.wait_indexed(workspace_id, identity["file_id"], timeout=90)
-        assert state["index_status"] == "FAILED", state  # no archive ingestor, nothing expanded
+        assert state["index_status"] == "SKIPPED", state
+        assert state["capabilities"]["text_index_reason"] == "unsupported_media_type"
 
         usage = ag.get(f"/api/v1/workspaces/{workspace_id}/usage").json()
         assert usage["usage_bytes"] == len(payload)

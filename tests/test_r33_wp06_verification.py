@@ -20,6 +20,8 @@ def capture_ok(fidelity="layout", checks=None, pages=2):
     async def capture(data, name, limits, scope):
         import hashlib
 
+        scope._verified_bytes = data  # WP-06: the judge sees the copy under verification (staged or live)
+
         return {"render_mode": "layout" if fidelity == "layout" else fidelity, "fidelity": fidelity,
                 "renderer": {"name": "libreoffice", "version": "LibreOffice 7.4"}, "page_count": pages,
                 "captured_pages": pages, "truncated": False, "limitation": "" if fidelity != "none" else "no soffice",
@@ -38,7 +40,9 @@ def judge_with(verdict_by_content):
 
     async def judge(pages, criteria, total, scope):
         calls.append([c["id"] for c in criteria])
-        content = scope._current_content() if hasattr(scope, "_current_content") else b""
+        content = getattr(scope, "_verified_bytes", None)
+        if content is None:
+            content = scope._current_content() if hasattr(scope, "_current_content") else b""
         verdict = verdict_by_content(content)
         return {"available": True, "model": "gw/vision-model", "capability_source": "gateway:model-capabilities",
                 "pages": [{"page": p["page"], "ok": True, "verdicts": [{"id": c["id"], "verdict": verdict,
@@ -49,7 +53,14 @@ def judge_with(verdict_by_content):
 
 
 @pytest.fixture()
-def setup(env, tmp_path):  # noqa: F811
+def setup(env, tmp_path, monkeypatch):  # noqa: F811
+    # the deck here is placeholder bytes, not a real PPTX: structural integrity is covered with real
+    # files in test_r34_wp06_transaction.py, so these R3.3 loop tests stub it as passing.
+    from app.verification import integrity
+
+    real_check = integrity.check
+    monkeypatch.setattr(integrity, "check", lambda kind, original, fixed: real_check(kind, original, fixed)
+                        if kind in ("markdown", "text", "html") else {"ok": True, "checks": [], "failed": []})
     manager = env["manager"]
     scope = env["scope"]
     ws = manager.create_workspace(scope, "proj").workspace_id
@@ -151,7 +162,7 @@ def test_no_progress_side_effects_and_max_iterations(setup):
 
     async def judge(pages, criteria, total, scope):
         # alternate the failing criterion with the artifact's content (stable across confirmation calls)
-        content = setup.manager.read_file(setup.ws, setup.file_id, setup.scope).bytes
+        content = setup.scope._verified_bytes
         tag = "fail-b" if content in (b"try-1", b"try-3") else "fail-a"
         ids = [c["id"] for c in criteria]
         failing = (["no-visual-overflow"] if tag == "fail-a" else ["user-1"])[0]

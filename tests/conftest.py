@@ -26,8 +26,8 @@ def _isolate_test_environment() -> Path:
     for directory in _PROD_STATE_DIRS:
         if os.path.isdir(directory) and os.access(directory, os.W_OK):
             raise SystemExit(
-                f"[test-isolation] refusing to run: production state {directory} is writable by "
-                f"uid {os.getuid()}. Run the suite as an account without production write access."
+                f"[test-isolation] refusing to run: the current account can write production state {directory}. "
+                "Run the suite as an account without production write access."
             )
     root = Path(os.environ.get("AGCORE_TEST_STATE_ROOT") or tempfile.mkdtemp(prefix="agcore-tests-"))
     root.mkdir(parents=True, exist_ok=True)
@@ -45,6 +45,7 @@ def _isolate_test_environment() -> Path:
     policy_dir.write_text("not a directory", encoding="utf-8")
     unreachable = "http://127.0.0.1:9"  # discard port: never a production service
     pinned = {
+        "AGCORE_STATE_DIR": str(root),
         "AGCORE_RUNTIME_CONFIG_PATH": str(runtime_config),
         "AGCORE_TOOL_POLICY_FILE": str(policy_dir / "tool_policy.json"),
         "AGCORE_TRAJECTORY_DB_PATH": str(root / "trajectory.db"),
@@ -83,11 +84,12 @@ from tests.r2_canvas_support import configure  # noqa: E402
 @pytest.fixture(autouse=True, scope="session")
 def _assert_no_production_paths():
     """Fail loudly if anything still resolves to a production location after app import."""
-    from app.config import settings
+    from app.config import STATE_DIR, settings
     from app.core import runtime_config
     from app.tools import policy
 
     resolved = {
+        "state": str(STATE_DIR),
         "trajectory": str(settings.TRAJECTORY_DB_PATH),
         "analysis": str(settings.ANALYSIS_DIR),
         "gateway_socket": str(settings.GATEWAY_SOCKET),

@@ -26,6 +26,8 @@ class GatewayContractSnapshot(BaseModel):
     reasoning_effort: str = "off"
     revision: int = 0
     version: int = 0
+    provider_id: Optional[str] = None
+    model_label: Optional[str] = None
 
 
 class TokenBudgetValues(BaseModel):
@@ -166,6 +168,8 @@ def sync_route_contract(route: str, gateway_limits: Dict[str, Any]) -> RouteToke
         reasoning_effort=str(gateway_limits.get("reasoning_effort") or "off"),
         revision=int(gateway_limits.get("revision") or 0),
         version=int(gateway_limits.get("version") or 0),
+        provider_id=gateway_limits.get("provider_id"),
+        model_label=gateway_limits.get("model_label"),
     )
     recommended = compute_recommended_budget(snapshot.context_tokens, snapshot.max_output_tokens)
     existing = cfg.token_budgets.get(route)
@@ -175,6 +179,8 @@ def sync_route_contract(route: str, gateway_limits: Dict[str, Any]) -> RouteToke
         or existing.gateway_contract is None
         or existing.gateway_contract.context_tokens != snapshot.context_tokens
         or existing.gateway_contract.max_output_tokens != snapshot.max_output_tokens
+        or (existing.gateway_contract.provider_id, existing.gateway_contract.model_label)
+        != (snapshot.provider_id, snapshot.model_label)
     )
 
     if contract_changed:
@@ -257,9 +263,7 @@ def resolve_route_budget(route: Optional[str] = None, default_route: Optional[st
 
 
 async def ensure_route_budget(client: Any, route: Optional[str] = None) -> TokenBudgetValues:
-    target = getattr(client, "route", None) or _configured_route()
-    if route and route in get_runtime_config().token_budgets:
-        target = route
+    target = route if route in get_runtime_config().token_budgets else (getattr(client, "route", None) or _configured_route())
     existing = get_runtime_config().token_budgets.get(target)
     if existing is None or (time.time() - existing.synced_at) >= CONTRACT_SYNC_TTL_SECONDS:
         getter = getattr(client, "get_route_limits", None)
@@ -270,15 +274,16 @@ async def ensure_route_budget(client: Any, route: Optional[str] = None) -> Token
     return resolve_route_budget(target, default_route=getattr(client, "route", None) or _configured_route())
 
 
+def gateway_contract_for(client: Any, route: Optional[str]) -> Optional[GatewayContractSnapshot]:
+    cfg = get_runtime_config()
+    target = route if route in cfg.token_budgets else (getattr(client, "route", None) or _configured_route())
+    entry = cfg.token_budgets.get(target)
+    return entry.gateway_contract if entry is not None else None
+
+
 async def get_effective_route_budget(client: Any, route: Optional[str] = None) -> tuple[TokenBudgetValues, bool]:
     budget = await ensure_route_budget(client, route)
-    cfg = get_runtime_config()
-    target = route if route and route in cfg.token_budgets else (getattr(client, "route", None) or _configured_route())
-    entry = cfg.token_budgets.get(target)
-    has_contract = bool(entry and entry.gateway_contract is not None) or any(
-        b.gateway_contract is not None for b in cfg.token_budgets.values()
-    )
-    return budget, has_contract
+    return budget, gateway_contract_for(client, route) is not None
 
 
 async def sync_contracts_from_gateway(client: Any, routes: Optional[list[str]] = None) -> None:

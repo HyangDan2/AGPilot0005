@@ -203,6 +203,16 @@ CREATE TABLE IF NOT EXISTS workspace_chunk_vector (
 );
 CREATE INDEX IF NOT EXISTS idx_vector_workspace ON workspace_chunk_vector(workspace_id, index_key);
 
+-- WO-R34: embeddings of exact chunk text, reused across revisions (no re-embedding of unchanged text)
+CREATE TABLE IF NOT EXISTS workspace_embedding_cache (
+    workspace_id TEXT NOT NULL,
+    index_key TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    dim INTEGER NOT NULL,
+    vector BLOB NOT NULL,
+    PRIMARY KEY (workspace_id, index_key, content_hash)
+);
+
 CREATE TABLE IF NOT EXISTS workspace_watch_state (
     workspace_id TEXT PRIMARY KEY,
     last_scan_at TEXT,
@@ -904,6 +914,29 @@ class WorkspaceStore:
             )
             return cursor.rowcount > 0
 
+    def finish_index(
+        self, job_id: str, state: str, *, at: str, error_code: Optional[str], error_detail: Optional[str]
+    ) -> bool:
+        """Publish terminal job and file index state for the same live revision in one transaction."""
+        with self.write() as conn:
+            job = conn.execute(
+                "SELECT workspace_id,file_id,file_revision FROM workspace_index_job WHERE job_id=? AND state='INDEXING'",
+                (job_id,),
+            ).fetchone()
+            if job is None:
+                return False
+            updated = conn.execute(
+                "UPDATE workspace_file SET index_status=?,index_error=?,index_updated_at=? "
+                "WHERE workspace_id=? AND file_id=? AND revision=? AND deleted_at IS NULL",
+                (state, error_code, at, job["workspace_id"], job["file_id"], job["file_revision"]),
+            ).rowcount
+            conn.execute(
+                "UPDATE workspace_index_job SET state=?,finished_at=?,error_code=?,error_detail=? WHERE job_id=?",
+                (state if updated else "CANCELLED", at, error_code if updated else "stale_revision",
+                 error_detail if updated else None, job_id),
+            )
+            return bool(updated)
+
     def requeue_job(self, job_id: str, at: str, error_code: Optional[str] = None) -> bool:
         with self.write() as conn:
             cursor = conn.execute(
@@ -1219,23 +1252,39 @@ class WorkspaceStore:
     ) -> List[Dict[str, Any]]:
         if not match_query.strip():
             return []
-        sql = (
-            "SELECT c.chunk_id, c.workspace_id, c.file_id, c.file_revision, c.chunk_index, c.content, "
-            "c.token_count, c.page_number, c.section, bm25(workspace_chunk_fts) AS rank "
-            "FROM workspace_chunk_fts JOIN workspace_chunk c ON c.chunk_id = workspace_chunk_fts.chunk_id "
-            "WHERE workspace_chunk_fts MATCH ? AND c.workspace_id = ? AND c.file_id IN "
-            "(SELECT file_id FROM workspace_file WHERE workspace_id=? AND deleted_at IS NULL)"
-        )
-        params: List[Any] = [match_query, workspace_id, workspace_id]
+        # R34: rank inside FTS5 first (workspace filter on the FTS row), then join only the top rows.
+        # Joining every match before ordering cost O(matches) B-tree lookups. Rows of deleted files
+        # can be filtered out after the limit, so the inner limit over-fetches and widens if short.
+        file_filter, file_params = "", []
         if file_ids:
-            placeholders = ",".join("?" for _ in file_ids)
-            sql += f" AND c.file_id IN ({placeholders})"
-            params.extend(list(file_ids))
-        sql += " ORDER BY rank ASC LIMIT ?"
-        params.append(max(1, limit))
+            file_filter = f" AND file_id IN ({','.join('?' for _ in file_ids)})"
+            file_params = list(file_ids)
+        want = max(1, limit)
+        fetch = max(want * 4, 64)
         with self.read() as conn:
             try:
-                return [dict(r) for r in conn.execute(sql, params).fetchall()]
+                while True:
+                    rows = conn.execute(
+                        "SELECT c.chunk_id, c.workspace_id, c.file_id, c.file_revision, c.chunk_index, c.content, "
+                        "c.token_count, c.page_number, c.section, f.rank AS rank FROM ("
+                        "SELECT chunk_id, rank FROM workspace_chunk_fts "
+                        f"WHERE workspace_chunk_fts MATCH ? AND workspace_id = ?{file_filter} ORDER BY rank LIMIT ?) f "
+                        "JOIN workspace_chunk c ON c.chunk_id = f.chunk_id "
+                        "WHERE c.workspace_id = ? AND c.file_id IN "
+                        "(SELECT file_id FROM workspace_file WHERE workspace_id=? AND deleted_at IS NULL) "
+                        "ORDER BY f.rank ASC LIMIT ?",
+                        [match_query, workspace_id, *file_params, fetch, workspace_id, workspace_id, want],
+                    ).fetchall()
+                    if len(rows) >= want or fetch >= 65536:
+                        break
+                    inner = conn.execute(
+                        "SELECT count(*) FROM (SELECT 1 FROM workspace_chunk_fts WHERE workspace_chunk_fts MATCH ? "
+                        f"AND workspace_id = ?{file_filter} LIMIT ?)",
+                        [match_query, workspace_id, *file_params, fetch]).fetchone()[0]
+                    if inner < fetch:  # every match was already considered
+                        break
+                    fetch *= 8
+                return [dict(r) for r in rows]
             except sqlite3.OperationalError:
                 # Malformed FTS expression must not break search; fall back to LIKE scanning.
                 return self._like_search(workspace_id, match_query, limit, file_ids)
@@ -1299,6 +1348,97 @@ class WorkspaceStore:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    # -- WO-R34 WP-04: vector matrix cache support ---------------------------------
+    def vector_token(self, workspace_id: str, index_key: str) -> Tuple[int, int]:
+        """Cheap change token for one vector index: (row count, max rowid)."""
+
+        with self.read() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS c, COALESCE(MAX(rowid), 0) AS m FROM workspace_chunk_vector WHERE workspace_id=? AND index_key=?",
+                (workspace_id, index_key),
+            ).fetchone()
+        return int(row["c"]), int(row["m"])
+
+    def load_vector_blobs(self, workspace_id: str, index_key: str) -> List[Dict[str, Any]]:
+        """Vectors without chunk text (the text is fetched only for the final candidates)."""
+
+        with self.read() as conn:
+            rows = conn.execute(
+                """SELECT v.chunk_id, v.dim, v.vector, c.file_id FROM workspace_chunk_vector v
+                   JOIN workspace_chunk c ON c.chunk_id = v.chunk_id
+                   WHERE v.workspace_id=? AND v.index_key=? AND c.workspace_id=?""",
+                (workspace_id, index_key, workspace_id),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def vectors_for_hashes(self, workspace_id: str, index_key: str, hashes: Sequence[str]) -> Dict[str, Tuple[int, bytes]]:
+        """Embeddings of identical chunk text in this workspace (WO-R34: no re-embedding)."""
+
+        found: Dict[str, Tuple[int, bytes]] = {}
+        wanted = sorted({h for h in hashes if h})
+        with self.read() as conn:
+            for start in range(0, len(wanted), 500):
+                part = wanted[start:start + 500]
+                marks = ",".join("?" for _ in part)
+                for row in conn.execute(
+                    f"""SELECT content_hash, dim, vector FROM workspace_embedding_cache
+                        WHERE workspace_id=? AND index_key=? AND content_hash IN ({marks})""",
+                    (workspace_id, index_key, *part),
+                ):
+                    found[row["content_hash"]] = (int(row["dim"]), bytes(row["vector"]))
+        return found
+
+    def remember_embeddings(self, workspace_id: str, index_key: str, rows: Sequence[Tuple[str, int, bytes]]) -> None:
+        if not rows:
+            return
+        with self.write() as conn:
+            conn.executemany(
+                "INSERT OR REPLACE INTO workspace_embedding_cache(workspace_id, index_key, content_hash, dim, vector) VALUES(?,?,?,?,?)",
+                [(workspace_id, index_key, h, dim, blob) for h, dim, blob in rows],
+            )
+            # bound: keep only text that some current chunk still has, once the cache is 2x the chunks
+            total = conn.execute("SELECT COUNT(*) FROM workspace_embedding_cache WHERE workspace_id=?", (workspace_id,)).fetchone()[0]
+            chunks = conn.execute("SELECT COUNT(*) FROM workspace_chunk WHERE workspace_id=?", (workspace_id,)).fetchone()[0]
+            if total > max(1000, 2 * chunks):
+                conn.execute(
+                    """DELETE FROM workspace_embedding_cache WHERE workspace_id=? AND content_hash NOT IN
+                       (SELECT content_hash FROM workspace_chunk WHERE workspace_id=?)""",
+                    (workspace_id, workspace_id),
+                )
+
+    def chunk_indexes(self, chunk_ids: Sequence[str]) -> Dict[str, int]:
+        """``chunk_id → chunk_index`` for the given chunks only (primary-key lookups, no content)."""
+
+        out: Dict[str, int] = {}
+        ids = list(dict.fromkeys(chunk_ids))
+        with self.read() as conn:
+            for start in range(0, len(ids), 500):
+                part = ids[start:start + 500]
+                marks = ",".join("?" for _ in part)
+                for chunk_id, index in conn.execute(
+                        f"SELECT chunk_id, chunk_index FROM workspace_chunk WHERE chunk_id IN ({marks})", part):
+                    out[chunk_id] = int(index)
+        return out
+
+    def vector_rows_by_ids(self, workspace_id: str, index_key: str, chunk_ids: Sequence[str]) -> List[Dict[str, Any]]:
+        if not chunk_ids:
+            return []
+        out: List[Dict[str, Any]] = []
+        with self.read() as conn:
+            for start in range(0, len(chunk_ids), 500):
+                part = list(chunk_ids[start:start + 500])
+                marks = ",".join("?" for _ in part)
+                out.extend(dict(r) for r in conn.execute(
+                    f"""SELECT v.chunk_id, v.dim, v.vector, c.file_id, c.file_revision, c.chunk_index, c.content,
+                              c.token_count, c.page_number, c.section
+                        FROM workspace_chunk_vector v JOIN workspace_chunk c ON c.chunk_id = v.chunk_id
+                        WHERE v.chunk_id IN ({marks}) AND v.index_key=? AND +v.workspace_id=?""",
+                    # R34: the primary key (chunk_id, index_key) is the access path; "+" keeps the
+                    # planner off idx_vector_workspace, which scanned every vector of the workspace.
+                    (*part, index_key, workspace_id),
+                ).fetchall())
+        return out
+
     def count_vectors(self, workspace_id: str, index_key: str) -> int:
         with self.read() as conn:
             return int(
@@ -1319,6 +1459,7 @@ class WorkspaceStore:
             for chunk_id in chunk_ids:
                 conn.execute("DELETE FROM workspace_chunk_fts WHERE chunk_id=?", (chunk_id,))
             conn.execute("DELETE FROM workspace_chunk_vector WHERE workspace_id=?", (workspace_id,))
+            conn.execute("DELETE FROM workspace_embedding_cache WHERE workspace_id=?", (workspace_id,))
             conn.execute("DELETE FROM workspace_chunk WHERE workspace_id=?", (workspace_id,))
             conn.execute("DELETE FROM workspace_index_job WHERE workspace_id=?", (workspace_id,))
             conn.execute("DELETE FROM workspace_file_revision WHERE workspace_id=?", (workspace_id,))

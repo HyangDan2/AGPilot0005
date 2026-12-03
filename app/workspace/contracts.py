@@ -89,6 +89,7 @@ class IndexState(str, Enum):
     PENDING = "PENDING"
     INDEXING = "INDEXING"
     READY = "READY"
+    PARTIAL = "PARTIAL"
     FAILED = "FAILED"
     STALE = "STALE"
     CANCELLED = "CANCELLED"
@@ -529,6 +530,11 @@ class WorkspaceWatchStatus(BaseModel):
 # --------------------------------------------------------------------------------------
 
 
+class IndexCoverage(BaseModel):
+    indexed_chunks: int
+    extracted_chunks: int
+
+
 class IndexJob(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -537,6 +543,7 @@ class IndexJob(BaseModel):
     file_id: str
     file_revision: int
     state: IndexState
+    coverage: Optional[IndexCoverage] = None
     attempts: int = 0
     max_attempts: int = 3
     error_code: Optional[str] = None
@@ -558,6 +565,7 @@ class IndexSummary(BaseModel):
     workspace_id: str
     files_total: int = 0
     ready: int = 0
+    partial: int = 0
     indexing: int = 0
     pending: int = 0
     failed: int = 0
@@ -588,6 +596,8 @@ class SearchResult(BaseModel):
     keyword_score: Optional[float] = None
     vector_score: Optional[float] = None
     matched_by: List[str] = Field(default_factory=list)
+    # WO-R34 WP-04: share of the query's terms found in the chunk (keyword evidence strength)
+    term_coverage: Optional[float] = None
 
 
 class ProviderStatus(BaseModel):
@@ -607,6 +617,10 @@ class SearchResponse(BaseModel):
     provider_status: ProviderStatus = Field(default_factory=ProviderStatus)
     total_matches: int = 0
     results: List[SearchResult] = Field(default_factory=list)
+    # WO-R34 WP-04: retrieval-stage evidence decision (not the agent's final answer)
+    no_answer: bool = False
+    evidence: Optional[Dict[str, Any]] = None
+    semantic: Optional[bool] = None
 
 
 class ContextRequest(BaseModel):

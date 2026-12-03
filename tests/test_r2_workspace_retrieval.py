@@ -285,3 +285,81 @@ def test_top_k_and_threshold_are_enforced(env):
         env.workspace_id, "파싱 정책", mode=SearchMode.VECTOR, min_score=0.99
     )
     assert strict.total_matches == 0
+
+
+def test_gateway_embedding_profile_discovery_sets_identity_and_dimension(tmp_path):
+    """WO-R34 D2: model identity and dimension come from the route's Gateway embedding profile."""
+
+    import httpx
+
+    seen = []
+
+    def handler(request):
+        seen.append(request.url.path)
+        if request.url.path.endswith("/embedding-profile"):
+            return httpx.Response(200, json={"available": True, "state": "granted", "profile_id": "emb-q",
+                                             "model": "ollama/qwen3-embedding:0.6b", "dimensions": 4, "max_batch": 2})
+        body = __import__("json").loads(request.content)
+        return httpx.Response(200, json={"embeddings": [[1.0, 0.0, 0.0, 0.0] for _ in body["input"]], "dimensions": 4})
+
+    settings = WorkspaceSettings.for_testing(tmp_path)
+    settings.embedding_gateway_url = "http://gateway.local"
+    settings.embedding_gateway_route = "hd2ai-beta-qa"
+    settings.embedding_gateway_token = "token"
+    provider = GatewayEmbeddingProvider(settings, client=httpx.Client(transport=httpx.MockTransport(handler)))
+    assert provider.available and provider.semantic
+    assert provider.index_key == "ollama/qwen3-embedding:0.6b:4"
+    assert provider.capability_source == "gateway_embedding_profile" and provider.batch_size == 2
+    assert len(provider.embed_documents(["a", "b", "c"])) == 3  # batched by the profile's max_batch
+    assert seen.count("/internal/hd2ai-beta-qa/embeddings") == 2
+
+    def not_granted(request):
+        return httpx.Response(200, json={"available": False, "state": "not_granted"})
+
+    denied = GatewayEmbeddingProvider(settings, client=httpx.Client(transport=httpx.MockTransport(not_granted)))
+    assert denied.available is False and denied.unavailable_reason == "embedding_profile_not_granted"
+
+
+def test_unchanged_chunks_are_not_re_embedded_on_a_new_revision(tmp_path):
+    """WO-R34: a new revision re-embeds only chunks whose text changed."""
+
+    from app.workspace.contracts import WorkspaceWriteRequest
+    from app.workspace.embedding import LocalHashEmbeddingProvider
+    from app.workspace.indexer import WorkspaceIndexer
+    from app.workspace.ingest import CompositeIngestor
+    from app.workspace.manager import WorkspaceManager
+    from app.workspace.storage import WorkspaceStorage
+    from app.workspace.store import WorkspaceStore
+
+    class Counting(LocalHashEmbeddingProvider):
+        calls = 0
+
+        def embed_documents(self, texts):
+            Counting.calls += len(texts)
+            return super().embed_documents(texts)
+
+    settings = WorkspaceSettings.for_testing(tmp_path)
+    store = WorkspaceStore(settings.resolved_db_path())
+    manager = WorkspaceManager(store, WorkspaceStorage(settings.resolved_storage_root(), max_file_bytes=settings.max_file_bytes), settings)
+
+    class Scope:
+        tenant_id, owner_id, service_id = "t", "o", "s"
+
+    embedder = Counting(settings)
+    indexer = WorkspaceIndexer(manager, settings, CompositeIngestor(settings), embedder=embedder)
+    ws = manager.create_workspace(Scope(), "reuse").workspace_id
+    paras = [f"Paragraph {i}: " + "steady text about caching and indexes " * 30 for i in range(6)]
+    manager.write_file(ws, Scope(), WorkspaceWriteRequest(path="a.md", content="\n\n".join(paras)))
+    while indexer.run_pending(limit=10, workspace_id=ws):
+        pass
+    first = Counting.calls
+    chunks = store.count_chunks(ws)
+    assert first == chunks and chunks >= 2
+    paras[-1] = "Paragraph 5 changed: " + "different words entirely here " * 30
+    manager.write_file(ws, Scope(), WorkspaceWriteRequest(path="a.md", content="\n\n".join(paras)))
+    while indexer.run_pending(limit=10, workspace_id=ws):
+        pass
+    re_embedded = Counting.calls - first
+    assert 1 <= re_embedded < chunks
+    assert indexer.embedding_stats["reused"] >= chunks - re_embedded
+    assert store.count_vectors(ws, embedder.index_key) == store.count_chunks(ws)

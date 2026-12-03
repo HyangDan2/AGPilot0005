@@ -238,7 +238,7 @@ class Agcore:
         state: Dict[str, Any] = {}
         while time.time() < deadline:
             state = self.file_metadata(workspace_id, file_id)
-            if state.get("index_status") in ("READY", "FAILED", "UNSUPPORTED"):
+            if state.get("index_status") in ("READY", "PARTIAL", "FAILED", "SKIPPED", "UNSUPPORTED", "CANCELLED"):
                 return state
             time.sleep(0.25)
         raise AssertionError(f"indexing did not settle: {state}")

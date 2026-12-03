@@ -1,0 +1,287 @@
+{
+  "work_order": "WO-R34-FINAL-CLOSURE",
+  "as_of": "2026-12-04",
+  "status": "HOLD",
+  "repositories": {
+    "AGCore": {
+      "repo": "HyangDan2/AGPilot0005",
+      "branch": "codex/wo-r34-sanitized",
+      "code_sha": "bd315d873024c168f520cf0e76aeb89d23011286",
+      "draft_pr": 12
+    },
+    "Gateway": {
+      "repo": "HyangDan2/AGPilot0010",
+      "branch": "feature/wo-r34",
+      "code_sha": "94088c5fd9531ad8a71f12a3e85bcf96fd566da6",
+      "draft_pr": 7
+    },
+    "HD2AI": {
+      "repo": "HyangDan2/AGPilot0011",
+      "branch": "feature/wo-r34",
+      "code_sha": "43760b458183f3e078db4c03c664e27456560d31",
+      "draft_pr": 9
+    },
+    "AGTools": {
+      "repo": "HyangDan2/AGPilot0006",
+      "qa_pin": "fd12642dfe07942d82ed085afb2d0e7c176b6d8c",
+      "revised_ci_pin": "a47761cf1c13d81df1d1f4f4b09658ab3cadd55e"
+    }
+  },
+  "sha_mapping": {
+    "base": "c0a933930fd72965b0710d7c215c8d2c76b657e5",
+    "commits": [
+      {
+        "original": "0f942827c33686af0e89375cd2a7f23d726ecb0a",
+        "sanitized": "21d953bb6956796ff53147a00125a80325627911",
+        "filtered_commit": false,
+        "full_tree_identical": false,
+        "app_tree_identical": true
+      },
+      {
+        "original": "dd7f894d9cf00b316dbd260b92ecea3c471aecb9",
+        "sanitized": "df8c77eab0eb967a5d2f82cffc6c5f1745e4d9c2",
+        "filtered_commit": false,
+        "full_tree_identical": false,
+        "app_tree_identical": true
+      },
+      {
+        "original": "2c974ee9e5e999da1da2a74b2f76db55222cca47",
+        "sanitized": "120d00bbc0aa36639532e4a704938fb5d5289ee3",
+        "filtered_commit": false,
+        "full_tree_identical": false,
+        "app_tree_identical": true
+      },
+      {
+        "original": "2934e9d05304bc1c62025c49a57d44d62dfb14c4",
+        "sanitized": "a1c56b55a7852c1c8fbf3e20c2b4799691057fcc",
+        "filtered_commit": false,
+        "full_tree_identical": false,
+        "app_tree_identical": true
+      },
+      {
+        "original": "796638a02bed5e7c5401b72010fbff0b518143cf",
+        "sanitized": "94b15293347e0e71f86ee548b278c00eeada8116",
+        "filtered_commit": false,
+        "full_tree_identical": false,
+        "app_tree_identical": true
+      },
+      {
+        "original": "82227a7d273dadeb8d9dc7a4077002748f9d19a8",
+        "sanitized": "16598de6915be1a25ba2221a6a531f3ef2971ef9",
+        "filtered_commit": false,
+        "full_tree_identical": false,
+        "app_tree_identical": true
+      },
+      {
+        "original": "238dd9f02b400f52add08cdb16577d80cc773ef5",
+        "sanitized": "17aa972150ae346fa407f18dde13920bc8504ded",
+        "filtered_commit": false,
+        "full_tree_identical": false,
+        "app_tree_identical": true
+      },
+      {
+        "original": "fd40a3d6cbfdfdc4744bd12c2698047b1f12e6fa",
+        "sanitized": "0b33429a77a16298616824fc064ffc05e5d0ae52",
+        "filtered_commit": false,
+        "full_tree_identical": false,
+        "app_tree_identical": true
+      },
+      {
+        "original": "2673070b2fb6d97639a89a3e45d6fc884656a38f",
+        "sanitized": "0b33429a77a16298616824fc064ffc05e5d0ae52",
+        "filtered_commit": true,
+        "full_tree_identical": false,
+        "app_tree_identical": true
+      },
+      {
+        "original": "7e43363e5057f1366d94eea834d920db42dc08e6",
+        "sanitized": "44c7dadf2c696afb9683a9f34699b4ba1cd31a8b",
+        "filtered_commit": false,
+        "full_tree_identical": false,
+        "app_tree_identical": true
+      },
+      {
+        "original": "3fba22b76b5bcfa5718a10321f141ac2069b9bd7",
+        "sanitized": "3a05848a709a3bd839939c4637692576eccb071f",
+        "filtered_commit": false,
+        "full_tree_identical": false,
+        "app_tree_identical": true
+      },
+      {
+        "original": "777ceef7dc4a97f08f438bd80a4c1e5e856d9484",
+        "sanitized": "c96657cd3523ae839b1ba19258e170557b3a39d0",
+        "filtered_commit": false,
+        "full_tree_identical": false,
+        "app_tree_identical": true
+      }
+    ]
+  },
+  "dataset": {
+    "dev_n": 94,
+    "holdout_n": 168,
+    "holdout_sha256": "ded8c32f36b1678355a9588c80ec77e8e66b7beceb40b5b3189f8b665e6990e8",
+    "external_sha256": "1bd4739707537e0333d412f7d1ff8e88f1bcf5ceaddf31782fb69c38cc0d862c"
+  },
+  "performance": {
+    "pi_uniform": {
+      "code_sha": "40173f1c3a6248b019be06803ee64df07a5de571",
+      "chunks": 100000,
+      "n": 8,
+      "p95_ms": 424.7
+    },
+    "infrastructure": "isolated-synthetic-only",
+    "archive_context_alternatives": {
+      "turns": [
+        50,
+        100,
+        200,
+        500
+      ],
+      "cited_hits": [
+        6,
+        10,
+        20,
+        51
+      ],
+      "summary_only_hits": [
+        6,
+        4,
+        6,
+        16
+      ],
+      "probes_total": [
+        6,
+        10,
+        20,
+        51
+      ],
+      "stale_present_at_500": 8,
+      "live_model": false
+    }
+  },
+  "evidence_index": "evidence/README.md",
+  "known_limitations": "KNOWN_LIMITATIONS.md",
+  "r4_guide": "R4_INTEGRATION_GUIDE.md",
+  "qualification": {
+    "gateway_ci_run": "https://github.com/HyangDan2/AGPilot0010/actions/runs/47046274420",
+    "pi_archive_recheck": {
+      "status": "PASS",
+      "seconds": 7.8
+    },
+    "pi_attachment_recheck": {
+      "status": "PASS",
+      "seconds": 7.59,
+      "agtools_alternate_pin": "a47761cf1c13d81df1d1f4f4b09658ab3cadd55e"
+    },
+    "initial_gateway_ci_run": "https://github.com/HyangDan2/AGPilot0010/actions/runs/47045640195",
+    "hosted_ci_agcore_pin": "52efe26b8c1caa09244b9ff7b1a76008e8ac5018",
+    "macos_capability_denial_recheck": {
+      "status": "PASS",
+      "tests": 1
+    },
+    "macos_browser_and_transaction_recheck": {
+      "status": "PASS",
+      "tests": 23
+    },
+    "hosted_ocr_agtools_unit_tests": {
+      "status": "PASS",
+      "tests": 5
+    },
+    "hosted_ocr_portable_contracts": {
+      "RAG": "PASS",
+      "OCR": "PASS",
+      "Office": "FAIL"
+    }
+  },
+  "recovery": {
+    "baseline_agcore_sha": "286915de08c3423031829f2deb3a694b047458d5",
+    "agcore_ci_pin": "312b35f5b345f1a099aaa9ea9f443c4d153e8c34",
+    "gateway_ci_run": "https://github.com/HyangDan2/AGPilot0010/actions/runs/47177939221",
+    "candidate_retrieval_integration": "NO_GO",
+    "candidate_span_validation": {
+      "hits": 23,
+      "n": 26,
+      "wilson_95": [
+        0.7102,
+        0.96
+      ],
+      "required": 0.95
+    },
+    "embedding_reference_sha": "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3",
+    "nano_embedding_digest_prefix": "ac6da0dfba84",
+    "offline_vision_reference_sha": "753c1752602b5e739af7a7fa6947a635051897a3",
+    "blind": {
+      "dataset_version": "r34-blind-01-v1.0.0",
+      "blind_a": {
+        "answerable": 218,
+        "unanswerable": 105
+      },
+      "blind_b": {
+        "answerable": 24,
+        "unanswerable": 15
+      },
+      "custody_verification": "pending",
+      "evaluation": "not_run"
+    },
+    "prior_hosted_ci_run": "https://github.com/HyangDan2/AGPilot0010/actions/runs/47174844288",
+    "archive_lineage_query": {
+      "rows": 501,
+      "baseline_ms": 155.75,
+      "candidate_ms": 1.12,
+      "hardware": "Mac local SQL",
+      "warm_assembly_median_ms": 1.44
+    },
+    "local_oracle": {
+      "model_revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+      "prompts": 177,
+      "tokens": 90512,
+      "schema_conforming": 0,
+      "status": "generation_contract_failed"
+    },
+    "memory_projection": {
+      "current_sources": 51,
+      "source_probes": 51,
+      "superseded_sources": 0,
+      "revision_cases": 8,
+      "reference_fact_exact": 11,
+      "reference_fact_n": 41,
+      "reference_decision_exact": 3,
+      "reference_decision_n": 10
+    },
+    "pi_focused_latest": {
+      "passed": 15
+    },
+    "offline_vision_transaction": {
+      "engine": "AGTools real Pi render and local Vision reference",
+      "office_format": "pptx",
+      "verdicts": [
+        "NO_GO",
+        "GO"
+      ],
+      "vision_calls": 4,
+      "pages_per_iteration": 2,
+      "original_revision_retained": true,
+      "final_revision": 2,
+      "scope": "isolated deterministic correction callback"
+    },
+    "hosted_status": {
+      "linux_x86_64_core_pass": 1156,
+      "linux_x86_64_pinned_pass": 239,
+      "linux_arm64_core_pass": 1159,
+      "portable_office_p5": "FAIL",
+      "macos_arm64": "FAIL before targeted framework-metadata correction",
+      "overall": "FAIL",
+      "windows_core_pass": 1146,
+      "windows_agtools_pass": 188,
+      "windows_gateway_pass": 92,
+      "windows_pinned": "blocked by test-state isolation guard"
+    },
+    "mac_framework_targeted": {
+      "real_sandbox_launches": 2,
+      "focused_tests": 5
+    },
+    "post_hosted_state_and_archive_targeted": {
+      "focused_tests": 33
+    }
+  }
+}

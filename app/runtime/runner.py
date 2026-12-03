@@ -130,6 +130,46 @@ def _record_conversation_continuity(state) -> None:
     except Exception:
         pass
 
+def _archive_assistant(state, status: str, content: str) -> Optional[Dict[str, Any]]:
+    ref = state.archive_ref
+    if ref is None or ref.get("recorded"):
+        return None
+    ref["recorded"] = True
+    try:
+        from app.runtime import conversation_archive as ca
+
+        stored = ca.archive().record_assistant(tuple(ref["key"]), branch_id=ref["branch_id"], parent_id=ref["message_id"],
+                                               content=content, status=status, run_id=state.run_id,
+                                               message_id=ref.get("assistant_message_id"))
+    except Exception:  # noqa: BLE001 - the answer was delivered; the archive gap is reported by the next sync
+        return None
+    if stored is not None:
+        stored["user_message_id"] = ref["message_id"]
+    return stored
+
+
+def _context_report(messages, archived, summary_block: str, memory_block: str, req) -> Dict[str, Any]:
+    """WO-R34 WP-05: what the model is given this turn, per component (nothing uncounted)."""
+
+    from app.library.project import estimate_tokens
+
+    system = sum(estimate_tokens(m.content or "") for m in messages if m.role == "system")
+    history = sum(estimate_tokens(m.content or "") for m in messages[:-1] if m.role in ("user", "assistant"))
+    report: Dict[str, Any] = {
+        "mode": "archive" if archived is not None else ("legacy_history" if req.history else "none"),
+        "budget_tokens": int(settings.CONTEXT_BUDGET_TOKENS),
+        "tokens": {"system": system, "history_verbatim": history, "summary": estimate_tokens(summary_block),
+                   "memory": estimate_tokens(memory_block), "current_turn": estimate_tokens(req.message or "")},
+        "extra_llm_calls": 0,
+    }
+    if archived is not None:
+        report["archive"] = archived["report"]
+    elif req.history:
+        report["legacy_history_messages"] = len(req.history)
+    report["tokens"]["total"] = sum(report["tokens"].values())
+    return report
+
+
 class DocumentReferenceError(ValueError):
     pass
 
@@ -491,9 +531,28 @@ class AgentRunner:
                 tenant_id, owner_id, service_id, (req.conversation_id or "").strip() or None,
                 workspace_id, caller_scope, req.message,
             )
-            for message in req.history:
-                if message.get("role") in ("user", "assistant"):
-                    messages.append(GatewayMessage(role=message["role"], content=message.get("content", "")))
+            # WO-R34 WP-01/02: with a sync cursor the server archive supplies the history (recent turns
+            # verbatim, older ones in a cited summary); the legacy ``history`` field is then ignored.
+            archive_ref = getattr(req, "_archive_ref", None)
+            archived = None
+            summary_block = ""
+            if archive_ref is not None:
+                try:
+                    from app.runtime import conversation_archive as ca
+
+                    archived = ca.archive().assemble(
+                        tuple(archive_ref["key"]), branch_id=archive_ref["branch_id"],
+                        turn_message_id=archive_ref["message_id"], budget_tokens=int(settings.CONTEXT_BUDGET_TOKENS),
+                        query=req.message)
+                except Exception:  # noqa: BLE001 - reported, never silent: the run goes on without history
+                    archived = {"messages": [], "summary_block": "", "report": {"archive": "unavailable"}}
+                summary_block = archived["summary_block"]
+                for message in archived["messages"]:
+                    messages.append(GatewayMessage(role=message["role"], content=message["content"]))
+            else:
+                for message in req.history:
+                    if message.get("role") in ("user", "assistant"):
+                        messages.append(GatewayMessage(role=message["role"], content=message.get("content", "")))
             # After the history, next to the new message: placed before it, a live model followed the
             # pattern of its own earlier answers and invented the next page instead of reading it.
             if continuity_line:
@@ -518,7 +577,7 @@ class AgentRunner:
                         get_project_customizations(), caller_scope or SimpleNamespace(
                             tenant_id=tenant_id, owner_id=owner_id, service_id=service_id),
                         workspace_id=workspace_id, conversation_id=(req.conversation_id or "").strip() or None,
-                        query=req.message,
+                        query=req.message, branch_id=archive_ref["branch_id"] if archive_ref else "main",
                     )
                     if memory.get("text"):
                         memory_block = "\n\n" + memory["text"]
@@ -547,7 +606,18 @@ class AgentRunner:
                 except Exception:  # noqa: BLE001 - an unknown skill is said, never guessed
                     skill_block = (f"\n\n[요청한 스킬 '{skill_name}'을(를) 이 대화에서 찾을 수 없습니다. "
                                    "사용자에게 그 사실을 알리고, 스킬 없이 진행할지 물어보세요.]")
-            messages.append(GatewayMessage(role="user", content=req.message + examples_context(examples) + memory_block + skill_block))
+            # The summary is reference data in the user turn (never a system message: override routes drop those).
+            summary_prefix = (summary_block + "\n\n") if summary_block else ""
+            # WO-R34 D3: a new-document request streams its body as answer text (content-first mode).
+            from app.runtime import content_first as cf_mode
+
+            content_first_state = None
+            if cf_mode.enabled() and not examples and cf_mode.detect(
+                    req.message, workspace_id=workspace_id, tool_names=active_tool_names):
+                content_first_state = {"mode": "content_first"}
+            messages.append(GatewayMessage(role="user", content=summary_prefix + req.message + examples_context(examples)
+                                           + memory_block + skill_block
+                                           + (cf_mode.INSTRUCTION if content_first_state else "")))
             if memory_used:
                 shared_context["memory"] = memory_used
 
@@ -580,6 +650,9 @@ class AgentRunner:
                 continuation_required=continuation_required,
                 status="queued",
                 custom_client=custom_client,
+                archive_ref=archive_ref,
+                content_first=content_first_state,
+                context_report=_context_report(messages, archived, summary_block, memory_block, req),
             )
             session = AgentRunSession(initial_state, shared_services=shared_services)
             async with self._lock:
@@ -719,8 +792,17 @@ class AgentRunner:
                 if coverage is not None:
                     terminal_payload["evidence_coverage"] = coverage.for_report()
                     terminal_payload["missing_references"] = coverage.missing_references()
-                    terminal_payload["partial_reasons"] = coverage.reasons()
                     terminal_payload["budget"] = coverage.budget.model_dump(mode="json")
+                if coverage is not None or state.verification_partial_reasons:
+                    terminal_payload["partial_reasons"] = {
+                        **(coverage.reasons() if coverage is not None else {}),
+                        **state.verification_partial_reasons,
+                    }
+                archived = _archive_assistant(state, "complete", state.final_answer or "")
+                if archived is not None:
+                    terminal_payload["conversation"] = archived
+                if state.context_report is not None:
+                    terminal_payload["context_report"] = state.context_report
                 await session.emit("run.completed", terminal_payload)
             else:
                 if state.evidence is not None:
@@ -733,8 +815,10 @@ class AgentRunner:
                     "code": err_info.get("code") or "terminated",
                     "message": err_info.get("message") or "에이전트 실행이 중단되었습니다.",
                 }
+                archived = _archive_assistant(state, "failed", "")
                 await session.emit("run.failed", {
                     **state.error,
+                    **({"conversation": archived} if archived is not None else {}),
                     "terminal_status": r1_res.get("terminal_status") or "failed",
                     "fallback_applied": bool(r1_res.get("fallback_applied_any", False)),
                     "reason_code": r1_res.get("last_fallback_reason"),
@@ -782,6 +866,9 @@ class AgentRunner:
                 session.finished_at = time.time()
                 await session.emit("run.failed", state.error)
         finally:
+            if state.archive_ref is not None and not state.archive_ref.get("recorded"):
+                # cancelled / timed out / crashed: the user turn stays, with a stub reply (no silent loss)
+                _archive_assistant(state, "cancelled" if state.status == "cancelled" else "failed", "")
             if not session.event_bus.is_finalized:
                 session.event_bus.publish_terminal("run.failed", state.status, state.error or {"code": "terminated", "message": "실행이 종료되었습니다."})
             # FIX-02 P1: the common hooks fire on the ordinary Omni path as well.

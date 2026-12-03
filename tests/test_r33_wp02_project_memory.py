@@ -98,12 +98,13 @@ def test_memory_is_not_visible_from_another_workspace_or_owner(env, project):  #
         project.memory_entries(first, Scope(owner_id="someone_else"))
 
 
-def test_session_and_product_scopes(env, project):  # noqa: F811
-    from app.library.project import MemoryEntry
+def test_session_and_product_scopes(env, project, monkeypatch):  # noqa: F811
+    from app.library.project import MemoryEntry, session_memory_key
 
     ws = _server_ws(env)
     scope = env["scope"]
-    project.sessions.add((scope.tenant_id, scope.owner_id, "conv-1"),
+    key = session_memory_key(scope, "conv-1", workspace_id=ws)
+    project.sessions.add(key,
                          MemoryEntry(id="ses-1", category="session", title="표 형식", body="표는 항상 마크다운으로"))
     project.product.save(scope.tenant_id, scope.service_id, [MemoryEntry(
         id="prd-1", category="product", title="문서 톤", body="보고서 문서 톤은 간결한 개조식", verified=True)])
@@ -113,6 +114,23 @@ def test_session_and_product_scopes(env, project):  # noqa: F811
     assert "마크다운" not in other["text"]
     assert turn_memory_context(project, Scope(service_id="other-service"), workspace_id=None,
                                conversation_id=None, query="보고서 문서 톤")["text"] == ""
+
+    from app.runtime import conversation_archive
+
+    monkeypatch.setattr(conversation_archive, "_ARCHIVE", None)
+    restart = ProjectCustomizations(lambda: env["manager"])
+    assert restart.sessions.list(key)[0].id == "ses-1"
+    for other_key in [
+        session_memory_key(Scope(tenant_id="another"), "conv-1", workspace_id=ws),
+        session_memory_key(Scope(owner_id="another"), "conv-1", workspace_id=ws),
+        session_memory_key(Scope(service_id="another"), "conv-1", workspace_id=ws),
+        session_memory_key(scope, "conv-1", workspace_id="another"),
+        session_memory_key(scope, "conv-1", workspace_id=ws, branch_id="another"),
+    ]:
+        assert restart.sessions.list(other_key) == []
+        assert not restart.sessions.delete(other_key, "ses-1")
+    assert restart.sessions.delete(key, "ses-1")
+    assert project.sessions.list(key) == []
 
 
 def test_folder_provider_writes_real_files_and_browser_snapshot_is_read_only(env, project):  # noqa: F811

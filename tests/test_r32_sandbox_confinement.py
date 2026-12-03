@@ -73,3 +73,32 @@ def test_windows_refuses_stdio_even_with_the_development_opt_in(monkeypatch):
     assert isolation.stdio_allowed_without_sandbox(allow_unsandboxed=True) is False
     monkeypatch.setenv("AGCORE_MCP_STDIO_ALLOW_UNSANDBOXED", "true")
     assert isolation.stdio_allowed_without_sandbox() is False
+
+
+def test_macos_python_framework_runtime_exposes_only_the_selected_binary(tmp_path, monkeypatch):
+    from app.workflow import isolation
+
+    framework = tmp_path / "Python.framework"
+    version = framework / "Versions" / "3.12"
+    real_launcher = version / "Resources" / "Python.app" / "Contents" / "MacOS" / "Python"
+    real_launcher.parent.mkdir(parents=True)
+    real_launcher.touch()
+    launcher = version / "bin" / "python3.12"
+    launcher.parent.mkdir()
+    launcher.symlink_to(real_launcher)
+    (version / "lib").mkdir()
+    library = version / "Python"
+    library.touch()
+    other_version = framework / "Versions" / "3.13"
+    other_version.mkdir()
+    (other_version / "Python").touch()
+    monkeypatch.setattr(isolation.platform, "system", lambda: "Darwin")
+
+    paths = isolation.sandbox_read_paths(str(launcher), protected=())
+    assert str(library) in paths
+    assert str(version / "bin") in paths
+    assert str(version / "lib") in paths
+    assert str(framework) not in paths
+    assert str(version) not in paths
+    assert str(other_version / "Python") not in paths
+    assert str(library) not in isolation.sandbox_read_paths(str(launcher), protected=(str(framework),))

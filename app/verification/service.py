@@ -22,6 +22,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import csv
+import hashlib
+import io
 import json
 import os
 import threading
@@ -38,7 +41,7 @@ VERDICTS = ("GO", "NO_GO", "UNVERIFIED", "NOT_APPLICABLE")
 _FIDELITY_OK = {"layout", "export", "viewport"}
 _KINDS = {".pdf": "pdf", ".docx": "docx", ".xlsx": "xlsx", ".pptx": "pptx", ".md": "markdown", ".markdown": "markdown",
           ".html": "html", ".htm": "html", ".txt": "text", ".png": "image", ".jpg": "image", ".jpeg": "image",
-          ".webp": "image", ".gif": "image"}
+          ".webp": "image", ".gif": "image", ".csv": "csv", ".json": "json"}
 
 Capture = Callable[[bytes, str, Dict[str, Any], Any], Awaitable[Dict[str, Any]]]
 Judge = Callable[[List[Dict[str, Any]], List[Dict[str, Any]], int, Any], Awaitable[Dict[str, Any]]]
@@ -50,6 +53,11 @@ class VerificationError(RuntimeError):
         self.code = code
         self.status = status
         super().__init__(f"{code}: {detail}" if detail else code)
+
+
+def artifact_verification_applies(path: str) -> bool:
+    """Applicability is determined by the staged artifact, independently of renderer availability."""
+    return kind_of(path) != "unknown"
 
 
 def kind_of(name: str) -> str:
@@ -131,6 +139,12 @@ class VerificationService:
         tmp.write_text(json.dumps(record, ensure_ascii=False, indent=1), encoding="utf-8")
         os.replace(tmp, path)
 
+    @staticmethod
+    def _same_scope(record: Mapping[str, Any], scope: Any) -> bool:
+        saved = record.get("scope") or {}
+        return all(saved.get(key) == str(getattr(scope, key, "") or "")
+                   for key in ("tenant_id", "owner_id", "service_id"))
+
     def load(self, run_id: str, scope: Any) -> Dict[str, Any]:
         if not run_id.startswith("vrf_") or "/" in run_id or ".." in run_id:
             raise VerificationError("verification_not_found", run_id, status=404)
@@ -138,9 +152,7 @@ class VerificationService:
         if not path.is_file():
             raise VerificationError("verification_not_found", run_id, status=404)
         record = json.loads(path.read_text(encoding="utf-8"))
-        owner = record.get("scope") or {}
-        if (owner.get("tenant_id"), owner.get("owner_id")) != (str(getattr(scope, "tenant_id", "") or ""),
-                                                              str(getattr(scope, "owner_id", "") or "")):
+        if not self._same_scope(record, scope):
             raise VerificationError("verification_not_found", run_id, status=404)
         return record
 
@@ -162,9 +174,7 @@ class VerificationService:
                 record = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 continue
-            owner = record.get("scope") or {}
-            if (owner.get("tenant_id"), owner.get("owner_id")) != (str(getattr(scope, "tenant_id", "") or ""),
-                                                                  str(getattr(scope, "owner_id", "") or "")):
+            if not self._same_scope(record, scope):
                 continue
             if workspace_id and record.get("artifact", {}).get("workspace_id") != workspace_id:
                 continue
@@ -200,6 +210,9 @@ class VerificationService:
                        "timeout_seconds": int(self.rule("verification.timeout_seconds", 300) or 300)},
             "auto_correct": bool(auto_correct), "conversation_id": conversation_id,
             "iterations": [], "timeline": [], "iterations_used": 0, "stop_reason": None,
+            # WO-R34 WP-06: corrections go to a staged copy; the live file changes only on commit
+            "working": {"file_id": file_id, "staged": False},
+            "transaction": {"state": "none", "live_hash_before": metadata.content_hash},
         }
         self._event(record, "criteria_frozen", f"{len(frozen['criteria'])}개 기준 고정", checksum=frozen["checksum"])
         self._save(record)
@@ -266,6 +279,7 @@ class VerificationService:
             if not correction.get("ok"):
                 record["stop_reason"] = f"correction_{correction.get('reason', 'failed')}"
                 break
+        await self._resolve_transaction(record, scope)
         record["status"] = "finished"
         self._event(record, "verdict", f"최종 판정 {record['verdict']}", verdict=record["verdict"],
                     stop_reason=record.get("stop_reason"))
@@ -276,13 +290,62 @@ class VerificationService:
     async def _verify_once(self, record: Dict[str, Any], scope: Any, index: int) -> Dict[str, Any]:
         artifact = record["artifact"]
         manager = self.manager()
-        content = await asyncio.to_thread(manager.read_file, artifact["workspace_id"], artifact["file_id"], scope,
+        working = record.get("working") or {"file_id": artifact["file_id"], "staged": False}
+        content = await asyncio.to_thread(manager.read_file, artifact["workspace_id"], working["file_id"], scope,
                                           max_bytes=20 * 1024 * 1024)
-        evidence_artifact = {"file_id": artifact["file_id"], "revision": content.revision,
-                             "content_hash": content.content_hash, "name": artifact["name"]}
-        self._event(record, "artifact_resolved", f"{artifact['name']} r{content.revision}", iteration=index,
-                    revision=content.revision, content_hash=content.content_hash)
-        captured = await self._capture(content.bytes, artifact["name"], record["limits"], scope)
+        evidence_artifact = {"file_id": working["file_id"], "revision": content.revision,
+                             "content_hash": content.content_hash, "name": artifact["name"],
+                             "staged": bool(working.get("staged"))}
+        return await self._inspect_bytes(record, scope, index, evidence_artifact, content.bytes, keep_images=True)
+
+    async def check_candidate(self, scope: Any, path: str, data: bytes) -> Dict[str, Any]:
+        """Verify staged bytes without writing the candidate or making a revision visible."""
+        kind = kind_of(path)
+        if kind == "unknown":
+            return {"verdict": "NOT_APPLICABLE"}
+        frozen = freeze_criteria(kind)
+        required = [item for item in frozen["criteria"] if item.get("required", True)]
+        sha256 = "sha256:" + hashlib.sha256(data).hexdigest()
+        if kind in ("markdown", "text", "csv", "json"):
+            try:
+                text = data.decode("utf-8")
+                if kind == "json":
+                    json.loads(text)
+                elif kind == "csv":
+                    for _ in csv.reader(io.StringIO(text), strict=True):
+                        pass
+                ok = bool(text.strip())
+            except (UnicodeError, ValueError, csv.Error):
+                ok = False
+            return {"verdict": "GO" if ok else "NO_GO", "method": "structure", "content_hash": sha256}
+        if not getattr(scope, "authenticated", False):
+            return {"verdict": "UNVERIFIED", "reason": "scope_unavailable"}
+        if any(item["method"] == "vision" for item in required):
+            # Use the existing Library policy to bind automatic outbound Vision to approved services.
+            granted = self.rule("verification.autonomous_vision_services", [])
+            if not isinstance(granted, (list, tuple)) or scope.service_id not in granted:
+                return {"verdict": "UNVERIFIED", "reason": "vision_grant_unavailable"}
+        limits = {
+            "max_pages": int(self.rule("verification.max_render_pages", 12) or 12),
+            "max_px": int(self.rule("verification.max_image_px", 1600) or 1600),
+        }
+        record = {"run_id": f"vrf_{uuid.uuid4().hex[:16]}", "artifact": {"name": PurePosixPath(path).name},
+                  "criteria": required, "timeline": [], "limits": limits}
+        try:
+            async with asyncio.timeout(float(self.rule("verification.timeout_seconds", 300) or 300)):
+                outcome = await self._inspect_bytes(
+                    record, scope, 1, {"revision": 0, "content_hash": sha256}, data, keep_images=False,
+                )
+        except Exception as exc:  # cancelled runs still propagate asyncio.CancelledError
+            return {"verdict": "UNVERIFIED", "reason": type(exc).__name__}
+        return {"verdict": outcome["verdict"], "coverage": outcome["coverage"],
+                "content_hash": sha256, "vision": outcome["vision"], "criteria_checksum": frozen["checksum"]}
+
+    async def _inspect_bytes(self, record, scope, index, evidence_artifact, data, *, keep_images):
+        artifact = record["artifact"]
+        self._event(record, "artifact_resolved", f"{artifact['name']} r{evidence_artifact['revision']}", iteration=index,
+                    revision=evidence_artifact["revision"], content_hash=evidence_artifact["content_hash"])
+        captured = await self._capture(data, artifact["name"], record["limits"], scope)
         checks = {item["id"]: item for item in captured.get("checks") or []}
         self._event(record, "deterministic_checks", f"파일 검사 {len(checks)}개", iteration=index,
                     failed=[k for k, v in checks.items() if v.get("status") == "fail"])
@@ -290,16 +353,16 @@ class VerificationService:
         for page in captured.get("pages") or []:
             image = page.get("png_base64")
             file_name = f"i{index}-p{page['page']}.png"
-            if image:
+            if image and keep_images:
                 (self.root / record["run_id"]).mkdir(parents=True, exist_ok=True)
                 (self.root / record["run_id"] / file_name).write_bytes(base64.b64decode(image))
             pages.append({"page": page["page"], "width": page.get("width"), "height": page.get("height"),
-                          "sha256": page.get("sha256"), "image": file_name if image else None})
+                          "sha256": page.get("sha256"), "image": file_name if image and keep_images else None})
         render = {key: captured.get(key) for key in ("render_mode", "fidelity", "renderer", "page_count",
                                                        "captured_pages", "truncated", "limitation", "source_sha256")}
         self._event(record, "rendered", f"{render.get('render_mode')} · {len(pages)}쪽 캡처", iteration=index,
                     fidelity=render.get("fidelity"))
-        if render.get("source_sha256") and content.content_hash and render["source_sha256"] != content.content_hash:
+        if render.get("source_sha256") and render["source_sha256"] != evidence_artifact["content_hash"]:
             render["hash_mismatch"] = True  # capture must be of exactly this revision
         vision_criteria = [c for c in record["criteria"] if c.get("method") == "vision"]
         vision: Dict[str, Any] = {"used": False}
@@ -320,9 +383,21 @@ class VerificationService:
             vision = {"used": False, "available": False, "reason": render.get("limitation") or reason, "pages": []}
             self._event(record, "vision", f"시각 판정 생략 ({vision['reason']})", iteration=index)
         results = [self._decide(criterion, checks, vision, render) for criterion in record["criteria"]]
-        verdict = aggregate(results)
+        total_pages = int(render.get("page_count") or len(pages) or 0)
+        coverage = {"mode": "all_pages" if not render.get("truncated") and len(pages) >= total_pages else "selected_pages",
+                    "pages_total": total_pages, "pages_checked": len(pages),
+                    "page_budget": record["limits"]["max_pages"]}
+        if coverage["mode"] == "selected_pages" and vision.get("available"):
+            # WO-R34 WP-06: pages beyond the budget were not seen — a visual pass cannot stand for them
+            for item in results:
+                if item.get("method") == "vision" and item["status"] == "pass":
+                    item.update(status="unverified", evidence=f"{len(pages)}/{total_pages}쪽만 확인: " + str(item.get("evidence", ""))[:300])
+        for item in results:
+            if item.get("method") == "vision" and item.get("required") and item["status"] == "not_applicable":
+                item.update(status="unverified", evidence="필수 시각 기준의 판정이 없습니다")
+        verdict = "UNVERIFIED" if render.get("hash_mismatch") else aggregate(results)
         self._event(record, "iteration_verdict", f"{index}차 판정 {verdict}", iteration=index, verdict=verdict)
-        return {"iteration": index, "artifact": evidence_artifact, "render": render, "pages": pages,
+        return {"iteration": index, "artifact": evidence_artifact, "render": render, "coverage": coverage, "pages": pages,
                 "checks": list(checks.values()), "vision": {k: v for k, v in vision.items() if k != "pages"},
                 "vision_pages": vision.get("pages", []), "criteria": results, "verdict": verdict}
 
@@ -391,6 +466,10 @@ class VerificationService:
             return {**base, "status": "fail", "source": "vision", "pages": [item["page"] for item in fails],
                     "evidence": "; ".join(f"p{item['page']}: {item['evidence']}" for item in fails)[:500]}
         if passes:
+            total_pages = int(render.get("page_count") or 0)
+            seen = {item["page"] for item in verdicts if item["verdict"] in ("pass", "not_applicable")}
+            if total_pages and not set(range(1, total_pages + 1)).issubset(seen):
+                return {**base, "status": "unverified", "source": "vision", "evidence": "일부 페이지의 판정이 없습니다"}
             return {**base, "status": "pass", "source": "vision", "pages": [item["page"] for item in passes],
                     "evidence": "; ".join(f"p{item['page']}: {item['evidence']}" for item in passes[:3])[:500]}
         if verdicts and all(item["verdict"] == "not_applicable" for item in verdicts):
@@ -402,50 +481,132 @@ class VerificationService:
             return {**base, "status": "not_applicable", "source": "vision", "evidence": "모든 페이지에서 해당 없음"}
         return {**base, "status": "unverified", "source": "vision", "evidence": "모델이 판단하지 못했습니다(unclear)"}
 
+    def _transition(self, record: Dict[str, Any], state: str, message: str, **data: Any) -> None:
+        record["transaction"].update(state=state, **data)
+        self._event(record, "verification.state", message, state=state, **data)
+
     async def _correct(self, record: Dict[str, Any], scope: Any, iteration: Mapping[str, Any]) -> Dict[str, Any]:
+        """WO-R34 WP-06: the corrector edits a staged copy; integrity is checked before it may be verified.
+
+        streaming → staged → committed | discarded | human_review. The live file is never written here.
+        """
+        from app.verification import integrity
+        from app.workspace.contracts import WorkspaceWriteRequest
+
         artifact = record["artifact"]
         manager = self.manager()
-        before = {item.file_id: item.content_hash for item in manager.list_files(artifact["workspace_id"], scope, recursive=True)
-                  if getattr(item.kind, "value", item.kind) == "file"}
+        working = record["working"]
         failed = [c for c in iteration["criteria"] if c["status"] == "fail"]
         self._event(record, "correction_started", f"{len(failed)}개 실패 기준 수정 시도", iteration=iteration["iteration"])
+        current = await asyncio.to_thread(manager.read_file, artifact["workspace_id"], working["file_id"], scope,
+                                          max_bytes=20 * 1024 * 1024)
+        staged_path = f".agcore/staging/{record['run_id']}/{artifact['name']}"
+        staged = await asyncio.to_thread(manager.write_file, artifact["workspace_id"], scope, WorkspaceWriteRequest(
+            path=staged_path, content_base64=base64.b64encode(current.bytes).decode("ascii"), overwrite=True))
+        staged_id = staged.file.file_id if staged.file is not None else None
+        if staged_id is None:
+            return {"ok": False, "reason": "staging_unavailable"}
+        self._transition(record, "streaming", "수정본을 별도 사본에서 작성합니다(원본 그대로)",
+                         staged_path=staged_path, staged_file_id=staged_id)
+        before = {item.file_id: item.content_hash for item in manager.list_files(artifact["workspace_id"], scope, recursive=True)
+                  if getattr(item.kind, "value", item.kind) == "file"}
         text_kind = artifact["kind"] in ("markdown", "text", "html")
-        original_text = ""
-        if text_kind:
-            current = await asyncio.to_thread(manager.read_file, artifact["workspace_id"], artifact["file_id"], scope,
-                                              max_bytes=2 * 1024 * 1024)
-            original_text = current.bytes.decode("utf-8", errors="replace")
-        task = {"workspace_id": artifact["workspace_id"], "file_id": artifact["file_id"], "path": artifact["path"],
-                "current_text": original_text if len(original_text) <= 20_000 else "",
-                "name": artifact["name"], "kind": artifact["kind"], "revision": iteration["artifact"]["revision"],
+        current_text = current.bytes.decode("utf-8", errors="replace") if text_kind else ""
+        task = {"workspace_id": artifact["workspace_id"], "file_id": staged_id, "path": staged_path,
+                "current_text": current_text if len(current_text) <= 20_000 else "",
+                "name": artifact["name"], "kind": artifact["kind"], "revision": staged.revision,
                 "failures": [{"id": c["id"], "description": c["description"], "evidence": c.get("evidence", "")} for c in failed],
                 "conversation_id": record.get("conversation_id") or f"verify-{record['run_id']}"}
         try:
             result = await self._corrector(task, scope)
         except Exception as exc:  # noqa: BLE001
             self._event(record, "correction_failed", f"{type(exc).__name__}: {str(exc)[:200]}")
+            await self._discard(record, scope, "corrector_error")
             return {"ok": False, "reason": "error"}
         after = {item.file_id: item.content_hash for item in manager.list_files(artifact["workspace_id"], scope, recursive=True)
                  if getattr(item.kind, "value", item.kind) == "file"}
-        others = sorted(fid for fid in set(before) | set(after)
-                        if fid != artifact["file_id"] and before.get(fid) != after.get(fid))
+        others = sorted(fid for fid in set(before) | set(after) if fid != staged_id and before.get(fid) != after.get(fid))
         if others:
             self._event(record, "correction_rejected", "대상 외 파일이 바뀌어 중단합니다", files=others[:10])
+            await self._discard(record, scope, "unexpected_side_effects")
             return {"ok": False, "reason": "unexpected_side_effects", "files": others[:10], "run_id": result.get("run_id")}
-        if after.get(artifact["file_id"]) == before.get(artifact["file_id"]):
+        if after.get(staged_id) == before.get(staged_id):
             self._event(record, "correction_no_change", "수정 실행이 결과물을 바꾸지 않았습니다")
+            await self._discard(record, scope, "no_change")
             return {"ok": False, "reason": "no_change", "run_id": result.get("run_id")}
-        if text_kind and original_text:
-            fixed = await asyncio.to_thread(manager.read_file, artifact["workspace_id"], artifact["file_id"], scope,
-                                            max_bytes=2 * 1024 * 1024)
-            kept = preserved_ratio(original_text, fixed.bytes.decode("utf-8", errors="replace"))
-            if kept < 0.9:
-                # A fix must not cost existing content; the original revision stays in the file's history.
-                self._event(record, "correction_rejected", f"수정본이 기존 내용의 {round((1 - kept) * 100)}%를 지웠습니다 — 중단",
-                            kept_ratio=round(kept, 3))
-                return {"ok": False, "reason": "removed_content", "kept_ratio": round(kept, 3), "run_id": result.get("run_id")}
-        self._event(record, "correction_done", "새 리비전이 저장되었습니다(원본 리비전 보존)", run_id=result.get("run_id"))
-        return {"ok": True, "run_id": result.get("run_id"), "status": result.get("status")}
+        original = await asyncio.to_thread(manager.read_file, artifact["workspace_id"], artifact["file_id"], scope,
+                                           revision=artifact["original_revision"], max_bytes=20 * 1024 * 1024)
+        fixed = await asyncio.to_thread(manager.read_file, artifact["workspace_id"], staged_id, scope, max_bytes=20 * 1024 * 1024)
+        verdict = await asyncio.to_thread(integrity.check, artifact["kind"], original.bytes, fixed.bytes)
+        record["transaction"]["integrity"] = verdict
+        if not verdict["ok"]:
+            self._event(record, "correction_rejected", f"구조 검사 실패: {', '.join(verdict['failed'])} — 원본 유지",
+                        failed=verdict["failed"])
+            await self._discard(record, scope, "integrity_failed")
+            # R3.3 contract name kept: stop_reason "correction_removed_content"
+            return {"ok": False, "reason": "removed_content", "failed": verdict["failed"], "run_id": result.get("run_id")}
+        record["working"] = {"file_id": staged_id, "staged": True, "path": staged_path}
+        self._transition(record, "staged", "수정본이 구조 검사를 통과했습니다 — 재검증합니다", staged_hash=fixed.content_hash)
+        return {"ok": True, "run_id": result.get("run_id"), "status": result.get("status"), "staged": True}
+
+    async def _discard(self, record: Dict[str, Any], scope: Any, reason: str) -> None:
+        tx = record["transaction"]
+        staged_id = tx.get("staged_file_id")
+        if staged_id:
+            try:
+                await asyncio.to_thread(self.manager().delete_file, record["artifact"]["workspace_id"], staged_id, scope)
+            except Exception:  # noqa: BLE001 - a leftover staging copy is reported, never promoted
+                tx["cleanup"] = "failed"
+        record["working"] = {"file_id": record["artifact"]["file_id"], "staged": False}
+        live = await asyncio.to_thread(self.manager().get_file_metadata, record["artifact"]["workspace_id"],
+                                       record["artifact"]["file_id"], scope)
+        self._transition(record, "discarded", "수정본을 폐기했습니다 — 원본은 바뀌지 않았습니다", reason=reason,
+                         live_hash_after=live.content_hash,
+                         live_unchanged=live.content_hash == tx.get("live_hash_before"))
+
+    async def _resolve_transaction(self, record: Dict[str, Any], scope: Any) -> None:
+        """GO on the staged copy → atomic commit (expected hash = original); otherwise keep the original."""
+        from app.workspace.contracts import WorkspaceWriteRequest
+
+        if not record.get("working", {}).get("staged"):
+            return
+        artifact = record["artifact"]
+        manager = self.manager()
+        tx = record["transaction"]
+        first = record["iterations"][0]["verdict"] if record["iterations"] else None
+        if record.get("verdict") == "GO":
+            staged = await asyncio.to_thread(manager.read_file, artifact["workspace_id"], record["working"]["file_id"], scope,
+                                             max_bytes=20 * 1024 * 1024)
+            try:
+                written = await asyncio.to_thread(manager.write_file, artifact["workspace_id"], scope, WorkspaceWriteRequest(
+                    path=artifact["path"], content_base64=base64.b64encode(staged.bytes).decode("ascii"),
+                    expected_content_hash=tx.get("live_hash_before"), overwrite=True))
+            except Exception as exc:  # noqa: BLE001 - e.g. the user edited the file meanwhile
+                self._transition(record, "human_review", "원본이 그사이 바뀌어 자동 반영하지 않았습니다 — 검토가 필요합니다",
+                                 reason=f"commit_conflict:{getattr(exc, 'code', type(exc).__name__)}")
+                record["verdict"] = "UNVERIFIED"
+                record["stop_reason"] = "commit_conflict"
+                return
+            await self._delete_staged(record, scope)
+            record["working"] = {"file_id": artifact["file_id"], "staged": False}
+            self._transition(record, "committed", "검증된 수정본을 새 리비전으로 반영했습니다",
+                             committed_revision=written.revision, live_hash_after=written.content_hash,
+                             staged_hash=staged.content_hash)
+            return
+        improved = first == "NO_GO" and record.get("verdict") == "UNVERIFIED"
+        if improved:
+            self._transition(record, "human_review", "수정본이 나아졌지만 확인되지 않은 기준이 있어 반영하지 않았습니다 — 검토가 필요합니다",
+                             reason="required_check_unverified")
+            return
+        await self._discard(record, scope, f"verdict_{str(record.get('verdict')).lower()}")
+
+    async def _delete_staged(self, record: Dict[str, Any], scope: Any) -> None:
+        staged_id = record["transaction"].get("staged_file_id")
+        if staged_id:
+            try:
+                await asyncio.to_thread(self.manager().delete_file, record["artifact"]["workspace_id"], staged_id, scope)
+            except Exception:  # noqa: BLE001
+                record["transaction"]["cleanup"] = "failed"
 
 
 def preserved_ratio(original: str, fixed: str) -> float:
@@ -484,7 +645,7 @@ async def agent_corrector(task: Mapping[str, Any], scope: Any) -> Dict[str, Any]
     current = task.get("current_text") or ""
     body = (f"\n\n현재 파일 전체 내용:\n```\n{current}\n```\n" if current else "")
     message = (f"검증에서 `{task['path']}` 파일({task['kind']})이 아래 기준을 통과하지 못했습니다.\n{failures}{body}\n"
-               f"이 파일만 고쳐서 같은 경로 `{task['path']}`에 **파일 전체**를 다시 저장하세요(새 리비전, 원본은 보존). "
+               f"이 파일(검증용 작업 사본)만 고쳐서 같은 경로 `{task['path']}`에 **파일 전체**를 다시 저장하세요. "
                "기존의 제목·문단·표·목록은 한 줄도 지우지 말고 그대로 둔 채, 기준을 만족하는 데 필요한 부분만 추가하거나 고치세요. "
                "다른 파일은 만들거나 바꾸지 마세요. 사실을 지어내지 마세요.")
     request = AgentRunRequest(agent_id="general-agent", message=message, stream=False,

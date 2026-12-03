@@ -1124,7 +1124,8 @@ class TestWp05McpSandboxAndFilesystemIsolation:
 
 
 class TestWp05McpOnTheProductSurface:
-    def test_stdio_registration_fails_closed_without_spawning_a_process(self, stack):
+    def test_stdio_registration_respects_host_sandbox_capability(self, stack):
+        sandboxed = probe_sandbox(refresh=True).confines_reads
         response = httpx.post(
             f"{stack.url('agcore')}/api/v1/agent/workflows/mcp/servers",
             headers=stack.admin_headers(),
@@ -1138,15 +1139,19 @@ class TestWp05McpOnTheProductSurface:
             },
             timeout=60,
         )
-        assert response.status_code == 202, response.text[:400]
+        assert response.status_code == (201 if sandboxed else 202), response.text[:400]
         body = response.json()
-        assert body["state"] == "degraded"
-        assert "mcp_sandbox_unavailable" in body["error"]
+        if sandboxed:
+            assert body["state"] == "connected"
+            assert body["registered_tools"] == ["mcp.wp05apistdio.echo"]
+        else:
+            assert body["state"] == "degraded"
+            assert "mcp_sandbox_unavailable" in body["error"]
         listing = httpx.get(
             f"{stack.url('agcore')}/api/v1/agent/workflows/mcp/servers", headers=stack.admin_headers(), timeout=30
         ).json()
         entry = next(server for server in listing["servers"] if server["server_id"] == "wp05apistdio")
-        assert entry["registered_tools"] == 0
+        assert entry["registered_tools"] == int(sandboxed)
         assert entry["credential_configured"] is False
 
     def test_http_server_registration_discovery_and_call(self, stack, http_mcp):

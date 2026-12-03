@@ -44,8 +44,8 @@ def _text_index_state(index_status: Optional[str], index_error: Optional[str]) -
     status = (index_status or "").upper()
     if status == "SKIPPED":
         return "not_applicable"
-    if status == "READY":
-        return "ready"
+    if status in ("READY", "PARTIAL"):
+        return status.lower()
     if status in ("PENDING", "INDEXING"):
         return "pending"
     if status == "STALE":
@@ -97,6 +97,8 @@ def file_capabilities(
         # Listed from a browser folder whose content never reached the server (WP-06).
         caps["direct_read"] = "not_captured"
     if text_state == "not_applicable" and index_error:
+        caps["text_index_reason"] = index_error
+    if text_state == "partial" and index_error:
         caps["text_index_reason"] = index_error
     if text_state == "failed" and index_error:
         caps["text_index_error"] = index_error

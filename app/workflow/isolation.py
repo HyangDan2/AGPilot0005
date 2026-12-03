@@ -33,6 +33,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlsplit, urlunsplit
 
@@ -812,7 +813,22 @@ def _python_runtime_dirs(executable: str, resolved: str) -> List[str]:
             pass
     if resolved:
         bases.append(os.path.dirname(os.path.dirname(resolved)))
-    return [os.path.join(base, "lib") for base in bases if os.path.isdir(os.path.join(base, "lib"))]
+    runtime = [os.path.join(base, "lib") for base in bases if os.path.isdir(os.path.join(base, "lib"))]
+    if platform.system() == "Darwin":
+        # A framework launcher can resolve into Resources/Python.app. Expose the selected
+        # install's launcher directory, stdlib and binary, not the whole Frameworks tree.
+        for candidate in (resolved, *bases):
+            if not candidate:
+                continue
+            for version in Path(candidate).parents:
+                if version.parent.name == "Versions" and version.parent.parent.name == "Python.framework":
+                    runtime.extend(str(directory) for directory in (version / "bin", version / "lib")
+                                   if directory.is_dir())
+                    library = version / "Python"
+                    if library.is_file():
+                        runtime.append(str(library))
+                    break
+    return runtime
 
 
 def sandbox_read_paths(
@@ -1029,12 +1045,22 @@ def build_sandboxed_argv(
             else f'(allow file-read* (literal "{path}"))'
             for path in exposed
         )
-        # WO-R3.2: dyld and the interpreter read the root directory entry itself (not its
-        # contents); without it every child aborted (SIGABRT) before running a line. The
-        # private work directory is the child's cwd, so it must be readable as well as writable.
+        # Framework Python canonicalizes its launcher directory with realpath(). Permit
+        # metadata for the exact ancestors only. Content access still uses the filtered roots.
+        launcher = Path(executable).absolute()
+        resolved_launcher = launcher.resolve()
+        metadata = ""
+        if "Python.framework" in resolved_launcher.parts:
+            ancestors = list(dict.fromkeys((*launcher.parents, *resolved_launcher.parents)))
+            metadata = "".join(
+                f'(allow file-read-metadata (literal "{path}"))'
+                for path in ancestors if path != Path("/") and protected_overlap(str(path), blocked) is None
+            )
+        # dyld reads the root entry; the isolated work directory is the child's cwd.
         profile = (
             "(version 1)(deny default)(allow process-exec)(allow process-fork)"
             + '(allow file-read* (literal "/"))'
+            + metadata
             + reads
             + '(allow file-read* file-write* (subpath "' + work + '"))'
             + network

@@ -369,3 +369,23 @@ def test_index_status_summary_and_embedding_off(env):
     assert summary.ready == 1
     assert summary.embedder.available is False
     assert [mode.value for mode in summary.retrieval_modes] == ["keyword"]
+
+
+def test_chunk_limit_reports_partial_coverage_and_restores_ready_after_reindex(env):
+    env.settings.index_max_chunks_per_file = 2
+    file = env.manager.upload_file(env.workspace_id, env.scope, "limited.txt", [b"first\n\nsecond\n\nthird"])
+    env.indexer.run_pending()
+    status = env.manager.get_file_metadata(env.workspace_id, file.file_id, env.scope)
+    assert status.index_status is IndexState.PARTIAL
+    assert status.capabilities["text_index"] == "partial"
+    summary = env.indexer.status(env.workspace_id, env.scope)
+    assert summary.partial == 1 and summary.ready == 0
+    jobs = env.indexer.list_jobs(env.workspace_id, env.scope, file_id=file.file_id)
+    assert jobs[0].state is IndexState.PARTIAL and jobs[0].error_code == "chunk_limit"
+    assert jobs[0].coverage.model_dump() == {"indexed_chunks": 2, "extracted_chunks": 3}
+
+    env.settings.index_max_chunks_per_file = 4
+    env.indexer.reindex(env.workspace_id, env.scope, file.file_id)
+    env.indexer.run_pending()
+    assert env.manager.get_file_metadata(env.workspace_id, file.file_id, env.scope).index_status is IndexState.READY
+    assert env.store.count_chunks_for_file(file.file_id, file.revision) == 3

@@ -10,6 +10,12 @@ class AgentState(BaseModel):
     run_id: str
     session_id: Optional[str] = None
     conversation_id: Optional[str] = None
+    #: WO-R34 WP-01: archive position of this run's user turn ``{"key", "branch_id", "message_id"}``
+    archive_ref: Optional[Dict[str, Any]] = None
+    #: WO-R34 WP-05: context report (per-component tokens, archive/summary state, stage latencies)
+    context_report: Optional[Dict[str, Any]] = None
+    #: WO-R34 D3: content-first document mode for this run (candidate state, never client input)
+    content_first: Optional[Dict[str, Any]] = None
     service_id: Optional[str] = None
     owner_id: str = "default_user"
     tenant_id: str = "default_tenant"
@@ -71,6 +77,23 @@ class AgentState(BaseModel):
     shared_runtime: Optional[Any] = None
 
     model_config = {"arbitrary_types_allowed": True}
+
+    @property
+    def verification_partial_reasons(self) -> Dict[str, str]:
+        """Expose outstanding verification failures from the canonical write paths."""
+        verification = ((self.content_first or {}).get("result") or {}).get("verification") or {}
+        failures = set()
+        for trace in self.traces:
+            args = trace.arguments
+            target = args.get("output_path") or args.get("path") or args.get("file_id")
+            key = (trace.tool_name, str(args.get("workspace_id") or ""), str(target or trace.tool_call_id))
+            if trace.error_code == "artifact_verification_required":
+                failures.add(key)
+            elif trace.status == "completed":
+                failures.discard(key)
+        if failures or verification.get("verdict") in {"UNVERIFIED", "NO_GO"}:
+            return {"artifact_verification_required": "a candidate could not pass verification and was not saved"}
+        return {}
 
     @property
     def workspace_binding(self) -> Optional[ConversationWorkspace]:

@@ -53,3 +53,5 @@ class ModelReply(BaseModel):
     reasoning_length: int = 0
     stream_incomplete: bool = False
     model_label: Optional[str] = None
+    provider_id: Optional[str] = None
+    prompt_estimate: Optional[int] = None

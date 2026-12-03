@@ -211,3 +211,49 @@ def test_edit_operations_written_with_kind_or_sheet_bang_cell_are_accepted(offic
                 operations=[{"kind": "set_cell", "cell": "Sheet1!B1", "value": 5}])
     assert out["status"] == "ok", out
     assert load_workbook(io.BytesIO(_bytes(manager, ws, out["result"]["file_id"])))["Sheet1"]["B1"].value == 5
+
+
+@pytest.mark.asyncio
+async def test_agent_office_edit_verifies_candidate_before_publishing(office, monkeypatch):
+    from types import SimpleNamespace
+
+    from app.core.auth import current_execution_scope
+    from app.tools.registry import ToolRegistry
+    from app.workspace.tools import install_workspace_tools
+
+    manager, tools, workspace_id, engine, _ = office
+    scope = Scope()
+    original = _xlsx([["count", "formula"], [10, "=A2*2"]])
+    source = _upload(manager, workspace_id, "original.xlsx", original)
+    monkeypatch.setattr("app.workspace.runtime.get_runtime", lambda: SimpleNamespace(manager=manager, tools=tools))
+    registry = ToolRegistry()
+    install_workspace_tools(registry)
+    handler = registry.get_handler("workspace_update_document")
+    verdict = "NO_GO"
+
+    async def check_candidate(actual_scope, path, data):
+        assert actual_scope is scope
+        assert path == "revised.xlsx"
+        assert load_workbook(io.BytesIO(data)).active["A2"].value == 12
+        assert load_workbook(io.BytesIO(data)).active["B2"].value == "=A2*2"
+        assert not any(file.name == path for file in manager.list_files(workspace_id, scope))
+        return {"verdict": verdict}
+
+    monkeypatch.setattr(
+        "app.verification.service.get_verification_service",
+        lambda: SimpleNamespace(check_candidate=check_candidate),
+    )
+    token = current_execution_scope.set(scope)
+    try:
+        args = dict(workspace_id=workspace_id, path="original.xlsx", output_path="revised.xlsx",
+                    operations=[{"op": "set_cell", "sheet": "Sheet1", "cell": "A2", "value": 12}])
+        refused = await handler(**args)
+        assert refused["code"] == "artifact_verification_required" and refused["saved"] is False
+        assert _bytes(manager, workspace_id, source) == original
+        verdict = "GO"
+        result = (await handler(**args))["result"]
+        assert result["saved"] is True and result["verification"]["verdict"] == "GO"
+        assert _bytes(manager, workspace_id, source) == original
+        assert engine.deleted == ["d2", "d2"]
+    finally:
+        current_execution_scope.reset(token)
