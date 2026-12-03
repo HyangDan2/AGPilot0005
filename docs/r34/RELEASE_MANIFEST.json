@@ -1,18 +1,18 @@
 {
   "work_order": "WO-R34-FINAL-CLOSURE",
-  "as_of": "2026-12-03",
+  "as_of": "2026-12-04",
   "status": "HOLD",
   "repositories": {
     "AGCore": {
       "repo": "HyangDan2/AGPilot0005",
       "branch": "codex/wo-r34-sanitized",
-      "code_sha": "78de0dbedfdafa0ebbb92f1b31f8a5a270e40fb4",
+      "code_sha": "312b35f5b345f1a099aaa9ea9f443c4d153e8c34",
       "draft_pr": 12
     },
     "Gateway": {
       "repo": "HyangDan2/AGPilot0010",
       "branch": "feature/wo-r34",
-      "code_sha": "08f27ec36285535f9b51fd63105cd1dea9cf9e04",
+      "code_sha": "94088c5fd9531ad8a71f12a3e85bcf96fd566da6",
       "draft_pr": 7
     },
     "HD2AI": {
@@ -191,6 +191,84 @@
       "RAG": "PASS",
       "OCR": "PASS",
       "Office": "FAIL"
+    }
+  },
+  "recovery": {
+    "baseline_agcore_sha": "286915de08c3423031829f2deb3a694b047458d5",
+    "agcore_ci_pin": "312b35f5b345f1a099aaa9ea9f443c4d153e8c34",
+    "gateway_ci_run": "https://github.com/HyangDan2/AGPilot0010/actions/runs/47177939221",
+    "candidate_retrieval_integration": "NO_GO",
+    "candidate_span_validation": {
+      "hits": 23,
+      "n": 26,
+      "wilson_95": [
+        0.7102,
+        0.96
+      ],
+      "required": 0.95
+    },
+    "embedding_reference_sha": "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3",
+    "nano_embedding_digest_prefix": "ac6da0dfba84",
+    "offline_vision_reference_sha": "753c1752602b5e739af7a7fa6947a635051897a3",
+    "blind": {
+      "dataset_version": "r34-blind-01-v1.0.0",
+      "blind_a": {
+        "answerable": 218,
+        "unanswerable": 105
+      },
+      "blind_b": {
+        "answerable": 24,
+        "unanswerable": 15
+      },
+      "custody_verification": "pending",
+      "evaluation": "not_run"
+    },
+    "prior_hosted_ci_run": "https://github.com/HyangDan2/AGPilot0010/actions/runs/47174844288",
+    "archive_lineage_query": {
+      "rows": 501,
+      "baseline_ms": 155.75,
+      "candidate_ms": 1.12,
+      "hardware": "Mac local SQL",
+      "warm_assembly_median_ms": 1.44
+    },
+    "local_oracle": {
+      "model_revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+      "prompts": 177,
+      "tokens": 90512,
+      "schema_conforming": 0,
+      "status": "generation_contract_failed"
+    },
+    "memory_projection": {
+      "current_sources": 51,
+      "source_probes": 51,
+      "superseded_sources": 0,
+      "revision_cases": 8,
+      "reference_fact_exact": 11,
+      "reference_fact_n": 41,
+      "reference_decision_exact": 3,
+      "reference_decision_n": 10
+    },
+    "pi_focused_latest": {
+      "passed": 15
+    },
+    "offline_vision_transaction": {
+      "engine": "AGTools real Pi render and local Vision reference",
+      "office_format": "pptx",
+      "verdicts": [
+        "NO_GO",
+        "GO"
+      ],
+      "vision_calls": 4,
+      "pages_per_iteration": 2,
+      "original_revision_retained": true,
+      "final_revision": 2,
+      "scope": "isolated deterministic correction callback"
+    },
+    "hosted_status": {
+      "linux_x86_64_core_pass": 1156,
+      "linux_x86_64_pinned_pass": 239,
+      "linux_arm64_core_pass": 1159,
+      "portable_office_p5": "FAIL"
     }
   }
 }

@@ -110,3 +110,26 @@ The verified development split has 94 entries, including two revision records ou
 The same single index was queried across cutoffs. Gold-doc ranks improve with pool size while the gate removes some otherwise captured answers. The candidate pool still misses nine gold documents at hybrid @50. This is a local-hash diagnostic, not a semantic model score. Korean, English, mixed-script, paraphrase and cross-language strata are in the private output. Cross-language uses the frozen kind label; language strata are inferred from script. The independent blind, conflict/revision, reranking and multi-hop answer qualifications remain open.
 
 Use `tests/bench/r34_benchmark_build.py --corpus <dir> --set <dir> --dataset-sha256 <digest>` to verify the corpus and both split files. Run `r34_rag_eval.py` with the same arguments and store the output privately. `--ablation`, calibration and query-template comparisons require the dev split. The evaluator signs its corpus and split identity through the supplied SHA-256 and records the denominator.
+
+## Recovery Final · fixed Dev experiment
+
+The existing Dev partition is calibration 60 (54 answerable, five unanswerable, one revision) and validation 34 (26 answerable, seven unanswerable, one revision). The revision probes were recorded separately from the search denominator. The baseline Workspace index contains 98 documents and 645 real chunks. All 80 Dev answerable source spans had valid original bounds and a full-span match in at least one indexed chunk, with Unicode normalization and whitespace folding. This establishes coverage for the frozen span annotations; other corpora and equivalent partial-span evidence remain unmeasured.
+
+| Calibration recipe | Span hits @10 / @50 / @100 (54) | Gated span @10 | Unanswerable passed gate (5) |
+| --- | --- | --- | --- |
+| Lexical | 35 / 43 / 45 | 33 | 3 |
+| Qwen dense | 27 / 43 / 49 | 22 | 0 |
+| Baseline hybrid RRF | 38 / 44 / 47 | 35 | 2 |
+| Hybrid with documented query instruction | 40 / 47 / 49 | 38 | 3 |
+| Instruction with query normalization | 40 / 47 / 49 | 38 | 3 |
+| Title/section embedding prefix with instruction | 39 / 46 / 48 | 37 | 3 |
+
+The calibration ranking selected the query-instruction variant. Validation @100 spans were **23/26** in each of the existing and instructed hybrid variants (88.5%, Wilson 95% CI 71.0–96.0%). On the instructed variant, three queries missed the @100 pool, four had the exact span below @10, and three of the remaining 19 exact-span matches were refused. Sixteen of 26 retained the span at gated @10, up from 15/26. At the same operating point, two of seven unanswerable queries still passed the retrieval gate in both variants. This describes retrieval decisions. Answer abstention is a separate measurement.
+
+Candidate recall fell short of 95%. Six calibration recipes and both isolated index variants used the preregistered experiment allowance. Fusion tuning, reranking, and product retrieval integration stopped at the candidate gate. Query and answer text, row-level evidence and snapshots remain private. Frozen hold-out results remain separate.
+
+The Nano Q8_0 deployment used model digest prefix `ac6da0dfba84`; the official BF16 reference used revision `97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3`. Eleven synthetic inputs returned 1,024 dimensions, same-input cosine ≥0.99894, top-1 agreement 5/5 and top-3 overlap 15/15. Reference and Ollama token counts both totaled 243 on the short probe. Context-limit/EOS equivalence on longer inputs remains unverified. The live Pi QA Gateway profile supplied no query template. Candidate research used 82 document requests and 184 query requests over both variants (1,290 document vectors). Nano throughput in embedding-only mode was not measured. [Official model card](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B)
+
+### Answer-Oracle outcome
+
+The isolated Nano route produced seven responses before a timeout. The route's configured system-prompt override dropped the Oracle instruction, and zero outputs met the answer schema. The completed offline Qwen2.5-0.5B reference pass used 177 calibration prompts and 90,512 tokens. Its responses also failed the strict answer schema. The raw failures are preserved. These outcomes do not establish answer-level abstention, citation accuracy, or grounded-answer acceptance for the product model. The lexical and semantic stage attribution above remains valid as retrieval evidence.

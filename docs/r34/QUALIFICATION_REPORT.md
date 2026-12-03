@@ -26,3 +26,15 @@ Decision · **HOLD** · 2026-12-03
 | Zero unauthorized leakage, mutation, silent loss and open P0/P1 | Scoped checks passed in the tested cases. Cross-platform, live artifact and transfer qualification remain open. |
 
 [Evidence scope](evidence/README.md) · [Infrastructure](INFRASTRUCTURE_REALIGNMENT.md) · [Platform matrix](PLATFORM_MATRIX.md)
+
+## WO-R34-RECOVERY-FINAL
+
+**HOLD.** Engineering and research proceeded without waiting for the blind vault. No Blind item content entered the development process. Blind-A and Blind-B remain separately scoped. Independent evaluation requires custody restore, a frozen integrated candidate and the same test conditions for both Baseline and Candidate.
+
+- Retrieval · The real Qwen/Gateway experiment preserved full gold-span source coverage. The best fixed Validation pool contained 23/26 gold spans. The 95% candidate gate stayed closed, so the product ranking/embedding defaults were preserved. Retrieval-level and answer-level observations remain separate.
+- Memory · Explicit scoped supersession, transaction-safe historical lookup, indexed archive lineage and persist-before-public-completion were integrated. The annotated projection met 51/51 source availability and zero old sources among the eight revision cases. Actual local reference answers missed the fact and critical-decision thresholds.
+- Engineering · Office candidates are staged and verified before publication; unverified edits surface partial status and preserve existing bytes. Actual reference Vision inspected all three pages of the synthetic DOCX/PPTX samples. The fully deployed Vision chain and hosted Office qualification remain open.
+- Platforms · The prior recovery hosted run failed mandatory checks. Its x86_64 pinned integration suites passed 239 cases and Office P5 remained red. The latest runtime revision passed 41 focused local and 15 focused Pi cases. The revised hosted run uses the latest code pin.
+- Infrastructure · No operator route or deployment change. The Nano hosted generation test stopped on timeout, and existing Chat residency recovery was unverified following a system reboot. Cloud egress eligibility remains an explicit per-route prerequisite.
+
+[Current limitations](KNOWN_LIMITATIONS.md) · [Recovery candidate manifest](RELEASE_MANIFEST.json) · [Platform qualification](PLATFORM_MATRIX.md)

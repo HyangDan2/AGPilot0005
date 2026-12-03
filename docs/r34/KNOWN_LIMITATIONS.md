@@ -9,3 +9,9 @@
 | P1 | CC-05 | Qualified 100K uniform retrieval on Pi. Gemini-to-Canvas production-equivalent Nginx and provider timing breakdown remain open. |
 | P1 | CC-06 | The four historical pinned failures and OS-specific skips remain release criteria. Four-platform CI evidence is required. |
 | P1 | CC-07 | Release has open mandatory targets and remains HOLD. |
+
+## Recovery Final remaining blockers
+
+- Nano Chat readiness after its reboot and the existing external-transfer policy gate block production migration. Verify readiness before running further on-device inference tests.
+- The measured semantic candidate pool is below the 95% gate. Grounded and no-answer thresholds, ordinary long-horizon responses, and independent cohort qualification remain open.
+- Full hosted Office P5, real product Vision correction and Nginx-to-Canvas timing are unqualified. Latest macOS/Windows portability changes still need hosted confirmation.

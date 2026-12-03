@@ -99,3 +99,11 @@ return nothing; leakage target = 0.
 Session notes are bounded rows in the existing SQLite conversation archive. Writes and scope-local pruning are transactional. The key includes tenant, owner, service, conversation, workspace and branch. Existing endpoints default to the main branch and respect the verified workspace binding. A turn reads only the latest six notes. The former in-process notes had no persistent migration source.
 
 The existing archive incrementally indexes completed messages with FTS and migrates the existing archive once. Compacted conversations can surface bounded, cited excerpts from the current lineage with zero extra LLM calls. Wrapped excerpts are reference data. An older value may still appear in historical reference evidence; stale-value resolution and live answer fidelity remain acceptance gates.
+
+## Recovery Final · explicit session revisions
+
+The existing scoped session-note endpoint accepts optional `supersedes_id`. The archive atomically replaces the active note and preserves the old payload and successor link. The runtime reads the active projection. Authenticated callers can request history explicitly with `include_history`; the same tenant, owner, service, conversation, workspace and branch key applies. A missing, reused, stale or cross-scope predecessor returns a conflict. An explicit deletion preserves the existing removal semantics for the specified note.
+
+The frozen 500-turn fixture was also exercised with known source links as structured revision input. Its deterministic projection retained 51/51 current sources, excluded all eight superseded fact sources, and kept the 1,000 original messages. This test uses oracle annotations for fact identity and supersession. Natural-language extraction and 500-turn production answer acceptance remain unqualified. A separate local reference model evaluation supplied the projected records and measured exact answers.
+
+The real local reference model matched current values exactly on 11/41 fact probes, including 2/8 revised facts, and 3/10 decisions. It gave zero exact superseded values. These are answer scores under explicit oracle annotations and are below the release thresholds. The candidate also uses indexed parent lookups for the archive lineage and preserves REST write ordering with the terminal event.

@@ -11,3 +11,9 @@ Use the existing Gateway calls and route IDs. AGCore owns conversation archives,
 - Persist the exact release pins and device architecture. Reuse scoped auth, archive and workspace storage. Back up the state database before migration; rollback deploys the previous binaries and restores the compatible state snapshot only when reconciliation is required.
 
 Cloud rollout, optional Vision grants, and operating rollback procedures are listed in [the infrastructure record](INFRASTRUCTURE_REALIGNMENT.md). [Qualification gates](QUALIFICATION_REPORT.md)
+
+## Recovery Final handoff
+
+Session-note callers can send an explicit `supersedes_id` when replacing an existing note in the same scope. The default read returns the active projection. Use `include_history=true` only for an explicitly requested revision view and keep its results out of default prompt context. A stale replacement returns HTTP 409 and the caller may refresh the active entry.
+
+Artifact tool refusal surfaces through `partial_reasons.artifact_verification_required` on both REST and terminal SSE. The user-facing view should preserve actionability for unverified candidates and avoid reporting them as saved. Durable write paths, production Vision, and deployment remain in qualification. Retrieval defaults and index identity are unchanged in this recovery candidate.

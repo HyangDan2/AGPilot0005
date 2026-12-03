@@ -29,3 +29,9 @@ The PO reported an automatic cost block. Account billing configuration and per-r
 3. Drain in-flight local chat requests while the new route accepts already-approved inputs. Disable the Chat warm-up and probe paths under the authorized operator context. Unload the models using Ollama's residency controls. Confirm no client or boot action brings them back. Retain the original models and Ollama service.
 4. Apply the existing embedding profile and route grants, measure available capacity and use those results to set concurrency and batch admission. Check saturation, warm-up and restart recovery.
 5. Before Chat shutdown, restore only the changed policy bindings if needed and reconcile concurrent policy edits using the saved revision. After shutdown, report dependency outages and fail closed. Any decision to re-enable local Chat during rollback is a manual PO decision.
+
+## Recovery Final hardware observation
+
+The isolated Pi Gateway semantic run used the existing Nano route and returned 1,024-dimensional embeddings. It took 414.5 s for 266 requests across two Dev variants and query comparisons. The observed coexistence snapshot showed approximately 812 MiB available on Nano while both models were resident; this is a sample rather than a measured peak or dedicated-node throughput.
+
+The local-Qwen Oracle produced seven responses before a timeout. The Nano rebooted during the broader evaluation window and later Ollama reported no resident models. An attempt to restore the previous 4,096-context Chat residency timed out during llama-server loading. The reboot reason is unconfirmed. Further Nano inference was stopped, and there was no production route, systemd or deployment change. Validate existing Chat readiness before adding more Nano load. Route-by-route external-data authorization remains the cutover blocker.
