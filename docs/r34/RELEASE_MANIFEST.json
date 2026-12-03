@@ -6,7 +6,7 @@
     "AGCore": {
       "repo": "HyangDan2/AGPilot0005",
       "branch": "codex/wo-r34-sanitized",
-      "code_sha": "312b35f5b345f1a099aaa9ea9f443c4d153e8c34",
+      "code_sha": "bd315d873024c168f520cf0e76aeb89d23011286",
       "draft_pr": 12
     },
     "Gateway": {
@@ -268,7 +268,20 @@
       "linux_x86_64_core_pass": 1156,
       "linux_x86_64_pinned_pass": 239,
       "linux_arm64_core_pass": 1159,
-      "portable_office_p5": "FAIL"
+      "portable_office_p5": "FAIL",
+      "macos_arm64": "FAIL before targeted framework-metadata correction",
+      "overall": "FAIL",
+      "windows_core_pass": 1146,
+      "windows_agtools_pass": 188,
+      "windows_gateway_pass": 92,
+      "windows_pinned": "blocked by test-state isolation guard"
+    },
+    "mac_framework_targeted": {
+      "real_sandbox_launches": 2,
+      "focused_tests": 5
+    },
+    "post_hosted_state_and_archive_targeted": {
+      "focused_tests": 33
     }
   }
 }
