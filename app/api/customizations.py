@@ -275,14 +275,20 @@ class SessionNote(BaseModel):
     branch_id: str = Field(default="main", pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
     title: str = Field(min_length=1, max_length=200)
     body: str = Field(min_length=1, max_length=4000)
+    supersedes_id: Optional[str] = Field(default=None, min_length=1, max_length=200)
 
 
 @router.get("/memory/session")
 async def list_session(conversation_id: str = Query(...),
                        branch_id: str = Query("main", pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"),
-                       scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
-    notes = get_project_customizations().sessions.list(scoped_session_memory_key(scope, conversation_id, branch_id))
-    return {"entries": [note.as_dict() for note in notes]}
+                       scope: ExecutionScope = Depends(require_authenticated_caller),
+                       include_history: bool = Query(False)) -> Dict[str, Any]:
+    sessions = get_project_customizations().sessions
+    key = scoped_session_memory_key(scope, conversation_id, branch_id)
+    result = {"entries": [note.as_dict() for note in sessions.list(key)]}
+    if include_history:
+        result["history"] = sessions.history(key)
+    return result
 
 
 @router.post("/memory/session", status_code=201)
@@ -295,7 +301,15 @@ async def add_session(body: SessionNote, scope: ExecutionScope = Depends(require
     now = _now()
     note = MemoryEntry(id=f"ses-{uuid.uuid4().hex[:10]}", category="session", title=body.title, body=body.body,
                        source="user", created=now, updated=now, verified=False)
-    get_project_customizations().sessions.add(scoped_session_memory_key(scope, body.conversation_id, body.branch_id), note)
+    from app.runtime.conversation_archive import SyncError
+
+    try:
+        get_project_customizations().sessions.add(
+            scoped_session_memory_key(scope, body.conversation_id, body.branch_id), note,
+            supersedes_id=body.supersedes_id,
+        )
+    except SyncError as exc:
+        raise HTTPException(exc.status, detail={"code": exc.code}) from exc
     return {"entry": note.as_dict()}
 
 

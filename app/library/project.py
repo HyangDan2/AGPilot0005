@@ -200,17 +200,22 @@ class SessionMemory:
     def __init__(self, max_entries: int = 50) -> None:
         self.max_entries = max_entries
 
-    def add(self, key: SessionMemoryKey, entry: MemoryEntry) -> MemoryEntry:
+    def add(self, key: SessionMemoryKey, entry: MemoryEntry, *, supersedes_id: Optional[str] = None) -> MemoryEntry:
         from app.runtime.conversation_archive import archive
 
         entry.scope = "session"
-        archive().remember(key, entry.id, entry.as_dict(), self.max_entries)
+        archive().remember(key, entry.id, entry.as_dict(), self.max_entries, supersedes_id=supersedes_id)
         return entry
 
     def list(self, key: SessionMemoryKey, *, limit: int = -1) -> List[MemoryEntry]:
         from app.runtime.conversation_archive import archive
 
         return [MemoryEntry(**row) for row in archive().session_notes(key, limit)]
+
+    def history(self, key: SessionMemoryKey) -> List[Dict[str, Any]]:
+        from app.runtime.conversation_archive import archive
+
+        return archive().session_note_history(key)
 
     def delete(self, key: SessionMemoryKey, entry_id: str) -> bool:
         from app.runtime.conversation_archive import archive

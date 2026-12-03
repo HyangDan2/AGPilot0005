@@ -236,3 +236,31 @@ def test_folded_evidence_is_recalled_only_on_its_own_branch(store):
     assert "zebra-reference" in left["summary_block"]
     assert "zebra-reference" not in right["summary_block"]
     assert right["report"]["retrieved_archive_message_ids"] == []
+
+
+def test_explicit_session_note_revision_is_atomic_scoped_and_restart_safe(tmp_path):
+    path = tmp_path / "archive.sqlite"
+    archive = ca.ConversationArchive(path)
+    scope = ("tenant", "owner", "service", "conv", "ws", "main")
+    archive.remember(scope, "original", {"body": "value 3"}, 50)
+    archive.remember(scope, "edit-1", {"body": "value 8"}, 50, supersedes_id="original")
+
+    for index in range(len(scope)):
+        other = (*scope[:index], "different", *scope[index+1:])
+        with pytest.raises(ca.SyncError, match="session_memory_revision_conflict"):
+            archive.remember(other, "foreign-edit", {"body": "value 9"}, 50, supersedes_id="edit-1")
+        assert not archive.session_note_history(other)
+        assert not archive.session_notes(other)
+
+    with pytest.raises(ca.SyncError, match="session_memory_revision_conflict"):
+        archive.remember(scope, "stale", {"body": "value 5"}, 50, supersedes_id="original")
+    archive.remember(scope, "rollback", {"body": "value 3"}, 50, supersedes_id="edit-1")
+    archive = ca.ConversationArchive(path)
+    assert archive.session_notes(scope) == [{"body": "value 3"}]
+    assert archive.session_note_history(scope) == [
+        {"entry": {"body": "value 3"}, "superseded_by": "edit-1"},
+        {"entry": {"body": "value 8"}, "superseded_by": "rollback"},
+    ]
+    assert archive.forget(scope, "edit-1")
+    assert archive.session_notes(scope) == [{"body": "value 3"}]
+    assert archive.session_note_history(scope) == [{"entry": {"body": "value 3"}, "superseded_by": "edit-1"}]

@@ -61,6 +61,11 @@ CREATE TABLE IF NOT EXISTS session_memory(
   UNIQUE(tenant_id, owner_id, service_id, conversation_id, workspace_id, branch_id, entry_id));
 CREATE INDEX IF NOT EXISTS session_memory_recent ON session_memory(
   tenant_id, owner_id, service_id, conversation_id, workspace_id, branch_id, seq DESC);
+CREATE TABLE IF NOT EXISTS session_memory_revision(
+  tenant_id TEXT NOT NULL, owner_id TEXT NOT NULL, service_id TEXT NOT NULL,
+  conversation_id TEXT NOT NULL, workspace_id TEXT NOT NULL, branch_id TEXT NOT NULL,
+  entry_id TEXT NOT NULL, superseded_by TEXT NOT NULL, payload TEXT NOT NULL, replaced_at REAL NOT NULL,
+  PRIMARY KEY(tenant_id, owner_id, service_id, conversation_id, workspace_id, branch_id, entry_id));
 CREATE TABLE IF NOT EXISTS summary(
   cid INTEGER NOT NULL, branch_id TEXT NOT NULL, revision INTEGER NOT NULL, covers_from_seq INTEGER NOT NULL,
   covers_to_seq INTEGER NOT NULL, covers_to_message_id TEXT NOT NULL, fields_json TEXT NOT NULL,
@@ -137,9 +142,34 @@ class ConversationArchive:
         "tenant_id=? AND owner_id=? AND service_id=? AND conversation_id=? AND workspace_id=? AND branch_id=?"
     )
 
-    def remember(self, key: Sequence[str], entry_id: str, payload: Dict[str, Any], limit: int) -> None:
+    def remember(self, key: Sequence[str], entry_id: str, payload: Dict[str, Any], limit: int,
+                 *, supersedes_id: Optional[str] = None) -> None:
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
+            scope_key = (*key, entry_id)
+            if conn.execute(
+                f"SELECT 1 FROM session_memory_revision WHERE {self._MEMORY_SCOPE} AND entry_id=?",
+                scope_key,
+            ).fetchone() is not None:
+                raise SyncError("session_memory_revision_conflict")
+            if supersedes_id is not None:
+                previous_key = (*key, supersedes_id)
+                previous = conn.execute(
+                    f"SELECT payload FROM session_memory WHERE {self._MEMORY_SCOPE} AND entry_id=?",
+                    previous_key,
+                ).fetchone()
+                if previous is None or supersedes_id == entry_id or conn.execute(
+                    f"SELECT 1 FROM session_memory WHERE {self._MEMORY_SCOPE} AND entry_id=?",
+                    scope_key,
+                ).fetchone() is not None:
+                    raise SyncError("session_memory_revision_conflict")
+                conn.execute(
+                    "INSERT INTO session_memory_revision VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (*previous_key, entry_id, previous[0], time.time()),
+                )
+                conn.execute(
+                    f"DELETE FROM session_memory WHERE {self._MEMORY_SCOPE} AND entry_id=?", previous_key,
+                )
             conn.execute(
                 "INSERT INTO session_memory(tenant_id,owner_id,service_id,conversation_id,workspace_id,"
                 "branch_id,entry_id,payload) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(tenant_id,owner_id,"
@@ -160,11 +190,25 @@ class ConversationArchive:
             ).fetchall()
             return [json.loads(row[0]) for row in reversed(rows)]
 
+    def session_note_history(self, key: Sequence[str]) -> List[Dict[str, Any]]:
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                f"SELECT payload, superseded_by FROM session_memory_revision "
+                f"WHERE {self._MEMORY_SCOPE} ORDER BY replaced_at, entry_id",
+                key,
+            ).fetchall()
+        return [{"entry": json.loads(payload), "superseded_by": head} for payload, head in rows]
+
     def forget(self, key: Sequence[str], entry_id: str) -> bool:
         with closing(self._connect()) as conn, conn:
-            return conn.execute(
-                f"DELETE FROM session_memory WHERE {self._MEMORY_SCOPE} AND entry_id=?", (*key, entry_id)
-            ).rowcount > 0
+            conn.execute("BEGIN IMMEDIATE")
+            live = conn.execute(
+                f"DELETE FROM session_memory WHERE {self._MEMORY_SCOPE} AND entry_id=?", (*key, entry_id),
+            ).rowcount
+            historical = conn.execute(
+                f"DELETE FROM session_memory_revision WHERE {self._MEMORY_SCOPE} AND entry_id=?", (*key, entry_id),
+            ).rowcount
+            return bool(live or historical)
 
     # ------------------------------------------------------------------ scope
     def _cid(self, conn: sqlite3.Connection, key: Sequence[str], *, create: bool) -> Optional[int]:
