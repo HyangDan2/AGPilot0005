@@ -127,3 +127,7 @@ Defects found by the live run and fixed before the numbers above (all reproduced
    the failure reason; it now records the terminal frame and the artifact outcome.
 
 Not measured here: the nginx `/admin/agcore/` hop (§4 last row) — the QA stack has no nginx; stays open.
+
+## Gemini adapter smoke
+
+Using synthetic input over the existing Gateway Runtime, Gemini text SSE first content was 1,381 ms with completion at 1,433 ms. The tool stream first delta was 1,245 ms with completion at 1,246 ms. The unary structured-response schema passed. The first tool call with low reasoning and 96 output tokens exhausted its output budget. The successful streams used reasoning off and a 512-token cap. These are individual adapter-plus-provider samples, with neither a product p95 nor a Nginx Canvas measure. Existing NVIDIA and local route evidence stays at its original pins.

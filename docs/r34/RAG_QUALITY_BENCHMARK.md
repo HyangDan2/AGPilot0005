@@ -96,3 +96,17 @@ LAN Ollama host has only chat models. A real semantic embedder needs one of:
 
 Without a decision, R3.4 ships with lexical+hash retrieval in **explicit degraded mode** and the
 paraphrase/cross-lingual targets are expected to be HOLD.
+
+## Codex closure diagnostics
+
+The verified development split has 94 entries, including two revision records outside the historical retrieval denominator. The established denominator remains 80 retrieval and 12 no-answer cases. The hold-out contains 168 entries, including ten revision records outside that denominator. None of these hold-out records tuned this candidate. Document-level gold coverage in the development ablation is 80/80; this does not establish chunk/span-level coverage.
+
+| Local-hash dev leg | Ungated hits @10/@20/@50 of 80 | Gated hits @10/@20/@50 of 80 | Gated no-answer @10 of 12 |
+| --- | --- | --- | --- |
+| Keyword | 59 / 66 / 69 | 53 / 61 / 64 | 7 |
+| Vector | 48 / 51 / 61 | 39 / 42 / 51 | 11 |
+| Hybrid | 62 / 66 / 71 | 53 / 58 / 63 | 7 |
+
+The same single index was queried across cutoffs. Gold-doc ranks improve with pool size while the gate removes some otherwise captured answers. The candidate pool still misses nine gold documents at hybrid @50. This is a local-hash diagnostic, not a semantic model score. Korean, English, mixed-script, paraphrase and cross-language strata are in the private output. Cross-language uses the frozen kind label; language strata are inferred from script. The independent blind, conflict/revision, reranking and multi-hop answer qualifications remain open.
+
+Use `tests/bench/r34_benchmark_build.py --corpus <dir> --set <dir> --dataset-sha256 <digest>` to verify the corpus and both split files. Run `r34_rag_eval.py` with the same arguments and store the output privately. `--ablation`, calibration and query-template comparisons require the dev split. The evaluator signs its corpus and split identity through the supplied SHA-256 and records the denominator.

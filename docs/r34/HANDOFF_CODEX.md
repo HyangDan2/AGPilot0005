@@ -232,3 +232,7 @@ verbatim, and a copy of this file. **Do not upload it anywhere public.**
 * Changing `find_file_by_name` (already index-backed) — reverted.
 * A separate vector DB, memory engine, RAG engine or canvas engine — out of scope.
 * Treating `OLLAMA_MAX_LOADED_MODELS=2` as proof of co-residency — residency must be shown by `/api/ps` and the scheduler log.
+
+## Codex takeover · 2026-12-03
+
+The PO authorized takeover; the final closure work order is in the private package `wo/WO-R34-FINAL-CLOSURE.md`. The provider realignment decision in that document supersedes the earlier coexistence/HOLD design above. Original source references in this handoff remain historical. [Current infrastructure and cutover gate](INFRASTRUCTURE_REALIGNMENT.md) · [Qualification](QUALIFICATION_REPORT.md) · [Manifest](RELEASE_MANIFEST.json)

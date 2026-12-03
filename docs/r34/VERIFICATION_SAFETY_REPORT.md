@@ -80,3 +80,11 @@ Office/HTML autonomous correction runs on the live route (md, html, docx, xlsx, 
 staged fix → integrity → commit; plus negative cases: corrector deletes a table (discarded, live hash
 unchanged), vision route down (UNVERIFIED), concurrent user edit (human_review), 30-page document
 (all_pages coverage in batches).
+
+## Automatic candidate preflight
+
+The runtime uses the staged artifact type to determine applicability. The absence of a renderer, an approved Vision service binding or a verified result is represented as UNVERIFIED. General chat has no new classification or verification model call. Basic text/JSON/CSV use deterministic checks. For layout-sensitive formats, configured service grants permit the existing capture-and-judge flow. Grant source is the trusted Library rule `verification.autonomous_vision_services`.
+
+The ordinary validated Workspace creation tools and the Workflow workspace-write bridge check the candidate before promotion. Office bytes are generated once and staged in memory before the existing atomic save. An authenticated writable Workspace is required before any external verification. A failed candidate is not promoted, outstanding verified-content hashes are checked on overwrite, and read-back stays a separate integrity check. Required visual passes on incomplete page coverage cannot yield GO. Scope checks include service identity for stored evidence and run reads.
+
+The existing explicit correction transaction remains available. Complete automatic correction and re-verification across all Workflow output transports, and real Vision output in the automatic preflight, need separate live evidence.

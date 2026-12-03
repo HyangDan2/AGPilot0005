@@ -93,3 +93,9 @@ return nothing; leakage target = 0.
 | read-after-write (next turn sees update) | yes (no cache) | yes (100 %) |
 | peak RAM, 10K entries | n/a | ≤ 64 MB above process baseline |
 | Long-horizon Fact Recall / Critical Decision Recall | measured Stage E | ≥ 95 % / 100 % |
+
+## Session notes and archive recovery
+
+Session notes are bounded rows in the existing SQLite conversation archive. Writes and scope-local pruning are transactional. The key includes tenant, owner, service, conversation, workspace and branch. Existing endpoints default to the main branch and respect the verified workspace binding. A turn reads only the latest six notes. The former in-process notes had no persistent migration source.
+
+The existing archive incrementally indexes completed messages with FTS and migrates the existing archive once. Compacted conversations can surface bounded, cited excerpts from the current lineage with zero extra LLM calls. Wrapped excerpts are reference data. An older value may still appear in historical reference evidence; stale-value resolution and live answer fidelity remain acceptance gates.

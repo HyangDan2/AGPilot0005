@@ -150,3 +150,7 @@ canvas_first_delta_ms, e2e_ms`, plus `extra_llm_calls`.
 
 Per-turn body ≤ 1 MiB (nginx), message ≤ 256 KiB stored, backfill ≤ 64 messages/request, conversations
 per owner and archive bytes per owner configurable with explicit 413/quota errors.
+
+## Provider reconciliation
+
+A Gateway limit snapshot carries the selected provider/model identity. The runtime uses that pair for context calibration, so changing a route from local to a Gemini-backed custom provider starts a separate EMA. Actual call records carry the provider/model that fulfilled the request, its estimate for the injected prompt and tool schema, and the provider usage when returned. Fallback usage updates the actual model's EMA. Missing provider usage is absence of reconciliation evidence, especially for streams that do not report token counts. The evidence report carries numeric usage and model identity without prompt content.
