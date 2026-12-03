@@ -166,3 +166,27 @@ def test_xlsx_integrity_refuses_formula_to_value():
 def test_unparseable_staged_file_is_never_committed():
     result = integrity.check("docx", _docx(["가"], 0), b"not a zip")
     assert not result["ok"] and result["failed"] == ["parse"]
+
+
+def test_candidate_gate_requires_vision_grant_and_never_stores_preview(md):
+    from types import SimpleNamespace
+    from pathlib import Path
+
+    scope = SimpleNamespace(authenticated=True, service_id=md.scope.service_id)
+    calls = []
+
+    async def capture(*args):
+        calls.append("render")
+        return await capture_ok(pages=1, checks=MD_CHECKS)(*args)
+
+    svc = service(md, capture=capture, judge=judge_with(lambda candidate: "pass"))
+    first = asyncio.run(svc.check_candidate(scope, "proposal.html", b"<p>Preview</p>"))
+    assert first == {"verdict": "UNVERIFIED", "reason": "vision_grant_unavailable"}
+    assert not calls
+
+    svc._rules = lambda key, default: [scope.service_id] if key == "verification.autonomous_vision_services" else default
+    allowed = asyncio.run(svc.check_candidate(scope, "proposal.html", b"<p>Preview</p>"))
+    assert allowed["verdict"] == "GO" and allowed["vision"]["used"]
+    assert calls == ["render"]
+    assert not list(Path(md.root).glob("vrf_*"))
+    assert asyncio.run(svc.check_candidate(scope, "values.json", b"{oops"))["verdict"] == "NO_GO"

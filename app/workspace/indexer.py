@@ -16,6 +16,7 @@ from app.workspace.contracts import (
     EmbedderStatus,
     IndexJob,
     IndexState,
+    IndexCoverage,
     IndexSummary,
     SearchMode,
 )
@@ -192,13 +193,14 @@ class WorkspaceIndexer:
         # Content-hash dedup: identical revision already indexed.
         existing_chunks = self.store.count_chunks_for_file(file_id, revision)
         if (
-            existing_chunks > 0
+            0 < existing_chunks < self.settings.index_max_chunks_per_file
+            and file_record.get("index_status") == IndexState.READY.value
             and not int(job.get("force") or 0)
             and file_record.get("content_hash")
             and file_record.get("content_hash") == job.get("content_hash", file_record.get("content_hash"))
         ):
-            if self.store.finish_job(job["job_id"], IndexState.READY.value, at=at):
-                self._mark_status(job, IndexState.READY, at=at)
+            self.store.finish_index(job["job_id"], IndexState.READY.value, at=at,
+                                    error_code=file_record.get("index_error"), error_detail=None)
             return
 
         if not self._mark_status(job, IndexState.INDEXING, at=at):
@@ -256,17 +258,19 @@ class WorkspaceIndexer:
             if self.embedder is not None:
                 embedding_error = self._embed_chunks(workspace_id, file_id, revision, chunk_rows, reusable)
 
-            finished = self.clock()
-            if not self.store.finish_job(job["job_id"], IndexState.READY.value, at=finished, error_code=embedding_error):
-                return
-            if not self._mark_status(job, IndexState.READY, error=embedding_error, at=finished):
+            coverage = IndexCoverage(indexed_chunks=len(chunk_rows), extracted_chunks=len(result.chunks))
+            partial = coverage.indexed_chunks < coverage.extracted_chunks
+            state = IndexState.PARTIAL if partial else IndexState.READY
+            if not self.store.finish_index(
+                job["job_id"], state.value, at=self.clock(),
+                error_code="chunk_limit" if partial else embedding_error,
+                error_detail=coverage.model_dump_json(),
+            ):
                 return
             self.manager._emit(
-                workspace_id,
-                file_id,
-                "index.status_changed",
-                revision,
-                {"state": "READY", "chunks": len(chunk_rows), "embedding_error": embedding_error},
+                workspace_id, file_id, "index.status_changed", revision,
+                {"state": state.value, "chunks": coverage.indexed_chunks,
+                 "coverage": coverage.model_dump(), "embedding_error": embedding_error},
             )
         except ExtractionError as exc:
             from app.workspace.capabilities import NOT_APPLICABLE_CODES
@@ -452,6 +456,7 @@ class WorkspaceIndexer:
             workspace_id=workspace_id,
             files_total=sum(counts.values()),
             ready=counts.get(IndexState.READY.value, 0),
+            partial=counts.get(IndexState.PARTIAL.value, 0),
             indexing=counts.get(IndexState.INDEXING.value, 0),
             pending=counts.get(IndexState.PENDING.value, 0),
             failed=counts.get(IndexState.FAILED.value, 0),
@@ -465,12 +470,20 @@ class WorkspaceIndexer:
 
     @staticmethod
     def _job_view(row: Dict[str, Any]) -> IndexJob:
+        coverage = None
+        detail = row.get("error_detail")
+        if detail and row["state"] in (IndexState.READY.value, IndexState.PARTIAL.value):
+            try:
+                coverage = IndexCoverage.model_validate_json(detail)
+            except ValueError:
+                pass
         return IndexJob(
             job_id=row["job_id"],
             workspace_id=row["workspace_id"],
             file_id=row["file_id"],
             file_revision=int(row["file_revision"]),
             state=IndexState(row["state"]),
+            coverage=coverage,
             attempts=int(row.get("attempts") or 0),
             max_attempts=int(row.get("max_attempts") or 3),
             error_code=row.get("error_code"),

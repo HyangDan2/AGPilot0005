@@ -22,6 +22,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import csv
+import hashlib
+import io
 import json
 import os
 import threading
@@ -38,7 +41,7 @@ VERDICTS = ("GO", "NO_GO", "UNVERIFIED", "NOT_APPLICABLE")
 _FIDELITY_OK = {"layout", "export", "viewport"}
 _KINDS = {".pdf": "pdf", ".docx": "docx", ".xlsx": "xlsx", ".pptx": "pptx", ".md": "markdown", ".markdown": "markdown",
           ".html": "html", ".htm": "html", ".txt": "text", ".png": "image", ".jpg": "image", ".jpeg": "image",
-          ".webp": "image", ".gif": "image"}
+          ".webp": "image", ".gif": "image", ".csv": "csv", ".json": "json"}
 
 Capture = Callable[[bytes, str, Dict[str, Any], Any], Awaitable[Dict[str, Any]]]
 Judge = Callable[[List[Dict[str, Any]], List[Dict[str, Any]], int, Any], Awaitable[Dict[str, Any]]]
@@ -50,6 +53,11 @@ class VerificationError(RuntimeError):
         self.code = code
         self.status = status
         super().__init__(f"{code}: {detail}" if detail else code)
+
+
+def artifact_verification_applies(path: str) -> bool:
+    """Applicability is determined by the staged artifact, independently of renderer availability."""
+    return kind_of(path) != "unknown"
 
 
 def kind_of(name: str) -> str:
@@ -131,6 +139,12 @@ class VerificationService:
         tmp.write_text(json.dumps(record, ensure_ascii=False, indent=1), encoding="utf-8")
         os.replace(tmp, path)
 
+    @staticmethod
+    def _same_scope(record: Mapping[str, Any], scope: Any) -> bool:
+        saved = record.get("scope") or {}
+        return all(saved.get(key) == str(getattr(scope, key, "") or "")
+                   for key in ("tenant_id", "owner_id", "service_id"))
+
     def load(self, run_id: str, scope: Any) -> Dict[str, Any]:
         if not run_id.startswith("vrf_") or "/" in run_id or ".." in run_id:
             raise VerificationError("verification_not_found", run_id, status=404)
@@ -138,9 +152,7 @@ class VerificationService:
         if not path.is_file():
             raise VerificationError("verification_not_found", run_id, status=404)
         record = json.loads(path.read_text(encoding="utf-8"))
-        owner = record.get("scope") or {}
-        if (owner.get("tenant_id"), owner.get("owner_id")) != (str(getattr(scope, "tenant_id", "") or ""),
-                                                              str(getattr(scope, "owner_id", "") or "")):
+        if not self._same_scope(record, scope):
             raise VerificationError("verification_not_found", run_id, status=404)
         return record
 
@@ -162,9 +174,7 @@ class VerificationService:
                 record = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 continue
-            owner = record.get("scope") or {}
-            if (owner.get("tenant_id"), owner.get("owner_id")) != (str(getattr(scope, "tenant_id", "") or ""),
-                                                                  str(getattr(scope, "owner_id", "") or "")):
+            if not self._same_scope(record, scope):
                 continue
             if workspace_id and record.get("artifact", {}).get("workspace_id") != workspace_id:
                 continue
@@ -286,9 +296,56 @@ class VerificationService:
         evidence_artifact = {"file_id": working["file_id"], "revision": content.revision,
                              "content_hash": content.content_hash, "name": artifact["name"],
                              "staged": bool(working.get("staged"))}
-        self._event(record, "artifact_resolved", f"{artifact['name']} r{content.revision}", iteration=index,
-                    revision=content.revision, content_hash=content.content_hash)
-        captured = await self._capture(content.bytes, artifact["name"], record["limits"], scope)
+        return await self._inspect_bytes(record, scope, index, evidence_artifact, content.bytes, keep_images=True)
+
+    async def check_candidate(self, scope: Any, path: str, data: bytes) -> Dict[str, Any]:
+        """Verify staged bytes without writing the candidate or making a revision visible."""
+        kind = kind_of(path)
+        if kind == "unknown":
+            return {"verdict": "NOT_APPLICABLE"}
+        frozen = freeze_criteria(kind)
+        required = [item for item in frozen["criteria"] if item.get("required", True)]
+        sha256 = "sha256:" + hashlib.sha256(data).hexdigest()
+        if kind in ("markdown", "text", "csv", "json"):
+            try:
+                text = data.decode("utf-8")
+                if kind == "json":
+                    json.loads(text)
+                elif kind == "csv":
+                    for _ in csv.reader(io.StringIO(text), strict=True):
+                        pass
+                ok = bool(text.strip())
+            except (UnicodeError, ValueError, csv.Error):
+                ok = False
+            return {"verdict": "GO" if ok else "NO_GO", "method": "structure", "content_hash": sha256}
+        if not getattr(scope, "authenticated", False):
+            return {"verdict": "UNVERIFIED", "reason": "scope_unavailable"}
+        if any(item["method"] == "vision" for item in required):
+            # Use the existing Library policy to bind automatic outbound Vision to approved services.
+            granted = self.rule("verification.autonomous_vision_services", [])
+            if not isinstance(granted, (list, tuple)) or scope.service_id not in granted:
+                return {"verdict": "UNVERIFIED", "reason": "vision_grant_unavailable"}
+        limits = {
+            "max_pages": int(self.rule("verification.max_render_pages", 12) or 12),
+            "max_px": int(self.rule("verification.max_image_px", 1600) or 1600),
+        }
+        record = {"run_id": f"vrf_{uuid.uuid4().hex[:16]}", "artifact": {"name": PurePosixPath(path).name},
+                  "criteria": required, "timeline": [], "limits": limits}
+        try:
+            async with asyncio.timeout(float(self.rule("verification.timeout_seconds", 300) or 300)):
+                outcome = await self._inspect_bytes(
+                    record, scope, 1, {"revision": 0, "content_hash": sha256}, data, keep_images=False,
+                )
+        except Exception as exc:  # cancelled runs still propagate asyncio.CancelledError
+            return {"verdict": "UNVERIFIED", "reason": type(exc).__name__}
+        return {"verdict": outcome["verdict"], "coverage": outcome["coverage"],
+                "content_hash": sha256, "vision": outcome["vision"], "criteria_checksum": frozen["checksum"]}
+
+    async def _inspect_bytes(self, record, scope, index, evidence_artifact, data, *, keep_images):
+        artifact = record["artifact"]
+        self._event(record, "artifact_resolved", f"{artifact['name']} r{evidence_artifact['revision']}", iteration=index,
+                    revision=evidence_artifact["revision"], content_hash=evidence_artifact["content_hash"])
+        captured = await self._capture(data, artifact["name"], record["limits"], scope)
         checks = {item["id"]: item for item in captured.get("checks") or []}
         self._event(record, "deterministic_checks", f"파일 검사 {len(checks)}개", iteration=index,
                     failed=[k for k, v in checks.items() if v.get("status") == "fail"])
@@ -296,16 +353,16 @@ class VerificationService:
         for page in captured.get("pages") or []:
             image = page.get("png_base64")
             file_name = f"i{index}-p{page['page']}.png"
-            if image:
+            if image and keep_images:
                 (self.root / record["run_id"]).mkdir(parents=True, exist_ok=True)
                 (self.root / record["run_id"] / file_name).write_bytes(base64.b64decode(image))
             pages.append({"page": page["page"], "width": page.get("width"), "height": page.get("height"),
-                          "sha256": page.get("sha256"), "image": file_name if image else None})
+                          "sha256": page.get("sha256"), "image": file_name if image and keep_images else None})
         render = {key: captured.get(key) for key in ("render_mode", "fidelity", "renderer", "page_count",
                                                        "captured_pages", "truncated", "limitation", "source_sha256")}
         self._event(record, "rendered", f"{render.get('render_mode')} · {len(pages)}쪽 캡처", iteration=index,
                     fidelity=render.get("fidelity"))
-        if render.get("source_sha256") and content.content_hash and render["source_sha256"] != content.content_hash:
+        if render.get("source_sha256") and render["source_sha256"] != evidence_artifact["content_hash"]:
             render["hash_mismatch"] = True  # capture must be of exactly this revision
         vision_criteria = [c for c in record["criteria"] if c.get("method") == "vision"]
         vision: Dict[str, Any] = {"used": False}
@@ -333,9 +390,9 @@ class VerificationService:
         if coverage["mode"] == "selected_pages" and vision.get("available"):
             # WO-R34 WP-06: pages beyond the budget were not seen — a visual pass cannot stand for them
             for item in results:
-                if item.get("method") == "vision" and item["status"] == "pass" and item.get("type") != "content":
+                if item.get("method") == "vision" and item["status"] == "pass":
                     item.update(status="unverified", evidence=f"{len(pages)}/{total_pages}쪽만 확인: " + str(item.get("evidence", ""))[:300])
-        verdict = aggregate(results)
+        verdict = "UNVERIFIED" if render.get("hash_mismatch") else aggregate(results)
         self._event(record, "iteration_verdict", f"{index}차 판정 {verdict}", iteration=index, verdict=verdict)
         return {"iteration": index, "artifact": evidence_artifact, "render": render, "coverage": coverage, "pages": pages,
                 "checks": list(checks.values()), "vision": {k: v for k, v in vision.items() if k != "pages"},
@@ -406,6 +463,10 @@ class VerificationService:
             return {**base, "status": "fail", "source": "vision", "pages": [item["page"] for item in fails],
                     "evidence": "; ".join(f"p{item['page']}: {item['evidence']}" for item in fails)[:500]}
         if passes:
+            total_pages = int(render.get("page_count") or 0)
+            seen = {item["page"] for item in verdicts if item["verdict"] in ("pass", "not_applicable")}
+            if total_pages and not set(range(1, total_pages + 1)).issubset(seen):
+                return {**base, "status": "unverified", "source": "vision", "evidence": "일부 페이지의 판정이 없습니다"}
             return {**base, "status": "pass", "source": "vision", "pages": [item["page"] for item in passes],
                     "evidence": "; ".join(f"p{item['page']}: {item['evidence']}" for item in passes[:3])[:500]}
         if verdicts and all(item["verdict"] == "not_applicable" for item in verdicts):

@@ -89,6 +89,7 @@ class IndexState(str, Enum):
     PENDING = "PENDING"
     INDEXING = "INDEXING"
     READY = "READY"
+    PARTIAL = "PARTIAL"
     FAILED = "FAILED"
     STALE = "STALE"
     CANCELLED = "CANCELLED"
@@ -529,6 +530,11 @@ class WorkspaceWatchStatus(BaseModel):
 # --------------------------------------------------------------------------------------
 
 
+class IndexCoverage(BaseModel):
+    indexed_chunks: int
+    extracted_chunks: int
+
+
 class IndexJob(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -537,6 +543,7 @@ class IndexJob(BaseModel):
     file_id: str
     file_revision: int
     state: IndexState
+    coverage: Optional[IndexCoverage] = None
     attempts: int = 0
     max_attempts: int = 3
     error_code: Optional[str] = None
@@ -558,6 +565,7 @@ class IndexSummary(BaseModel):
     workspace_id: str
     files_total: int = 0
     ready: int = 0
+    partial: int = 0
     indexing: int = 0
     pending: int = 0
     failed: int = 0

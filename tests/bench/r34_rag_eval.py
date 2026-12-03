@@ -16,6 +16,8 @@ Answer-level metrics (grounded answer, citation accuracy) are measured by the li
 from __future__ import annotations
 
 import argparse
+from collections import Counter
+from functools import lru_cache
 import json
 import statistics
 import sys
@@ -26,6 +28,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from r34_baseline_local import pct, workspace_env  # noqa: E402
+from r34_benchmark_build import verify_dataset  # noqa: E402
 
 RETRIEVAL_KINDS = ("answerable", "paraphrase", "cross_lingual")
 
@@ -34,6 +37,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--corpus", required=True)
     parser.add_argument("--set", required=True)
+    parser.add_argument("--dataset-sha256", required=True)
+    parser.add_argument("--ablation", action="store_true", help="dev-only rank and candidate coverage diagnostics")
     parser.add_argument("--split", choices=("dev", "holdout", "all"), default="dev")
     parser.add_argument("--mode", default="hybrid")
     parser.add_argument("--embedding", default="local")
@@ -52,10 +57,16 @@ def main():
     from app.workspace.contracts import SearchMode, WorkspaceWriteRequest
 
     corpus, qset = Path(args.corpus), Path(args.set)
+    dataset_sha256 = verify_dataset(corpus, qset, args.dataset_sha256)
+    if args.split != "dev" and (args.ablation or args.calibrate or args.query_templates):
+        parser.error("ranking ablation, calibration and query-template comparison are dev-only")
     meta = json.loads((qset / "split.json").read_text(encoding="utf-8"))
     wanted = set(meta["split"]["dev"] + meta["split"]["holdout"]) if args.split == "all" else set(meta["split"][args.split])
     items = [json.loads(line) for line in (qset / "queries.jsonl").read_text(encoding="utf-8").splitlines() if line]
-    items = [i for i in items if i["id"] in wanted and i["kind"] in (*RETRIEVAL_KINDS, "no_answer")]
+    selected = [i for i in items if i["id"] in wanted]
+    if len(selected) != len(wanted) or len({i["id"] for i in selected}) != len(wanted):
+        raise ValueError("split and query IDs do not match")
+    items = [i for i in selected if i["kind"] in (*RETRIEVAL_KINDS, "no_answer")]
     with tempfile.TemporaryDirectory() as tmp:
         overrides = {"embedding_provider": args.embedding}
         if args.embedding == "gateway":
@@ -67,6 +78,14 @@ def main():
         if args.embedding != "local" and not getattr(env.embedder, "semantic", False):
             raise SystemExit(f"embedder is not semantic: {getattr(env.embedder, 'index_key', None)} "
                              f"({getattr(env.embedder, 'unavailable_reason', '')})")
+        if args.ablation:
+            embed_query = env.embedder.embed_query
+
+            @lru_cache(maxsize=len(items))
+            def cached_query(text, template):
+                return embed_query(text)
+
+            env.embedder.embed_query = lambda text: cached_query(text, getattr(env.embedder, "query_template", None))
         if args.calibrate:
             args.min_coverage, args.min_similarity = 0.0, -1.0
         if args.min_coverage is not None:
@@ -84,15 +103,6 @@ def main():
             pass
         index_s = round(time.perf_counter() - started, 1)
         embed_first = dict(getattr(env.indexer, "embedding_stats", {}))
-        # unchanged chunks must not be re-embedded: edit one file (append a paragraph) and re-index
-        first_doc = sorted(corpus.rglob("*.md"))[0]
-        env.manager.write_file(ws, env.scope, WorkspaceWriteRequest(
-            path=str(first_doc.relative_to(corpus)), content=first_doc.read_text(encoding="utf-8") + "\n\n추가 문단: 재색인 확인.\n",
-            overwrite=True))
-        while env.indexer.run_pending(limit=50, workspace_id=ws):
-            pass
-        embed_after = dict(getattr(env.indexer, "embedding_stats", {}))
-        reembed = {"initial": embed_first, "after_one_file_edit": {k: embed_after.get(k, 0) - embed_first.get(k, 0) for k in embed_after}}
         def run_queries(mode):
             rows, timings, response = [], [], None
             for item in items:
@@ -131,7 +141,19 @@ def main():
         mode = SearchMode(args.mode)
         rows, timings, response = run_queries(mode)
         degraded = getattr(response, "degraded", None)
-    out = {"split": args.split, "mode": args.mode, "min_coverage": env.settings.search_evidence_min_coverage,
+        ablation = ablate(env, ws, path_of, items, SearchMode) if args.ablation else None
+        # unchanged chunks must not be re-embedded: edit one file (append a paragraph) and re-index
+        first_doc = sorted(corpus.rglob("*.md"))[0]
+        env.manager.write_file(ws, env.scope, WorkspaceWriteRequest(
+            path=str(first_doc.relative_to(corpus)), content=first_doc.read_text(encoding="utf-8") + "\n\n추가 문단: 재색인 확인.\n",
+            overwrite=True))
+        while env.indexer.run_pending(limit=50, workspace_id=ws):
+            pass
+        embed_after = dict(getattr(env.indexer, "embedding_stats", {}))
+        reembed = {"initial": embed_first, "after_one_file_edit": {k: embed_after.get(k, 0) - embed_first.get(k, 0) for k in embed_after}}
+    out = {"dataset_sha256": dataset_sha256, "selected_count": len(selected),
+           "excluded_by_kind": dict(Counter(row["kind"] for row in selected if row not in items)),
+           "ablation": ablation, "split": args.split, "mode": args.mode, "min_coverage": env.settings.search_evidence_min_coverage,
            "min_similarity": env.settings.search_evidence_min_similarity, "embedding": args.embedding, "embedder_key": getattr(env.embedder, "index_key", None),
            "semantic": bool(getattr(env.embedder, "semantic", False)), "reembedding": reembed,
            "query_template": getattr(env.embedder, "query_template", None), "variants": variants,
@@ -152,7 +174,63 @@ def main():
     out["latency_ms"] = {"p50": pct(timings, 0.5), "p95": pct(timings, 0.95), "mean": round(statistics.mean(timings), 1)}
     out["rows"] = rows
     Path(args.out).write_text(json.dumps(out, ensure_ascii=False, indent=1))
-    print(json.dumps({k: v for k, v in out.items() if k != "rows"}, ensure_ascii=False))
+    print(json.dumps({k: v for k, v in out.items() if k not in ("rows", "calibration", "variants")}, ensure_ascii=False))
+
+
+def ablate(env, workspace_id, path_of, items, modes):
+    """Compare rank cutoffs with the same frozen index and no additional indexing passes."""
+    covered_paths = {
+        path for file_id, path in path_of.items() if env.store.count_chunks_for_file(file_id)
+    }
+    groups = {"all": items}
+    for kind in (*RETRIEVAL_KINDS, "no_answer"):
+        groups[kind] = [item for item in items if item["kind"] == kind]
+    def language(item):
+        text = item["query"]
+        has_hangul = any("가" <= char <= "힣" for char in text)
+        has_latin = any(char.isascii() and char.isalpha() for char in text)
+        if has_hangul and has_latin:
+            return "mixed_ko_en"
+        if has_hangul:
+            return "ko"
+        return "en" if has_latin else "other"
+
+    for lang in sorted({language(item) for item in items}):
+        groups[f"lang:{lang}"] = [item for item in items if language(item) == lang]
+
+    old_coverage, old_similarity = env.settings.search_evidence_min_coverage, env.settings.search_evidence_min_similarity
+    results = {}
+    for mode in modes:
+        mode_results = {}
+        for gated in (False, True):
+            env.settings.search_evidence_min_coverage = old_coverage if gated else 0.0
+            env.settings.search_evidence_min_similarity = old_similarity if gated else -1.0
+            for cutoff in (10, 20, 50):
+                rows = {}
+                for item in items:
+                    response = env.retriever.search(workspace_id, item["query"], mode=mode, top_k=cutoff,
+                                                    allow_degraded=False)
+                    gold = set((item.get("gold") or {}).get("docs") or [])
+                    rows[item["id"]] = (
+                        bool(gold & covered_paths),
+                        any(path_of.get(hit.file_id) in gold for hit in response.results),
+                        bool(response.no_answer),
+                    )
+                strata = {}
+                for name, group in groups.items():
+                    retrieval = [rows[item["id"]] for item in group if item["kind"] in RETRIEVAL_KINDS]
+                    negatives = [rows[item["id"]] for item in group if item["kind"] == "no_answer"]
+                    if retrieval or negatives:
+                        strata[name] = {
+                            "retrieval_n": len(retrieval), "indexed_gold": sum(row[0] for row in retrieval),
+                            "retrieved_gold": sum(row[1] for row in retrieval),
+                            "no_answer_n": len(negatives), "no_answer_correct": sum(row[2] for row in negatives),
+                        }
+                mode_results[f'{"gated" if gated else "ungated"}@{cutoff}'] = strata
+        results[mode.value] = mode_results
+    env.settings.search_evidence_min_coverage, env.settings.search_evidence_min_similarity = old_coverage, old_similarity
+    return {"indexed_document_count": len(covered_paths),
+            "language_strata": "inferred from Hangul and Latin script presence", "strata_metrics": results}
 
 
 def calibrate(rows, *, semantic):

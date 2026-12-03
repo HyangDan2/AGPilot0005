@@ -14,6 +14,7 @@ manifest any more (agents use `workspace_retrieve`).
 """
 from __future__ import annotations
 
+import asyncio
 import difflib
 import fnmatch
 import hashlib
@@ -1083,6 +1084,9 @@ class WorkspaceToolAdapter:
         existing = self._find_rel(workspace_id, context.scope, rel)
         if existing is not None and existing.kind is FileKind.FOLDER:
             raise WorkspaceFailure(WorkspaceErrorCode.INVALID_PATH, path=rel, reason="is_a_folder")
+        actual_hash = existing.content_hash if existing is not None else None
+        if "candidate_base_hash" in context.extra and actual_hash != context.extra["candidate_base_hash"]:
+            raise WorkspaceFailure(WorkspaceErrorCode.CONTENT_CONFLICT, path=rel)
         confirmed = bool(arguments.get("overwrite") and arguments.get("confirm_overwrite"))
         if existing is not None and not confirmed:
             raise WorkspaceFailure(
@@ -1554,7 +1558,59 @@ def install_workspace_tools(tool_registry: Any) -> List[str]:
                         safe_args["confirm_overwrite"] = True
 
                 ctx = ToolInvocationContext(scope=scope)
+                from app.verification.service import artifact_verification_applies, get_verification_service
+
+                path = str(safe_args.get("path") or "")
+                verification = None
+                if tname == "workspace_create_document":
+                    from app.workspace.artifacts import ArtifactError
+
+                    workspace = rt.manager.ensure_open(safe_args["workspace_id"], scope)
+                    if workspace.root.read_only or not workspace.root.server_side_path_access:
+                        return {"error": True, "code": "workspace_not_writable_on_server", "saved": False}
+
+                    lifecycle = rt.tools._artifacts()
+                    try:
+                        staged = await asyncio.to_thread(lifecycle.prepare_create, safe_args["workspace_id"], scope,
+                                                         path=path, blocks=safe_args.get("blocks") or [],
+                                                         sheet_name=safe_args.get("sheet_name"))
+                    except (WorkspaceFailure, ArtifactError, ValueError) as exc:
+                        code = getattr(exc, "code", "artifact_stage_failed")
+                        return {"error": True, "code": code, "message": str(exc), "saved": False}
+                    verification = await get_verification_service().check_candidate(scope, staged[0], staged[2])
+                    if verification["verdict"] != "GO":
+                        return {"error": True, "code": "artifact_verification_required", "saved": False,
+                                "verification": verification}
+                    try:
+                        saved = await asyncio.to_thread(lifecycle.commit_create, safe_args["workspace_id"], scope,
+                                                        staged, verification=verification)
+                    except (WorkspaceFailure, ArtifactError, ValueError) as exc:
+                        return {"error": True, "code": "artifact_commit_failed", "message": str(exc), "saved": False,
+                                "verification": verification}
+                    return {"status": "ok", "result": saved}
+                if tname == "workspace_create_file" and artifact_verification_applies(path):
+                    content = safe_args.get("content")
+                    if isinstance(content, str):
+                        workspace = rt.manager.ensure_open(safe_args["workspace_id"], scope)
+                        if workspace.root.read_only or not workspace.root.server_side_path_access:
+                            return {"error": True, "code": "workspace_not_writable_on_server", "saved": False}
+                        try:
+                            cleaned, _ = rt.tools._normalize_paths(safe_args, ctx)
+                            rel = validate_relative_path(cleaned["path"])
+                        except InvalidRelativePath:
+                            return {"error": True, "code": "invalid_path", "saved": False}
+                        previous = rt.tools._find_rel(safe_args["workspace_id"], scope, rel)
+                        if previous is not None and not safe_args.get("confirm_overwrite"):
+                            return {"error": True, "code": "approval_required", "saved": False}
+                        ctx.extra["candidate_base_hash"] = previous.content_hash if previous else None
+                        verification = await get_verification_service().check_candidate(scope, path, content.encode("utf-8"))
+                        if verification["verdict"] != "GO":
+                            return {"error": True, "code": "artifact_verification_required", "saved": False,
+                                    "verification": verification}
+
                 out = rt.tools.invoke(tname, safe_args, ctx)
+                if verification is not None and out.get("status") == "ok" and isinstance(out.get("result"), dict):
+                    out["result"]["verification"] = verification
                 # CP-02 #7: Never report server-side tool success when local_browser requires client_write
                 inner = out.get("result") if isinstance(out, dict) else None
                 if isinstance(inner, dict) and inner.get("client_write") is not None:

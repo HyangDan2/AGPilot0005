@@ -210,7 +210,8 @@ async def _content_first_commit(ctx: "_RunContext", st: AgentState, tool_msgs, t
         line = f"\n\n저장했습니다: `{candidate['path']}`" + (f" (리비전 {facts['revision']})" if facts.get("revision") else "")
         await _emit_with_fence(ctx, "artifact.committed", {
             "candidate_id": candidate["candidate_id"], "path": candidate["path"], "sha256": candidate["sha256"],
-            "file_id": facts.get("file_id"), "revision": facts.get("revision"), "verified": True})
+            "file_id": facts.get("file_id"), "revision": facts.get("revision"), "verified": True,
+            "verification": facts.get("verification")})
     else:
         reason = facts.get("reason") or "not_saved"
         if not is_error and facts.get("file_id") and st.workspace_id and st.execution_scope is not None:
@@ -818,7 +819,9 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
             if tstat == "completed" and (st.pending_tool_calls or not (st.final_answer or "").strip()):
                 tstat = "failed"
             # WO-R21-ADD-01: an answer with requested references still unread is `partial`, not `completed`.
-            if tstat == "completed" and st.evidence is not None and st.evidence.incomplete:
+            verification = ((st.content_first or {}).get("result") or {}).get("verification") or {}
+            failed_gate = verification.get("verdict") in {"UNVERIFIED", "NO_GO"}
+            if tstat == "completed" and (failed_gate or (st.evidence is not None and st.evidence.incomplete)):
                 tstat = "partial"
             terminal_status = tstat
             if tstat == "completed":

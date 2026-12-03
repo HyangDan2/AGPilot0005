@@ -17,6 +17,7 @@ turn never costs an extra LLM call.
 
 from __future__ import annotations
 
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -52,6 +53,13 @@ CREATE INDEX IF NOT EXISTS message_seq ON message(cid, server_seq);
 CREATE TABLE IF NOT EXISTS branch(
   cid INTEGER NOT NULL, branch_id TEXT NOT NULL, forked_from_message_id TEXT, head_message_id TEXT,
   PRIMARY KEY(cid, branch_id));
+CREATE TABLE IF NOT EXISTS session_memory(
+  seq INTEGER PRIMARY KEY, tenant_id TEXT NOT NULL, owner_id TEXT NOT NULL, service_id TEXT NOT NULL,
+  conversation_id TEXT NOT NULL, workspace_id TEXT NOT NULL, branch_id TEXT NOT NULL,
+  entry_id TEXT NOT NULL, payload TEXT NOT NULL,
+  UNIQUE(tenant_id, owner_id, service_id, conversation_id, workspace_id, branch_id, entry_id));
+CREATE INDEX IF NOT EXISTS session_memory_recent ON session_memory(
+  tenant_id, owner_id, service_id, conversation_id, workspace_id, branch_id, seq DESC);
 CREATE TABLE IF NOT EXISTS summary(
   cid INTEGER NOT NULL, branch_id TEXT NOT NULL, revision INTEGER NOT NULL, covers_from_seq INTEGER NOT NULL,
   covers_to_seq INTEGER NOT NULL, covers_to_message_id TEXT NOT NULL, fields_json TEXT NOT NULL,
@@ -112,6 +120,39 @@ class ConversationArchive:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         return conn
+
+    _MEMORY_SCOPE = (
+        "tenant_id=? AND owner_id=? AND service_id=? AND conversation_id=? AND workspace_id=? AND branch_id=?"
+    )
+
+    def remember(self, key: Sequence[str], entry_id: str, payload: Dict[str, Any], limit: int) -> None:
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "INSERT INTO session_memory(tenant_id,owner_id,service_id,conversation_id,workspace_id,"
+                "branch_id,entry_id,payload) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(tenant_id,owner_id,"
+                "service_id,conversation_id,workspace_id,branch_id,entry_id) DO UPDATE SET payload=excluded.payload",
+                (*key, entry_id, json.dumps(payload, ensure_ascii=False)),
+            )
+            conn.execute(
+                f"DELETE FROM session_memory WHERE seq IN (SELECT seq FROM session_memory "
+                f"WHERE {self._MEMORY_SCOPE} ORDER BY seq DESC LIMIT -1 OFFSET ?)",
+                (*key, limit),
+            )
+
+    def session_notes(self, key: Sequence[str], limit: int = -1) -> List[Dict[str, Any]]:
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                f"SELECT payload FROM session_memory WHERE {self._MEMORY_SCOPE} ORDER BY seq DESC LIMIT ?",
+                (*key, limit),
+            ).fetchall()
+            return [json.loads(row[0]) for row in reversed(rows)]
+
+    def forget(self, key: Sequence[str], entry_id: str) -> bool:
+        with closing(self._connect()) as conn, conn:
+            return conn.execute(
+                f"DELETE FROM session_memory WHERE {self._MEMORY_SCOPE} AND entry_id=?", (*key, entry_id)
+            ).rowcount > 0
 
     # ------------------------------------------------------------------ scope
     def _cid(self, conn: sqlite3.Connection, key: Sequence[str], *, create: bool) -> Optional[int]:

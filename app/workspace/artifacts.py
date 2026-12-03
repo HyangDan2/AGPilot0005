@@ -94,6 +94,13 @@ class ArtifactLifecycle:
     def create(self, workspace_id: str, scope, *, path: str, blocks: List[Dict[str, Any]],
                sheet_name: Optional[str] = None, overwrite: bool = False,
                confirm_overwrite: bool = False) -> Dict[str, Any]:
+        staged = self.prepare_create(workspace_id, scope, path=path, blocks=blocks, sheet_name=sheet_name,
+                                     overwrite=overwrite, confirm_overwrite=confirm_overwrite)
+        return self.commit_create(workspace_id, scope, staged)
+
+    def prepare_create(self, workspace_id: str, scope, *, path: str, blocks: List[Dict[str, Any]],
+                       sheet_name: Optional[str] = None, overwrite: bool = False,
+                       confirm_overwrite: bool = False):
         rel = self._rel(path)
         mime = office_mime(rel)
         for block in blocks:
@@ -132,6 +139,12 @@ class ArtifactLifecycle:
         extra = {"operation": "create", "engine_warnings": warnings}
         if template_id:
             extra["template_document_id"] = template_id
+        return rel, mime, data, existing, extra
+
+    def commit_create(self, workspace_id: str, scope, staged, *, verification=None):
+        rel, mime, data, existing, extra = staged
+        if verification is not None:
+            extra = {**extra, "verification": verification}
         return self._save(workspace_id, scope, rel, mime, data, existing=existing, overwrite=bool(existing), extra=extra)
 
     def update(self, workspace_id: str, scope, *, file_id: Optional[str], path: Optional[str],

@@ -781,7 +781,7 @@ class _TurnRun:
             lines.append("**최상위 구성**")
             for root, count in sorted(roots.items(), key=lambda pair: (-pair[1], pair[0])):
                 lines.append(f"- `{root}` — 파일 {count}개")
-        indexed = sum(1 for item in files if (item.get("index_status") or "").upper() == "READY")
+        indexed = sum(1 for item in files if (item.get("index_status") or "").upper() in ("READY", "PARTIAL"))
         lines.append("")
         lines.append(f"인덱스 준비(READY) {indexed}건 / 전체 {len(files)}건")
         if files:

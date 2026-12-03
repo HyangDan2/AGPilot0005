@@ -118,3 +118,14 @@ async def test_reactive_overflow_recovery_in_model_node():
     assert updates["status"] == "completed"
     assert updates["final_answer"] == "복구된 정상 답변"
     assert is_context_overflow_error(RuntimeError("context_length_exceeded")) is True
+
+
+def test_provider_and_model_have_independent_calibration():
+    cm = ContextManager()
+    old = ("ollama", "qwen")
+    new = ("custom:one", "flash")
+    assert cm.record_observed_usage(old, 100, 200) > 1
+    assert cm.get_calibration_factor(new) == 1
+    assert cm.record_observed_usage(new, 100, 150) > 1
+    assert cm.get_calibration_factor(("custom:two", "flash")) == 1
+    assert cm.get_calibration_factor(("custom:one", "different")) == 1

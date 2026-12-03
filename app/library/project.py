@@ -36,6 +36,7 @@ import difflib
 import hashlib
 import json
 import re
+import sqlite3
 import heapq
 import threading
 from collections import OrderedDict
@@ -184,32 +185,37 @@ def render_index(existing: str, entries: Mapping[str, List[MemoryEntry]]) -> str
 # --------------------------------------------------------------------------------------
 # Session / product memory (server-side scopes)
 # --------------------------------------------------------------------------------------
+SessionMemoryKey = Tuple[str, str, str, str, str, str]
+
+
+def session_memory_key(scope: Any, conversation_id: str, *, workspace_id: Optional[str],
+                       branch_id: str = "main") -> SessionMemoryKey:
+    return (str(scope.tenant_id or ""), str(scope.owner_id or ""), str(scope.service_id or ""),
+            conversation_id, workspace_id or "", branch_id)
+
+
 class SessionMemory:
-    """Per-conversation notes: bounded, in-process, never written to disk."""
+    """Bounded, restart-safe notes in the existing conversation archive."""
 
     def __init__(self, max_entries: int = 50) -> None:
-        self._data: Dict[Tuple[str, str, str], List[MemoryEntry]] = {}
-        self._lock = threading.Lock()
         self.max_entries = max_entries
 
-    def add(self, key: Tuple[str, str, str], entry: MemoryEntry) -> MemoryEntry:
+    def add(self, key: SessionMemoryKey, entry: MemoryEntry) -> MemoryEntry:
+        from app.runtime.conversation_archive import archive
+
         entry.scope = "session"
-        with self._lock:
-            items = self._data.setdefault(key, [])
-            items.append(entry)
-            del items[:-self.max_entries]
+        archive().remember(key, entry.id, entry.as_dict(), self.max_entries)
         return entry
 
-    def list(self, key: Tuple[str, str, str]) -> List[MemoryEntry]:
-        with self._lock:
-            return list(self._data.get(key, []))
+    def list(self, key: SessionMemoryKey, *, limit: int = -1) -> List[MemoryEntry]:
+        from app.runtime.conversation_archive import archive
 
-    def delete(self, key: Tuple[str, str, str], entry_id: str) -> bool:
-        with self._lock:
-            items = self._data.get(key, [])
-            kept = [entry for entry in items if entry.id != entry_id]
-            self._data[key] = kept
-            return len(kept) != len(items)
+        return [MemoryEntry(**row) for row in archive().session_notes(key, limit)]
+
+    def delete(self, key: SessionMemoryKey, entry_id: str) -> bool:
+        from app.runtime.conversation_archive import archive
+
+        return archive().forget(key, entry_id)
 
 
 class ProductMemory:
@@ -790,15 +796,19 @@ def _rank(snapshot: Mapping[str, Any], query: str, keep: int) -> List[Tuple[floa
 
 
 def turn_memory_context(service: "ProjectCustomizations", scope: Any, *, workspace_id: Optional[str],
-                        conversation_id: Optional[str], query: str) -> Dict[str, Any]:
+                        conversation_id: Optional[str], query: str, branch_id: str = "main") -> Dict[str, Any]:
     """Memory for one agent turn: session + product + workspace, each only when relevant (fail-open)."""
     blocks: List[str] = []
     used: Dict[str, List[str]] = {"session": [], "product": [], "workspace": []}
     tenant = str(getattr(scope, "tenant_id", "") or "")
-    owner = str(getattr(scope, "owner_id", "") or "")
     service_id = str(getattr(scope, "service_id", "") or "")
     if conversation_id:
-        notes = service.sessions.list((tenant, owner, conversation_id))
+        try:
+            notes = service.sessions.list(session_memory_key(scope, conversation_id, workspace_id=workspace_id,
+                                                              branch_id=branch_id), limit=6)
+        except (OSError, sqlite3.Error):
+            notes = []
+            used["session_unavailable"] = []
         if notes:
             blocks.append("[이 대화에서 기억할 내용] " + " / ".join(f"{n.title}: {n.body[:300]}" for n in notes[-6:]))
             used["session"] = [n.id for n in notes[-6:]]

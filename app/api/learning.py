@@ -168,6 +168,7 @@ class RememberBody(BaseModel):
     text: str = Field(min_length=1, max_length=4000)
     workspace_id: Optional[str] = None
     conversation_id: Optional[str] = None
+    branch_id: str = Field(default="main", pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
     category: str = "decisions"
     title: Optional[str] = Field(default=None, max_length=200)
     force: bool = False
@@ -203,5 +204,7 @@ async def remember(body: RememberBody, scope: ExecutionScope = Depends(require_a
     now = _now()
     entry = MemoryEntry(id=f"ses-{uuid.uuid4().hex[:10]}", category="session", title=title, body=text, source=source,
                         created=now, updated=now)
-    project.sessions.add((str(scope.tenant_id or ""), str(scope.owner_id or ""), body.conversation_id), entry)
+    from app.api.customizations import scoped_session_memory_key
+
+    project.sessions.add(scoped_session_memory_key(scope, body.conversation_id, body.branch_id), entry)
     return {"scope": "session", "entry": entry.as_dict(), "conflicts": []}

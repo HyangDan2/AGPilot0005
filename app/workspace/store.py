@@ -914,6 +914,29 @@ class WorkspaceStore:
             )
             return cursor.rowcount > 0
 
+    def finish_index(
+        self, job_id: str, state: str, *, at: str, error_code: Optional[str], error_detail: Optional[str]
+    ) -> bool:
+        """Publish terminal job and file index state for the same live revision in one transaction."""
+        with self.write() as conn:
+            job = conn.execute(
+                "SELECT workspace_id,file_id,file_revision FROM workspace_index_job WHERE job_id=? AND state='INDEXING'",
+                (job_id,),
+            ).fetchone()
+            if job is None:
+                return False
+            updated = conn.execute(
+                "UPDATE workspace_file SET index_status=?,index_error=?,index_updated_at=? "
+                "WHERE workspace_id=? AND file_id=? AND revision=? AND deleted_at IS NULL",
+                (state, error_code, at, job["workspace_id"], job["file_id"], job["file_revision"]),
+            ).rowcount
+            conn.execute(
+                "UPDATE workspace_index_job SET state=?,finished_at=?,error_code=?,error_detail=? WHERE job_id=?",
+                (state if updated else "CANCELLED", at, error_code if updated else "stale_revision",
+                 error_detail if updated else None, job_id),
+            )
+            return bool(updated)
+
     def requeue_job(self, job_id: str, at: str, error_code: Optional[str] = None) -> bool:
         with self.write() as conn:
             cursor = conn.execute(
@@ -1244,7 +1267,7 @@ class WorkspaceStore:
                     rows = conn.execute(
                         "SELECT c.chunk_id, c.workspace_id, c.file_id, c.file_revision, c.chunk_index, c.content, "
                         "c.token_count, c.page_number, c.section, f.rank AS rank FROM ("
-                        "SELECT chunk_id, bm25(workspace_chunk_fts) AS rank FROM workspace_chunk_fts "
+                        "SELECT chunk_id, rank FROM workspace_chunk_fts "
                         f"WHERE workspace_chunk_fts MATCH ? AND workspace_id = ?{file_filter} ORDER BY rank LIMIT ?) f "
                         "JOIN workspace_chunk c ON c.chunk_id = f.chunk_id "
                         "WHERE c.workspace_id = ? AND c.file_id IN "

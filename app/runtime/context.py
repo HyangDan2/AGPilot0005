@@ -68,8 +68,8 @@ class ContextManager:
         self.budget_tokens = budget_tokens
         self.max_tool_result_tokens = max_tool_result_tokens
         self._cache: Dict[str, str] = {}
-        # Route-level EMA calibration factor (actual_prompt_tokens / estimated_tokens)
-        self._calibration: Dict[str, float] = {}
+        # Provider/model EMA calibration factor (actual_prompt_tokens / estimated_tokens)
+        self._calibration: Dict[str | tuple[str, str], float] = {}
 
     def _policy(self) -> CompactionPolicy:
         try:
@@ -77,13 +77,13 @@ class ContextManager:
         except Exception:
             return CompactionPolicy()
 
-    def get_calibration_factor(self, route: Optional[str] = None) -> float:
+    def get_calibration_factor(self, route: Optional[str | tuple[str, str]] = None) -> float:
         if not route:
             return 1.0
         return self._calibration.get(route, 1.0)
 
-    def record_observed_usage(self, route: Optional[str], estimated_tokens: int, actual_prompt_tokens: int) -> float:
-        """Update route EMA calibration factor from observed provider prompt_tokens."""
+    def record_observed_usage(self, route: Optional[str | tuple[str, str]], estimated_tokens: int, actual_prompt_tokens: int) -> float:
+        """Update EMA calibration factor from observed provider prompt_tokens."""
         if not route or estimated_tokens <= 0 or actual_prompt_tokens <= 0:
             return self.get_calibration_factor(route)
         observed_ratio = max(0.5, min(2.5, actual_prompt_tokens / float(estimated_tokens)))
@@ -92,7 +92,7 @@ class ContextManager:
         self._calibration[route] = max(0.5, min(2.5, updated))
         return self._calibration[route]
 
-    def bump_calibration_on_overflow(self, route: Optional[str]) -> float:
+    def bump_calibration_on_overflow(self, route: Optional[str | tuple[str, str]]) -> float:
         """Immediately raise token estimate factor when provider reports context overflow."""
         key = route or "__default__"
         prev = self._calibration.get(key, 1.0)
@@ -100,7 +100,7 @@ class ContextManager:
         self._calibration[key] = updated
         return updated
 
-    def estimate_tokens(self, text: str, route: Optional[str] = None) -> int:
+    def estimate_tokens(self, text: str, route: Optional[str | tuple[str, str]] = None) -> int:
         """Byte-based estimation dynamically scaled by route EMA calibration factor."""
         if not text:
             return 0
@@ -108,7 +108,7 @@ class ContextManager:
         factor = self.get_calibration_factor(route)
         return max(1, int(round(raw * factor)))
 
-    def estimate_message_tokens(self, m: GatewayMessage, route: Optional[str] = None) -> int:
+    def estimate_message_tokens(self, m: GatewayMessage, route: Optional[str | tuple[str, str]] = None) -> int:
         total = 4
         if m.content:
             total += self.estimate_tokens(m.content, route=route)
@@ -118,14 +118,14 @@ class ContextManager:
                 total += self.estimate_tokens(tc.function.arguments, route=route)
         return total
 
-    def estimate_messages_tokens(self, messages: List[GatewayMessage], route: Optional[str] = None) -> int:
+    def estimate_messages_tokens(self, messages: List[GatewayMessage], route: Optional[str | tuple[str, str]] = None) -> int:
         return sum(self.estimate_message_tokens(m, route=route) for m in messages)
 
     def allocate_budget(
         self,
         messages: List[GatewayMessage],
         budget_tokens: Optional[int] = None,
-        route: Optional[str] = None,
+        route: Optional[str | tuple[str, str]] = None,
         has_evidence: bool = True,
         has_history_summary: bool = False,
     ) -> BudgetAllocation:
@@ -177,7 +177,7 @@ class ContextManager:
         self,
         messages: List[GatewayMessage],
         budget_tokens: Optional[int] = None,
-        route: Optional[str] = None,
+        route: Optional[str | tuple[str, str]] = None,
         tool_count: int = 1,
     ) -> int:
         """Compute per-tool token_budget dynamically from remaining Active Evidence Pool."""
@@ -192,7 +192,7 @@ class ContextManager:
         serialized = json.dumps({"t": tool_name, "a": arguments}, sort_keys=True)
         return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
-    def get_cached_result(self, tool_name: str, arguments: Dict[str, Any]) -> Optional[str]:
+    def get_cached_result(self, tool_name: str, arguments: Dict[str, Any]) -> Optional[str | tuple[str, str]]:
         key = self.cache_key(tool_name, arguments)
         return self._cache.get(key)
 
@@ -231,7 +231,7 @@ class ContextManager:
             i += 1
         return system_msgs, groups
 
-    def _build_structured_tool_stub(self, m: GatewayMessage, max_tokens: int, route: Optional[str]) -> str:
+    def _build_structured_tool_stub(self, m: GatewayMessage, max_tokens: int, route: Optional[str | tuple[str, str]]) -> str:
         """Deterministically compress an older tool message while keeping doc/section/figure IDs."""
         raw = m.content or ""
         char_cap = max(48, int((max_tokens * 3) / max(0.5, self.get_calibration_factor(route))))
@@ -266,7 +266,7 @@ class ContextManager:
         snippet_len = max(32, char_cap - len(marker) - 1)
         return raw[:snippet_len] + marker
 
-    def _build_rolling_summary(self, dropped_groups: List[List[GatewayMessage]], max_tokens: int, route: Optional[str]) -> GatewayMessage:
+    def _build_rolling_summary(self, dropped_groups: List[List[GatewayMessage]], max_tokens: int, route: Optional[str | tuple[str, str]]) -> GatewayMessage:
         """Deterministically roll older turn groups into a bounded structured summary message."""
         char_cap = max(80, int((max_tokens * 3) / max(0.5, self.get_calibration_factor(route))))
         bullets: List[str] = []
@@ -293,7 +293,7 @@ class ContextManager:
         self,
         messages: List[GatewayMessage],
         hard_cap: int,
-        route: Optional[str],
+        route: Optional[str | tuple[str, str]],
     ) -> Tuple[List[GatewayMessage], bool]:
         """Protect against a single gigantic user/tool message that alone exceeds hard_cap."""
         if self.estimate_messages_tokens(messages, route=route) <= hard_cap:
@@ -328,7 +328,7 @@ class ContextManager:
         self,
         messages: List[GatewayMessage],
         budget_tokens: Optional[int] = None,
-        route: Optional[str] = None,
+        route: Optional[str | tuple[str, str]] = None,
         force_ratio: Optional[float] = None,
     ) -> Tuple[List[GatewayMessage], CompactionReport]:
         """Execute 3-stage dynamic compaction and return (messages, CompactionReport)."""
@@ -437,7 +437,7 @@ class ContextManager:
         self,
         messages: List[GatewayMessage],
         budget_tokens: Optional[int] = None,
-        route: Optional[str] = None,
+        route: Optional[str | tuple[str, str]] = None,
     ) -> Tuple[List[GatewayMessage], bool]:
         """Backward-compatible entry point returning (compacted_messages, trimmed)."""
         compacted, report = self.compact_with_report(messages, budget_tokens=budget_tokens, route=route)

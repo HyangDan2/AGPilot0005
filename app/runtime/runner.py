@@ -576,7 +576,7 @@ class AgentRunner:
                         get_project_customizations(), caller_scope or SimpleNamespace(
                             tenant_id=tenant_id, owner_id=owner_id, service_id=service_id),
                         workspace_id=workspace_id, conversation_id=(req.conversation_id or "").strip() or None,
-                        query=req.message,
+                        query=req.message, branch_id=archive_ref["branch_id"] if archive_ref else "main",
                     )
                     if memory.get("text"):
                         memory_block = "\n\n" + memory["text"]

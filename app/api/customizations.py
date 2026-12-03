@@ -254,22 +254,34 @@ async def import_bundle(workspace_id: str, body: ImportBody,
 
 
 # -- session / product memory ---------------------------------------------------------
+def scoped_session_memory_key(scope: ExecutionScope, conversation_id: str, branch_id: str):
+    from app.library.project import session_memory_key
+    from app.workspace.binding import ConversationWorkspaceError, check_workspace_binding, find_conversation_workspace
+
+    try:
+        binding = find_conversation_workspace(scope, conversation_id)
+        if binding is not None:
+            check_workspace_binding(scope, binding)
+    except ConversationWorkspaceError as exc:
+        raise HTTPException(exc.status, exc.code) from exc
+    return session_memory_key(scope, conversation_id, workspace_id=binding.workspace_id if binding else None,
+                              branch_id=branch_id)
+
+
 class SessionNote(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     conversation_id: str = Field(min_length=1, max_length=200)
+    branch_id: str = Field(default="main", pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
     title: str = Field(min_length=1, max_length=200)
     body: str = Field(min_length=1, max_length=4000)
 
 
-def _session_key(scope: ExecutionScope, conversation_id: str):
-    return (str(scope.tenant_id or ""), str(scope.owner_id or ""), conversation_id)
-
-
 @router.get("/memory/session")
 async def list_session(conversation_id: str = Query(...),
+                       branch_id: str = Query("main", pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"),
                        scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
-    notes = get_project_customizations().sessions.list(_session_key(scope, conversation_id))
+    notes = get_project_customizations().sessions.list(scoped_session_memory_key(scope, conversation_id, branch_id))
     return {"entries": [note.as_dict() for note in notes]}
 
 
@@ -283,14 +295,15 @@ async def add_session(body: SessionNote, scope: ExecutionScope = Depends(require
     now = _now()
     note = MemoryEntry(id=f"ses-{uuid.uuid4().hex[:10]}", category="session", title=body.title, body=body.body,
                        source="user", created=now, updated=now, verified=False)
-    get_project_customizations().sessions.add(_session_key(scope, body.conversation_id), note)
+    get_project_customizations().sessions.add(scoped_session_memory_key(scope, body.conversation_id, body.branch_id), note)
     return {"entry": note.as_dict()}
 
 
 @router.delete("/memory/session/{entry_id}")
 async def delete_session(entry_id: str, conversation_id: str = Query(...),
+                         branch_id: str = Query("main", pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"),
                          scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
-    deleted = get_project_customizations().sessions.delete(_session_key(scope, conversation_id), entry_id)
+    deleted = get_project_customizations().sessions.delete(scoped_session_memory_key(scope, conversation_id, branch_id), entry_id)
     return {"deleted": deleted}
 
 

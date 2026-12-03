@@ -252,7 +252,7 @@ def verify_commit(candidate: Dict[str, Any], tool_content: str, *, is_error: boo
         payload = {}
     result = payload.get("result") if isinstance(payload.get("result"), dict) else payload
     file_info = result.get("file") if isinstance(result.get("file"), dict) else {}
-    facts = {k: result.get(k) for k in ("file_id", "revision", "content_hash", "saved", "created") if k in result}
+    facts = {k: result.get(k) for k in ("file_id", "revision", "content_hash", "saved", "created", "verification") if k in result}
     facts.setdefault("file_id", file_info.get("file_id"))
     if is_error or result.get("error") or payload.get("error"):
         facts["reason"] = result.get("code") or payload.get("code") or result.get("error") or "tool_failed"

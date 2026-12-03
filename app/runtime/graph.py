@@ -152,9 +152,13 @@ async def model_node(
                     'step_count':state.step_count,'pending_tool_calls':calls,'status':'running'}
 
     # 1. Dynamic budget resolution and 3-stage compaction
-    from app.core.runtime_config import get_effective_route_budget
+    from app.core.runtime_config import gateway_contract_for, get_effective_route_budget
     client = state.custom_client or gateway_for_service(state.service_id, gateway_client)
     route_budget, has_contract = await get_effective_route_budget(client, state.service_id)
+    contract = gateway_contract_for(client, state.service_id) if has_contract else None
+    calibration_key = (contract.provider_id, contract.model_label) if (
+        contract and contract.provider_id and contract.model_label
+    ) else None
     effective_input_budget = route_budget.input_budget_tokens if has_contract else None
     if context_budget_override is not None:
         effective_input_budget = (
@@ -165,7 +169,7 @@ async def model_node(
     pruned_msgs, _report = context_manager.compact_with_report(
         state.messages,
         budget_tokens=effective_input_budget,
-        route=state.service_id,
+        route=calibration_key,
     )
     public_grounding = state.service_id == "hd2ai-public" and bool(state.context_refs)
     if public_grounding:
@@ -294,6 +298,17 @@ async def model_node(
             _merge_usage(raw.usage)
             if raw.model_label:
                 capture_label(raw.model_label)
+            if raw.provider_id and raw.model_label and raw.prompt_estimate and raw.usage and not raw.stream_incomplete:
+                actual_key = (raw.provider_id, raw.model_label)
+                factor = context_manager.record_observed_usage(
+                    actual_key, raw.prompt_estimate, raw.usage.prompt_tokens,
+                )
+                if state.context_report is not None:
+                    state.context_report.setdefault("model_usage", []).append({
+                        "provider": raw.provider_id, "model": raw.model_label,
+                        "gateway_prompt_estimate": raw.prompt_estimate, "provider_prompt_tokens": raw.usage.prompt_tokens,
+                        "provider_completion_tokens": raw.usage.completion_tokens, "calibration": factor,
+                    })
             return raw.content, raw.tool_calls, raw.finish_reason
         return raw
 
@@ -307,11 +322,12 @@ async def model_node(
     except Exception as exc:
         if not is_context_overflow_error(exc):
             raise
-        context_manager.bump_calibration_on_overflow(state.service_id)
+        if calibration_key is not None:
+            context_manager.bump_calibration_on_overflow(calibration_key)
         pruned_msgs, _ = context_manager.compact_with_report(
             pruned_msgs,
             budget_tokens=effective_input_budget,
-            route=state.service_id,
+            route=calibration_key,
             force_ratio=0.72,
         )
         model_label = None

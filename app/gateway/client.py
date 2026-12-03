@@ -204,6 +204,8 @@ class AIGatewayClient:
                 reasoning_length=len(full_reasoning),
                 stream_incomplete=False,
                 model_label=model_label,
+                provider_id=safe_model_label(data.get("provider_id")),
+                prompt_estimate=data.get("prompt_estimate") if type(data.get("prompt_estimate")) is int else None,
             )
         return content, decoded, finish_reason
 
@@ -226,6 +228,8 @@ class AIGatewayClient:
         reasoning_length = 0
         saw_done = False
         model_label = None
+        provider_id = None
+        prompt_estimate = None
 
         async with client.stream("POST", url, json=body, headers=self._get_headers()) as response:
             if response.status_code >= 400:
@@ -249,6 +253,9 @@ class AIGatewayClient:
                 usage = payload.get('usage') or usage
                 if payload.get('gateway_complete'):
                     model_label = safe_model_label(payload.get('model_label'))
+                    provider_id = safe_model_label(payload.get('provider_id'))
+                    if type(payload.get('prompt_estimate')) is int:
+                        prompt_estimate = payload['prompt_estimate']
 
                 choice = payload.get("choices", [{}])[0] if payload.get("choices") else {}
                 delta = choice.get("delta", {})
@@ -301,6 +308,8 @@ class AIGatewayClient:
                 reasoning_length=reasoning_length,
                 stream_incomplete=not saw_done,
                 model_label=model_label,
+                provider_id=provider_id if saw_done else None,
+                prompt_estimate=prompt_estimate if saw_done else None,
             )
         return final_text, tool_calls, finish_reason
 
