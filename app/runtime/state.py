@@ -14,6 +14,8 @@ class AgentState(BaseModel):
     archive_ref: Optional[Dict[str, Any]] = None
     #: WO-R34 WP-05: context report (per-component tokens, archive/summary state, stage latencies)
     context_report: Optional[Dict[str, Any]] = None
+    #: WO-R34 D3: content-first document mode for this run (candidate state, never client input)
+    content_first: Optional[Dict[str, Any]] = None
     service_id: Optional[str] = None
     owner_id: str = "default_user"
     tenant_id: str = "default_tenant"

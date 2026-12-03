@@ -248,11 +248,9 @@ class WorkspaceRetriever:
         return fused_results
 
     def _chunk_positions(self, results: Sequence[SearchResult]) -> Dict[str, int]:
-        positions: Dict[str, int] = {}
-        for file_id in {result.file_id for result in results}:
-            for row in self.store.chunks_for_file(file_id):
-                positions[row["chunk_id"]] = int(row["chunk_index"])
-        return positions
+        # WO-R34: only the result chunks' positions are needed (R3.3 read every chunk of every result
+        # file, with its text — ~1.8 s per query at 100K chunks on the Pi).
+        return self.store.chunk_indexes([result.chunk_id for result in results])
 
     def _suppress_adjacent(self, results: Sequence[SearchResult], limit: int) -> List[SearchResult]:
         """Keep the best chunk when neighbouring chunks of the same file both match."""

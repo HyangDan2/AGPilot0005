@@ -157,6 +157,8 @@ def bench_rag(sizes, out, via_indexer_max=10_000):
                 method = "bulk store load (chunks + FTS + local-hash vectors)"
                 from array import array
 
+                from app.workspace.textutil import fts_body  # the indexer's FTS text (R34: was missing → empty FTS)
+
                 written = env.manager.write_file(ws, env.scope, WorkspaceWriteRequest(path="docs/bulk.md", content="bulk"))
                 file_id, revision = written.file.file_id, written.revision
                 batch, vectors = [], []
@@ -166,7 +168,7 @@ def bench_rag(sizes, out, via_indexer_max=10_000):
                                   "content_hash": f"h{i}", "token_count": 80, "offset_start": 0, "offset_end": len(text),
                                   "workspace_id": ws, "file_id": file_id, "file_revision": revision, "page_number": None,
                                   "section": None, "parser_version": "bench", "chunking_version": "bench",
-                                  "created_at": "2026-12-03T00:00:00Z"})
+                                  "created_at": "2026-12-03T00:00:00Z", "fts_body": fts_body(text)})
                     vec = array("f", env.embedder.embed_documents([text])[0])
                     vectors.append((f"c{i:07d}", ws, env.embedder.index_key, len(vec), vec.tobytes()))
                 env.store.replace_chunks(file_id, revision, batch)
@@ -183,12 +185,15 @@ def bench_rag(sizes, out, via_indexer_max=10_000):
                 t = time.perf_counter()
                 env.retriever.search(ws, "cold " + queries[0], mode=mode, top_k=8)
                 cold_ms = round((time.perf_counter() - t) * 1000, 1)
-                timings = []
+                timings, hits = [], []
                 for q in (queries if size <= via_indexer_max else queries[:8]):  # 100K: 8 queries (O(N) scan)
                     t = time.perf_counter()
-                    env.retriever.search(ws, q, mode=mode, top_k=8)
+                    response = env.retriever.search(ws, q, mode=mode, top_k=8)
                     timings.append((time.perf_counter() - t) * 1000)
-                row[mode.value] = {"cold_ms": cold_ms, "p50_ms": pct(timings, 0.5), "p95_ms": pct(timings, 0.95)}
+                    hits.append(len(response.results))
+                # result counts make a "fast because empty" number visible (e.g. a gated or empty FTS)
+                row[mode.value] = {"cold_ms": cold_ms, "p50_ms": pct(timings, 0.5), "p95_ms": pct(timings, 0.95),
+                                   "mean_results": round(sum(hits) / len(hits), 2)}
             row["rss_peak_mb"] = rss_mb()
             results.append(row)
             print("rag", row, flush=True)

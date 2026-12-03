@@ -607,8 +607,16 @@ class AgentRunner:
                                    "사용자에게 그 사실을 알리고, 스킬 없이 진행할지 물어보세요.]")
             # The summary is reference data in the user turn (never a system message: override routes drop those).
             summary_prefix = (summary_block + "\n\n") if summary_block else ""
+            # WO-R34 D3: a new-document request streams its body as answer text (content-first mode).
+            from app.runtime import content_first as cf_mode
+
+            content_first_state = None
+            if cf_mode.enabled() and not examples and cf_mode.detect(
+                    req.message, workspace_id=workspace_id, tool_names=active_tool_names):
+                content_first_state = {"mode": "content_first"}
             messages.append(GatewayMessage(role="user", content=summary_prefix + req.message + examples_context(examples)
-                                           + memory_block + skill_block))
+                                           + memory_block + skill_block
+                                           + (cf_mode.INSTRUCTION if content_first_state else "")))
             if memory_used:
                 shared_context["memory"] = memory_used
 
@@ -642,6 +650,7 @@ class AgentRunner:
                 status="queued",
                 custom_client=custom_client,
                 archive_ref=archive_ref,
+                content_first=content_first_state,
                 context_report=_context_report(messages, archived, summary_block, memory_block, req),
             )
             session = AgentRunSession(initial_state, shared_services=shared_services)

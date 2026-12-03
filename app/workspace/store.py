@@ -1367,6 +1367,20 @@ class WorkspaceStore:
                     (workspace_id, workspace_id),
                 )
 
+    def chunk_indexes(self, chunk_ids: Sequence[str]) -> Dict[str, int]:
+        """``chunk_id → chunk_index`` for the given chunks only (primary-key lookups, no content)."""
+
+        out: Dict[str, int] = {}
+        ids = list(dict.fromkeys(chunk_ids))
+        with self.read() as conn:
+            for start in range(0, len(ids), 500):
+                part = ids[start:start + 500]
+                marks = ",".join("?" for _ in part)
+                for chunk_id, index in conn.execute(
+                        f"SELECT chunk_id, chunk_index FROM workspace_chunk WHERE chunk_id IN ({marks})", part):
+                    out[chunk_id] = int(index)
+        return out
+
     def vector_rows_by_ids(self, workspace_id: str, index_key: str, chunk_ids: Sequence[str]) -> List[Dict[str, Any]]:
         if not chunk_ids:
             return []

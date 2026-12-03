@@ -14,6 +14,7 @@ from langgraph.graph import END, StateGraph
 from app.config import settings
 from app.core.clock import Clock, system_clock
 from app.gateway.client import GatewayStreamError
+from app.runtime import content_first as cf_mode
 from app.runtime.context import context_manager
 from app.runtime.fence import HardDeadline, TerminalStateFence
 from app.runtime.graph import model_node, tool_node
@@ -165,6 +166,42 @@ async def _emit_with_fence(ctx: _RunContext, event_name: str, data: Dict[str, An
         res = ctx.emit(event_name, data)
         if asyncio.iscoroutine(res):
             await res
+
+
+_CF_REASONS = {
+    "artifact_incomplete": "본문이 끝까지 생성되지 않음", "artifact_empty": "본문이 비어 있음",
+    "artifact_too_large": "본문이 너무 큼", "artifact_path_invalid": "경로가 올바르지 않음",
+    "artifact_format_unsupported": "지원하지 않는 형식", "no_artifact_block": "문서 블록이 없음",
+}
+
+
+async def _content_first_commit(ctx: "_RunContext", st: AgentState, tool_msgs, traces) -> None:
+    """WO-R34 D3: verify the committed candidate (stored hash / read-back) and close the run's answer."""
+
+    cf_state = st.content_first
+    if not cf_state or cf_state.get("done") or not cf_state.get("tool_call_id"):
+        return
+    message = next((m for m in tool_msgs if m.tool_call_id == cf_state["tool_call_id"]), None)
+    if message is None:
+        return
+    trace = next((t for t in traces if t.tool_call_id == cf_state["tool_call_id"]), None)
+    candidate = cf_state["candidate"]
+    verified, facts = cf_mode.verify_commit(candidate, message.content or "",
+                                            is_error=bool(trace is not None and trace.status == "failed"))
+    cf_state["done"] = True
+    cf_state["result"] = {"committed": verified, **facts}
+    if verified:
+        line = f"\n\n저장했습니다: `{candidate['path']}`" + (f" (리비전 {facts['revision']})" if facts.get("revision") else "")
+        await _emit_with_fence(ctx, "artifact.committed", {
+            "candidate_id": candidate["candidate_id"], "path": candidate["path"], "sha256": candidate["sha256"],
+            "file_id": facts.get("file_id"), "revision": facts.get("revision"), "verified": True})
+    else:
+        reason = facts.get("reason") or "not_saved"
+        line = (f"\n\n문서를 저장하지 못했습니다({reason}). 같은 경로에 파일이 있으면 덮어쓰기 승인이 필요합니다. "
+                "화면의 초안은 저장되지 않은 미리보기입니다.")
+        await _emit_with_fence(ctx, "artifact.discarded", {"candidate_id": candidate["candidate_id"], "reason": reason})
+    st.final_answer = (st.final_answer or "") + line
+    await _emit_with_fence(ctx, "answer.delta", {"delta": line, "step": st.step_count})
 
 
 async def _propose_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[str, Any]:
@@ -359,15 +396,40 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
             answer_parts: List[str] = []
             has_streamed_delta = False
             is_pseudo_tool = False
+            # WO-R34 D3: content-first mode splits the real token stream into prose and a provisional
+            # artifact body; nothing is written while it streams.
+            cf_state = st.content_first if (st.content_first and not st.content_first.get("done")
+                                            and not is_safe_respond) else None
+            splitter = cf_mode.StreamSplitter() if cf_state is not None else None
+            candidate_id = cf_mode.new_candidate_id() if splitter is not None else None
+            draft_announced = False
 
             async def on_delta(chunk: str):
-                nonlocal has_streamed_delta, is_pseudo_tool
+                nonlocal has_streamed_delta, is_pseudo_tool, draft_announced
                 answer_parts.append(chunk)
                 if "<tool_call" in chunk or "<function" in chunk or re.search(r"<\s*(?:tool_call|function\b)", "".join(answer_parts), re.I):
                     is_pseudo_tool = True
-                if not is_pseudo_tool:
-                    has_streamed_delta = True
-                    await _emit_with_fence(ctx, "answer.delta", {"delta": chunk, "step": st.step_count})
+                if is_pseudo_tool:
+                    return
+                if splitter is not None:
+                    prose_part, body_part = splitter.feed(chunk)
+                    if prose_part:
+                        has_streamed_delta = True
+                        await _emit_with_fence(ctx, "answer.delta", {"delta": prose_part, "step": st.step_count})
+                    if splitter.opened and not draft_announced:
+                        draft_announced = True
+                        cf_state.setdefault("timings", {})["first_draft_at"] = ctx.clock.monotonic()
+                        await _emit_with_fence(ctx, "artifact.draft.started", {
+                            "candidate_id": candidate_id, "path": splitter.path, "provisional": True,
+                            "workspace_id": st.workspace_id})
+                    if body_part:
+                        splitter.seq += 1
+                        await _emit_with_fence(ctx, "artifact.delta", {
+                            "candidate_id": candidate_id, "path": splitter.path, "seq": splitter.seq,
+                            "text": body_part, "provisional": True})
+                    return
+                has_streamed_delta = True
+                await _emit_with_fence(ctx, "answer.delta", {"delta": chunk, "step": st.step_count})
 
             async def on_reasoning_delta(chunk: str):
                 await _emit_with_fence(ctx, "reasoning.delta", {"delta": chunk, "step": st.step_count})
@@ -406,6 +468,41 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
                 st.model_label = res["model_label"]
             if "final_answer" in res:
                 st.final_answer = res["final_answer"]
+
+            if splitter is not None and splitter.opened:
+                prose = splitter.prose()
+                if st.pending_tool_calls:
+                    # the model also called tools: the draft is not a candidate (nothing was written)
+                    await _emit_with_fence(ctx, "artifact.discarded", {"candidate_id": candidate_id,
+                                                                     "reason": "model_called_tools"})
+                else:
+                    candidate, reason = cf_mode.validate_candidate(splitter, candidate_id)
+                    if candidate is not None:
+                        name, args = cf_mode.tool_call(candidate, st.workspace_id)
+                        call = ToolCall(id="call_" + candidate_id,
+                                        function=FunctionCall(name=name, arguments=json.dumps(args, ensure_ascii=False)))
+                        # the body travels once, inside the validated tool call (no second generation)
+                        if st.messages and st.messages[-1].role == "assistant":
+                            st.messages[-1] = GatewayMessage(role="assistant", content=prose or None, tool_calls=[call])
+                        else:
+                            st.messages.append(GatewayMessage(role="assistant", content=prose or None, tool_calls=[call]))
+                        st.pending_tool_calls = [call]
+                        st.final_answer = prose
+                        cf_state["candidate"] = {k: v for k, v in candidate.items() if k != "body"}
+                        cf_state["tool_call_id"] = call.id
+                        await _emit_with_fence(ctx, "artifact.candidate", {
+                            "candidate_id": candidate_id, "revision": 0, "path": candidate["path"],
+                            "sha256": candidate["sha256"], "bytes": candidate["bytes"], "status": "validating",
+                            "provisional": True})
+                    else:
+                        cf_state["done"] = True
+                        cf_state["result"] = {"committed": False, "reason": reason}
+                        notice = f"\n\n(문서를 저장하지 않았습니다: {_CF_REASONS.get(reason, reason)}. 화면의 초안은 저장되지 않은 미리보기입니다.)"
+                        st.final_answer = (prose or "") + notice
+                        await _emit_with_fence(ctx, "artifact.discarded", {"candidate_id": candidate_id, "reason": reason})
+                        await _emit_with_fence(ctx, "answer.delta", {"delta": notice, "step": st.step_count})
+                        has_streamed_delta = True
+                        answer_parts[:] = [st.final_answer]
 
             await _emit_with_fence(
                 ctx,
@@ -581,6 +678,7 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
                 )
             # CP-03 #5: Emit Canvas artifact SSE events into the unified Agent SSE stream
             recent_tool_msgs = [m for m in st.messages[-len(validated_tc_objs):] if m.role == "tool"]
+            await _content_first_commit(ctx, st, recent_tool_msgs, recent_traces)
             # WO-PRERELEASE-01 WP-07: register files a workspace write really produced. The file
             # is looked up in the workspace (caller scope), never taken from model text.
             for file_event in _written_files(st, recent_tool_msgs):
