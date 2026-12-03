@@ -542,7 +542,8 @@ class AgentRunner:
 
                     archived = ca.archive().assemble(
                         tuple(archive_ref["key"]), branch_id=archive_ref["branch_id"],
-                        turn_message_id=archive_ref["message_id"], budget_tokens=int(settings.CONTEXT_BUDGET_TOKENS))
+                        turn_message_id=archive_ref["message_id"], budget_tokens=int(settings.CONTEXT_BUDGET_TOKENS),
+                        query=req.message)
                 except Exception:  # noqa: BLE001 - reported, never silent: the run goes on without history
                     archived = {"messages": [], "summary_block": "", "report": {"archive": "unavailable"}}
                 summary_block = archived["summary_block"]

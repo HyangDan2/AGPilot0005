@@ -212,3 +212,27 @@ async def test_run_endpoint_uses_archive_and_records_reply(store, monkeypatch):
     hist = store.history(("default_tenant", "alice", "agcore-test", "conv-r34"))
     assert hist[-1]["role"] == "assistant" and hist[-1]["content"] == "기억해요" and hist[-2]["message_id"] == "m9"
     assert hist[-1]["message_id"] == "a9"  # the client's placeholder id: both transcripts share one id space
+
+
+def test_folded_evidence_is_recalled_only_on_its_own_branch(store):
+    turn(store, "root", "shared start", None)
+    turn(store, "old-private", "The identifier for the orange ledger is zebra-reference.", "root")
+    fork = turn(store, "fork-seed", "branch seed", "root", branch_id="branch-b", fork_from_message_id="root")
+    assert fork["branch_id"] == "branch-b"
+    a, b = "old-private", "fork-seed"
+    for i in range(12):
+        a_next, b_next = f"a-{i}", f"b-{i}"
+        turn(store, a_next, "Routine context details. " * 16, a)
+        turn(store, b_next, "Other branch context details. " * 16, b, branch_id="branch-b")
+        a, b = a_next, b_next
+    qa, qb = "question-a", "question-b"
+    turn(store, qa, "Which orange ledger identifier?", a)
+    turn(store, qb, "Which orange ledger identifier?", b, branch_id="branch-b")
+    left = store.assemble(KEY, branch_id="main", turn_message_id=qa, budget_tokens=650,
+                          query="orange ledger identifier")
+    right = store.assemble(KEY, branch_id="branch-b", turn_message_id=qb, budget_tokens=650,
+                           query="orange ledger identifier")
+    assert left["report"]["retrieved_archive_message_ids"] == ["old-private"]
+    assert "zebra-reference" in left["summary_block"]
+    assert "zebra-reference" not in right["summary_block"]
+    assert right["report"]["retrieved_archive_message_ids"] == []
