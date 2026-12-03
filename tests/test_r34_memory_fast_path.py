@@ -60,3 +60,12 @@ def test_ranking_matches_r33_score(env, project):  # noqa: F811
     expected = [e["id"] for e in project.memory_entries(ws, env["scope"], query="pdf export layout")][:4]
     got = project.memory_context(ws, env["scope"], "pdf export layout")["entries"]
     assert got and got == expected[: len(got)]
+
+
+def test_workspace_default_uses_configured_core_state(tmp_path, monkeypatch):
+    from app.workspace.config import WorkspaceSettings
+
+    monkeypatch.setenv("AGCORE_STATE_DIR", str(tmp_path / "isolated"))
+    settings = WorkspaceSettings(db_path="", storage_root="")
+    assert settings.resolved_db_path() == tmp_path / "isolated" / "workspace.db"
+    assert settings.resolved_storage_root() == tmp_path / "isolated" / "workspace-storage"

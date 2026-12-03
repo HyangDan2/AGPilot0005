@@ -41,6 +41,11 @@ def _env_bool(name: str, default: bool) -> bool:
 
 
 def _default_state_dir() -> Path:
+    configured = os.environ.get("AGCORE_STATE_DIR", "").strip()
+    if configured:
+        root = Path(configured).expanduser()
+        root.mkdir(parents=True, exist_ok=True)
+        return root
     for candidate in (Path("/var/lib/hd2lab-agcore"), _DEFAULT_DATA_DIR):
         try:
             candidate.mkdir(parents=True, exist_ok=True)
