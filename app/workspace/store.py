@@ -1229,23 +1229,39 @@ class WorkspaceStore:
     ) -> List[Dict[str, Any]]:
         if not match_query.strip():
             return []
-        sql = (
-            "SELECT c.chunk_id, c.workspace_id, c.file_id, c.file_revision, c.chunk_index, c.content, "
-            "c.token_count, c.page_number, c.section, bm25(workspace_chunk_fts) AS rank "
-            "FROM workspace_chunk_fts JOIN workspace_chunk c ON c.chunk_id = workspace_chunk_fts.chunk_id "
-            "WHERE workspace_chunk_fts MATCH ? AND c.workspace_id = ? AND c.file_id IN "
-            "(SELECT file_id FROM workspace_file WHERE workspace_id=? AND deleted_at IS NULL)"
-        )
-        params: List[Any] = [match_query, workspace_id, workspace_id]
+        # R34: rank inside FTS5 first (workspace filter on the FTS row), then join only the top rows.
+        # Joining every match before ordering cost O(matches) B-tree lookups. Rows of deleted files
+        # can be filtered out after the limit, so the inner limit over-fetches and widens if short.
+        file_filter, file_params = "", []
         if file_ids:
-            placeholders = ",".join("?" for _ in file_ids)
-            sql += f" AND c.file_id IN ({placeholders})"
-            params.extend(list(file_ids))
-        sql += " ORDER BY rank ASC LIMIT ?"
-        params.append(max(1, limit))
+            file_filter = f" AND file_id IN ({','.join('?' for _ in file_ids)})"
+            file_params = list(file_ids)
+        want = max(1, limit)
+        fetch = max(want * 4, 64)
         with self.read() as conn:
             try:
-                return [dict(r) for r in conn.execute(sql, params).fetchall()]
+                while True:
+                    rows = conn.execute(
+                        "SELECT c.chunk_id, c.workspace_id, c.file_id, c.file_revision, c.chunk_index, c.content, "
+                        "c.token_count, c.page_number, c.section, f.rank AS rank FROM ("
+                        "SELECT chunk_id, bm25(workspace_chunk_fts) AS rank FROM workspace_chunk_fts "
+                        f"WHERE workspace_chunk_fts MATCH ? AND workspace_id = ?{file_filter} ORDER BY rank LIMIT ?) f "
+                        "JOIN workspace_chunk c ON c.chunk_id = f.chunk_id "
+                        "WHERE c.workspace_id = ? AND c.file_id IN "
+                        "(SELECT file_id FROM workspace_file WHERE workspace_id=? AND deleted_at IS NULL) "
+                        "ORDER BY f.rank ASC LIMIT ?",
+                        [match_query, workspace_id, *file_params, fetch, workspace_id, workspace_id, want],
+                    ).fetchall()
+                    if len(rows) >= want or fetch >= 65536:
+                        break
+                    inner = conn.execute(
+                        "SELECT count(*) FROM (SELECT 1 FROM workspace_chunk_fts WHERE workspace_chunk_fts MATCH ? "
+                        f"AND workspace_id = ?{file_filter} LIMIT ?)",
+                        [match_query, workspace_id, *file_params, fetch]).fetchone()[0]
+                    if inner < fetch:  # every match was already considered
+                        break
+                    fetch *= 8
+                return [dict(r) for r in rows]
             except sqlite3.OperationalError:
                 # Malformed FTS expression must not break search; fall back to LIKE scanning.
                 return self._like_search(workspace_id, match_query, limit, file_ids)
@@ -1393,8 +1409,10 @@ class WorkspaceStore:
                     f"""SELECT v.chunk_id, v.dim, v.vector, c.file_id, c.file_revision, c.chunk_index, c.content,
                               c.token_count, c.page_number, c.section
                         FROM workspace_chunk_vector v JOIN workspace_chunk c ON c.chunk_id = v.chunk_id
-                        WHERE v.workspace_id=? AND v.index_key=? AND v.chunk_id IN ({marks})""",
-                    (workspace_id, index_key, *part),
+                        WHERE v.chunk_id IN ({marks}) AND v.index_key=? AND +v.workspace_id=?""",
+                    # R34: the primary key (chunk_id, index_key) is the access path; "+" keeps the
+                    # planner off idx_vector_workspace, which scanned every vector of the workspace.
+                    (*part, index_key, workspace_id),
                 ).fetchall())
         return out
 

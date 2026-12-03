@@ -43,6 +43,30 @@ def sentence(rng: random.Random, n: int = 18) -> str:
     return " ".join(rng.choice(WORDS_KO + WORDS_EN) for _ in range(n)) + "."
 
 
+_ZIPF = None
+
+
+def sentence_zipf(rng: random.Random, n: int = 18) -> str:
+    """Zipf(1.0) over a 20 000-term vocabulary; the query words sit at ranks 25..1100.
+
+    The uniform 43-word corpus makes every query term appear in ~75 % of chunks (a stopword-only
+    stress case); natural text is Zipf-distributed, so a query term matches a small share of chunks.
+    """
+    global _ZIPF
+    if _ZIPF is None:
+        import itertools
+
+        vocab = [f"w{i:05d}" for i in range(20_000)]
+        for slot, word in enumerate(WORDS_KO + WORDS_EN):
+            vocab[25 + slot * 25] = word
+        _ZIPF = (vocab, list(itertools.accumulate(1.0 / (rank + 1) for rank in range(len(vocab)))))
+    vocab, cum = _ZIPF
+    return " ".join(rng.choices(vocab, cum_weights=cum, k=n)) + "."
+
+
+CORPUS = {"uniform": sentence, "zipf": sentence_zipf}
+
+
 def pct(values, q):
     values = sorted(values)
     return round(values[min(len(values) - 1, int(round(q * (len(values) - 1))))], 2)
@@ -103,34 +127,55 @@ def bench_memory(sizes, out):
                                  f"<!-- agcore:memory id=mem-{category[:3]}{i:05d} source=\"user\" created=2026-12-01 updated=2026-12-01 verified=true -->\n"
                                  f"{sentence(rng)} {sentence(rng)}\n")
                 env.manager.write_file(ws, env.scope, WorkspaceWriteRequest(path=f".agcore/memory/{category}.md", content="\n".join(parts)))
-            project = ProjectCustomizations(lambda: env.manager, product_memory=ProductMemory(str(Path(tmp) / "p.json")))
-            query = "배포 지연 처리량 결정"
-            timings = []
-            tracemalloc.start()
+            queries = ["배포 지연 처리량 결정", "token budget summary", "임베딩 인덱스 버전", "workspace permission",
+                       "캐시 처리량 결정", "gateway latency", "요약 정책", "decision revision"]
+
+            def fresh():
+                return ProjectCustomizations(lambda: env.manager, product_memory=ProductMemory(str(Path(tmp) / "p.json")))
+
+            # timing runs WITHOUT tracemalloc (it slows Python several-fold); allocation is measured apart
+            project = fresh()
             failure = None
-            for _ in range(5):
+            try:
                 start = time.perf_counter()
-                try:
-                    project.memory_context(ws, env.scope, query)
-                except Exception as exc:  # noqa: BLE001 - a failure at scale is the finding
-                    failure = f"{type(exc).__name__}: {str(exc)[:160]}"
-                timings.append((time.perf_counter() - start) * 1000)
-            _, peak = tracemalloc.get_traced_memory()
-            tracemalloc.stop()
+                first = project.memory_context(ws, env.scope, queries[0])
+                cold_ms = (time.perf_counter() - start) * 1000
+            except Exception as exc:  # noqa: BLE001 - a failure at scale is the finding
+                failure = f"{type(exc).__name__}: {str(exc)[:160]}"
             if failure:
-                results.append({"entries": per * len(MEMORY_CATEGORIES), "failed": failure,
-                                "note": "chat path swallows this (fail-open) -> memory silently absent"})
+                results.append({"entries": per * len(MEMORY_CATEGORIES), "failed": failure})
                 print("memory", results[-1], flush=True)
                 continue
-            results.append({"entries": per * len(MEMORY_CATEGORIES), "first_ms": round(timings[0], 1),
-                            "p50_ms": pct(timings, 0.5), "max_ms": round(max(timings), 1),
-                            "peak_alloc_mb": round(peak / 1e6, 1), "path": "parse all files + rank all entries (R3.3)"})
+            builds_after_cold = project.snapshot_stats["builds"]
+            parses_after_cold = project.snapshot_stats["parse_files"]
+            warm, loads = [], []
+            for i in range(40):
+                start = time.perf_counter()
+                project.memory_context(ws, env.scope, queries[i % len(queries)])
+                warm.append((time.perf_counter() - start) * 1000)
+                start = time.perf_counter()
+                project._memory_snapshot(ws, env.scope)
+                loads.append((time.perf_counter() - start) * 1000)
+            stats = dict(project.snapshot_stats)
+            tracemalloc.start()
+            fresh().memory_context(ws, env.scope, queries[0])
+            _, peak = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+            results.append({
+                "entries": per * len(MEMORY_CATEGORIES), "cold_build_ms": round(cold_ms, 1),
+                "cold_status": first.get("status"),
+                "warm_p50_ms": pct(warm, 0.5), "warm_p95_ms": pct(warm, 0.95), "warm_max_ms": round(max(warm), 1),
+                "cached_snapshot_load_p50_ms": pct(loads, 0.5), "cached_snapshot_load_p95_ms": pct(loads, 0.95),
+                "warm_turns": len(warm), "rebuilds_during_warm": stats["builds"] - builds_after_cold,
+                "full_parses_per_warm_turn": (stats["parse_files"] - parses_after_cold) / len(warm),
+                "extra_llm_calls": 0, "build_peak_alloc_mb": round(peak / 1e6, 1), "rss_peak_mb": rss_mb(),
+                "path": "R3.4 snapshot cache (revision-keyed) + inverted index + top-N heap"})
             print("memory", results[-1], flush=True)
     out["memory_context"] = results
 
 
 # --------------------------------------------------------------------------------- RAG
-def bench_rag(sizes, out, via_indexer_max=10_000):
+def bench_rag(sizes, out, via_indexer_max=10_000, corpus="uniform"):
     from app.workspace.contracts import WorkspaceWriteRequest
     from app.workspace.contracts import SearchMode
 
@@ -148,7 +193,7 @@ def bench_rag(sizes, out, via_indexer_max=10_000):
                 f = 0
                 while env.store.count_chunks(ws) < size:  # add files until the real chunker reached the target
                     for _ in range(10):
-                        body = "\n\n".join(sentence(rng, 60) for _ in range(50))
+                        body = "\n\n".join(CORPUS[corpus](rng, 60) for _ in range(50))
                         env.manager.write_file(ws, env.scope, WorkspaceWriteRequest(path=f"docs/d{f:05d}.md", content=body))
                         f += 1
                     while env.indexer.run_pending(limit=50, workspace_id=ws):
@@ -163,7 +208,7 @@ def bench_rag(sizes, out, via_indexer_max=10_000):
                 file_id, revision = written.file.file_id, written.revision
                 batch, vectors = [], []
                 for i in range(size):
-                    text = sentence(rng, 60)
+                    text = CORPUS[corpus](rng, 60)
                     batch.append({"chunk_id": f"c{i:07d}", "citation_id": f"cit{i:07d}", "chunk_index": i, "content": text,
                                   "content_hash": f"h{i}", "token_count": 80, "offset_start": 0, "offset_end": len(text),
                                   "workspace_id": ws, "file_id": file_id, "file_revision": revision, "page_number": None,
@@ -175,7 +220,7 @@ def bench_rag(sizes, out, via_indexer_max=10_000):
                 env.store.upsert_vectors(vectors)
             index_s = round(time.perf_counter() - started, 1)
             chunks = env.store.count_chunks(ws)
-            row = {"target_chunks": size, "chunks": chunks, "load": method, "index_s": index_s}
+            row = {"target_chunks": size, "chunks": chunks, "corpus": corpus, "load": method, "index_s": index_s}
             try:
                 from app.workspace import vector_index
                 vector_index.default_cache().invalidate()
@@ -231,6 +276,7 @@ def main():
     parser.add_argument("--max-chunks", type=int, default=100_000)
     parser.add_argument("--max-memory", type=int, default=10_000)
     parser.add_argument("--only", default="context,memory,rag")
+    parser.add_argument("--corpus", default="uniform,zipf", help="RAG corpora: uniform (stress), zipf (natural)")
     args = parser.parse_args()
     out = {"platform": {"system": platform.system(), "machine": platform.machine(), "python": platform.python_version()},
            "started_at": time.time()}
@@ -240,7 +286,11 @@ def main():
     if "memory" in only:
         bench_memory([s for s in (100, 1_000, 10_000) if s <= args.max_memory], out)
     if "rag" in only:
-        bench_rag([s for s in (1_000, 10_000, 100_000) if s <= args.max_chunks], out)
+        out["rag"] = []
+        for corpus in args.corpus.split(","):
+            part = {}
+            bench_rag([s for s in (1_000, 10_000, 100_000) if s <= args.max_chunks], part, corpus=corpus)
+            out["rag"].extend(part["rag"])
     out["finished_at"] = time.time()
     out["rss_peak_mb"] = rss_mb()
     Path(args.out).write_text(json.dumps(out, ensure_ascii=False, indent=1))

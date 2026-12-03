@@ -19,6 +19,22 @@ from app.workspace.textutil import coverage, evidence_coverage, evidence_terms, 
 from app.workspace import vector_index
 
 
+_LEGS = None
+_LEGS_LOCK = __import__("threading").Lock()
+
+
+def _legs():
+    """Shared small pool for the keyword leg of hybrid searches."""
+
+    global _LEGS
+    with _LEGS_LOCK:
+        if _LEGS is None:
+            from concurrent.futures import ThreadPoolExecutor
+
+            _LEGS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="hybrid-kw")
+        return _LEGS
+
+
 class WorkspaceRetriever:
     def __init__(
         self,
@@ -311,8 +327,9 @@ class WorkspaceRetriever:
         keyword_results: List[SearchResult] = []
         vector_results: List[SearchResult] = []
         try:
+            keyword_future = None
             if effective in {SearchMode.KEYWORD, SearchMode.HYBRID}:
-                keyword_results = self.search_keyword(
+                keyword_call = lambda: self.search_keyword(  # noqa: E731
                     workspace_id,
                     cleaned,
                     top_k=limit,
@@ -320,6 +337,12 @@ class WorkspaceRetriever:
                     mime_types=mime_types,
                     min_score=threshold,
                 )
+                if effective is SearchMode.HYBRID and embedding_ready:
+                    # R34: the two legs are independent reads (SQLite and numpy release the GIL):
+                    # hybrid latency is max(keyword, vector), not their sum.
+                    keyword_future = _legs().submit(keyword_call)
+                else:
+                    keyword_results = keyword_call()
             if effective in {SearchMode.VECTOR, SearchMode.HYBRID} and embedding_ready:
                 vector_results = self.search_vector(
                     workspace_id,
@@ -339,6 +362,9 @@ class WorkspaceRetriever:
                         degraded = True
                         reason = reason or "vector_index_empty"
         except EmbeddingUnavailable:
+            if keyword_future is not None:
+                keyword_results = keyword_future.result()
+                keyword_future = None
             provider_status.embedding = "unavailable"
             if effective in {SearchMode.VECTOR, SearchMode.HYBRID}:
                 if not allow_degraded:
@@ -350,6 +376,8 @@ class WorkspaceRetriever:
                 reason = "embedding_failed"
                 vector_results = []
 
+        if keyword_future is not None:
+            keyword_results = keyword_future.result()
         if effective is SearchMode.KEYWORD:
             results = keyword_results
         elif effective is SearchMode.VECTOR:
