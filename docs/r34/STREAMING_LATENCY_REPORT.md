@@ -115,7 +115,7 @@ artifact.file → run.completed`. Exactly one model call per document run.
 Defects found by the live run and fixed before the numbers above (all reproduced, root-caused):
 
 1. **All artifact runs failed** (`run.failed` 0.6–1 s after `model.started`, first attempt,
-   `raw-log-latency-r34-live` of the earlier run, kept as `/.bench`): the four new event names were not
+   first live run; its raw log is kept outside the public repo with the benchmark data): the four new event names were not
    in the SSE `EventType` contract, so the first `artifact.draft.started` raised a validation error.
    Unit tests used a fake emitter. Fix: contract extended; a test now checks every emitted name against
    `EventType`.
