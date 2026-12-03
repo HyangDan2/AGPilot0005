@@ -1045,12 +1045,22 @@ def build_sandboxed_argv(
             else f'(allow file-read* (literal "{path}"))'
             for path in exposed
         )
-        # WO-R3.2: dyld and the interpreter read the root directory entry itself (not its
-        # contents); without it every child aborted (SIGABRT) before running a line. The
-        # private work directory is the child's cwd, so it must be readable as well as writable.
+        # Framework Python canonicalizes its launcher directory with realpath(). Permit
+        # metadata for the exact ancestors only. Content access still uses the filtered roots.
+        launcher = Path(executable).absolute()
+        resolved_launcher = launcher.resolve()
+        metadata = ""
+        if "Python.framework" in resolved_launcher.parts:
+            ancestors = list(dict.fromkeys((*launcher.parents, *resolved_launcher.parents)))
+            metadata = "".join(
+                f'(allow file-read-metadata (literal "{path}"))'
+                for path in ancestors if path != Path("/") and protected_overlap(str(path), blocked) is None
+            )
+        # dyld reads the root entry; the isolated work directory is the child's cwd.
         profile = (
             "(version 1)(deny default)(allow process-exec)(allow process-fork)"
             + '(allow file-read* (literal "/"))'
+            + metadata
             + reads
             + '(allow file-read* file-write* (subpath "' + work + '"))'
             + network
