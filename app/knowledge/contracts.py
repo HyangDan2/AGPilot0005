@@ -181,6 +181,7 @@ class IndexState(str, Enum):
     PENDING = "PENDING"
     INDEXING = "INDEXING"
     READY = "READY"
+    PARTIAL = "PARTIAL"
     STALE = "STALE"
     FAILED = "FAILED"
 

@@ -481,7 +481,8 @@ class TestWp06FilePathSecurity:
         assert identity["size_bytes"] == len(payload)
 
         state = ag.wait_indexed(workspace_id, identity["file_id"], timeout=90)
-        assert state["index_status"] == "FAILED", state  # no archive ingestor, nothing expanded
+        assert state["index_status"] == "SKIPPED", state
+        assert state["capabilities"]["text_index_reason"] == "unsupported_media_type"
 
         usage = ag.get(f"/api/v1/workspaces/{workspace_id}/usage").json()
         assert usage["usage_bytes"] == len(payload)

@@ -392,6 +392,9 @@ class VerificationService:
             for item in results:
                 if item.get("method") == "vision" and item["status"] == "pass":
                     item.update(status="unverified", evidence=f"{len(pages)}/{total_pages}쪽만 확인: " + str(item.get("evidence", ""))[:300])
+        for item in results:
+            if item.get("method") == "vision" and item.get("required") and item["status"] == "not_applicable":
+                item.update(status="unverified", evidence="필수 시각 기준의 판정이 없습니다")
         verdict = "UNVERIFIED" if render.get("hash_mismatch") else aggregate(results)
         self._event(record, "iteration_verdict", f"{index}차 판정 {verdict}", iteration=index, verdict=verdict)
         return {"iteration": index, "artifact": evidence_artifact, "render": render, "coverage": coverage, "pages": pages,
