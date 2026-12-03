@@ -25,7 +25,6 @@ from __future__ import annotations
 import dataclasses
 import ipaddress
 import os
-from pathlib import Path
 import platform
 import re
 import shlex
@@ -34,6 +33,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlsplit, urlunsplit
 
@@ -815,13 +815,15 @@ def _python_runtime_dirs(executable: str, resolved: str) -> List[str]:
         bases.append(os.path.dirname(os.path.dirname(resolved)))
     runtime = [os.path.join(base, "lib") for base in bases if os.path.isdir(os.path.join(base, "lib"))]
     if platform.system() == "Darwin":
-        # Python.org and hosted macOS Python can link a single framework binary outside
-        # bin/ and lib/. Match the install containing the launcher, never the Frameworks tree.
+        # A framework launcher can resolve into Resources/Python.app. Expose the selected
+        # install's launcher directory, stdlib and binary, not the whole Frameworks tree.
         for candidate in (resolved, *bases):
             if not candidate:
                 continue
             for version in Path(candidate).parents:
                 if version.parent.name == "Versions" and version.parent.parent.name == "Python.framework":
+                    runtime.extend(str(directory) for directory in (version / "bin", version / "lib")
+                                   if directory.is_dir())
                     library = version / "Python"
                     if library.is_file():
                         runtime.append(str(library))

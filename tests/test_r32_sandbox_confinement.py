@@ -80,9 +80,13 @@ def test_macos_python_framework_runtime_exposes_only_the_selected_binary(tmp_pat
 
     framework = tmp_path / "Python.framework"
     version = framework / "Versions" / "3.12"
+    real_launcher = version / "Resources" / "Python.app" / "Contents" / "MacOS" / "Python"
+    real_launcher.parent.mkdir(parents=True)
+    real_launcher.touch()
     launcher = version / "bin" / "python3.12"
-    launcher.parent.mkdir(parents=True)
-    launcher.touch()
+    launcher.parent.mkdir()
+    launcher.symlink_to(real_launcher)
+    (version / "lib").mkdir()
     library = version / "Python"
     library.touch()
     other_version = framework / "Versions" / "3.13"
@@ -92,6 +96,8 @@ def test_macos_python_framework_runtime_exposes_only_the_selected_binary(tmp_pat
 
     paths = isolation.sandbox_read_paths(str(launcher), protected=())
     assert str(library) in paths
+    assert str(version / "bin") in paths
+    assert str(version / "lib") in paths
     assert str(framework) not in paths
     assert str(version) not in paths
     assert str(other_version / "Python") not in paths
