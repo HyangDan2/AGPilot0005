@@ -1,0 +1,237 @@
+"""WO-R34 Stage A (FIX-05): deterministic baselines of the R3.3 engine, no model calls.
+
+Measures, on the machine it runs on, with the code as it is:
+
+* Memory retrieval — ``memory_context`` latency (cold/warm) and peak allocation with 100 / 1,000 /
+  10,000 project memory entries (R3.3 parses every memory file and ranks every entry per turn).
+* RAG — index time and search latency p50/p95 (keyword / vector / hybrid) at 1K / 10K / 100K chunks
+  with the embedder the deployment would use without a Gateway embedding model (local-hash-v1).
+  1K and 10K go through the real indexer; 100K is bulk-loaded through the store (stated in the output).
+* Context assembly — ``ContextManager.compact_with_report`` on 50 / 100 / 200 / 500-turn histories.
+
+Synthetic text is used for *latency and resource* figures only; retrieval *quality* is the frozen
+benchmark's job (RAG_QUALITY_BENCHMARK.md).
+
+    python tests/bench/r34_baseline_local.py --out <json> [--max-chunks 100000] [--max-memory 10000]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import platform
+import random
+import resource
+import statistics
+import sys
+import tempfile
+import time
+import tracemalloc
+from pathlib import Path
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+
+WORDS_KO = ("처리량", "지연", "배포", "검증", "캐시", "인덱스", "토큰", "예산", "요약", "결정", "장애", "복구", "권한",
+            "워크스페이스", "모델", "게이트웨이", "임베딩", "청크", "문서", "버전", "정책", "범위", "메모리", "세션")
+WORDS_EN = ("throughput", "latency", "deploy", "verify", "cache", "index", "token", "budget", "summary", "decision",
+            "incident", "recovery", "permission", "workspace", "model", "gateway", "embedding", "chunk", "revision")
+
+
+def sentence(rng: random.Random, n: int = 18) -> str:
+    return " ".join(rng.choice(WORDS_KO + WORDS_EN) for _ in range(n)) + "."
+
+
+def pct(values, q):
+    values = sorted(values)
+    return round(values[min(len(values) - 1, int(round(q * (len(values) - 1))))], 2)
+
+
+def rss_mb() -> float:
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return round(peak / (1024 * 1024) if sys.platform == "darwin" else peak / 1024, 1)
+
+
+class Scope:
+    tenant_id, owner_id, service_id = "tenant_b", "owner_b", "bench"
+
+
+def workspace_env(tmp: Path):
+    from app.workspace.config import WorkspaceSettings
+    from app.workspace.embedding import build_embedder
+    from app.workspace.indexer import WorkspaceIndexer
+    from app.workspace.ingest import CompositeIngestor  # the production ingestor
+    from app.workspace.manager import WorkspaceManager
+    from app.workspace.retrieval import WorkspaceRetriever
+    from app.workspace.storage import WorkspaceStorage
+    from app.workspace.store import WorkspaceStore
+
+    settings = WorkspaceSettings.for_testing(tmp)
+    settings.embedding_provider = "local"
+    # benchmark scale: lift the test settings' small quotas (security limits are not under test here);
+    # per-file size uses the production default (20 MiB)
+    settings.max_files_per_workspace = 1_000_000
+    settings.max_workspace_bytes = 10 ** 12
+    settings.max_file_bytes = 20 * 1024 * 1024
+    store = WorkspaceStore(settings.resolved_db_path())
+    storage = WorkspaceStorage(settings.resolved_storage_root(), max_file_bytes=settings.max_file_bytes)
+    manager = WorkspaceManager(store, storage, settings)
+    embedder = build_embedder(settings)
+    indexer = WorkspaceIndexer(manager, settings, CompositeIngestor(settings), embedder=embedder)
+    retriever = WorkspaceRetriever(store, settings, embedder)
+    return SimpleNamespace(settings=settings, store=store, manager=manager, indexer=indexer, retriever=retriever,
+                           embedder=embedder, scope=Scope())
+
+
+# --------------------------------------------------------------------------------- memory
+def bench_memory(sizes, out):
+    from app.library.project import MEMORY_CATEGORIES, ProductMemory, ProjectCustomizations
+    from app.workspace.contracts import WorkspaceWriteRequest
+
+    results = []
+    for size in sizes:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = workspace_env(Path(tmp))
+            ws = env.manager.create_workspace(env.scope, f"mem-{size}").workspace_id
+            rng = random.Random(size)
+            per = size // len(MEMORY_CATEGORIES)
+            for category in MEMORY_CATEGORIES:
+                parts = [f"# {category}\n"]
+                for i in range(per):
+                    parts.append(f"## {category} 항목 {i} {sentence(rng, 4)}\n"
+                                 f"<!-- agcore:memory id=mem-{category[:3]}{i:05d} source=\"user\" created=2026-12-01 updated=2026-12-01 verified=true -->\n"
+                                 f"{sentence(rng)} {sentence(rng)}\n")
+                env.manager.write_file(ws, env.scope, WorkspaceWriteRequest(path=f".agcore/memory/{category}.md", content="\n".join(parts)))
+            project = ProjectCustomizations(lambda: env.manager, product_memory=ProductMemory(str(Path(tmp) / "p.json")))
+            query = "배포 지연 처리량 결정"
+            timings = []
+            tracemalloc.start()
+            failure = None
+            for _ in range(5):
+                start = time.perf_counter()
+                try:
+                    project.memory_context(ws, env.scope, query)
+                except Exception as exc:  # noqa: BLE001 - a failure at scale is the finding
+                    failure = f"{type(exc).__name__}: {str(exc)[:160]}"
+                timings.append((time.perf_counter() - start) * 1000)
+            _, peak = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+            if failure:
+                results.append({"entries": per * len(MEMORY_CATEGORIES), "failed": failure,
+                                "note": "chat path swallows this (fail-open) -> memory silently absent"})
+                print("memory", results[-1], flush=True)
+                continue
+            results.append({"entries": per * len(MEMORY_CATEGORIES), "first_ms": round(timings[0], 1),
+                            "p50_ms": pct(timings, 0.5), "max_ms": round(max(timings), 1),
+                            "peak_alloc_mb": round(peak / 1e6, 1), "path": "parse all files + rank all entries (R3.3)"})
+            print("memory", results[-1], flush=True)
+    out["memory_context"] = results
+
+
+# --------------------------------------------------------------------------------- RAG
+def bench_rag(sizes, out, via_indexer_max=10_000):
+    from app.workspace.contracts import WorkspaceWriteRequest
+    from app.workspace.contracts import SearchMode
+
+    results = []
+    queries = ["배포 지연 원인", "token budget summary", "임베딩 인덱스 버전", "workspace permission recovery",
+               "캐시 처리량 결정", "gateway model latency", "청크 요약 정책", "incident decision revision"] * 4
+    for size in sizes:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = workspace_env(Path(tmp))
+            ws = env.manager.create_workspace(env.scope, f"rag-{size}").workspace_id
+            rng = random.Random(size)
+            started = time.perf_counter()
+            method = "indexer"
+            if size <= via_indexer_max:
+                f = 0
+                while env.store.count_chunks(ws) < size:  # add files until the real chunker reached the target
+                    for _ in range(10):
+                        body = "\n\n".join(sentence(rng, 60) for _ in range(50))
+                        env.manager.write_file(ws, env.scope, WorkspaceWriteRequest(path=f"docs/d{f:05d}.md", content=body))
+                        f += 1
+                    while env.indexer.run_pending(limit=50, workspace_id=ws):
+                        pass
+            else:
+                method = "bulk store load (chunks + FTS + local-hash vectors)"
+                from array import array
+
+                written = env.manager.write_file(ws, env.scope, WorkspaceWriteRequest(path="docs/bulk.md", content="bulk"))
+                file_id, revision = written.file.file_id, written.revision
+                batch, vectors = [], []
+                for i in range(size):
+                    text = sentence(rng, 60)
+                    batch.append({"chunk_id": f"c{i:07d}", "citation_id": f"cit{i:07d}", "chunk_index": i, "content": text,
+                                  "content_hash": f"h{i}", "token_count": 80, "offset_start": 0, "offset_end": len(text),
+                                  "workspace_id": ws, "file_id": file_id, "file_revision": revision, "page_number": None,
+                                  "section": None, "parser_version": "bench", "chunking_version": "bench",
+                                  "created_at": "2026-12-03T00:00:00Z"})
+                    vec = array("f", env.embedder.embed_documents([text])[0])
+                    vectors.append((f"c{i:07d}", ws, env.embedder.index_key, len(vec), vec.tobytes()))
+                env.store.replace_chunks(file_id, revision, batch)
+                env.store.upsert_vectors(vectors)
+            index_s = round(time.perf_counter() - started, 1)
+            chunks = env.store.count_chunks(ws)
+            row = {"target_chunks": size, "chunks": chunks, "load": method, "index_s": index_s}
+            for mode in (SearchMode.KEYWORD, SearchMode.VECTOR, SearchMode.HYBRID):
+                timings = []
+                for q in (queries if size <= via_indexer_max else queries[:8]):  # 100K: 8 queries (O(N) scan)
+                    t = time.perf_counter()
+                    env.retriever.search(ws, q, mode=mode, top_k=8)
+                    timings.append((time.perf_counter() - t) * 1000)
+                row[mode.value] = {"p50_ms": pct(timings, 0.5), "p95_ms": pct(timings, 0.95)}
+            row["rss_peak_mb"] = rss_mb()
+            results.append(row)
+            print("rag", row, flush=True)
+    out["rag"] = results
+
+
+# --------------------------------------------------------------------------------- context
+def bench_context(turns_list, out):
+    from app.runtime.context import ContextManager
+    from app.schemas.gateway import GatewayMessage
+
+    rng = random.Random(7)
+    manager = ContextManager()
+    results = []
+    for turns in turns_list:
+        messages = [GatewayMessage(role="system", content="system " + sentence(rng, 40))]
+        for i in range(turns):
+            messages.append(GatewayMessage(role="user", content=f"질문 {i}: " + sentence(rng, 30)))
+            messages.append(GatewayMessage(role="assistant", content=f"답변 {i}: " + " ".join(sentence(rng, 40) for _ in range(4))))
+        timings = []
+        report = None
+        for _ in range(3):
+            t = time.perf_counter()
+            compacted, report = manager.compact_with_report(messages, budget_tokens=12000)
+            timings.append((time.perf_counter() - t) * 1000)
+        results.append({"turns": turns, "p50_ms": pct(timings, 0.5), "stage": getattr(report, "stage_reached", None),
+                        "before_tokens": getattr(report, "before_tokens", None), "after_tokens": getattr(report, "after_tokens", None)})
+        print("context", results[-1], flush=True)
+    out["context_assembly"] = results
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--out", required=True)
+    parser.add_argument("--max-chunks", type=int, default=100_000)
+    parser.add_argument("--max-memory", type=int, default=10_000)
+    parser.add_argument("--only", default="context,memory,rag")
+    args = parser.parse_args()
+    out = {"platform": {"system": platform.system(), "machine": platform.machine(), "python": platform.python_version()},
+           "started_at": time.time()}
+    only = set(args.only.split(","))
+    if "context" in only:
+        bench_context([50, 100, 200, 500], out)
+    if "memory" in only:
+        bench_memory([s for s in (100, 1_000, 10_000) if s <= args.max_memory], out)
+    if "rag" in only:
+        bench_rag([s for s in (1_000, 10_000, 100_000) if s <= args.max_chunks], out)
+    out["finished_at"] = time.time()
+    out["rss_peak_mb"] = rss_mb()
+    Path(args.out).write_text(json.dumps(out, ensure_ascii=False, indent=1))
+
+
+if __name__ == "__main__":
+    main()
