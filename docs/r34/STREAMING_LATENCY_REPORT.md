@@ -87,3 +87,43 @@ each event; the Stage E runner records all occurrences.)
 | Extra LLM calls per ordinary turn | 0 | 0 (compaction: ≤ 1 per fold, not per turn) |
 | Peak RSS AGCore (QA stack, 10K chunks) | 116 MB (bench process) | ≤ 200 MB |
 | Proxy (nginx) added latency to first delta | not measured on QA stack | ≤ 50 ms, measured through `/admin/agcore/` at Stage E |
+
+## 5. R3.4 result — live route (Stage C/E)
+
+`evidence/latency-r34-live.json` (+ `raw-log-latency-r34-live.txt`) — same device and isolated QA
+stack as §3 (Pi ARM64, AGCore direct, no nginx hop), route `hd2ai-beta`, default model, reasoning off.
+Chat: 2 prompts × (1 cold + 5 warm). Artifact: 10 meeting-minutes documents in content-first mode,
+5 with the tool named in the prompt and 5 plain. Code: runtime of `796638a` (the run used the working
+tree just before that commit; the runtime files are identical, the commit added only the WP-06 tests and
+a stop-reason rename in `verification/service.py`).
+
+| Measure | n | p50 | p95 / max | Target | Result |
+|---|---|---|---|---|---|
+| Chat TTFT warm | 10 | 606 ms | 787 ms | ≤ 700 ms p50 | **met** (baseline 616) |
+| Chat TTFT cold | 2 | 640 ms | 711 ms | ≤ 1,000 ms | **met** |
+| Chat completion warm | 10 | 1,039 ms | 1,277 ms | no regression | met (baseline 1,072) |
+| **Canvas first *content* delta** | 10 | **764 ms** | **944 ms** | ≤ 3,000 ms p95 (D3) | **met** (R3.3: nothing for 13.8 s) |
+| Delta gap p95 (per run) | 10 | 27 ms | 140 ms | ≥ 1 update / 300 ms | met |
+| Verified commit (`artifact.committed`) | 10 | 4,708 ms | 8,367 ms | — | 10 / 10 committed, 0 discarded |
+| Run completed | 10 | 4,771 ms | 8,446 ms | ≤ R3.3 + 10 % | **met** (R3.3 p50 15,280 ms) |
+
+Event order of every run: `run.started → step.started → model.started → artifact.draft.started →
+artifact.delta… (real tokens, provisional) → artifact.candidate (id, sha256) → model.completed →
+tool.started → tool.completed → artifact.committed (store read-back hash = candidate hash) →
+artifact.file → run.completed`. Exactly one model call per document run.
+
+Defects found by the live run and fixed before the numbers above (all reproduced, root-caused):
+
+1. **All artifact runs failed** (`run.failed` 0.6–1 s after `model.started`, first attempt,
+   `raw-log-latency-r34-live` of the earlier run, kept as `/.bench`): the four new event names were not
+   in the SSE `EventType` contract, so the first `artifact.draft.started` raised a validation error.
+   Unit tests used a fake emitter. Fix: contract extended; a test now checks every emitted name against
+   `EventType`.
+2. **Every candidate discarded** (`content_hash_missing`): the tool executor wraps provider results as
+   `{"result": {...}}`; verification read the top level only. Fix: the envelope is unwrapped, and the
+   commit is verified against the **workspace store's own metadata** (read-back) rather than the
+   tool's echo.
+3. The latency runner stopped reading at the `event:` line of a terminal event and so never recorded
+   the failure reason; it now records the terminal frame and the artifact outcome.
+
+Not measured here: the nginx `/admin/agcore/` hop (§4 last row) — the QA stack has no nginx; stays open.
