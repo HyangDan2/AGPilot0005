@@ -380,11 +380,17 @@ class ConversationArchive:
 
         if not head:
             return []
+        # Carry the narrow metadata alongside each parent pointer. An indexed lookup per
+        # ancestor avoids a second join that some SQLite versions turn into a scan per row.
         rows = conn.execute(
-            "WITH RECURSIVE chain(mid) AS (SELECT ? UNION ALL SELECT m.parent_id FROM message m JOIN chain "
-            "ON m.message_id = chain.mid AND m.cid = ? WHERE m.parent_id IS NOT NULL) "
-            "SELECT m.message_id, m.server_seq, m.role, m.tokens_est, m.status FROM message m JOIN chain "
-            "ON m.message_id = chain.mid WHERE m.cid = ? ORDER BY m.server_seq", (head, cid, cid)).fetchall()
+            "WITH RECURSIVE chain(mid, seq, role, tokens, status, parent) AS ("
+            " SELECT message_id, server_seq, role, tokens_est, status, parent_id FROM message"
+            " WHERE cid=? AND message_id=? UNION ALL"
+            " SELECT m.message_id, m.server_seq, m.role, m.tokens_est, m.status, m.parent_id"
+            " FROM chain CROSS JOIN message AS m ON m.cid=? AND m.message_id=chain.parent)"
+            " SELECT mid, seq, role, tokens, status FROM chain ORDER BY seq",
+            (cid, head, cid),
+        ).fetchall()
         return [tuple(r) for r in rows]
 
     def history(self, key: Sequence[str], branch_id: str = "main") -> List[Dict[str, Any]]:

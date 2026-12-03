@@ -346,14 +346,18 @@ async def get_agent_run(run_id: str, request: Request):
         
     require_run_session(session, request)
     state = session.state
+    status = state.status
+    # The graph terminates before the runner persists the reply and publishes the terminal event.
+    if state.archive_ref is not None and status in ("completed", "partial") and not session.event_bus.is_finalized:
+        status = "running"
     coverage = state.evidence.for_report() if state.evidence is not None else None
     return AgentRunResponse(
         run_id=state.run_id,
         agent_id="general-agent",
         session_id=state.session_id,
-        status=state.status,
-        answer=state.final_answer,
-        model_label=state.model_label if state.status in ("completed", "partial") else None,
+        status=status,
+        answer=state.final_answer if status != "running" or state.archive_ref is None else None,
+        model_label=state.model_label if status in ("completed", "partial") else None,
         sources=_sources_from_references(state),
         traces=state.traces,
         usage={

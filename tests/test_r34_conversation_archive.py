@@ -205,6 +205,7 @@ async def test_run_endpoint_uses_archive_and_records_reply(store, monkeypatch):
             if s.json().get("status") in ("completed", "failed"):
                 break
             await asyncio.sleep(0.05)
+        assert s.json()["status"] == "completed", s.text
     sent = seen[0]
     contents = [m.get("content") or "" for m in sent]
     assert any("300만원으로 확정" in c for c in contents)  # 9 archived messages reached the model (> legacy 16 cap not needed)
