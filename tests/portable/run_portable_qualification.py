@@ -241,8 +241,8 @@ class Stack:
         route = {
             "engine": "custom", "model": "byokchat", "enabled": True, "context_tokens": 32768, "max_output_tokens": 4096,
             "version": 1, "persona": "", "temperature": 0.2, "reasoning_effort": "off", "display_name": "Portable",
-            "allowed_engines": ["custom"], "allowed_models": ["*"], "history_overflow": "trim",
-            "system_prompt_mode": "override", "allow_task_instructions": True, "no_think_suffix": "",
+            "allowed_engines": ["custom"], "allowed_models": ["*"], "history_overflow": "reject",
+            "system_prompt_mode": "passthrough", "allow_task_instructions": True, "no_think_suffix": "",
             "thinking_param_style": "none", "fallback_models": [], "fallback_on": ["503", "connect_error", "timeout", "429", "502"],
         }
         legacy = {"schema": 3, "revision": 1, "local_models": ["qwen3:4b-instruct"], "routes": {ROUTE: route},

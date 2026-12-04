@@ -31,6 +31,8 @@ CONTEXT_OVERFLOW_MARKERS = (
 
 def is_context_overflow_error(exc: Exception) -> bool:
     """Detect provider/gateway context-window overflow errors for reactive recovery."""
+    if getattr(exc, 'code', None) == 'context_exceeded':
+        return getattr(exc, 'provider_dispatched', True) is False
     msg = str(exc).lower()
     return any(marker in msg for marker in CONTEXT_OVERFLOW_MARKERS)
 
@@ -358,6 +360,17 @@ class ContextManager:
         stage_reached = 0
         dropped_groups_count = 0
 
+        def split_oldest(system_msgs, groups, threshold):
+            # Token counts are additive. Estimate each immutable atomic group once;
+            # repeatedly flattening and re-estimating the suffix is quadratic in turns.
+            costs = [self.estimate_messages_tokens(group, route=route) for group in groups]
+            remaining = self.estimate_messages_tokens(system_msgs, route=route) + sum(costs)
+            cut = 0
+            while cut < len(groups) - 1 and remaining > threshold:
+                remaining -= costs[cut]
+                cut += 1
+            return groups[:cut], groups[cut:]
+
         # Stage 1: Deterministic structured stubbing of older tool results
         working: List[GatewayMessage] = []
         last_idx = len(messages) - 1
@@ -382,16 +395,10 @@ class ContextManager:
         # Stage 2: Atomic turn-group rolling compaction if still above compact_threshold
         if self.estimate_messages_tokens(working, route=route) > alloc.compact_threshold:
             system_msgs, groups = self._group_atomic_turns(working)
-            compacted_groups: List[List[GatewayMessage]] = []
             # Always keep at least the latest atomic group (e.g. current user question / latest tool turn)
-            while (
-                len(groups) > 1
-                and self.estimate_messages_tokens(
-                    system_msgs + [m for g in groups for m in g], route=route
-                ) > alloc.compact_threshold
-            ):
-                compacted_groups.append(groups.pop(0))
-                dropped_groups_count += 1
+            compacted_groups, groups = split_oldest(system_msgs, groups, alloc.compact_threshold)
+            if compacted_groups:
+                dropped_groups_count += len(compacted_groups)
                 trimmed = True
                 stage_reached = max(stage_reached, 2)
 
@@ -405,14 +412,9 @@ class ContextManager:
         # Stage 3: Emergency hard-cap guard (drop oldest non-system groups, then clip oversized single message)
         if self.estimate_messages_tokens(working, route=route) > alloc.hard_cap:
             system_msgs, groups = self._group_atomic_turns(working)
-            while (
-                len(groups) > 1
-                and self.estimate_messages_tokens(
-                    system_msgs + [m for g in groups for m in g], route=route
-                ) > alloc.hard_cap
-            ):
-                groups.pop(0)
-                dropped_groups_count += 1
+            dropped, groups = split_oldest(system_msgs, groups, alloc.hard_cap)
+            if dropped:
+                dropped_groups_count += len(dropped)
                 trimmed = True
                 stage_reached = 3
             working = system_msgs + [m for g in groups for m in g]

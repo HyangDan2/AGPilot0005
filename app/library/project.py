@@ -579,6 +579,9 @@ class ProjectCustomizations:
         if store is None or not hasattr(store, "find_file_by_name"):
             return None
         manager.get_workspace(workspace_id, scope)  # access check (scope isolation)
+        batch=getattr(store,'project_memory_records',None)
+        if callable(batch):
+            return batch(workspace_id,ROOT,MEMORY_CATEGORIES)
         root = store.find_file_by_name(workspace_id, None, ROOT)
         records: Dict[str, Optional[Dict[str, Any]]] = {}
         if root is None:

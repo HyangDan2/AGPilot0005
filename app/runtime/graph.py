@@ -226,7 +226,7 @@ async def model_node(
         pending_enrichment = True
 
     
-    # 3. Call Client (with 1-shot reactive compaction recovery on context overflow)
+    # 3. Retry only this model step; never replay tools or the whole agent run.
     model_label = None
 
     def capture_label(label):
@@ -312,33 +312,39 @@ async def model_node(
             return raw.content, raw.tool_calls, raw.finish_reason
         return raw
 
-    try:
-        content, tool_calls, finish_reason = await _invoke_client(
-            pruned_msgs,
-            tools_arg=call_tools,
-            choice_arg=call_choice,
-            delta_cb=(_guarded_on_delta if on_delta is not None else None) if not pending_enrichment else None,
-        )
-    except Exception as exc:
-        if not is_context_overflow_error(exc):
-            raise
-        if calibration_key is not None:
-            context_manager.bump_calibration_on_overflow(calibration_key)
-        pruned_msgs, _ = context_manager.compact_with_report(
-            pruned_msgs,
-            budget_tokens=effective_input_budget,
-            route=calibration_key,
-            force_ratio=0.72,
-        )
-        model_label = None
-        # FIX-207: Preserve effective_effort on retry and prevent duplicate streaming deltas
-        retry_delta_cb = None if streamed_any_delta else (_guarded_on_delta if on_delta is not None else None)
-        content, tool_calls, finish_reason = await _invoke_client(
-            pruned_msgs,
-            tools_arg=call_tools,
-            choice_arg=call_choice,
-            delta_cb=retry_delta_cb,
-        )
+    for context_attempt in range(3):
+        try:
+            content, tool_calls, finish_reason = await _invoke_client(
+                pruned_msgs,
+                tools_arg=call_tools,
+                choice_arg=call_choice,
+                delta_cb=(_guarded_on_delta if on_delta is not None else None) if not pending_enrichment else None,
+            )
+            break
+        except Exception as exc:
+            if context_attempt >= 2 or streamed_any_delta or not is_context_overflow_error(exc):
+                raise
+            if calibration_key is not None:
+                context_manager.bump_calibration_on_overflow(calibration_key)
+            details = getattr(exc, 'details', {})
+            retry_budget = effective_input_budget
+            reported_budget = details.get('max_input_tokens')
+            if type(reported_budget) is int and reported_budget > 0:
+                retry_budget = min(retry_budget, reported_budget) if retry_budget else reported_budget
+            original_current = next((m for m in reversed(pruned_msgs) if m.role == 'user'), None)
+            original_system = [m for m in pruned_msgs if m.role == 'system']
+            candidate, retry_report = context_manager.compact_with_report(
+                pruned_msgs, budget_tokens=retry_budget, route=calibration_key, force_ratio=0.72,
+            )
+            # Critical caller instructions and the current request cannot be clipped for a retry.
+            if [m for m in candidate if m.role == 'system'] != original_system or (
+                original_current is not None and original_current not in candidate
+            ):
+                raise
+            pruned_msgs = candidate
+            if state.context_report is not None:
+                state.context_report['context_retry_count'] = context_attempt + 1
+            model_label = None
     if public_grounding and not content and not tool_calls:
         model_label = None
         retry_delta_cb = None if streamed_any_delta else (_guarded_on_delta if on_delta is not None else None)

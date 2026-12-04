@@ -31,6 +31,31 @@ class GatewayStreamError(RuntimeError):
         super().__init__('gateway_' + self.code)
 
 
+class GatewayContextExceeded(RuntimeError):
+    """Pre-dispatch budget rejection; metadata only, never provider text."""
+    code = 'context_exceeded'
+
+    def __init__(self, details):
+        self.details = {key: details[key] for key in (
+            'estimated_input_tokens', 'max_input_tokens', 'reserved_output_tokens',
+            'context_window_tokens', 'estimation_method', 'provider_dispatched',
+        ) if key in details}
+        self.provider_dispatched = details.get('provider_dispatched') is not False
+        super().__init__('gateway_context_exceeded')
+
+
+def _raise_context_rejection(response):
+    if response.status_code != 422:
+        return
+    try:
+        body = response.json()
+        error = body.get('error')
+    except (ValueError, AttributeError):
+        return
+    if isinstance(error, dict) and error.get('code') == 'context_exceeded':
+        raise GatewayContextExceeded(error)
+
+
 def _separate_think_tags(text: Optional[str]) -> Tuple[str, str]:
     """Strip any <think>...</think> or unclosed <think>... blocks from content.
     Returns (clean_content, extracted_reasoning).
@@ -169,6 +194,7 @@ class AIGatewayClient:
         on_model_label=None,
     ) -> Tuple[Optional[str], List[ToolCall], str]:
         r = await client.post(url, json=body, headers=self._get_headers())
+        _raise_context_rejection(r)
         r.raise_for_status()
         data = r.json()
         model_label = safe_model_label(data.get("model_label"))
@@ -236,6 +262,7 @@ class AIGatewayClient:
                 # Read the (small) error body first so the caller can surface the Gateway's typed
                 # code and Korean detail instead of a generic failure (WO-INT-03 FIX-04).
                 await response.aread()
+                _raise_context_rejection(response)
             response.raise_for_status()
             async for line in response.aiter_lines():
                 parsed = SSEStreamParser.parse_line(line)

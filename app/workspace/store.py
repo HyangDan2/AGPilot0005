@@ -548,6 +548,31 @@ class WorkspaceStore:
                 ).fetchone()
             )
 
+    def project_memory_records(self, workspace_id: str, root_name: str, categories: Sequence[str]) -> Dict[str, Any]:
+        """One read snapshot for revision-aware project memory cache admission.
+
+        The manager must authorize workspace access before this internal lookup,
+        just as it does for find_file_by_name. No file contents are read here.
+        """
+        with self.read() as conn:
+            # Keep the root/settings/folder/category reads in one SQLite snapshot.
+            conn.execute('BEGIN')
+            root=conn.execute("SELECT file_id FROM workspace_file WHERE workspace_id=? AND IFNULL(parent_id,'')='' AND name=? AND deleted_at IS NULL",
+                              (workspace_id,root_name)).fetchone()
+            if root is None:return {}
+            children=[dict(row) for row in conn.execute("SELECT * FROM workspace_file WHERE workspace_id=? AND parent_id=? AND deleted_at IS NULL",
+                                                       (workspace_id,root['file_id']))]
+            settings=next((row for row in children if row['name']=='settings.json'),None)
+            folder=next((row for row in children if row['name']=='memory'),None)
+            records={f'{root_name}/settings.json':settings}
+            entries={}
+            if folder:
+                entries={row['name']:dict(row) for row in conn.execute("SELECT * FROM workspace_file WHERE workspace_id=? AND parent_id=? AND deleted_at IS NULL",
+                                                                     (workspace_id,folder['file_id']))}
+            for category in categories:
+                records[f'{root_name}/memory/{category}.md']=entries.get(f'{category}.md')
+            return records
+
     def list_files(
         self,
         workspace_id: str,

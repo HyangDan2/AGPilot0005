@@ -19,9 +19,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import platform
 import random
-import resource
+try:
+    import resource
+except ImportError:  # Windows has no POSIX resource module.
+    resource = None
 import statistics
 import sys
 import tempfile
@@ -73,6 +77,22 @@ def pct(values, q):
 
 
 def rss_mb() -> float:
+    if resource is None:
+        import ctypes
+        from ctypes import wintypes
+        class Counters(ctypes.Structure):
+            _fields_ = [('cb',wintypes.DWORD),('PageFaultCount',wintypes.DWORD)] + [
+                (name,ctypes.c_size_t) for name in ('PeakWorkingSetSize','WorkingSetSize',
+                'QuotaPeakPagedPoolUsage','QuotaPagedPoolUsage','QuotaPeakNonPagedPoolUsage',
+                'QuotaNonPagedPoolUsage','PagefileUsage','PeakPagefileUsage')]
+        counters=Counters();counters.cb=ctypes.sizeof(counters)
+        kernel=ctypes.WinDLL('kernel32',use_last_error=True)
+        kernel.GetCurrentProcess.restype=wintypes.HANDLE
+        psapi=ctypes.WinDLL('psapi',use_last_error=True)
+        psapi.GetProcessMemoryInfo.argtypes=[wintypes.HANDLE,ctypes.POINTER(Counters),wintypes.DWORD]
+        if not psapi.GetProcessMemoryInfo(kernel.GetCurrentProcess(),ctypes.byref(counters),counters.cb):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return round(counters.PeakWorkingSetSize / (1024*1024),1)
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return round(peak / (1024 * 1024) if sys.platform == "darwin" else peak / 1024, 1)
 
@@ -273,6 +293,10 @@ def bench_context(turns_list, out):
 
 
 def main():
+    # Never let a standalone desktop benchmark initialize server-default state paths.
+    runtime_state = tempfile.TemporaryDirectory(prefix='r34-benchmark-runtime-')
+    os.environ.setdefault('AGCORE_STATE_DIR', runtime_state.name)
+    os.environ.setdefault('AGCORE_RUNTIME_CONFIG_PATH', str(Path(runtime_state.name) / 'runtime_config.json'))
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", required=True)
     parser.add_argument("--max-chunks", type=int, default=100_000)
