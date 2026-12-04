@@ -303,10 +303,12 @@ async def model_node(
             if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
                 accumulated_usage[key] = accumulated_usage.get(key, 0) + val
 
-    async def _invoke_client(msgs, *, tools_arg, choice_arg, delta_cb):
+    async def _invoke_client(msgs, *, tools_arg, choice_arg, delta_cb, response_format=None):
         kw = dict(label_options)
         if structured_kw:
             kw[structured_kw] = True
+        if response_format:
+            kw['response_format'] = response_format
         raw = await client.execute(
             messages=msgs,
             tools=tools_arg,
@@ -335,9 +337,42 @@ async def model_node(
             return raw.content, raw.tool_calls, raw.finish_reason
         return raw
 
+    from app.runtime.grounded_synthesis import RESPONSE_FORMAT, packet_for, verify_draft
+
+    packet = None if pending_enrichment or public_grounding or state.content_first else packet_for(state.messages, state.request_message)
+    synthesis_calls = 0
+
+    async def _grounded_step(messages):
+        nonlocal synthesis_calls
+        answer = None
+        citations = []
+        verdict = "no_evidence"
+        if packet.passages:
+            verdict = "missing_tool_pair"
+            if any(m.role == 'tool' and m.tool_call_id == packet.call_id for m in messages):
+                for _ in range(2 - synthesis_calls):
+                    candidate = packet.messages(messages, verdict if synthesis_calls else "")
+                    cap = effective_input_budget or context_manager.budget_tokens
+                    if context_manager.estimate_messages_tokens(candidate, route=calibration_key) > cap:
+                        verdict = "budget"
+                        break
+                    synthesis_calls += 1
+                    drafted, _, _ = await _invoke_client(candidate, tools_arg=None, choice_arg="none", delta_cb=None,
+                                                          response_format=RESPONSE_FORMAT)
+                    answer, citations, verdict = verify_draft(drafted, packet)
+                    if answer is not None:
+                        break
+        if state.context_report is not None:
+            state.context_report['grounded_synthesis'] = {'verdict': verdict, 'citations': citations,
+                'abstain': verdict != 'supported', 'model_calls': synthesis_calls}
+        final = answer or packet.abstention()
+        if on_delta is not None:
+            await _guarded_on_delta(final)
+        return final, [], 'stop'
+
     for context_attempt in range(3):
         try:
-            content, tool_calls, finish_reason = await _invoke_client(
+            content, tool_calls, finish_reason = await _grounded_step(pruned_msgs) if packet else await _invoke_client(
                 pruned_msgs,
                 tools_arg=call_tools,
                 choice_arg=call_choice,

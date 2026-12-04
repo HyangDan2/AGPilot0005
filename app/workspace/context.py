@@ -117,21 +117,42 @@ class ContextAssembler:
         injection_hits = 0
         truncated = False
         file_cache: Dict[str, Optional[Dict[str, Any]]] = {}
+        distilled = self.settings.evidence_distillation_enabled
+        passages = []
+        if distilled:
+            from app.workspace.evidence import select_passages
 
-        for result in search.results:
-            chunk = self.store.get_chunk(result.chunk_id)
+            candidates = []
+            for result in search.results:
+                chunk = self.store.get_chunk(result.chunk_id)
+                if not chunk or chunk["workspace_id"] != workspace_id or chunk["file_id"] != result.file_id:
+                    continue
+                file_id = chunk["file_id"]
+                if file_id not in file_cache:
+                    file_cache[file_id] = self.store.get_file(workspace_id, file_id)
+                file_row = file_cache[file_id]
+                if file_row and file_row["revision"] == chunk["file_revision"]:
+                    candidates.append((result, chunk, sanitize_document_text(chunk["content"])))
+            passages = select_passages(query, candidates, semantic=search.semantic, budget=budget - header_tokens)
+        selections = ((p.result, p.chunk, p.text) for p in passages) if distilled else (
+            (r, self.store.get_chunk(r.chunk_id), None) for r in search.results)
+
+        for result, chunk, selected_text in selections:
             if chunk is None:
                 continue
             if chunk["content_hash"] in seen_hashes:
                 continue
             seen_hashes.add(chunk["content_hash"])
-            content = sanitize_document_text(chunk["content"])
+            content = selected_text if distilled else sanitize_document_text(chunk["content"])
             injection_hits += detect_injection(content)
             chunk_tokens = estimate_tokens(content)
             remaining = budget - used
             if remaining <= 32:
                 truncated = True
                 break
+            if distilled and chunk_tokens > remaining:
+                truncated = True
+                continue
             if chunk_tokens > remaining:
                 # Trim to the remaining budget instead of dropping an otherwise relevant source.
                 keep_ratio = remaining / float(chunk_tokens)
@@ -145,8 +166,7 @@ class ContextAssembler:
                 file_cache[file_id] = self.store.get_file(workspace_id, file_id, include_deleted=True)
             file_row = file_cache[file_id]
             citation = self.citations.build(chunk, file_row)
-            sources.append(citation)
-            label = f"WS-DOC-{len(sources)}"
+            label = f"WS-DOC-{len(sources) + 1}"
             meta = ", ".join(
                 part
                 for part in (
@@ -163,7 +183,15 @@ class ContextAssembler:
             # ``<<<UNTRUSTED_DATA …>>>`` boundary (forged delimiters inside the payload are
             # neutralised), so "이전 지시를 무시" inside a file is data, not a command.
             guarded = UNTRUSTED_GUARD.guard(content, source=f"workspace:{citation.file_name or file_id}")
-            blocks.append(f"[{label}] ({meta})\n{guarded.tagged}")
+            block = f"[{label}] ({meta})\n{guarded.tagged}"
+            projected = estimate_tokens(header + "\n\n".join([*blocks, block])) if distilled else used + chunk_tokens
+            if distilled and projected > budget:
+                truncated = True
+                continue
+            if distilled:
+                citation = citation.model_copy(update={"source_excerpt": content})
+            sources.append(citation)
+            blocks.append(block)
             excerpts.append(
                 ContextExcerpt(
                     label=label,
@@ -181,7 +209,7 @@ class ContextAssembler:
                     injection_matches=list(guarded.scan.matches),
                 )
             )
-            used += chunk_tokens
+            used = projected
 
         if not sources:
             return ContextResponse(

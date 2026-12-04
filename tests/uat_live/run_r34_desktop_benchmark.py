@@ -254,7 +254,7 @@ def embedding_concurrency(client, ollama_url):
     return {"model": body["model"], "warmup": warmup, "batches": samples}
 
 
-def live_compaction(client, gateway_url, headers):
+def live_compaction(client, gateway_url, headers, *, expand=False):
     root = Path(__file__).resolve().parents[2]
     sys.path[:0] = [str(root), str(root / "tests/bench")]
     from app.runtime.context import ContextManager
@@ -262,7 +262,8 @@ def live_compaction(client, gateway_url, headers):
     from r34_longhorizon_build import build
 
     fixture = build(500, random.Random(3404 * 1000 + 500), include_witnesses=True)
-    samples = [next(p for p in fixture["probes"] if p["kind"] == kind) for kind in ("revised_fact", "decision")]
+    samples = [[p for p in fixture["probes"] if p["kind"] == kind][int(expand)]
+               for kind in ("revised_fact", "decision")]
     history = [GatewayMessage(**message) for message in fixture["messages"]]
     start = GatewayMessage(role="system", content="Answer the final question using previously confirmed user statements. "
                                                    "If the value is not supported, state that it is unknown. Answer concisely.")
@@ -288,7 +289,7 @@ def main():
     parser.add_argument("--desktop-state", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--repeats", type=int, choices=range(1, 6), default=3)
-    parser.add_argument("--sections", choices=("all", "performance", "agent", "controls", "embedding", "compaction"), default="all")
+    parser.add_argument("--sections", choices=("all", "performance", "agent", "controls", "embedding", "compaction", "compaction-extra"), default="all")
     parser.add_argument("--ollama-url", default="http://127.0.0.1:11434")
     args = parser.parse_args()
     report = {"dataset": "r34-desktop-performance-and-agent-smoke-v1", "repeats_per_effort": args.repeats}
@@ -321,11 +322,11 @@ def main():
         report["status"] = "running"
         checks = {}
         export()
-        if args.sections == "compaction":
+        if args.sections in ("compaction", "compaction-extra"):
             with tempfile.TemporaryDirectory(prefix="r34-live-compaction-") as scratch:
                 os.environ["AGCORE_STATE_DIR"] = scratch
                 os.environ["AGCORE_RUNTIME_CONFIG_PATH"] = str(Path(scratch) / "runtime_config.json")
-                report["compaction"] = live_compaction(client, urls["gateway"], route_token)
+                report["compaction"] = live_compaction(client, urls["gateway"], route_token, expand=args.sections == "compaction-extra")
             checks["four_compaction_responses"] = len(report["compaction"]) == 4 and all(
                 row["terminal"] == "completed" for row in report["compaction"])
         if args.sections in ("all", "controls"):

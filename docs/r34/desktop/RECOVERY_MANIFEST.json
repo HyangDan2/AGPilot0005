@@ -97,6 +97,9 @@
     "compaction_status": "DEVELOPMENT_PASS_BOUNDED_LIVE_SMOKE_PASS",
     "wave_2_context_report": "ORCHESTRATION_WAVE_2_CONTEXT.md",
     "adaptive_budget_status": "OPT_IN_CANDIDATE_LIVE_SMOKE_PASS_EFFICIENCY_UNQUALIFIED",
+    "wave_1_1_report": "GROUNDED_SYNTHESIS_WAVE_1_1.md",
+    "wave_1_1_validation_canonical_sha256": "dd83e988a743af06492852a9ace332d9c5a41381a5b5173a08004a7b47ff88cc",
+    "wave_1_1_status": "OPT_IN_CANDIDATE_INDEPENDENT_ACCURACY_UNQUALIFIED",
     "production_candidate_enabled": false
   },
   "detailed_local_evidence_published": false

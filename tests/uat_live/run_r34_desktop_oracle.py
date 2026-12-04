@@ -94,7 +94,7 @@ def main():
                        'If evidence is absent or irrelevant, abstain=true and citations=[].'},
                       {'role':'system','content':'Use the current fact. Explicit superseded_by marks old evidence as historical. '
                        'Cite supporting evidence IDs. Never invent an answer or citation.'},
-                      {'role':'user','content':json.dumps({'question':case['question'],'evidence':case['evidence']})}]
+                      {'role':'user','content':json.dumps({'question':case['question'],'evidence':case['evidence']}, ensure_ascii=False)}]
             body={'messages':messages,'max_tokens':512,'stream':False,'response_format':{'type':'json_schema',
                   'json_schema':{'name':'answer','strict':True,'schema':SCHEMA}}}
             started=time.perf_counter();response=client.post(base+path,headers=headers,json=body)
