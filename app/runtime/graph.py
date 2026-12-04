@@ -332,12 +332,12 @@ async def model_node(
             if type(reported_budget) is int and reported_budget > 0:
                 retry_budget = min(retry_budget, reported_budget) if retry_budget else reported_budget
             original_current = next((m for m in reversed(pruned_msgs) if m.role == 'user'), None)
-            original_system = [m for m in pruned_msgs if m.role == 'system']
+            original_system = [m for m in pruned_msgs if m.role == 'system' and m._conversation_state_records is None]
             candidate, retry_report = context_manager.compact_with_report(
                 pruned_msgs, budget_tokens=retry_budget, route=calibration_key, force_ratio=0.72,
             )
             # Critical caller instructions and the current request cannot be clipped for a retry.
-            if [m for m in candidate if m.role == 'system'] != original_system or (
+            if [m for m in candidate if m.role == 'system' and m._conversation_state_records is None] != original_system or (
                 original_current is not None and original_current not in candidate
             ):
                 raise

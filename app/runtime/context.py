@@ -291,6 +291,36 @@ class ContextManager:
             content=f"[컨텍스트 압축 요약]\n{body}" if body else "[컨텍스트 압축 요약] 이전 대화 생략됨",
         )
 
+    def _project_conversation_state(self, system_msgs, dropped, kept, summary_cap, route):
+        from app.runtime.conversation_archive import (
+            asks_for_history, hide_superseded, render_intelligence_state, superseded_excerpts, update_intelligence_state,
+        )
+
+        def source(message):
+            return "turn-" + hashlib.sha256((message.content or "").encode()).hexdigest()[:12]
+
+        previous = [record for message in system_msgs for record in (message._conversation_state_records or [])]
+        system_msgs = [message for message in system_msgs if message._conversation_state_records is None]
+        folded = [m for group in dropped for m in group if m.role == "user"]
+        tail = [m for group in kept for m in group]
+        last_user = next((m for m in reversed(tail) if m.role == "user"), None)
+        historical = bool(last_user and asks_for_history(last_user.content or ""))
+        delta = [{"message_id": source(message), "role": "user", "content": message.content or ""}
+                 for message in folded + [m for m in tail if m.role == "user"]]
+        records = update_intelligence_state(previous, delta)
+        refs = {r["source_ref"] for r in previous} | {source(message) for message in folded}
+        summary = render_intelligence_state(records, summary_cap, lambda text: self.estimate_tokens(text, route=route),
+                                            history=historical, source_refs=refs)
+        if summary:
+            envelope = GatewayMessage(role="system", content=summary)
+            envelope._conversation_state_records = [r for r in records if r["source_ref"] in refs][-512:]
+            system_msgs.append(envelope)
+        if historical:
+            return system_msgs + tail
+        outdated = superseded_excerpts(records)
+        return system_msgs + [m.model_copy(update={"content": hide_superseded(m.content or "", outdated[source(m)])})
+                              if m.role == "user" and m is not last_user and source(m) in outdated else m for m in tail]
+
     def _guard_oversized_single_message(
         self,
         messages: List[GatewayMessage],
@@ -334,6 +364,9 @@ class ContextManager:
         force_ratio: Optional[float] = None,
     ) -> Tuple[List[GatewayMessage], CompactionReport]:
         """Execute 3-stage dynamic compaction and return (messages, CompactionReport)."""
+        from app.runtime.conversation_archive import semantic_compaction_enabled
+
+        stateful = semantic_compaction_enabled()
         effective_budget = max(64, int(budget_tokens if budget_tokens is not None else self.budget_tokens))
         if force_ratio is not None:
             effective_budget = max(64, int(effective_budget * max(0.3, min(1.0, force_ratio))))
@@ -366,7 +399,10 @@ class ContextManager:
             costs = [self.estimate_messages_tokens(group, route=route) for group in groups]
             remaining = self.estimate_messages_tokens(system_msgs, route=route) + sum(costs)
             cut = 0
-            while cut < len(groups) - 1 and remaining > threshold:
+            # On an agent step the latest group may be a tool call. Preserve its request too.
+            end = next((index for index in range(len(groups) - 1, -1, -1)
+                        if groups[index][0].role == "user"), len(groups) - 1) if stateful else len(groups) - 1
+            while cut < end and remaining > threshold:
                 remaining -= costs[cut]
                 cut += 1
             return groups[:cut], groups[cut:]
@@ -404,8 +440,14 @@ class ContextManager:
 
             if compacted_groups:
                 summary_cap = max(32, alloc.summary_budget or int(alloc.available_tokens * 0.2))
-                summary_msg = self._build_rolling_summary(compacted_groups, summary_cap, route=route)
-                working = system_msgs + [summary_msg] + [m for g in groups for m in g]
+                if stateful:
+                    mandatory = [m for m in system_msgs if m._conversation_state_records is None]
+                    residual = alloc.hard_cap - self.estimate_messages_tokens(mandatory + (groups[-1] if groups else []), route=route)
+                    working = self._project_conversation_state(system_msgs, compacted_groups, groups,
+                                                               max(0, min(summary_cap, residual)), route)
+                else:
+                    summary_msg = self._build_rolling_summary(compacted_groups, summary_cap, route=route)
+                    working = system_msgs + [summary_msg] + [m for g in groups for m in g]
             else:
                 working = system_msgs + [m for g in groups for m in g]
 

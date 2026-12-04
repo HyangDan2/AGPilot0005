@@ -105,7 +105,10 @@ class ContextAssembler:
                 degraded=search.degraded,
             )
 
-        header_tokens = estimate_tokens(CONTEXT_HEADER)
+        header = CONTEXT_HEADER
+        if (search.evidence or {}).get("tentative"):
+            header += "검색된 자료의 관련성은 잠정적입니다. 질문의 세부 사항을 직접 뒷받침하는 인용이 없으면 근거가 부족하다고 답하세요.\n"
+        header_tokens = estimate_tokens(header)
         used = header_tokens
         blocks: List[str] = []
         sources: List[Citation] = []
@@ -194,7 +197,7 @@ class ContextAssembler:
                 injection_suspected=injection_hits,
             )
 
-        context_text = CONTEXT_HEADER + "\n\n".join(blocks)
+        context_text = header + "\n\n".join(blocks)
         return ContextResponse(
             workspace_id=workspace_id,
             query=query,

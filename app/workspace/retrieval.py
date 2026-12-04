@@ -390,6 +390,8 @@ class WorkspaceRetriever:
         if embedding_ready and not getattr(self.embedder, "semantic", False):
             provider_status.embedding = "local_hash"  # lexical hashing, stated (not a semantic model)
         evidence = self._evidence(results, semantic)
+        if semantic and self.settings.adaptive_evidence_enabled and not evidence["found"] and not file_ids:
+            self._retain_plausible_evidence(results, evidence)
         # Open searches drop unrelated filler when nothing is evidence; a search scoped to files the
         # user explicitly referenced keeps its results (the reference itself is the relevance signal).
         evidence["gated"] = not file_ids
@@ -423,3 +425,34 @@ class WorkspaceRetriever:
                 "best_similarity": None if best_sim is None else round(best_sim, 4),
                 "min_term_coverage": min_cov, "min_similarity": min_sim if semantic else None,
                 "basis": "terms" if by_terms else ("meaning" if by_meaning else "none")}
+
+    @staticmethod
+    def _retain_plausible_evidence(results: Sequence[SearchResult], evidence: Dict[str, Any]) -> None:
+        """Keep a separated semantic leader as tentative context below the normal evidence floor.
+
+        Compare distinct files so a document with overlapping chunks cannot create apparent
+        corroboration. This is an admission decision. Sufficiency requires answering the question
+        from the text and is left to the grounded synthesis step.
+        """
+        best_by_file: Dict[str, SearchResult] = {}
+        for item in results:
+            if item.vector_score is None:
+                continue
+            existing = best_by_file.get(item.file_id)
+            if existing is None or item.vector_score > existing.vector_score:
+                best_by_file[item.file_id] = item
+        ranked = sorted(best_by_file.values(), key=lambda item: item.vector_score, reverse=True)
+        if len(ranked) < 5:
+            return
+        leader = ranked[0]
+        score = round(2 * leader.vector_score - 1, 6)
+        runner_gap = round(2 * (leader.vector_score - ranked[1].vector_score), 6)
+        background_gap = round(2 * (leader.vector_score - ranked[4].vector_score), 6)
+        floor = evidence["min_similarity"]
+        separated = score >= floor - 0.08 and background_gap >= 0.018
+        outlier = score >= floor - 0.15 and runner_gap >= 0.08
+        agreement = score >= floor - 0.12 and background_gap >= 0.025 and len(leader.matched_by) > 1
+        if separated or outlier or agreement:
+            evidence.update(found=True, basis="adaptive_semantic", tentative=True)
+        evidence.update(adaptive_runner_gap=runner_gap, adaptive_background_gap=background_gap,
+                        adaptive_decision="retained" if evidence.get("tentative") else "weak_or_ambiguous")

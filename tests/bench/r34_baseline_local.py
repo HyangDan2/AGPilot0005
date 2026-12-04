@@ -260,6 +260,8 @@ def bench_rag(sizes, out, via_indexer_max=10_000, corpus="uniform"):
                     hits.append(len(response.results))
                 # result counts make a "fast because empty" number visible (e.g. a gated or empty FTS)
                 row[mode.value] = {"cold_ms": cold_ms, "p50_ms": pct(timings, 0.5), "p95_ms": pct(timings, 0.95),
+                                   "max_ms": round(max(timings), 2), "warm_sample_count": len(timings),
+                                   "warm_ms": [round(timing, 2) for timing in timings],
                                    "mean_results": round(sum(hits) / len(hits), 2)}
             row["rss_peak_mb"] = rss_mb()
             results.append(row)
@@ -292,6 +294,101 @@ def bench_context(turns_list, out):
     out["context_assembly"] = results
 
 
+def bench_longhorizon(out):
+    import hashlib
+    from collections import Counter
+    from r34_longhorizon_build import build
+    from app.runtime.context import ContextManager
+    from app.schemas.gateway import GatewayMessage
+
+    budget = 12000
+    seed = 3404
+    manager = ContextManager()
+    results = []
+    for turns in (50, 100, 200, 500):
+        fixture = build(turns, random.Random(seed * 1000 + turns), include_witnesses=True)
+        messages = [GatewayMessage(**message) for message in fixture["messages"]]
+        input_tokens = manager.estimate_messages_tokens(messages)
+        started = time.perf_counter()
+        compacted, report = manager.compact_with_report(messages, budget_tokens=budget)
+        compaction_ms = round((time.perf_counter() - started) * 1000, 2)
+        # Keep complete consecutive turns for the recent-only baseline.
+        recent = []
+        for offset in range(len(messages) - 2, -1, -2):
+            candidate = messages[offset:offset + 2] + recent
+            if manager.estimate_messages_tokens(candidate) > budget:
+                break
+            recent = candidate
+        modes = {}
+        for name, retained in (("recent_history", recent), ("product_compactor", compacted)):
+            content = "\n".join(message.content or "" for message in retained)
+            total = Counter(probe["kind"] for probe in fixture["probes"])
+            hit = Counter(probe["kind"] for probe in fixture["probes"] if probe["current_witness"] in content)
+            revised = [probe for probe in fixture["probes"] if "historical_witness" in probe]
+            modes[name] = {"estimated_tokens": manager.estimate_messages_tokens(retained),
+                           "current_witness_hits": {kind: hit[kind] for kind in total}, "probes": dict(total),
+                           "historical_witness_hits": sum(probe["historical_witness"] in content for probe in revised),
+                           "stale_only_hits": sum(probe["historical_witness"] in content and probe["current_witness"] not in content
+                                                  for probe in revised)}
+        modes.update(bench_memory_projection(manager, fixture, messages, compacted, budget))
+        results.append({"turns": turns, "dataset_sha256": hashlib.sha256(json.dumps(fixture, ensure_ascii=False).encode()).hexdigest(),
+                        "before_tokens": input_tokens, "compaction_stage": report.stage_reached,
+                        "compaction_ms": compaction_ms, "modes": modes})
+    out["longhorizon_projection"] = {"dataset": "r34-longhorizon-witness-v1", "seed": seed,
+                                    "estimated_budget_tokens": budget, "memory_fixture": "seeded current facts and historical versions",
+                                    "results": results}
+
+
+def bench_memory_projection(manager, fixture, messages, compacted, budget):
+    from collections import Counter
+    from app.library.project import ProductMemory, ProjectCustomizations
+    from app.schemas.gateway import GatewayMessage
+    from app.workspace.contracts import WorkspaceWriteRequest
+
+    names = ("summary_only", "memory_only", "summary_and_memory", "history_summary_and_memory")
+    metrics = {name: Counter() for name in names}
+    summary = [message for message in compacted if message.role == "system"]
+    latencies = []
+    probes = fixture["probes"]
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        env = workspace_env(root)
+        workspace = env.manager.create_workspace(env.scope, "longhorizon-memory").workspace_id
+        entries = []
+        for index, probe in enumerate(probes):
+            for key in ("current_witness", "historical_witness"):
+                if witness := probe.get(key):
+                    version = "Current" if key == "current_witness" else "Historical"
+                    entries.append(f"## {version} record {index}\n{witness}\n")
+        env.manager.write_file(workspace, env.scope, WorkspaceWriteRequest(
+            path=".agcore/memory/decisions.md", content="# Decision and fact records\n\n" + "\n".join(entries)))
+        project = ProjectCustomizations(lambda: env.manager, product_memory=ProductMemory(str(root / "product.json")))
+        for probe in probes:
+            started = time.perf_counter()
+            selected = project.memory_context(workspace, env.scope, probe["question"], budget_tokens=1500)
+            latencies.append((time.perf_counter() - started) * 1000)
+            memory = [GatewayMessage(role="system", content=selected["text"])] if selected["text"] else []
+            # Keep the same cap while giving the combined condition room for retrieved memory.
+            combined, _ = manager.compact_with_report(memory + messages, budget_tokens=budget)
+            candidates = (summary, memory, summary + memory, combined)
+            for name, retained in zip(names, candidates):
+                content = "\n".join(message.content or "" for message in retained)
+                current = probe["current_witness"] in content
+                historical = bool(probe.get("historical_witness") and probe["historical_witness"] in content)
+                metric = metrics[name]
+                metric[f"current_{probe['kind']}"] += current
+                metric["historical_witness_hits"] += historical
+                metric["stale_only_hits"] += historical and not current
+                metric["max_estimated_tokens"] = max(metric["max_estimated_tokens"], manager.estimate_messages_tokens(retained))
+    total = Counter(probe["kind"] for probe in probes)
+    return {name: {"probes": dict(total),
+                   "current_witness_hits": {kind: metric[f"current_{kind}"] for kind in total},
+                   "historical_witness_hits": metric["historical_witness_hits"], "stale_only_hits": metric["stale_only_hits"],
+                   "max_estimated_tokens": metric["max_estimated_tokens"],
+                   **({"memory_retrieval_p95_ms": pct(latencies, 0.95)} if name != "summary_only" else {})}
+            for name, metric in metrics.items()}
+
+
 def main():
     # Never let a standalone desktop benchmark initialize server-default state paths.
     runtime_state = tempfile.TemporaryDirectory(prefix='r34-benchmark-runtime-')
@@ -311,6 +408,8 @@ def main():
         bench_context([50, 100, 200, 500], out)
     if "memory" in only:
         bench_memory([s for s in (100, 1_000, 10_000) if s <= args.max_memory], out)
+    if "longhorizon" in only:
+        bench_longhorizon(out)
     if "rag" in only:
         out["rag"] = []
         for corpus in args.corpus.split(","):

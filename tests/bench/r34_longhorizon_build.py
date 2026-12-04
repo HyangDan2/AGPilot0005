@@ -39,7 +39,7 @@ FILLER_USER = ["회의 시간 좀 정리해 줘.", "이 문장 좀 다듬어 줘
 FILLER_ASSISTANT = "네, 정리해 드릴게요. " + "핵심은 범위, 일정, 담당을 분명히 하는 것입니다. " * 6
 
 
-def build(turns, rng):
+def build(turns, rng, *, include_witnesses=False):
     projects = rng.sample(PROJECTS, len(PROJECTS))
     plants = []
     n_facts, n_dec = max(4, turns // 12), max(2, turns // 50)
@@ -86,6 +86,10 @@ def build(turns, rng):
         probes.append({"kind": "decision" if pl["kind"] == "decision" else ("revised_fact" if id(pl) in latest else "fact"),
                        "question": pl["q"].format(p=pl["p"]), "gold": gold,
                        "superseded": pl["v"] if id(pl) in latest else None, "planted_turn": pl["turn"]})
+        if include_witnesses:
+            probes[-1]["current_witness"] = pl["stmt"].format(p=pl["p"], v=gold)
+            if id(pl) in latest:
+                probes[-1]["historical_witness"] = pl["stmt"].format(p=pl["p"], v=pl["v"])
     return {"turns": turns, "messages": messages, "probes": probes}
 
 
