@@ -6,6 +6,8 @@ import pytest
 
 from app.runtime import conversation_archive as archive
 from app.runtime.context import ContextManager
+from app.runtime.graph import model_node
+from app.runtime.state import AgentState
 from app.schemas.gateway import GatewayMessage
 from app.workspace.retrieval import WorkspaceRetriever
 
@@ -79,3 +81,41 @@ def test_archive_extractive_summary_survives_restart_and_respects_lineage(monkey
     assert "[superseded u0]" in reopened.assemble(key, **args, query="What was the previous value?")["summary_block"]
     assert reopened.history(key)[0]["content"] == turns[0]
     assert reopened.assemble(("t", "someone-else", "service", "test"), **args)["summary_block"] == ""
+
+
+@pytest.mark.asyncio
+async def test_adaptive_budget_at_normal_model_entry_preserves_active_tool_batch(monkeypatch):
+    manager = ContextManager()
+    policy = GatewayMessage(role="system", content="Require a citation for commitments.")
+    old_request = GatewayMessage(role="user", content="Search the earlier notes.")
+    old_call = GatewayMessage(role="assistant", tool_calls=[{"id": "old", "function": {"name": "read", "arguments": "{}"}}])
+    old_reply = GatewayMessage(role="tool", tool_call_id="old", content="Older reference material. " * 265)
+    request = GatewayMessage(role="user", content="Compare the current signed approval and cite both items.")
+    calls = GatewayMessage(role="assistant", tool_calls=[{"id": name, "function": {"name": "read", "arguments": "{}"}}
+                                                        for name in ("active-1", "active-2")])
+    reply = GatewayMessage(role="tool", tool_call_id="active-1", content="Reference A. " * 35 + "Ends with the approval condition.")
+    second = GatewayMessage(role="tool", tool_call_id="active-2", content="Reference B.")
+    wire_messages = [policy, old_request, old_call, old_reply, request, calls, reply, second]
+    raw = []
+
+    class Capture:
+        async def execute(self, messages, **kwargs):
+            raw.append(messages)
+            return "done", [], "stop"
+
+    for enabled in ("false", "true"):
+        monkeypatch.setenv("AGCORE_ADAPTIVE_CONTEXT_BUDGET_ENABLED", enabled)
+        state = AgentState(run_id="budget-" + enabled, service_id="agcore-test", messages=wire_messages,
+                           tool_call_count=2, custom_client=Capture(), context_report={})
+        await model_node(state, context_budget_override=1800, disable_tools=True)
+        if enabled == "true":
+            assert state.context_report["adaptive_context_budget"][0]["focus"] == "tool"
+
+    baseline, candidate = raw
+    assert candidate[-4:] == [request, calls, reply, second]
+    assert candidate[0] == policy
+    assert manager.estimate_messages_tokens(candidate) < manager.estimate_messages_tokens(baseline) <= 1800
+    weights = manager.allocate_budget(wire_messages, budget_tokens=1800, focus="grounded")
+    fixed = manager.allocate_budget(wire_messages, budget_tokens=1800)
+    assert weights.evidence_budget > fixed.evidence_budget
+    assert weights.input_budget == fixed.input_budget

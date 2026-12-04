@@ -12,7 +12,7 @@ Design principles:
 from dataclasses import dataclass
 import hashlib
 import json
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from app.config import settings
 from app.core.runtime_config import CompactionPolicy, get_runtime_config
@@ -27,6 +27,14 @@ CONTEXT_OVERFLOW_MARKERS = (
     "input is too long",
     "exceeds the context",
 )
+BudgetFocus = Literal["grounded", "tool", "artifact", "recall"]
+# Relative pool priorities. Absolute limits continue to come from the Gateway route.
+_POOL_WEIGHTS = {
+    "grounded": (0.8, 1.6, 0.7),
+    "tool": (0.8, 1.4, 0.7),
+    "artifact": (0.8, 1.5, 0.7),
+    "recall": (0.7, 0.8, 1.8),
+}
 
 
 def is_context_overflow_error(exc: Exception) -> bool:
@@ -130,6 +138,7 @@ class ContextManager:
         route: Optional[str | tuple[str, str]] = None,
         has_evidence: bool = True,
         has_history_summary: bool = False,
+        focus: Optional[BudgetFocus] = None,
     ) -> BudgetAllocation:
         """Dynamically compute token pools and thresholds from active input budget ratios."""
         policy = self._policy()
@@ -140,6 +149,11 @@ class ContextManager:
         r_recent = policy.recent_pool_ratio
         r_evidence = policy.evidence_pool_ratio
         r_summary = policy.summary_pool_ratio
+        if focus:
+            recent, evidence, summary = _POOL_WEIGHTS[focus]
+            r_recent *= recent
+            r_evidence *= evidence
+            r_summary *= summary
 
         # Elastic borrowing: redistribute unused summary/evidence share to active pools
         if not has_history_summary:
@@ -160,7 +174,8 @@ class ContextManager:
         soft_th = max(32, int(effective * policy.soft_threshold_ratio))
         compact_th = max(soft_th, int(effective * policy.compact_threshold_ratio))
         hard_cap = max(compact_th, int(effective * policy.hard_cap_ratio))
-        tool_stub_budget = max(12, int(available * policy.tool_stub_share_ratio))
+        share = policy.tool_stub_share_ratio * (0.5 if focus else 1.0)
+        tool_stub_budget = max(12, int(available * share))
 
         return BudgetAllocation(
             input_budget=effective,
@@ -181,9 +196,11 @@ class ContextManager:
         budget_tokens: Optional[int] = None,
         route: Optional[str | tuple[str, str]] = None,
         tool_count: int = 1,
+        focus: Optional[BudgetFocus] = None,
     ) -> int:
         """Compute per-tool token_budget dynamically from remaining Active Evidence Pool."""
-        alloc = self.allocate_budget(messages, budget_tokens=budget_tokens, route=route, has_evidence=True)
+        alloc = self.allocate_budget(messages, budget_tokens=budget_tokens, route=route, has_evidence=True, focus=focus,
+                                     has_history_summary=focus == "recall")
         used_tokens = self.estimate_messages_tokens(messages, route=route)
         remaining_total = max(64, alloc.hard_cap - used_tokens)
         evidence_cap = min(alloc.evidence_budget or remaining_total, remaining_total)
@@ -326,6 +343,7 @@ class ContextManager:
         messages: List[GatewayMessage],
         hard_cap: int,
         route: Optional[str | tuple[str, str]],
+        protected: Tuple[GatewayMessage, ...] = (),
     ) -> Tuple[List[GatewayMessage], bool]:
         """Protect against a single gigantic user/tool message that alone exceeds hard_cap."""
         if self.estimate_messages_tokens(messages, route=route) <= hard_cap:
@@ -335,7 +353,8 @@ class ContextManager:
         trimmed = False
         out = list(messages)
         # Trim the largest non-system message proportionally (preserve head + tail)
-        non_sys_indices = [idx for idx, m in enumerate(out) if m.role != "system" and (m.content or "")]
+        non_sys_indices = [idx for idx, m in enumerate(out)
+                           if m.role != "system" and (m.content or "") and all(m is not item for item in protected)]
         if not non_sys_indices:
             return out, False
         target_idx = max(non_sys_indices, key=lambda idx: self.estimate_message_tokens(out[idx], route=route))
@@ -362,6 +381,7 @@ class ContextManager:
         budget_tokens: Optional[int] = None,
         route: Optional[str | tuple[str, str]] = None,
         force_ratio: Optional[float] = None,
+        focus: Optional[BudgetFocus] = None,
     ) -> Tuple[List[GatewayMessage], CompactionReport]:
         """Execute 3-stage dynamic compaction and return (messages, CompactionReport)."""
         from app.runtime.conversation_archive import semantic_compaction_enabled
@@ -376,7 +396,9 @@ class ContextManager:
             budget_tokens=effective_budget,
             route=route,
             has_evidence=any(m.role == "tool" for m in messages),
-            has_history_summary=any(m.role == "system" and (m.content or "").startswith("[컨텍스트 압축 요약]") for m in messages),
+            has_history_summary=focus == "recall" or any(
+                m.role == "system" and (m.content or "").startswith("[컨텍스트 압축 요약]") for m in messages),
+            focus=focus,
         )
         before_tokens = self.estimate_messages_tokens(messages, route=route)
         if before_tokens <= alloc.soft_threshold:
@@ -393,6 +415,18 @@ class ContextManager:
         stage_reached = 0
         dropped_groups_count = 0
 
+        last_request = next((m for m in reversed(messages) if m.role == "user"), None)
+        active_tool_ids = set()
+        if focus:
+            for message in reversed(messages):
+                if message is last_request:
+                    break
+                if message.tool_calls:
+                    active_tool_ids = {call.id for call in message.tool_calls}
+                    break
+        protected = tuple(m for m in messages if (stateful or focus) and (
+            m is last_request or m.role == "tool" and m.tool_call_id in active_tool_ids))
+
         def split_oldest(system_msgs, groups, threshold):
             # Token counts are additive. Estimate each immutable atomic group once;
             # repeatedly flattening and re-estimating the suffix is quadratic in turns.
@@ -401,7 +435,7 @@ class ContextManager:
             cut = 0
             # On an agent step the latest group may be a tool call. Preserve its request too.
             end = next((index for index in range(len(groups) - 1, -1, -1)
-                        if groups[index][0].role == "user"), len(groups) - 1) if stateful else len(groups) - 1
+                        if groups[index][0].role == "user"), len(groups) - 1) if stateful or focus else len(groups) - 1
             while cut < end and remaining > threshold:
                 remaining -= costs[cut]
                 cut += 1
@@ -411,7 +445,7 @@ class ContextManager:
         working: List[GatewayMessage] = []
         last_idx = len(messages) - 1
         for i, m in enumerate(messages):
-            if m.role == "tool" and i < last_idx:
+            if m.role == "tool" and i < last_idx and m.tool_call_id not in active_tool_ids:
                 tok = self.estimate_tokens(m.content or "", route=route)
                 if tok > alloc.tool_stub_budget:
                     stub = self._build_structured_tool_stub(m, alloc.tool_stub_budget, route=route)
@@ -462,7 +496,7 @@ class ContextManager:
             working = system_msgs + [m for g in groups for m in g]
 
             # If still above hard_cap (e.g. single gigantic prompt), clip proportionally
-            working, clipped = self._guard_oversized_single_message(working, alloc.hard_cap, route=route)
+            working, clipped = self._guard_oversized_single_message(working, alloc.hard_cap, route=route, protected=protected)
             if clipped:
                 trimmed = True
                 stage_reached = 3

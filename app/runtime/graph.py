@@ -1,8 +1,9 @@
 """Shared Model and Tool Execution Nodes for AGCore LangGraph R1 Runtime."""
 import json
+import os
 from typing import Any, Dict, Optional
 from app.gateway.client import AIGatewayClient, gateway_client, gateway_for_service
-from app.runtime.context import context_manager, is_context_overflow_error
+from app.runtime.context import BudgetFocus, context_manager, is_context_overflow_error
 from app.runtime.state import AgentState
 from app.runtime.public_grounding import public_outline_calls, public_section_calls, public_chunk_calls, public_grounded_messages
 from app.schemas.gateway import GatewayMessage, ToolCall, ToolDefinition, ToolFunctionDefinition
@@ -14,6 +15,22 @@ from app.core.auth import current_run_workspace_binding
 from app.core.session_attachments import is_session_attachment
 from app.config import settings
 from app.knowledge.references import EvidenceTracker, SynthesisBudget, enrichment_query, plan_enrichment, is_workspace_reference_id
+
+
+def _budget_focus(state: AgentState) -> Optional[BudgetFocus]:
+    if os.environ.get("AGCORE_ADAPTIVE_CONTEXT_BUDGET_ENABLED", "").lower() not in ("1", "true", "yes"):
+        return None
+    if state.content_first:
+        return "artifact"
+    if state.context_refs or (state.references and state.references.has_requested):
+        return "grounded"
+    if state.pending_tool_calls or state.tool_call_count:
+        return "tool"
+    from app.runtime.conversation_archive import asks_for_history
+
+    if state.archive_ref and asks_for_history(state.request_message):
+        return "recall"
+    return None
 
 
 def attachment_refs(state: AgentState) -> list[str]:
@@ -166,15 +183,21 @@ async def model_node(
             if effective_input_budget is not None
             else int(context_budget_override)
         )
+    public_grounding = state.service_id == "hd2ai-public" and bool(state.context_refs)
+    focus = None if public_grounding else _budget_focus(state)
     pruned_msgs, _report = context_manager.compact_with_report(
         state.messages,
         budget_tokens=effective_input_budget,
         route=calibration_key,
+        focus=focus,
     )
-    public_grounding = state.service_id == "hd2ai-public" and bool(state.context_refs)
     if public_grounding:
         max_body_chars = max(1200, int((route_budget.input_budget_tokens if has_contract else context_manager.budget_tokens) * 2))
         pruned_msgs = public_grounded_messages(state, max_body_chars=max_body_chars)
+    elif focus and state.context_report is not None:
+        budget = state.context_report.setdefault("adaptive_context_budget", [])
+        budget.append({"focus": focus, "before_tokens": _report.before_tokens, "after_tokens": _report.after_tokens,
+                       "input_budget": _report.input_budget, "compaction_stage": _report.stage_reached})
     
     # 2. Get tool definitions for this service
     tools = registry.get_definitions(service=state.service_id, binding=state.workspace_binding)
@@ -334,7 +357,7 @@ async def model_node(
             original_current = next((m for m in reversed(pruned_msgs) if m.role == 'user'), None)
             original_system = [m for m in pruned_msgs if m.role == 'system' and m._conversation_state_records is None]
             candidate, retry_report = context_manager.compact_with_report(
-                pruned_msgs, budget_tokens=retry_budget, route=calibration_key, force_ratio=0.72,
+                pruned_msgs, budget_tokens=retry_budget, route=calibration_key, force_ratio=0.72, focus=focus,
             )
             # Critical caller instructions and the current request cannot be clipped for a retry.
             if [m for m in candidate if m.role == 'system' and m._conversation_state_records is None] != original_system or (
@@ -441,7 +464,9 @@ async def tool_node(
         route_input_budget = min(route_input_budget, int(approved_context_budget))
     elif constraints is not None:
         route_input_budget = min(route_input_budget, int(constraints.context_budget_tokens))
-    est_used_tokens = max(0, sum(len((m.content or "")) for m in state.messages) // 4)
+    focus = _budget_focus(state)
+    est_used_tokens = (context_manager.estimate_messages_tokens(state.messages, route=state.service_id) if focus
+                       else max(0, sum(len((m.content or "")) for m in state.messages) // 4))
     # WO-R21-ADD-01: reserve the final synthesis budget before handing tokens to tool results.
     synthesis_reserve = max(0, int(state.synthesis_reserve_tokens or 0))
     evidence_budget = route_input_budget
@@ -462,6 +487,7 @@ async def tool_node(
         budget_tokens=evidence_budget,
         route=state.service_id,
         tool_count=max(1, len(calls)),
+        focus=focus,
     )
     if per_tool_budget is not None:
         per_tool_budget = min(int(per_tool_budget), remaining_input_tokens // max(1, len(calls)))

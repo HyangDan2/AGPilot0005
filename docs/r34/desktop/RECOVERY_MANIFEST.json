@@ -95,6 +95,8 @@
     "independent_synthetic_canonical_sha256": "adc1ed02bf99e4f203bafe525755121e3fdca7c08f4438769159710677d9965e",
     "rag_status": "RETRIEVAL_DEVELOPMENT_PASS_GROUNDED_GENERATION_FAIL",
     "compaction_status": "DEVELOPMENT_PASS_BOUNDED_LIVE_SMOKE_PASS",
+    "wave_2_context_report": "ORCHESTRATION_WAVE_2_CONTEXT.md",
+    "adaptive_budget_status": "OPT_IN_CANDIDATE_LIVE_SMOKE_PASS_EFFICIENCY_UNQUALIFIED",
     "production_candidate_enabled": false
   },
   "detailed_local_evidence_published": false
