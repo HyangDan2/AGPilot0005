@@ -1,0 +1,69 @@
+{
+  "work_order": "WO-R34-DESKTOP-EXECUTION Rev.2.0",
+  "date": "2026-12-04",
+  "release_status": "HOLD",
+  "platform": "Windows 10 x86_64",
+  "repositories": {
+    "AGCore": {
+      "base_sha": "b993ddfe81c6550486590eb2f007dce04ed3aabc",
+      "product_code_sha": "552e39cec0ba521170f2364cfaeecb8d2e0426e5",
+      "engineering_report_documentation_sha": "d63748710774283d04a8808c33a8d898e877d877",
+      "branch": "recovery/r34-desktop",
+      "draft_pr": "https://github.com/HyangDan2/AGPilot0005/pull/13",
+      "historical_hosted_qa_pin": "312b35f5b345f1a099aaa9ea9f443c4d153e8c34"
+    },
+    "Gateway": {
+      "base_sha": "94088c5fd9531ad8a71f12a3e85bcf96fd566da6",
+      "product_code_and_contract_documentation_sha": "86102a0dcb95b15d44b9f8a464c771eda129c013",
+      "branch": "recovery/r34-desktop",
+      "draft_pr": "https://github.com/HyangDan2/AGPilot0010/pull/8"
+    },
+    "HD2AI": {
+      "base_sha": "43760b458183f3e078db4c03c664e27456560d31",
+      "product_code_sha": "5a4089c68ffb1ac3624f4fe8a840ac74ee1a3bd4",
+      "branch": "recovery/r34-desktop",
+      "draft_pr": "https://github.com/HyangDan2/AGPilot0011/pull/10"
+    },
+    "AGTools": {
+      "dependency_pin": "a47761cf1c13d81df1d1f4f4b09658ab3cadd55e",
+      "historical_qa_pin": "fd12642dfe07942d82ed085afb2d0e7c176b6d8c",
+      "branch": "recovery/r34-desktop",
+      "changed": false
+    },
+    "ProviderAdapter": {
+      "repository": "HyangDan2/CDXPilot0007",
+      "private": true,
+      "candidate_code_and_handoff_sha": "913e143891bc11bfcbe7eab2fee9ed96cde757f6",
+      "branch": "recovery/r34-desktop",
+      "draft_pr": null,
+      "draft_pr_reason": "New repository initialized on the recovery branch; no base branch exists."
+    }
+  },
+  "datasets": {
+    "new_development_smoke": "desktop-synthetic-rag-smoke-v1",
+    "new_development_smoke_sha256": "7ed383ab77ee0540261c2588cefd3e6c9522a28c4aea1d0f22ca34eb697746f0",
+    "private_assets_recovered": false,
+    "frozen_benchmark_used": false,
+    "blind_dataset_used": false
+  },
+  "providers": {
+    "embedding": {"model": "qwen3-embedding:0.6b", "dimensions": 1024, "backend": "Vulkan GPU", "status": "SMOKE_PASS"},
+    "generation": {"model": "nvidia/nemotron-3-super-120b-a12b", "revision": "NOT_VERIFIED", "status": "NOT_CONNECTED_CONFIRMED", "last_runtime_state": "UNCONFIGURED_AFTER_RESTART"}
+  },
+  "phase_gates": {
+    "phase_1": "PARTIAL_REAL_GENERATION_BLOCKED",
+    "phase_2": "PARTIAL_DETERMINISTIC_CONTRACTS_PASS_LIVE_UNVERIFIED",
+    "phase_3": "BLOCKED_GENERATION_CONTRACT",
+    "phase_4": "SYNTHETIC_SEMANTIC_SMOKE_ONLY_NO_RETRIEVAL_PRODUCT_CANDIDATE_SELECTED",
+    "phase_5": "PARTIAL_DETERMINISTIC_AND_PERFORMANCE_VALIDATION",
+    "phase_6": "PARTIAL_VISION_OFFICE_REAL_PROVIDER_OPEN",
+    "phase_7": "PARTIAL_FAILURES_AND_SKIPS_RETAINED",
+    "phase_8": "HOLD_EXTERNAL_PRIVATE_AND_INDEPENDENT_CUSTODY",
+    "phase_9": "PARTIAL_CODE_AND_HANDOFF_PUSHED"
+  },
+  "main_merged": false,
+  "production_deployed": false,
+  "production_configuration_changed": false,
+  "engineering_report": "ENGINEERING_STATUS.md",
+  "detailed_local_evidence_published": false
+}
