@@ -1230,6 +1230,11 @@ class LLMPlannerAdapter:
 
     async def decide(self, request: PlannerRequest, *, available_capabilities, max_steps, max_retries,
                      token_limit, token_estimator=None) -> PlannerDecision:
+        semantic_schema = SemanticDecision.model_json_schema()
+        definitions = semantic_schema.pop('$defs', {})
+        schema = {'type': 'object', 'required': ['semantic', 'steps'], 'additionalProperties': False,
+                  'properties': {'semantic': semantic_schema, 'steps': _PLAN_JSON_SCHEMA['properties']['steps']},
+                  '$defs': definitions}
         instruction = (
             'Propose a decision for the user request. The catalogue is a permission boundary, not a checklist. '
             'Use answer or clarify with empty steps when external execution is unnecessary or not specified. '
@@ -1241,8 +1246,8 @@ class LLMPlannerAdapter:
             'Each essential criterion is {"requirement":"user goal", "step_ids":["step ID"]}. '
             'Add verification_requirements only for explicit additional verification requested by the user; '
             'runtime-required verification applies independently. Preserve every requirement in a revised plan. '
-            'For workflow use the following existing step schema and a meaningful dependency for consumed outputs: '
-            + json.dumps(_PLAN_JSON_SCHEMA, ensure_ascii=False) + f' Maximum steps: {max_steps}.'
+            'Follow this complete response schema. Use meaningful dependencies for consumed outputs: '
+            + json.dumps(schema, ensure_ascii=False) + f' Maximum steps: {max_steps}.'
         )
         payload = await self._semantic_query(instruction, {
             'query': request.query, 'mode': request.execution_mode,
