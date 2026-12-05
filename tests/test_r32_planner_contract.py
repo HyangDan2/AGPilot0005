@@ -71,6 +71,42 @@ def test_catalogue_names_the_adapter_parameters():
     assert {"path", "content"} <= set(catalogue["workspace.file.write"]["required_parameters"])
 
 
+def test_semantic_planner_returns_goals_in_the_existing_plan_and_honors_effort(monkeypatch):
+    from app.workflow.planner import Planner
+
+    monkeypatch.setenv('AGCORE_R34_SEMANTIC_PLANNER', 'true')
+    semantic = {'intent': 'workflow', 'objective': 'Find the source',
+                'criteria': [{'requirement': 'Find the source', 'step_ids': ['s1']}]}
+    gateway = ScriptedGateway({**PLAN, 'semantic': semantic})
+    decision = asyncio.run(Planner(llm=LLMPlannerAdapter(gateway)).aplan(
+        PlannerRequest(query='Find the source', available_capabilities=tuple(CAPS), budget={'reasoning_effort': 'low'})))
+    assert decision.plan.semantic.criteria[0].step_ids == ('s1',)
+    assert len(gateway.calls) == 1 and gateway.calls[0]['reasoning_effort'] == 'low'
+
+
+def test_semantic_planner_rejects_missing_step_reference_without_fallback(monkeypatch):
+    import pytest
+    from app.workflow.planner import LLMPlannerError, Planner
+
+    monkeypatch.setenv('AGCORE_R34_SEMANTIC_PLANNER', 'true')
+    semantic = {'intent': 'workflow', 'objective': 'Find the source',
+                'criteria': [{'requirement': 'Find the source', 'step_ids': ['unknown']}]}
+    gateway = ScriptedGateway({**PLAN, 'semantic': semantic})
+    with pytest.raises(LLMPlannerError, match='semantic_decision_invalid'):
+        asyncio.run(Planner(llm=LLMPlannerAdapter(gateway)).aplan(
+            PlannerRequest(query='Find the source', available_capabilities=tuple(CAPS))))
+    assert len(gateway.calls) == 1
+
+
+def test_explicit_direct_mode_uses_no_semantic_planning_call(monkeypatch):
+    from app.workflow.planner import Planner
+
+    monkeypatch.setenv('AGCORE_R34_SEMANTIC_PLANNER', 'true')
+    gateway = ScriptedGateway(PLAN)
+    decision = asyncio.run(Planner(llm=LLMPlannerAdapter(gateway)).aplan(PlannerRequest(query='Explain', execution_mode='direct')))
+    assert decision.route == 'direct_chat' and not gateway.calls
+
+
 class ScriptedGateway(Gateway):
     def __init__(self, plan):
         super().__init__()

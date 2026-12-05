@@ -2,6 +2,7 @@
 Persists to durable JSON and supports hot reload without restarts.
 """
 import json
+from math import ceil
 import os
 import time
 from pathlib import Path
@@ -284,6 +285,23 @@ def gateway_contract_for(client: Any, route: Optional[str]) -> Optional[GatewayC
 async def get_effective_route_budget(client: Any, route: Optional[str] = None) -> tuple[TokenBudgetValues, bool]:
     budget = await ensure_route_budget(client, route)
     return budget, gateway_contract_for(client, route) is not None
+
+
+async def get_call_token_limits(client: Any, route: Optional[str] = None, *, output_tokens: Optional[int] = None) -> tuple[int, int]:
+    """Apply the physical route limit once for this call's output reservation."""
+    active, confirmed = await get_effective_route_budget(client, route)
+    if not confirmed:
+        return active.input_budget_tokens, min(output_tokens or active.plan_max_tokens, active.plan_max_tokens)
+    contract = gateway_contract_for(client, route)
+    context = contract.context_tokens
+    reserve = ceil(context * get_runtime_config().compaction_policy.safety_margin_ratio)
+    output = min(output_tokens or contract.max_output_tokens, contract.max_output_tokens, active.output_ceiling_tokens)
+    target = route if route in get_runtime_config().token_budgets else getattr(client, 'route', None)
+    entry = get_runtime_config().token_budgets.get(target)
+    maximum_input = context - output - reserve
+    if entry and entry.is_customized:
+        maximum_input = min(maximum_input, active.input_budget_tokens)
+    return maximum_input, output
 
 
 async def sync_contracts_from_gateway(client: Any, routes: Optional[list[str]] = None) -> None:

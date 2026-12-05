@@ -53,8 +53,17 @@ class EvidencePacket:
     workspace_id: str | None = None
 
     def project(self, base: list[GatewayMessage]) -> list[GatewayMessage]:
-        return [m.model_copy(update={"content": self.context_text})
-                if m.role == "tool" and m.tool_call_id == self.call_id else m for m in base]
+        result = deduplicate_grounding(base, self)
+        for index, message in enumerate(result):
+            if message.role != 'tool' or message.tool_call_id != self.call_id:
+                continue
+            payload = json.loads(message.content or '{}')
+            records = payload.get('result', {})
+            if isinstance(records.get('retrieved'), list):
+                records['retrieved'] = [row for row in records['retrieved'] if isinstance(row, dict)
+                                        and row.get('citation_id') in self.passages]
+                result[index] = message.model_copy(update={'content': json.dumps(payload, ensure_ascii=False, separators=(',', ':'))})
+        return result
 
     def messages(self, base: list[GatewayMessage], repair: str = "", *, project_tool: bool = True) -> list[GatewayMessage]:
         prompt = INSTRUCTIONS + (f" Previous draft failed the {repair} check. Reassess the sources." if repair else "")
@@ -116,22 +125,34 @@ def packet_for(messages: list[GatewayMessage], query: str, *, inspect_only: bool
 
 
 def deduplicate_grounding(messages: list[GatewayMessage], packet: EvidencePacket) -> list[GatewayMessage]:
-    """Project one guarded copy while retaining tool pairs, source IDs and the original archive."""
+    """Keep the tool JSON envelope and retain the newest guarded evidence."""
     if not packet.passages or not packet.retrieval_complete:
         return messages
-    projected = packet.project(messages)
-    if not packet.workspace_id:
-        return projected
+    projected = list(messages)
+    latest = None
+    latest_index = len(messages)
+    for index, message in enumerate(messages):
+        if message.role == 'tool' and message.tool_call_id == packet.call_id:
+            try:
+                latest = json.loads(message.content or '')
+            except ValueError:
+                return messages
+            projected[index] = message.model_copy(update={'content': json.dumps(latest, ensure_ascii=False, separators=(',', ':'))})
+            latest_index = index
+            break
     for index, message in enumerate(messages):
         if message.role != 'tool' or message.name != 'workspace_retrieve' or message.tool_call_id == packet.call_id:
+            continue
+        if not packet.workspace_id or latest is None or index >= latest_index:
             continue
         try:
             previous = json.loads(message.content or '')
             if previous.get('status') != 'ok' or previous.get('tool') != 'workspace_retrieve':
                 continue
             result = previous['result']
-            if result.get('workspace_id') == packet.workspace_id and result.get('context_text') == packet.context_text:
-                projected[index] = message.model_copy(update={'content':'[Identical workspace evidence is preserved in the latest retrieval result.]'})
+            if previous == latest and result.get('workspace_id') == packet.workspace_id:
+                result['context_text'] = ''
+                projected[index] = message.model_copy(update={'content': json.dumps(previous, ensure_ascii=False, separators=(',', ':'))})
         except (AttributeError, KeyError, TypeError, ValueError):
             continue
     return projected

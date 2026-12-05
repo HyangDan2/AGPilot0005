@@ -25,6 +25,7 @@ import asyncio
 import dataclasses
 import inspect
 import json
+import os
 import re
 import time
 import uuid
@@ -1479,15 +1480,18 @@ class _RunContext:
         )
         if replannable:
             try:
-                new_plan = self.planner.replan(
-                    self.plan,
-                    failed_step_id=step.step_id,
-                    error_code=failure.code,
-                    completed_steps=self.completed_steps,
-                    replans_used=self.replans,
-                )
-            except PlannerError as exc:
-                self.trajectory.metadata["replan_error"] = {"code": exc.code, "detail": exc.detail}
+                if self.plan.semantic is not None:
+                    new_plan = await self._semantic_replan(step, failure)
+                else:
+                    new_plan = self.planner.replan(
+                        self.plan,
+                        failed_step_id=step.step_id,
+                        error_code=failure.code,
+                        completed_steps=self.completed_steps,
+                        replans_used=self.replans,
+                    )
+            except (PlannerError, AuthorizationError, RuleViolation) as exc:
+                self.trajectory.metadata["replan_error"] = {"code": exc.code, "detail": str(exc)[:200]}
             else:
                 self.replans += 1
                 self.trajectory.add_replan(
@@ -1516,6 +1520,40 @@ class _RunContext:
         await self.save_checkpoint(status="failed", step_id=step.step_id)
         return "failed"
 
+    async def _semantic_replan(self, step: PlanStep, failure: FailureRecord) -> ExecutionPlan:
+        from app.workflow.planner import NON_RETRYABLE_CODES
+
+        plan = self.plan
+        assert plan is not None and plan.semantic is not None
+        enabled = os.environ.get('AGCORE_R34_SEMANTIC_REPLAN', '').lower() in {'1', 'yes', 'true'}
+        if (not enabled or self.completed_steps or self.planner.llm is None
+                or any(self._side_effect_of(item) != 'read' for item in plan.steps)
+                or failure.code not in {'file_not_found', 'missing_parameter', 'invalid_parameters', 'capability_unavailable'}):
+            raise PlannerError('semantic_replan_unsafe_or_unavailable')
+        request = self.request.planner_request()
+        request = request.model_copy(update={'context': {
+            **request.context, 'replan': {'failed_step_id': step.step_id, 'code': failure.code,
+                'original_plan': plan.model_dump(mode='json'), 'change': 'Use new step IDs. Preserve constraints and all requirement strings exactly.'},
+        }})
+        proposed = (await self.planner.aplan(request)).plan
+        if proposed is None or proposed.semantic is None or set(proposed.step_map()) & set(plan.step_map()):
+            raise PlannerError('semantic_replan_reuses_identity')
+        semantic = proposed.semantic
+        if (set(semantic.constraints) != set(plan.semantic.constraints)
+                or {c.requirement for c in semantic.criteria} != {c.requirement for c in plan.semantic.criteria}
+                or semantic.verification_requirements != plan.semantic.verification_requirements):
+            raise PlannerError('semantic_replan_changes_requirements')
+        if any(self._side_effect_of(item) != 'read' or item == step for item in proposed.steps):
+            raise PlannerError('semantic_replan_side_effect')
+        if failure.code in NON_RETRYABLE_CODES and any(
+            item.capability == step.capability and item.input_bindings == step.input_bindings for item in proposed.steps
+        ):
+            raise PlannerError('semantic_replan_repeats_failure')
+        await self._authorize_plan(proposed)
+        if any(self._side_effect_of(item) != 'read' for item in proposed.steps):
+            raise PlannerError('semantic_replan_side_effect')
+        return proposed.model_copy(update={'version': plan.version + 1, 'parent_plan_id': plan.plan_id})
+
     async def _fail_phase(self, phase: str, code: str, message: str) -> WorkflowGraphState:
         record = FailureRecord(code=code, message=message[:1_000], source=phase)
         self.trajectory.add_failure(record)
@@ -1533,6 +1571,24 @@ class _RunContext:
 
     # -- phase 6..8 -------------------------------------------------------------------
     async def validate_hooks(self, state: WorkflowGraphState) -> WorkflowGraphState:
+        if self.plan is not None and self.plan.semantic is not None:
+            semantic = self.plan.semantic
+            if semantic.verification_requirements:
+                return await self._fail_phase('goal', 'semantic_verification_pending', 'Required verification is pending.')
+            by_id = self.plan.step_map()
+            required = {step_id for criterion in semantic.criteria for step_id in criterion.step_ids}
+            if not required <= set(self.completed_steps) or any(by_id[key].key not in self.outputs for key in required):
+                return await self._fail_phase('goal', 'semantic_goal_incomplete', 'Required step results are missing.')
+            if os.environ.get('AGCORE_R34_SEMANTIC_GOAL', '').lower() in {'1', 'yes', 'true'} and self.planner.llm:
+                try:
+                    complete = await self.planner.llm.evaluate_goal(
+                        self.plan, {key: self.outputs[by_id[key].key] for key in sorted(required)},
+                        self.request.budget.get('reasoning_effort') or 'default',
+                    )
+                except PlannerError as exc:
+                    return await self._fail_phase('goal', exc.code, 'Goal evaluation is unavailable.')
+                if not complete:
+                    return await self._fail_phase('goal', 'semantic_goal_unmet', 'Observed results do not satisfy the goal.')
         try:
             await self.dispatch_hook(
                 HookEvent.WORKFLOW_COMPLETED,

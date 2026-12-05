@@ -32,9 +32,9 @@ def test_dedup_preserves_scoped_guard_and_leaves_other_scope_and_history_unchang
     messages=[tool_call('older'),result('older',context),tool_call('other'),result('other',context,workspace='other'),
               Message(role='user',content='Which release is current?'),tool_call('latest'),result('latest',context)]
     output=deduplicate_grounding(messages,packet_for(messages,'',inspect_only=True))
-    assert 'latest retrieval' in output[1].content
+    assert json.loads(output[1].content)['result']['context_text'] == ''
     assert output[3] == messages[3]
-    assert output[-1].content == context and output[-1].tool_call_id == 'latest'
+    assert json.loads(output[-1].content)['result']['context_text'] == context and output[-1].tool_call_id == 'latest'
     assert json.loads(messages[-1].content)['result']['context_text']==context
 
 
