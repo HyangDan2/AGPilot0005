@@ -135,5 +135,20 @@
     "production_release": "HOLD",
     "research_hub_local_export": "evidence/r34-ctq-research-hub.json"
   },
+  "semantic_orchestration": {
+    "work_order": "WO-R34-SEMANTIC-ORCHESTRATION Rev.1.0",
+    "reviewed_head": "215c8d06d5635df34000bfd9b405ef1062522500",
+    "runtime_baseline": "6f0ac8f090e331bc960bd1c951778e55b7d33ae6",
+    "candidate_runtime": "5cd4d1eadda717e2be01f47a4773bc9501c2e2c5",
+    "qualification_test_sha": "eeda48731ccd19dae38e64d308c1f35b5261d453",
+    "documentation_sha": "c8225b96f6a4310433fee4a4d46ef29d291d8a3e",
+    "dataset_sha256": "13ce43eb3b694962995fd38987bb9db8597118a46210425b65822f1e4306aa6a",
+    "report": "SEMANTIC_ORCHESTRATION_REPORT.md",
+    "selected_configuration": "C0",
+    "semantic_default_enabled": false,
+    "desktop_rc": "BLOCKED",
+    "production_release": "HOLD",
+    "research_hub_local_export": "evidence/r34-semantic-orchestration-research.json"
+  },
   "detailed_local_evidence_published": false
 }
