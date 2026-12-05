@@ -107,6 +107,30 @@ def test_explicit_direct_mode_uses_no_semantic_planning_call(monkeypatch):
     assert decision.route == 'direct_chat' and not gateway.calls
 
 
+def test_verified_call_budget_reserves_only_the_requested_output(monkeypatch):
+    from math import ceil
+    from app.core import runtime_config as config
+
+    class GatewayLimits:
+        route = 'synthetic-r34'
+
+        async def get_route_limits(self, _route):
+            return {'context_tokens': context, 'max_output_tokens': 16_384, 'model_label': 'synthetic'}
+
+    for context in (32_768, 65_536, 131_072, 262_144, 524_288):
+        monkeypatch.setattr(config, '_ACTIVE_CONFIG', config.AgentRuntimeConfig())
+        limit, output = asyncio.run(config.get_call_token_limits(GatewayLimits(), output_tokens=4096))
+        assert output == 4096 and limit == context - 4096 - ceil(context * 0.05)
+
+    class UnconfirmedGateway:
+        route = 'unknown-r34'
+
+    monkeypatch.setattr(config, '_ACTIVE_CONFIG', config.AgentRuntimeConfig())
+    monkeypatch.setenv('AGCORE_CONTEXT_BUDGET_TOKENS', '12000')
+    limit, output = asyncio.run(config.get_call_token_limits(UnconfirmedGateway(), output_tokens=16_384))
+    assert limit == 12_000 and output < 16_384
+
+
 class ScriptedGateway(Gateway):
     def __init__(self, plan):
         super().__init__()

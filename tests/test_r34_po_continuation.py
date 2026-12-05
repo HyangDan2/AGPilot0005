@@ -115,7 +115,12 @@ async def test_projected_answer_uses_one_call_and_preserves_verified_workflows()
 
     state = AgentState(run_id='a', service_id='agcore-test', custom_client=Client(), messages=messages, context_report={})
     await model_node(state, evidence_strategy_override=EvidenceStrategy.MINIMAL_EVIDENCE.value)
-    assert len(requests) == 1 and requests[0]['messages'][-1].content == f'{citation}\n{source}'
+    assert len(requests) == 1
+    projected = json.loads(requests[0]['messages'][-1].content)
+    assert projected['status'] == 'ok' and projected['tool'] == 'workspace_retrieve'
+    assert projected['result']['context_text'] == f'{citation}\n{source}'
+    assert projected['result']['excerpts'] == [{'citation_id': citation, 'text': source}]
+    assert projected['result']['retrieved'] == []
     assert requests[0]['tools'] is None
     assert 'response_format' not in requests[0] and state.context_report['evidence_strategy'][0]['execution'] == 'projected_context'
     state.content_first = {'path':'draft.docx'}
