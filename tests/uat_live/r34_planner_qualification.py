@@ -85,7 +85,7 @@ async def run(args):
     limits = await gateway.get_route_limits()
     if limits and limits.get('context_tokens'):
         sync_route_contract('portable', limits)
-    adapter = LLMPlannerAdapter(gateway)
+    adapter = LLMPlannerAdapter(gateway, max_tokens=1600)
     planner = Planner(llm=None if args.mode == 'B0' else adapter)
     for case, variant in cases:
         usage.clear()

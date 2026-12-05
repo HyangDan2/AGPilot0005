@@ -25,7 +25,6 @@ import asyncio
 import dataclasses
 import inspect
 import json
-import os
 import re
 import time
 import uuid
@@ -40,10 +39,9 @@ from typing import (
     Optional,
     Sequence,
     Tuple,
-    TypedDict,
 )
 
-from langgraph.graph import END, START, StateGraph
+from app.runtime.langgraph_r1 import R1GraphState
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.workflow.authorization import (
@@ -89,6 +87,7 @@ from app.workflow.planner import (
     PlannerError,
     PlannerRequest,
     resolve_bindings,
+    validate_plan_bindings,
 )
 from app.workflow.safety import (
     ApprovalAuthority,
@@ -291,104 +290,11 @@ class WorkflowRunResult(BaseModel):
 # --------------------------------------------------------------------------------------
 # Graph state
 # --------------------------------------------------------------------------------------
-class WorkflowGraphState(TypedDict, total=False):
-    run_id: str
-    entry: str
-    stage: str
-    status: str
-    route: str
-    reason: str
-    plan_id: Optional[str]
-
-
-async def _node_context_resolve(state, config):  # noqa: ANN001 - langgraph node signature
-    return await config["configurable"]["run_ctx"].context_resolve(state)
-
-
-async def _node_rules_resolve(state, config):  # noqa: ANN001
-    return await config["configurable"]["run_ctx"].rules_resolve(state)
-
-
-async def _node_capability_discover(state, config):  # noqa: ANN001
-    return await config["configurable"]["run_ctx"].capability_discover(state)
-
-
-async def _node_plan(state, config):  # noqa: ANN001
-    return await config["configurable"]["run_ctx"].plan_node(state)
-
-
-async def _node_execute_dag(state, config):  # noqa: ANN001
-    return await config["configurable"]["run_ctx"].execute_dag(state)
-
-
-async def _node_validate_hooks(state, config):  # noqa: ANN001
-    return await config["configurable"]["run_ctx"].validate_hooks(state)
-
-
-async def _node_store_artifacts(state, config):  # noqa: ANN001
-    return await config["configurable"]["run_ctx"].store_artifacts(state)
-
-
-async def _node_report(state, config):  # noqa: ANN001
-    return await config["configurable"]["run_ctx"].report(state)
-
-
-def _route_entry(state: WorkflowGraphState) -> str:
-    entry = state.get("entry") or "context_resolve"
-    return entry if entry in ("context_resolve", "execute_dag", "report") else "context_resolve"
-
-
-def _route_after_rules(state: WorkflowGraphState) -> str:
-    return "report" if state.get("status") == "failed" else "capability_discover"
-
-
-def _route_after_plan(state: WorkflowGraphState) -> str:
-    return "report" if state.get("status") == "failed" else "execute_dag"
-
-
-def _route_after_execute(state: WorkflowGraphState) -> str:
-    return "validate_hooks" if state.get("status") == "completed" else "report"
-
-
-_COMPILED_GRAPH: Optional[Any] = None
-
-
 def get_compiled_workflow_graph() -> Any:
-    """Compile the R3 workflow graph once per process (R1 convention: compile once)."""
-    global _COMPILED_GRAPH
-    if _COMPILED_GRAPH is not None:
-        return _COMPILED_GRAPH
-    builder = StateGraph(WorkflowGraphState)
-    builder.add_node("context_resolve", _node_context_resolve)
-    builder.add_node("rules_resolve", _node_rules_resolve)
-    builder.add_node("capability_discover", _node_capability_discover)
-    builder.add_node("plan", _node_plan)
-    builder.add_node("execute_dag", _node_execute_dag)
-    builder.add_node("validate_hooks", _node_validate_hooks)
-    builder.add_node("store_artifacts", _node_store_artifacts)
-    builder.add_node("report", _node_report)
-    builder.add_conditional_edges(
-        START, _route_entry,
-        {"context_resolve": "context_resolve", "execute_dag": "execute_dag", "report": "report"},
-    )
-    builder.add_edge("context_resolve", "rules_resolve")
-    builder.add_conditional_edges(
-        "rules_resolve", _route_after_rules,
-        {"capability_discover": "capability_discover", "report": "report"},
-    )
-    builder.add_edge("capability_discover", "plan")
-    builder.add_conditional_edges(
-        "plan", _route_after_plan, {"execute_dag": "execute_dag", "report": "report"},
-    )
-    builder.add_conditional_edges(
-        "execute_dag", _route_after_execute,
-        {"validate_hooks": "validate_hooks", "report": "report"},
-    )
-    builder.add_edge("validate_hooks", "store_artifacts")
-    builder.add_edge("store_artifacts", "report")
-    builder.add_edge("report", END)
-    _COMPILED_GRAPH = builder.compile()
-    return _COMPILED_GRAPH
+    """Compatibility accessor for the common compiled R1 graph."""
+    from app.runtime.langgraph_r1 import _get_compiled_graph
+
+    return _get_compiled_graph()
 
 
 def _coerce(raw: str) -> Any:
@@ -642,7 +548,7 @@ class _RunContext:
         return result
 
     # -- phase 1: context -------------------------------------------------------------
-    async def context_resolve(self, state: WorkflowGraphState) -> WorkflowGraphState:
+    async def context_resolve(self, state: R1GraphState) -> R1GraphState:
         await self.emit_event(
             "workflow.started",
             {"query": self.request.query, "execution_mode": self.request.execution_mode, "entry": self.entry},
@@ -676,7 +582,7 @@ class _RunContext:
         return {"stage": "context_resolve", "status": self.status, "run_id": self.run_id}
 
     # -- phase 2: rules ---------------------------------------------------------------
-    async def rules_resolve(self, state: WorkflowGraphState) -> WorkflowGraphState:
+    async def rules_resolve(self, state: R1GraphState) -> R1GraphState:
         try:
             engine = self.runtime.build_rules_engine(self.request)
             resolution = engine.resolve()
@@ -692,7 +598,7 @@ class _RunContext:
         return {"stage": "rules_resolve"}
 
     # -- phase 3: capabilities & skills -----------------------------------------------
-    async def capability_discover(self, state: WorkflowGraphState) -> WorkflowGraphState:
+    async def capability_discover(self, state: R1GraphState) -> R1GraphState:
         available = [str(item) for item in self.request.capabilities]
         discovered: List[str] = list(available)
         if self.office is not None:
@@ -709,7 +615,7 @@ class _RunContext:
         return {"stage": "capability_discover"}
 
     # -- phase 4: plan ----------------------------------------------------------------
-    async def plan_node(self, state: WorkflowGraphState) -> WorkflowGraphState:
+    async def plan_node(self, state: R1GraphState) -> R1GraphState:
         await self.dispatch_hook(
             HookEvent.BEFORE_PLANNING, {"run_id": self.run_id, "query": self.request.query},
             fail_open_on_error=True,
@@ -744,6 +650,10 @@ class _RunContext:
         # to an explicit plan_steps body, before any step can run.
         try:
             await self._authorize_plan(self.plan)
+        except BindingResolutionError as exc:
+            return await self._fail_phase('binding_preflight', exc.code, str(exc))
+        except PlannerError as exc:
+            return await self._fail_phase('binding_preflight', exc.code, str(exc))
         except AuthorizationError as exc:
             return await self._fail_phase("authorization", exc.code, str(exc))
         except RuleViolation as exc:
@@ -806,7 +716,7 @@ class _RunContext:
             )
 
     # -- phase 5: DAG execution -------------------------------------------------------
-    async def execute_dag(self, state: WorkflowGraphState) -> WorkflowGraphState:
+    async def execute_dag(self, state: R1GraphState) -> R1GraphState:
         if self.status == "direct_chat":
             return {"stage": "execute_dag", "status": "direct_chat"}
         if self.plan is None:
@@ -1220,6 +1130,11 @@ class _RunContext:
         self.trajectory.metadata["plan_authorization"] = {
             step_id: decision.as_dict() for step_id, decision in self.authorizations.items()
         }
+        if 'source=llm_planner' in plan.notes:
+            validate_plan_bindings(plan, BindingResolver(
+                request={'query': self.request.query}, context=self.request.context,
+                scope=self.context.scope_map(), rules=self.rules_effective,
+            ))
 
     def _needs_approval(self, step: PlanStep) -> bool:
         decision = self.authorizations.get(step.step_id)
@@ -1481,15 +1396,14 @@ class _RunContext:
         if replannable:
             try:
                 if self.plan.semantic is not None:
-                    new_plan = await self._semantic_replan(step, failure)
-                else:
-                    new_plan = self.planner.replan(
-                        self.plan,
-                        failed_step_id=step.step_id,
-                        error_code=failure.code,
-                        completed_steps=self.completed_steps,
-                        replans_used=self.replans,
-                    )
+                    raise PlannerError('historical_semantic_replan_unavailable')
+                new_plan = self.planner.replan(
+                    self.plan,
+                    failed_step_id=step.step_id,
+                    error_code=failure.code,
+                    completed_steps=self.completed_steps,
+                    replans_used=self.replans,
+                )
             except (PlannerError, AuthorizationError, RuleViolation) as exc:
                 self.trajectory.metadata["replan_error"] = {"code": exc.code, "detail": str(exc)[:200]}
             else:
@@ -1520,41 +1434,7 @@ class _RunContext:
         await self.save_checkpoint(status="failed", step_id=step.step_id)
         return "failed"
 
-    async def _semantic_replan(self, step: PlanStep, failure: FailureRecord) -> ExecutionPlan:
-        from app.workflow.planner import NON_RETRYABLE_CODES
-
-        plan = self.plan
-        assert plan is not None and plan.semantic is not None
-        enabled = os.environ.get('AGCORE_R34_SEMANTIC_REPLAN', '').lower() in {'1', 'yes', 'true'}
-        if (not enabled or self.completed_steps or self.planner.llm is None
-                or any(self._side_effect_of(item) != 'read' for item in plan.steps)
-                or failure.code not in {'file_not_found', 'missing_parameter', 'invalid_parameters', 'capability_unavailable'}):
-            raise PlannerError('semantic_replan_unsafe_or_unavailable')
-        request = self.request.planner_request()
-        request = request.model_copy(update={'context': {
-            **request.context, 'replan': {'failed_step_id': step.step_id, 'code': failure.code,
-                'original_plan': plan.model_dump(mode='json'), 'change': 'Use new step IDs. Preserve constraints and all requirement strings exactly.'},
-        }})
-        proposed = (await self.planner.aplan(request)).plan
-        if proposed is None or proposed.semantic is None or set(proposed.step_map()) & set(plan.step_map()):
-            raise PlannerError('semantic_replan_reuses_identity')
-        semantic = proposed.semantic
-        if (set(semantic.constraints) != set(plan.semantic.constraints)
-                or {c.requirement for c in semantic.criteria} != {c.requirement for c in plan.semantic.criteria}
-                or semantic.verification_requirements != plan.semantic.verification_requirements):
-            raise PlannerError('semantic_replan_changes_requirements')
-        if any(self._side_effect_of(item) != 'read' or item == step for item in proposed.steps):
-            raise PlannerError('semantic_replan_side_effect')
-        if failure.code in NON_RETRYABLE_CODES and any(
-            item.capability == step.capability and item.input_bindings == step.input_bindings for item in proposed.steps
-        ):
-            raise PlannerError('semantic_replan_repeats_failure')
-        await self._authorize_plan(proposed)
-        if any(self._side_effect_of(item) != 'read' for item in proposed.steps):
-            raise PlannerError('semantic_replan_side_effect')
-        return proposed.model_copy(update={'version': plan.version + 1, 'parent_plan_id': plan.plan_id})
-
-    async def _fail_phase(self, phase: str, code: str, message: str) -> WorkflowGraphState:
+    async def _fail_phase(self, phase: str, code: str, message: str) -> R1GraphState:
         record = FailureRecord(code=code, message=message[:1_000], source=phase)
         self.trajectory.add_failure(record)
         self.failures.append(record.model_dump(mode="json"))
@@ -1570,7 +1450,7 @@ class _RunContext:
         return "cancelled"
 
     # -- phase 6..8 -------------------------------------------------------------------
-    async def validate_hooks(self, state: WorkflowGraphState) -> WorkflowGraphState:
+    async def validate_hooks(self, state: R1GraphState) -> R1GraphState:
         if self.plan is not None and self.plan.semantic is not None:
             semantic = self.plan.semantic
             if semantic.verification_requirements:
@@ -1579,16 +1459,6 @@ class _RunContext:
             required = {step_id for criterion in semantic.criteria for step_id in criterion.step_ids}
             if not required <= set(self.completed_steps) or any(by_id[key].key not in self.outputs for key in required):
                 return await self._fail_phase('goal', 'semantic_goal_incomplete', 'Required step results are missing.')
-            if os.environ.get('AGCORE_R34_SEMANTIC_GOAL', '').lower() in {'1', 'yes', 'true'} and self.planner.llm:
-                try:
-                    complete = await self.planner.llm.evaluate_goal(
-                        self.plan, {key: self.outputs[by_id[key].key] for key in sorted(required)},
-                        self.request.budget.get('reasoning_effort') or 'default',
-                    )
-                except PlannerError as exc:
-                    return await self._fail_phase('goal', exc.code, 'Goal evaluation is unavailable.')
-                if not complete:
-                    return await self._fail_phase('goal', 'semantic_goal_unmet', 'Observed results do not satisfy the goal.')
         try:
             await self.dispatch_hook(
                 HookEvent.WORKFLOW_COMPLETED,
@@ -1629,7 +1499,7 @@ class _RunContext:
                 tracker.fail_all(str(failure.get("code") or "read_failed"))
         self.trajectory.metadata["evidence_coverage"] = tracker.report()
 
-    async def store_artifacts(self, state: WorkflowGraphState) -> WorkflowGraphState:
+    async def store_artifacts(self, state: R1GraphState) -> R1GraphState:
         assert self.plan is not None
         for step in self.plan.steps:
             value = self.outputs.get(step.key)
@@ -1665,7 +1535,7 @@ class _RunContext:
             self.trajectory.add_artifact(artifact)
         return {"stage": "store_artifacts", "status": self.status}
 
-    async def report(self, state: WorkflowGraphState) -> WorkflowGraphState:
+    async def report(self, state: R1GraphState) -> R1GraphState:
         status = self.status
         if status == "awaiting_approval":
             self.trajectory.metadata["status_reason"] = "awaiting_human_approval"
@@ -2345,7 +2215,7 @@ class WorkflowRuntime:
     async def _execute(self, rc: _RunContext, *, entry: str) -> WorkflowRunResult:
         self.graph_runs += 1
         compiled = get_compiled_workflow_graph()
-        init: WorkflowGraphState = {
+        init: R1GraphState = {
             "run_id": rc.run_id, "entry": entry, "stage": "init",
             "status": rc.status, "route": rc.route,
         }

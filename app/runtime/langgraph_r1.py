@@ -11,7 +11,7 @@ from types import MappingProxyType
 from typing import Any, Callable, Dict, List, Literal, Optional, TypedDict
 
 from langchain_core.runnables import RunnableConfig
-from langgraph.graph import END, StateGraph
+from langgraph.graph import END, START, StateGraph
 
 from app.config import settings
 from app.core.clock import Clock, system_clock
@@ -68,6 +68,13 @@ class R1GraphState(TypedDict, total=False):
     node_trace: List[str]
     decision_records: List[Dict[str, Any]]
     fallback_records: List[Dict[str, Any]]
+    run_id: str
+    entry: str
+    stage: str
+    status: str
+    route: str
+    reason: str
+    plan_id: Optional[str]
 
 
 def _estimate_tokens(messages: List[GatewayMessage]) -> int:
@@ -1054,6 +1061,26 @@ def get_graph_compile_count() -> int:
     return _GRAPH_COMPILE_COUNT
 
 
+_WORKFLOW_NODES = {
+    'context_resolve': 'context_resolve', 'rules_resolve': 'rules_resolve',
+    'capability_discover': 'capability_discover', 'plan': 'plan_node', 'execute_dag': 'execute_dag',
+    'validate_hooks': 'validate_hooks', 'store_artifacts': 'store_artifacts', 'report': 'report',
+}
+
+
+def _workflow_node(method: str):
+    async def run(state: R1GraphState, config: RunnableConfig):
+        return await getattr(config['configurable']['run_ctx'], method)(state)
+    return run
+
+
+def _entry(state: R1GraphState) -> str:
+    entry = state.get('entry')
+    if entry is None:
+        return 'propose'
+    return 'workflow_' + (entry if entry in {'context_resolve', 'execute_dag', 'report'} else 'context_resolve')
+
+
 def _get_compiled_graph() -> Any:
     global _COMPILED_R1_GRAPH, _GRAPH_COMPILE_COUNT
     if _COMPILED_R1_GRAPH is not None:
@@ -1064,7 +1091,26 @@ def _get_compiled_graph() -> Any:
             workflow.add_node("propose", _propose_node)
             workflow.add_node("validate", _validate_node)
             workflow.add_node("execute", _execute_node)
-            workflow.set_entry_point("propose")
+            for stage, method in _WORKFLOW_NODES.items():
+                workflow.add_node('workflow_' + stage, _workflow_node(method))
+            workflow.add_conditional_edges(START, _entry, {
+                'propose': 'propose', 'workflow_context_resolve': 'workflow_context_resolve',
+                'workflow_execute_dag': 'workflow_execute_dag', 'workflow_report': 'workflow_report',
+            })
+            workflow.add_edge('workflow_context_resolve', 'workflow_rules_resolve')
+            workflow.add_conditional_edges('workflow_rules_resolve', lambda s: s.get('status') == 'failed', {
+                True: 'workflow_report', False: 'workflow_capability_discover',
+            })
+            workflow.add_edge('workflow_capability_discover', 'workflow_plan')
+            workflow.add_conditional_edges('workflow_plan', lambda s: s.get('status') == 'failed', {
+                True: 'workflow_report', False: 'workflow_execute_dag',
+            })
+            workflow.add_conditional_edges('workflow_execute_dag', lambda s: s.get('status') == 'completed', {
+                True: 'workflow_validate_hooks', False: 'workflow_report',
+            })
+            workflow.add_edge('workflow_validate_hooks', 'workflow_store_artifacts')
+            workflow.add_edge('workflow_store_artifacts', 'workflow_report')
+            workflow.add_edge('workflow_report', END)
             workflow.add_edge("propose", "validate")
             workflow.add_edge("validate", "execute")
             workflow.add_conditional_edges("execute", _should_continue, {"propose": "propose", "end": END})

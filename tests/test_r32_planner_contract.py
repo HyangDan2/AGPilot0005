@@ -71,42 +71,6 @@ def test_catalogue_names_the_adapter_parameters():
     assert {"path", "content"} <= set(catalogue["workspace.file.write"]["required_parameters"])
 
 
-def test_semantic_planner_returns_goals_in_the_existing_plan_and_honors_effort(monkeypatch):
-    from app.workflow.planner import Planner
-
-    monkeypatch.setenv('AGCORE_R34_SEMANTIC_PLANNER', 'true')
-    semantic = {'intent': 'workflow', 'objective': 'Find the source',
-                'criteria': [{'requirement': 'Find the source', 'step_ids': ['s1']}]}
-    gateway = ScriptedGateway({**PLAN, 'semantic': semantic})
-    decision = asyncio.run(Planner(llm=LLMPlannerAdapter(gateway)).aplan(
-        PlannerRequest(query='Find the source', available_capabilities=tuple(CAPS), budget={'reasoning_effort': 'low'})))
-    assert decision.plan.semantic.criteria[0].step_ids == ('s1',)
-    assert len(gateway.calls) == 1 and gateway.calls[0]['reasoning_effort'] == 'low'
-
-
-def test_semantic_planner_rejects_missing_step_reference_without_fallback(monkeypatch):
-    import pytest
-    from app.workflow.planner import LLMPlannerError, Planner
-
-    monkeypatch.setenv('AGCORE_R34_SEMANTIC_PLANNER', 'true')
-    semantic = {'intent': 'workflow', 'objective': 'Find the source',
-                'criteria': [{'requirement': 'Find the source', 'step_ids': ['unknown']}]}
-    gateway = ScriptedGateway({**PLAN, 'semantic': semantic})
-    with pytest.raises(LLMPlannerError, match='semantic_decision_invalid'):
-        asyncio.run(Planner(llm=LLMPlannerAdapter(gateway)).aplan(
-            PlannerRequest(query='Find the source', available_capabilities=tuple(CAPS))))
-    assert len(gateway.calls) == 1
-
-
-def test_explicit_direct_mode_uses_no_semantic_planning_call(monkeypatch):
-    from app.workflow.planner import Planner
-
-    monkeypatch.setenv('AGCORE_R34_SEMANTIC_PLANNER', 'true')
-    gateway = ScriptedGateway(PLAN)
-    decision = asyncio.run(Planner(llm=LLMPlannerAdapter(gateway)).aplan(PlannerRequest(query='Explain', execution_mode='direct')))
-    assert decision.route == 'direct_chat' and not gateway.calls
-
-
 def test_verified_call_budget_reserves_only_the_requested_output(monkeypatch):
     from math import ceil
     from app.core import runtime_config as config
@@ -131,44 +95,38 @@ def test_verified_call_budget_reserves_only_the_requested_output(monkeypatch):
     assert limit == 12_000 and output < 16_384
 
 
-def test_semantic_replan_dispatches_validated_read_only_replacement(monkeypatch):
-    from app.workflow import ExecutionContext, Planner, UnifiedToolRegistry, UnifiedToolSpec, WorkflowRunRequest, WorkflowRuntime
-    from app.workflow.office_adapter import OfficeAdapterError
+def test_workflow_and_r1_share_the_compiled_graph():
+    from app.runtime.langgraph_r1 import _get_compiled_graph
+    from app.workflow.runtime import get_compiled_workflow_graph
 
-    monkeypatch.setenv('AGCORE_R34_SEMANTIC_PLANNER', 'true')
-    monkeypatch.setenv('AGCORE_R34_SEMANTIC_REPLAN', 'true')
-    monkeypatch.delenv('AGCORE_R34_SEMANTIC_GOAL', raising=False)
-    observed = []
+    assert get_compiled_workflow_graph() is _get_compiled_graph()
 
-    async def primary():
-        observed.append('primary')
-        raise OfficeAdapterError('file_not_found')
 
-    async def mirror():
-        observed.append('mirror')
-        return {'permit': 'KJ-78'}
+def test_binding_preflight_resolves_flat_capability_keys_and_checks_dependencies():
+    import pytest
+    from app.workflow.planner import BindingResolutionError, BindingResolver, ExecutionPlan, PlanStep, validate_plan_bindings
 
-    registry = UnifiedToolRegistry()
-    for name, callback in [('primary', primary), ('mirror', mirror)]:
-        registry.register(UnifiedToolSpec(namespace='qa', name=name, capability=f'qa.{name}', side_effect='read'),
-                          handler=callback)
+    resolver = BindingResolver(context={'params': {'workspace.rag.search': {'query': 'handover'}}})
+    read = PlanStep(step_id='read', capability='workspace.rag.search', output_key='matches',
+                    input_bindings={'query': '$context.params.workspace.rag.search.query'})
+    write = PlanStep(step_id='write', capability='workspace.file.write', depends_on=('read',),
+                     input_bindings={'content': {'$ref': '$outputs.matches.hits[0].snippet'}})
+    assert resolver.resolve(read.input_bindings['query']) == 'handover'
+    validate_plan_bindings(ExecutionPlan(plan_id='plan_valid', steps=(read, write)), resolver)
+    with pytest.raises(BindingResolutionError, match='missing_dependency'):
+        validate_plan_bindings(ExecutionPlan(plan_id='plan_invalid', steps=(read, write.model_copy(update={'depends_on': ()}))), resolver)
+    with pytest.raises(BindingResolutionError, match='unknown_root|malformed_reference'):
+        resolver.resolve('$approved.token')
 
-    class ReplacementGateway(Gateway):
-        async def complete(self, **kwargs):
-            self.calls.append(kwargs)
-            step_id, capability = ('new-step', 'qa.mirror') if len(self.calls) > 1 else ('initial', 'qa.primary')
-            return Reply(json.dumps({'semantic': {'intent': 'workflow', 'objective': 'Read the permit',
-                'criteria': [{'requirement': 'Read the permit', 'step_ids': [step_id]}]},
-                'steps': [{'step_id': step_id, 'capability': capability}]}))
 
-    gateway = ReplacementGateway()
-    runtime = WorkflowRuntime(registry=registry, planner=Planner(llm=LLMPlannerAdapter(gateway, registry=registry)))
-    result = asyncio.run(runtime.start(
-        WorkflowRunRequest(query='Read the permit', capabilities=['qa.primary', 'qa.mirror']),
-        ExecutionContext(tenant_id='qa', owner_id='qa', service_id='qa'),
-    ))
-    assert result.status == 'completed' and observed == ['primary', 'mirror']
-    assert len(gateway.calls) == len(result.trajectory['replans']) + 1 == 2
+def test_conflicting_capability_keys_fail_closed():
+    import pytest
+    from app.workflow.planner import BindingResolutionError, BindingResolver
+
+    resolver = BindingResolver(context={'params': {'workspace.rag.search': {'query': 'one'},
+        'workspace': {'rag': {'search': {'query': 'two'}}}}})
+    with pytest.raises(BindingResolutionError, match='ambiguous_capability_parameter'):
+        resolver.resolve('$context.params.workspace.rag.search.query')
 
 
 class ScriptedGateway(Gateway):
