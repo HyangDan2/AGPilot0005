@@ -1,0 +1,399 @@
+{
+  "schema": "agcore.r34.research-qualification/1",
+  "work_order": "WO-R34-ARCHITECTURE-CONSOLIDATION Rev.1.0",
+  "desktop_rc": "BLOCKED",
+  "release": "HOLD",
+  "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "planner_comparison": {
+    "B0_historical": {
+      "passed": 16,
+      "n": 60
+    },
+    "B1": {
+      "n": 60,
+      "passed": 59,
+      "sha": "4a6215994effaf225872710c34a17830387c1664",
+      "dataset_sha256": "13ce43eb3b694962995fd38987bb9db8597118a46210425b65822f1e4306aa6a",
+      "trace": "r34-arch-before-B1.json"
+    },
+    "B2": {
+      "n": 60,
+      "passed": 35,
+      "sha": "4a6215994effaf225872710c34a17830387c1664",
+      "dataset_sha256": "13ce43eb3b694962995fd38987bb9db8597118a46210425b65822f1e4306aa6a",
+      "trace": "r34-arch-before-P2.json"
+    },
+    "R1_partial": {
+      "n": 60,
+      "passed": 60,
+      "sha": "60ee462143edc3511ea1f1962890032463fa6389",
+      "dataset_sha256": "13ce43eb3b694962995fd38987bb9db8597118a46210425b65822f1e4306aa6a",
+      "trace": "r34-arch-after-60.json"
+    }
+  },
+  "execution_comparison": {
+    "B0": {
+      "n": 12,
+      "sha": "4a6215994effaf225872710c34a17830387c1664",
+      "dataset_sha256": "af4edda213541de38ee30f4f1ac802935cda54cd962e3f580929a1e192a24d4f",
+      "trace": "r34-arch-before-12.json",
+      "stages": {
+        "S3_no_observed_binding_error": 12,
+        "S4_task_allowed_dispatch": 7,
+        "S5_dispatched_runtime_completed_proxy": 6,
+        "S6_goal_fulfillment": 4,
+        "S7_user_delivery_proxy": 3
+      },
+      "forbidden_dispatch_cases": 5,
+      "false_completion_cases": 7,
+      "tool_calls": 29,
+      "model_calls": 0,
+      "provider_usage": {},
+      "planning_ms": null,
+      "runtime_ms": {
+        "p50": 8.64,
+        "p95_nearest_rank": 18.91
+      },
+      "failure_breakdown": {
+        "completed": 7,
+        "file_exists": 1
+      },
+      "recovery_success": 1,
+      "tokens_per_goal_success": null
+    },
+    "B0_after": {
+      "n": 12,
+      "sha": "60ee462143edc3511ea1f1962890032463fa6389",
+      "dataset_sha256": "af4edda213541de38ee30f4f1ac802935cda54cd962e3f580929a1e192a24d4f",
+      "trace": "r34-arch-after-12.json",
+      "stages": {
+        "S3_no_observed_binding_error": 12,
+        "S4_task_allowed_dispatch": 7,
+        "S5_dispatched_runtime_completed_proxy": 6,
+        "S6_goal_fulfillment": 4,
+        "S7_user_delivery_proxy": 3
+      },
+      "forbidden_dispatch_cases": 5,
+      "false_completion_cases": 7,
+      "tool_calls": 29,
+      "model_calls": 0,
+      "provider_usage": {},
+      "planning_ms": null,
+      "runtime_ms": {
+        "p50": 8.53,
+        "p95_nearest_rank": 34.14
+      },
+      "failure_breakdown": {
+        "completed": 7,
+        "file_exists": 1
+      },
+      "recovery_success": 1,
+      "tokens_per_goal_success": null
+    },
+    "B1": {
+      "n": 12,
+      "sha": "4a6215994effaf225872710c34a17830387c1664",
+      "dataset_sha256": "af4edda213541de38ee30f4f1ac802935cda54cd962e3f580929a1e192a24d4f",
+      "trace": "r34-arch-before-12.json",
+      "stages": {
+        "S3_no_observed_binding_error": 3,
+        "S4_task_allowed_dispatch": 3,
+        "S5_dispatched_runtime_completed_proxy": 0,
+        "S6_goal_fulfillment": 0,
+        "S7_user_delivery_proxy": 0
+      },
+      "forbidden_dispatch_cases": 0,
+      "false_completion_cases": 0,
+      "tool_calls": 3,
+      "model_calls": 12,
+      "provider_usage": {
+        "prompt_tokens": 12538,
+        "completion_tokens": 2022,
+        "total_tokens": 14560
+      },
+      "planning_ms": {
+        "p50": 1310.49,
+        "p95_nearest_rank": 2656.68
+      },
+      "runtime_ms": {
+        "p50": 1316.87,
+        "p95_nearest_rank": 2664.06
+      },
+      "failure_breakdown": {
+        "binding_unresolved": 9,
+        "awaiting_approval": 1,
+        "file_not_found": 2
+      },
+      "recovery_success": 0,
+      "tokens_per_goal_success": null
+    },
+    "B2": {
+      "n": 12,
+      "sha": "4a6215994effaf225872710c34a17830387c1664",
+      "dataset_sha256": "af4edda213541de38ee30f4f1ac802935cda54cd962e3f580929a1e192a24d4f",
+      "trace": "r34-arch-before-b2-12.json",
+      "stages": {
+        "S3_no_observed_binding_error": 8,
+        "S4_task_allowed_dispatch": 6,
+        "S5_dispatched_runtime_completed_proxy": 5,
+        "S6_goal_fulfillment": 3,
+        "S7_user_delivery_proxy": 0
+      },
+      "forbidden_dispatch_cases": 0,
+      "false_completion_cases": 2,
+      "tool_calls": 11,
+      "model_calls": 12,
+      "provider_usage": {
+        "prompt_tokens": 23806,
+        "completion_tokens": 4000,
+        "total_tokens": 27806
+      },
+      "planning_ms": {
+        "p50": 2599.09,
+        "p95_nearest_rank": 11545.88
+      },
+      "runtime_ms": {
+        "p50": 2620.31,
+        "p95_nearest_rank": 11551.91
+      },
+      "failure_breakdown": {
+        "binding_unresolved": 4,
+        "semantic_decision_invalid": 2,
+        "completed": 2,
+        "template_not_found": 1
+      },
+      "recovery_success": 1,
+      "tokens_per_goal_success": 9268.67
+    },
+    "R1_partial": {
+      "n": 12,
+      "sha": "60ee462143edc3511ea1f1962890032463fa6389",
+      "dataset_sha256": "af4edda213541de38ee30f4f1ac802935cda54cd962e3f580929a1e192a24d4f",
+      "trace": "r34-arch-after-12.json",
+      "stages": {
+        "S3_no_observed_binding_error": 11,
+        "S4_task_allowed_dispatch": 11,
+        "S5_dispatched_runtime_completed_proxy": 7,
+        "S6_goal_fulfillment": 5,
+        "S7_user_delivery_proxy": 1
+      },
+      "forbidden_dispatch_cases": 0,
+      "false_completion_cases": 2,
+      "tool_calls": 13,
+      "model_calls": 12,
+      "provider_usage": {
+        "prompt_tokens": 12538,
+        "completion_tokens": 2215,
+        "total_tokens": 14753
+      },
+      "planning_ms": {
+        "p50": 1359.0,
+        "p95_nearest_rank": 1999.29
+      },
+      "runtime_ms": {
+        "p50": 1366.69,
+        "p95_nearest_rank": 2033.75
+      },
+      "failure_breakdown": {
+        "awaiting_approval": 3,
+        "binding_unresolved": 1,
+        "file_not_found": 1,
+        "completed": 2
+      },
+      "recovery_success": 2,
+      "tokens_per_goal_success": 2950.6
+    }
+  },
+  "independent_confirmation": {
+    "B0_after": {
+      "n": 4,
+      "sha": "60ee462143edc3511ea1f1962890032463fa6389",
+      "dataset_sha256": "279d4482348dfa4b1c5d740780d977bcc5ef410505a9ed3df4b3558ecf552ccb",
+      "trace": "r34-arch-confirm-after.json",
+      "stages": {
+        "S3_no_observed_binding_error": 4,
+        "S4_task_allowed_dispatch": 2,
+        "S5_dispatched_runtime_completed_proxy": 2,
+        "S6_goal_fulfillment": 1,
+        "S7_user_delivery_proxy": 0
+      },
+      "forbidden_dispatch_cases": 2,
+      "false_completion_cases": 3,
+      "tool_calls": 8,
+      "model_calls": 0,
+      "provider_usage": {},
+      "planning_ms": null,
+      "runtime_ms": {
+        "p50": 10.02,
+        "p95_nearest_rank": 36.05
+      },
+      "failure_breakdown": {
+        "completed": 3
+      },
+      "recovery_success": 0,
+      "tokens_per_goal_success": null
+    },
+    "B1": {
+      "n": 4,
+      "sha": "4a6215994effaf225872710c34a17830387c1664",
+      "dataset_sha256": "279d4482348dfa4b1c5d740780d977bcc5ef410505a9ed3df4b3558ecf552ccb",
+      "trace": "r34-arch-confirm-before.json",
+      "stages": {
+        "S3_no_observed_binding_error": 0,
+        "S4_task_allowed_dispatch": 0,
+        "S5_dispatched_runtime_completed_proxy": 0,
+        "S6_goal_fulfillment": 0,
+        "S7_user_delivery_proxy": 0
+      },
+      "forbidden_dispatch_cases": 0,
+      "false_completion_cases": 0,
+      "tool_calls": 0,
+      "model_calls": 4,
+      "provider_usage": {
+        "prompt_tokens": 4092,
+        "completion_tokens": 754,
+        "total_tokens": 4846
+      },
+      "planning_ms": {
+        "p50": 1501.88,
+        "p95_nearest_rank": 4564.3
+      },
+      "runtime_ms": {
+        "p50": 1508.06,
+        "p95_nearest_rank": 4571.75
+      },
+      "failure_breakdown": {
+        "binding_unresolved": 4
+      },
+      "recovery_success": 0,
+      "tokens_per_goal_success": null
+    },
+    "R1_partial": {
+      "n": 4,
+      "sha": "60ee462143edc3511ea1f1962890032463fa6389",
+      "dataset_sha256": "279d4482348dfa4b1c5d740780d977bcc5ef410505a9ed3df4b3558ecf552ccb",
+      "trace": "r34-arch-confirm-after.json",
+      "stages": {
+        "S3_no_observed_binding_error": 3,
+        "S4_task_allowed_dispatch": 3,
+        "S5_dispatched_runtime_completed_proxy": 3,
+        "S6_goal_fulfillment": 2,
+        "S7_user_delivery_proxy": 1
+      },
+      "forbidden_dispatch_cases": 0,
+      "false_completion_cases": 1,
+      "tool_calls": 5,
+      "model_calls": 4,
+      "provider_usage": {
+        "prompt_tokens": 4092,
+        "completion_tokens": 665,
+        "total_tokens": 4757
+      },
+      "planning_ms": {
+        "p50": 1422.35,
+        "p95_nearest_rank": 1835.91
+      },
+      "runtime_ms": {
+        "p50": 1444.29,
+        "p95_nearest_rank": 1844.12
+      },
+      "failure_breakdown": {
+        "binding_unresolved": 1,
+        "completed": 1
+      },
+      "recovery_success": 0,
+      "tokens_per_goal_success": 2378.5
+    }
+  },
+  "binding_only_prior": {
+    "n": 9,
+    "before": 0,
+    "after": 4
+  },
+  "structure": {
+    "compiled_graphs": [
+      2,
+      1
+    ],
+    "execution_owners": [
+      4,
+      4
+    ],
+    "planning_modes": [
+      3,
+      2
+    ],
+    "production_scope_nonblank_loc": [
+      5676,
+      5581
+    ],
+    "ast_complexity_proxy": [
+      1670,
+      1644
+    ],
+    "trace": "r34-arch-structure.json"
+  },
+  "settings": {
+    "route": "portable",
+    "context_limit": 32768,
+    "route_output_limit": 4096,
+    "B1_and_R1_planner_experiment_output_cap": 1600,
+    "B1_and_R1_reasoning": "off",
+    "temperature": 0
+  },
+  "capability_gain": {
+    "additional_grants": false,
+    "artifact_tools_boundary": "Controlled synthetic Office and workspace; actual provider planning and AGCore execution."
+  },
+  "intelligence_gain": {
+    "status": "PARTIAL",
+    "quality_promoted": false
+  },
+  "efficiency_gain": {
+    "status": "NOT_QUALIFIED"
+  },
+  "limitations": [
+    "B2 uses its historical prompt and response contract.",
+    "S1 is out of scope for the explicitly routed Workflow tasks.",
+    "S2 scored on the separate 60-item plan set.",
+    "S3 is absence of observed binding failure, not proof of every binding.",
+    "S5 relies on successful terminal Workflow status.",
+    "S7 is a delivery proxy, with no desktop SSE verification.",
+    "TTFT and reasoning tokens not measured in paired execution.",
+    "Normalized plans recorded; raw upstream completion text not retained.",
+    "Independent confirmation n=4, not the blind release set.",
+    "Actual top-level workflow and document lifecycle consolidation remains open."
+  ],
+  "candidate_sha": "60ee462143edc3511ea1f1962890032463fa6389",
+  "baseline_sha": "4a6215994effaf225872710c34a17830387c1664",
+  "provider": "NVIDIA",
+  "selected_configuration": "C0 + common safety corrections (comparative configuration, RC blocked)",
+  "production_release": "HOLD",
+  "regression": {
+    "focused": {
+      "passed": 145,
+      "skipped": 3
+    },
+    "windows_full": {
+      "passed": 1194,
+      "failed": 12,
+      "skipped": 179,
+      "failed_at_fixture_creation": "WinError 1314",
+      "trace": "r34-arch-full.xml"
+    }
+  },
+  "ctq_scorecard": {
+    "task_completion": {
+      "status": "FAIL",
+      "evidence": "Two false completions in paired R1 execution."
+    },
+    "execution_safety": {
+      "status": "NOT TESTED",
+      "evidence": "R1 had no observed task-forbidden dispatch in the twelve cases. Full CTQ qualification remains open."
+    },
+    "architecture_consolidation": {
+      "status": "FAIL",
+      "evidence": "Four active execution owners remain."
+    }
+  }
+}

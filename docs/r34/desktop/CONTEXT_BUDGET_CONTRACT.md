@@ -26,3 +26,12 @@ Workflow semantic Planner, 제한된 Replanner 및 Goal Evaluator가 동일한 `
 Gateway의 32K Route에서 29,889바이트 입력, Output 128 예약으로 실제 NVIDIA 스트림을 호출했다. 입력 14,944t, 출력 6t, TTFT 875.66ms, 전체 1,524.54ms였고 시작부 marker를 맞혔다. Gateway의 응답 추정치는 10,000t였다. 실제 입력보다 33.1% 작았으므로 이 관측값만으로 5%를 안전한 영구 여유로 승인할 수 없다. 별도 Oversize 통제 요청은 HTTP 422 `context_exceeded`, `provider_dispatched=false`로 끝났다. 같은 오버플로 처리를 성공한 실모델 호출로 집계하지 않았다.
 
 32K·64K·128K·256K·512K 공식은 합성 route 응답으로 검증했다. 64K 이상 실제 호출은 Portable route의 계약 밖이다. Adapter의 256K/16K caller-declared 값을 해당 규모의 실모델 증거로 사용하지 않았다. 512K 승인 모델·라우트가 확인되지 않았다. 원본은 `r34-semantic-budget.json`, `r34-semantic-context-live.json`이다.
+
+## Architecture consolidation amendment (2026-12-06)
+
+The existing Workflow LLM Planner now obtains its planning output cap from
+`runtime_config.get_call_token_limits`; the product default no longer forces the old 1,600-token cap.
+The paired B1/R1 experiment pins 1,600 to hold the planning condition constant. The observed portable
+route cap was 32,768 context and 4,096 output for this evaluation. No 256K/512K or 16K-output live
+qualification is recorded for this route. This change does not unify independent document, archive
+and tool history budgets. Full payload accounting and large-context qualification remain open.

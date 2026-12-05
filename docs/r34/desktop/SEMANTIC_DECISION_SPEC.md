@@ -66,3 +66,14 @@ sequenceDiagram
 `AGCORE_R34_SEMANTIC_REPLAN`은 완료된 단계가 없는 읽기 전용 계획에서, 파일 누락·입력 오류 등 확정 실패에 한정한다. 동일 실패 Binding·기존 ID·요구 또는 제약 변경·쓰기 대안은 거부한다. `AGCORE_R34_SEMANTIC_GOAL`은 실제 출력에서 모든 기준을 확인하는 별도 Outcome 호출이다. 무효 응답, 부족한 결과, 추가 검증 대기는 실패로 전달한다. 이 제한은 기존 Safe Commit, 분기·실행 예약, Side-effect Ledger 및 사용자 승인 계약에 영향을 주지 않는다.
 
 일반 Chat의 기본 최초 응답에는 동기 Planning을 추가하지 않는다. 일반/Workspace Omni 첫 응답에서 생성과 의미 라우팅을 합치는 후속 작업, 완료 단계가 있는 재계획, Workflow 검증 결과를 목표 평가에 결합하는 기능은 미완료다. 이 범위를 Workflow Planner의 auto 의미 라우팅과 구분한다.
+
+## Architecture consolidation amendment (2026-12-06)
+
+The previous Unified Semantic plan/goal/replan decision path is retired for new runs.
+Historical types are retained for checkpoint decoding. The reference LLM Planner emits an ordinary
+ExecutionPlan with bindings. AGPolicy retains State projection, action proposal and outcome roles.
+R1 now dispatches Workflow stage nodes using its existing compiled graph.
+Workflow still owns its DAG execution, checkpoint and terminal lifecycle, and the Document APIs
+still own their versioned task lifecycles. No added decision call is required in Chat.
+See [the architecture ADR](ARCHITECTURE_REDEFINITION.md) and
+[the migration report](ARCHITECTURE_REFACTORING_REPORT.md).

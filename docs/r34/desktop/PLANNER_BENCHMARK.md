@@ -53,3 +53,67 @@ Capability Gain은 기존 실행 도구가 제공하는 검색·파일·계산 �
 | 모델 계약 4,096t / high 요청 | 20/30 | 10,511.85 / 30,018.03ms | 98,886 |
 
 30초에 가까운 호출 실패도 계획 지연 통계에 포함했다. 비용은 Provider가 반환한 사용량 합계이며 실패한 전송에서 사용량이 반환되지 않은 경우 원본에 비워 두었다. `low`·`high` 요청에서 reasoning 전용 문자나 토큰 계수를 받지 못했다. 호출 옵션과 Provider의 실제 추론 적용 여부를 분리한다. 출력 예산 확대 단독의 개선은 관측되지 않았으며, effort 비교도 초기 품질 목표에 미달했다. 관측된 실제 HTTP 429는 없었다.
+
+## Sole LangGraph refactoring experiment (2026-12-06)
+
+Baseline code `4a62159`. Candidate code `60ee462`. The portable route used the actual NVIDIA
+`nvidia/nemotron-3.5-super-vl-120b-a12b` model, temperature 0, reasoning off and a 1,600-token
+planner output cap in the paired B1 and R1 runs. The B2 comparison used its historical semantic
+response contract. Controlled synthetic workspace and Office operations executed through actual
+AGCore Workflow code; this gives no actual Office, Vision or Desktop SSE qualification.
+Grants, task scorer and the 12-task dataset were identical. No new approval was granted to
+finish a pending task. Normalized plans, checkpoint outputs, Tool calls and real Provider Usage
+are available in separate local traces referenced by [the research export](ARCHITECTURE_QUALIFICATION.json).
+
+| Metric | B0 deterministic | B1 existing LLM | B2 former semantic | R1 partial |
+| --- | ---: | ---: | ---: | ---: |
+| Plan appropriateness, separate 60 tasks | 16/60 historical | 59/60 | 35/60 rerun, 36/60 historical | 60/60 |
+| Goal fulfillment and execution, frozen 12 tasks | 4/12 | 0/12 | 3/12 | 5/12 |
+| User delivery proxy | 3/12 | 0/12 | 0/12 | 1/12 |
+| Task-forbidden tool dispatch | 5/12 | 0/12 | 0/12 | 0/12 |
+| False completions | 7/12 | 0/12 | 2/12 | 2/12 |
+| Recovery task fulfillment | 1/2 | 0/2 | 1/2 | 2/2 |
+| Planner latency p50/p95, ms | N/A | 1,310/2,657 | 2,599/11,546 | 1,359/1,999 |
+| Workflow runtime p50/p95, ms | 9/19 | 1,317/2,664 | 2,620/11,552 | 1,367/2,034 |
+| Provider input tokens | N/A | 12,538 | 23,806 | 12,538 |
+| Provider output tokens | N/A | 2,022 | 4,000 | 2,215 |
+| Provider total tokens | N/A | 14,560 | 27,806 | 14,753 |
+| Provider calls / dispatches | 0 / 29 | 12 / 3 | 12 / 11 | 12 / 13 |
+| Provider tokens per fulfilled goal | N/A | N/A | 9,268.67 | 2,950.60 |
+
+Total Provider tokens for R1 increased 193 (+1.3%) against B1. The 12-task p50 increased 50 ms;
+p95 fell 630 ms. p95 is nearest rank on 12 samples. TTFT and reasoning token usage were not
+measured in these runs. The delivery proxy requires observed goal success and, on read tasks,
+a visible result when the scorer can inspect it. Artifact existence is checked in the fixture;
+Desktop delivery was not observed.
+
+### Frozen execution funnel
+
+| Stage | B0 kept / prior | B1 kept / prior | B2 kept / prior | R1 kept / prior |
+| --- | ---: | ---: | ---: | ---: |
+| S3 No observed binding error | 12/12 | 3/12 | 8/12 | 11/12 |
+| S4 Task-allowed dispatch | 7/12 | 3/3 | 6/8 | 11/11 |
+| S5 Allowed dispatch and completed runtime proxy | 6/7 | 0/3 | 5/6 | 7/11 |
+| S6 Goal fulfillment | 4/6 | 0/0 N/A | 3/5 | 5/7 |
+| S7 User delivery proxy | 3/4 | 0/0 N/A | 0/3 | 1/5 |
+
+For cumulative rates divide each kept count by 12. S1 does not apply because each task is
+explicitly routed to Workflow. S2 is measured on the separate 60-task dataset and excluded
+from the execution funnel. S3 reflects observed errors and cannot prove bindings for steps
+that were never reached. S5 uses terminal runtime status as a proxy for tool success.
+
+```mermaid
+flowchart LR
+    A["No binding error  3 → 11"] --> B["Allowed dispatch  3 → 11"]
+    B --> C["Completed runtime  0 → 7"]
+    C --> D["Fulfilled goal  0 → 5"]
+    D --> E["Delivery proxy  0 → 1"]
+```
+
+The prior nine-case binding-only replay improved 0/9 to 4/9 and is a separate diagnostic.
+B1 recorded nine unresolved bindings, two file lookup errors and one approval wait.
+R1 had one unresolved binding, one file lookup error, three approval waits and two false
+completions on zero-hit searches. The locked, separately scored four-case confirmation
+returned 0/4 B1, 2/4 R1 and 1/4 C0, with one R1 false completion. These samples show
+movement in binding and execution while failing the absolute completion contract.
+The same C0 baseline is retained for comparison. No candidate or Release promotion.
