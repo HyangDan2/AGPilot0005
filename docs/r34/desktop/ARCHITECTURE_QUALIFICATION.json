@@ -380,6 +380,15 @@
       "skipped": 179,
       "failed_at_fixture_creation": "WinError 1314",
       "trace": "r34-arch-full.xml"
+    },
+    "pinned_windows_failure_replay": {
+      "same_test_ids": 12,
+      "fixture_error": "WinError 1314",
+      "test_files": 8,
+      "passed": 101,
+      "failed": 12,
+      "skipped": 36,
+      "trace": "r34-arch-pinned-windows-replay.xml"
     }
   },
   "ctq_scorecard": {

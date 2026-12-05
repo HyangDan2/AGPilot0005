@@ -74,3 +74,7 @@ The focused Chat, Workflow, planner, context overflow, archive and Safe Commit s
 The security assertions guarded by those fixtures remain unverified on this Windows host.
 The 179 skips remain outside the passing denominator. This is a development regression result,
 with independent, real external-path and platform qualification still open.
+
+The eight affected test files were replayed on the detached baseline `4a62159`.
+All 12 test IDs failed at the same Windows symlink fixture boundary. This confirms
+the local environment limitation without qualifying the underlying security behavior.
