@@ -31,6 +31,31 @@ class GatewayStreamError(RuntimeError):
         super().__init__('gateway_' + self.code)
 
 
+class GatewayContextExceeded(RuntimeError):
+    """Pre-dispatch budget rejection; metadata only, never provider text."""
+    code = 'context_exceeded'
+
+    def __init__(self, details):
+        self.details = {key: details[key] for key in (
+            'estimated_input_tokens', 'max_input_tokens', 'reserved_output_tokens',
+            'context_window_tokens', 'estimation_method', 'provider_dispatched',
+        ) if key in details}
+        self.provider_dispatched = details.get('provider_dispatched') is not False
+        super().__init__('gateway_context_exceeded')
+
+
+def _raise_context_rejection(response):
+    if response.status_code != 422:
+        return
+    try:
+        body = response.json()
+        error = body.get('error')
+    except (ValueError, AttributeError):
+        return
+    if isinstance(error, dict) and error.get('code') == 'context_exceeded':
+        raise GatewayContextExceeded(error)
+
+
 def _separate_think_tags(text: Optional[str]) -> Tuple[str, str]:
     """Strip any <think>...</think> or unclosed <think>... blocks from content.
     Returns (clean_content, extracted_reasoning).
@@ -65,12 +90,16 @@ class AIGatewayClient:
         token: Optional[str] = None,
         route: Optional[str] = None,
         mock_mode: bool = False,
+        require_real: bool = False,
     ):
+        if mock_mode and require_real:
+            raise ValueError('real_model_required')
         self.base_url = (base_url or settings.GATEWAY_URL).rstrip("/")
         self.socket_path = socket_path or settings.GATEWAY_SOCKET
         self.route = route or settings.GATEWAY_ROUTE
         self.token = token or settings.GATEWAY_TOKEN
         self.mock_mode = mock_mode
+        self.require_real = require_real
 
     def _get_transport(self) -> Optional[httpx.AsyncHTTPTransport]:
         if os.path.exists(self.socket_path):
@@ -111,7 +140,8 @@ class AIGatewayClient:
         """
         if self.mock_mode:
             result = await self._mock_completion(messages, tools, on_content_delta)
-            return ModelReply(content=result[0], tool_calls=result[1], finish_reason=result[2]) if _structured else result
+            return ModelReply(content=result[0], tool_calls=result[1], finish_reason=result[2],
+                              provider_id='mock', model_label='mock-gateway') if _structured else result
 
         if not self.route:
             raise GatewayRouteNotConfigured()
@@ -146,12 +176,13 @@ class AIGatewayClient:
                     return await self._stream_request(client, url, req_body, on_content_delta, codec, on_reasoning_delta, _structured, on_model_label)
                 else:
                     return await self._unary_request(client, url, req_body, codec, structured=_structured, on_reasoning_delta=on_reasoning_delta, on_model_label=on_model_label)
-        except (httpx.ConnectError, httpx.TimeoutException, httpx.HTTPStatusError, httpx.HTTPError, OSError) as e:
-            if not self.mock_mode and not settings.ALLOW_MOCK_FALLBACK:
+        except (httpx.HTTPError, OSError) as exc:
+            if self.require_real or not settings.ALLOW_MOCK_FALLBACK or isinstance(exc, httpx.HTTPStatusError):
                 raise
             # Fallback to simulated execution if mock mode or explicitly allowed in local dev/test environment
             result = await self._mock_completion(messages, tools, on_content_delta)
-            return ModelReply(content=result[0], tool_calls=result[1], finish_reason=result[2]) if _structured else result
+            return ModelReply(content=result[0], tool_calls=result[1], finish_reason=result[2],
+                              provider_id='mock', model_label='mock-gateway') if _structured else result
 
     async def complete(self, **kwargs) -> ModelReply:
         """Typed nonstreaming port; legacy execute tuple contract stays compatible."""
@@ -169,6 +200,7 @@ class AIGatewayClient:
         on_model_label=None,
     ) -> Tuple[Optional[str], List[ToolCall], str]:
         r = await client.post(url, json=body, headers=self._get_headers())
+        _raise_context_rejection(r)
         r.raise_for_status()
         data = r.json()
         model_label = safe_model_label(data.get("model_label"))
@@ -236,6 +268,7 @@ class AIGatewayClient:
                 # Read the (small) error body first so the caller can surface the Gateway's typed
                 # code and Korean detail instead of a generic failure (WO-INT-03 FIX-04).
                 await response.aread()
+                _raise_context_rejection(response)
             response.raise_for_status()
             async for line in response.aiter_lines():
                 parsed = SSEStreamParser.parse_line(line)

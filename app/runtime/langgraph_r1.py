@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import threading
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Callable, Dict, List, Literal, Optional, TypedDict
 
 from langchain_core.runnables import RunnableConfig
@@ -17,8 +19,9 @@ from app.gateway.client import GatewayStreamError
 from app.runtime import content_first as cf_mode
 from app.runtime.context import context_manager
 from app.runtime.fence import HardDeadline, TerminalStateFence
-from app.runtime.graph import model_node, tool_node
-from app.runtime.policy.ag_policy import AGPolicy, DefaultAGPolicy, PolicyProposal, StateView
+from app.runtime.graph import _enrichment_tool_calls, model_node, tool_node
+from app.runtime.policy.ag_policy import (AGPolicy, DefaultAGPolicy, EvidenceStrategy, PolicyProposal, StateView,
+                                          action_policy_enabled, adaptive_evidence_policy_enabled)
 from app.runtime.policy.constraints import ActionType, ConstraintSpec
 from app.runtime.policy.validator import ActionValidator, FallbackAction, ValidatedAction, ValidationResult
 from app.runtime.state import AgentState
@@ -82,12 +85,46 @@ def _ctx_from_config(config: RunnableConfig) -> _RunContext:
     return config["configurable"]["run_ctx"]
 
 
+def _planned_reads(state: AgentState, constraints: ConstraintSpec):
+    if state.recovery_planned or state.content_first or state.tool_call_count >= constraints.max_tool_calls:
+        return [], []
+    from app.runtime.recovery import recovery_read
+
+    proposal = recovery_read(state.traces[-1] if state.traces else None)
+    if proposal and constraints.check_tool_permission(proposal[0])[0]:
+        name, arguments = proposal
+        return [ToolCall(id=f'recover-{state.step_count}',function={'name':name,'arguments':json.dumps(arguments,ensure_ascii=False)})], []
+    calls, keys = _enrichment_tool_calls(state)
+    approved = [(call,key) for call,key in zip(calls,keys) if constraints.check_tool_permission(call.function.name)[0]]
+    approved = approved[:max(0,constraints.max_tool_calls-state.tool_call_count)]
+    return [call for call,_ in approved],[key for _,key in approved]
+
+
 def _build_state_view(gstate: R1GraphState, ctx: _RunContext) -> StateView:
     st = ctx.agent_state
     constraints = ctx.constraints
     deadline = ctx.deadline
     pending_names = tuple(tc.function.name for tc in (st.pending_tool_calls or []))
     pending_ids = tuple(tc.id for tc in (st.pending_tool_calls or []))
+    features = {}
+    if adaptive_evidence_policy_enabled() or action_policy_enabled():
+        from app.runtime.grounded_synthesis import policy_evidence_features
+
+        features = policy_evidence_features(st)
+    if action_policy_enabled():
+        from app.runtime.semantic_memory import approved_scope
+
+        historical = re.search(r'\b(?:previous|remember|earlier|what did we decide)\b|이전|기억|지난|과거',st.request_message or '',re.I)
+        protected=features['protected_workflow'] or features['evidence_incomplete'] or st.service_id=='hd2ai-public'
+        can_fit=_estimate_tokens(st.messages)<=constraints.context_budget_tokens
+        features.update(can_retrieve_memory=bool(st.archive_ref and not st.semantic_memory_checked and historical
+                        and tuple(st.archive_ref['key'][:3])==approved_scope()),
+                        can_prepare_read=bool(_planned_reads(st,constraints)[0]),
+                        can_verify_packet=can_fit and not protected and features['verification_required'] and bool(features['evidence_count']),
+                        can_abstain=not protected and not features['verification_required'] and
+                        features['evidence_count']==0 and features['retrieval_complete'],
+                        can_direct_answer=can_fit and not protected and not constraints.allowed_tools and
+                        not features['references_requested'] and not features['verification_required'] and features['evidence_count'] is None)
     return StateView(
         run_id=st.run_id,
         service_id=st.service_id or constraints.service_id,
@@ -106,6 +143,7 @@ def _build_state_view(gstate: R1GraphState, ctx: _RunContext) -> StateView:
         reasoning_effort=st.reasoning_effort or constraints.default_reasoning_effort,
         rejected_signatures=frozenset(gstate.get("rejected_signatures", [])),
         last_tool_quality=(gstate.get("last_tool_meta") or {}).get("quality"),
+        extra_features=MappingProxyType(features),
     )
 
 
@@ -399,7 +437,8 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
     fallback_records = list(gstate.get("fallback_records", []))
 
     try:
-        if action in (ActionType.CALL_MODEL.value, ActionType.DEFAULT_CONFIG.value, ActionType.SAFE_RESPOND.value):
+        if action in (ActionType.CALL_MODEL.value, ActionType.DEFAULT_CONFIG.value, ActionType.SAFE_RESPOND.value,
+                      ActionType.VERIFY.value, ActionType.DIRECT_ANSWER.value):
             if run_deadline.is_expired():
                 raise TimeoutError("run_deadline_exceeded")
 
@@ -410,6 +449,10 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
             )
             effective_ctx_budget = params.get("context_budget_tokens")
             is_safe_respond = action == ActionType.SAFE_RESPOND.value
+            if action == ActionType.VERIFY.value:
+                params['evidence_strategy'] = EvidenceStrategy.SELECTIVE_VERIFICATION.value
+            if action in (ActionType.DIRECT_ANSWER.value,ActionType.VERIFY.value):
+                effective_ctx_budget = constraints_spec.context_budget_tokens
             if is_safe_respond:
                 st.pending_tool_calls = []
 
@@ -468,7 +511,10 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
                     on_reasoning_delta=on_reasoning_delta,
                     context_budget_override=effective_ctx_budget,
                     reasoning_effort_override=effective_effort,
-                    disable_tools=is_safe_respond,
+                    disable_tools=is_safe_respond or action == ActionType.DIRECT_ANSWER.value,
+                    **({"evidence_strategy_override": params["evidence_strategy"]} if "evidence_strategy" in params else {}),
+                    **({'allowed_tools_override':constraints_spec.allowed_tools} if action_policy_enabled() or
+                       os.environ.get('AGCORE_FILTER_SCHEMA_TO_CONSTRAINTS','').lower() in {'1','true','yes'} else {}),
                 )
 
             raw_usage = res.get("usage") or (
@@ -795,11 +841,66 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
                     )
                     break
 
+        elif action == ActionType.PREPARE_READ.value:
+            calls, keys = _planned_reads(st, constraints_spec)
+            st.recovery_planned = True
+            st.step_count += 1
+            if calls:
+                st.pending_tool_calls = calls
+                st.messages.append(GatewayMessage(role='assistant',tool_calls=calls))
+                st.enrichment_attempts += len(keys)
+                st.enrichment_attempted_keys.extend(keys)
+            else:
+                outcome = 'unavailable'
+
+        elif action == ActionType.RETRIEVE_MEMORY.value:
+            from app.runtime.conversation_archive import archive
+            from app.runtime.semantic_memory import read_context
+
+            st.semantic_memory_checked = True
+            st.step_count += 1
+            ref=st.archive_ref
+            if ref:
+                text=await asyncio.to_thread(read_context,archive(),tuple(ref['key']),ref['branch_id'],st.workspace_id,
+                                             ref['message_id'],st.request_message)
+                if text:
+                    st.messages.append(GatewayMessage(role='system',content=text))
+                else:
+                    outcome='no_memory'
+
+        elif action == ActionType.ABSTAIN.value:
+            from app.runtime.grounded_synthesis import packet_for
+
+            packet=packet_for(st.messages,st.request_message,inspect_only=True)
+            if packet and packet.retrieval_complete and not packet.passages:
+                st.final_answer=packet.abstention()
+                st.messages.append(GatewayMessage(role='assistant',content=st.final_answer))
+                await _emit_with_fence(ctx,'answer.delta',{'delta':st.final_answer,'step':st.step_count})
+                if run_fence.try_finalize('completed'):
+                    st.status='completed'
+                    terminal_status='completed'
+                outcome='insufficient_evidence'
+            else:
+                terminal_status='failed'
+                outcome='state_changed'
+
         elif action == ActionType.COMPACT_CONTEXT.value:
             target_budget = int(params.get("target_budget_tokens", constraints_spec.context_budget_tokens))
-            st.messages, _ = context_manager.compact_with_report(
-                st.messages, budget_tokens=target_budget, route=st.service_id
-            )
+            strategy=os.environ.get('AGCORE_CONTEXT_SELECTION','').lower()
+            if strategy in ('priority','relevance','utility') and not st.content_first and not (st.evidence and st.evidence.incomplete):
+                from app.runtime.context_selection import select_context
+
+                selection=select_context(st.messages,target_budget,context_manager.estimate_message_tokens,strategy)
+                st.messages, _ = context_manager.compact_with_report(
+                    selection.messages, budget_tokens=target_budget, route=st.service_id, preserve_mandatory=True,
+                )
+                if st.context_report is not None:
+                    st.context_report['fallback_context_selection']={'strategy':strategy,'used_tokens':selection.used_tokens,
+                                                                    'dropped_turns':selection.dropped_turns}
+            else:
+                st.messages, _ = context_manager.compact_with_report(
+                    st.messages,budget_tokens=target_budget,route=st.service_id,preserve_mandatory=True,
+                )
             context_compacted = True
 
         elif action == ActionType.DENY.value:
@@ -915,8 +1016,14 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
             tenant_id=st.tenant_id,
         )
 
+    decision_records=list(gstate.get('decision_records', []))
+    if decision_records:
+        decision_records[-1]={**decision_records[-1],'executed_action':action,'outcome':outcome,
+            'next_state':next_sv.to_features_dict(),'latency_ms':round(latency*1000,2),'token_usage':collected_token_usage,
+            'terminal_status':terminal_status,'allowed_actions':sorted(constraints_spec.allowed_actions)}
     return {
         "node_trace": trace,
+        "decision_records": decision_records,
         "emitted_event_count": emitted_count,
         "context_compacted": context_compacted,
         "fallback_count": fallback_count,

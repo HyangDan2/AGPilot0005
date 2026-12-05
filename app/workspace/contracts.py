@@ -687,6 +687,7 @@ class ContextResponse(BaseModel):
     sources: List[Citation] = Field(default_factory=list)
     retrieved: List[SearchResult] = Field(default_factory=list)
     degraded: bool = False
+    tentative_evidence: bool = Field(default=False, exclude=True)
     injection_suspected: int = 0
     #: QP-13: the same blocks as structured, explicitly untrusted items.
     excerpts: List[ContextExcerpt] = Field(default_factory=list)

@@ -548,6 +548,31 @@ class WorkspaceStore:
                 ).fetchone()
             )
 
+    def project_memory_records(self, workspace_id: str, root_name: str, categories: Sequence[str]) -> Dict[str, Any]:
+        """One read snapshot for revision-aware project memory cache admission.
+
+        The manager must authorize workspace access before this internal lookup,
+        just as it does for find_file_by_name. No file contents are read here.
+        """
+        with self.read() as conn:
+            # Keep the root/settings/folder/category reads in one SQLite snapshot.
+            conn.execute('BEGIN')
+            root=conn.execute("SELECT file_id FROM workspace_file WHERE workspace_id=? AND IFNULL(parent_id,'')='' AND name=? AND deleted_at IS NULL",
+                              (workspace_id,root_name)).fetchone()
+            if root is None:return {}
+            children=[dict(row) for row in conn.execute("SELECT * FROM workspace_file WHERE workspace_id=? AND parent_id=? AND deleted_at IS NULL",
+                                                       (workspace_id,root['file_id']))]
+            settings=next((row for row in children if row['name']=='settings.json'),None)
+            folder=next((row for row in children if row['name']=='memory'),None)
+            records={f'{root_name}/settings.json':settings}
+            entries={}
+            if folder:
+                entries={row['name']:dict(row) for row in conn.execute("SELECT * FROM workspace_file WHERE workspace_id=? AND parent_id=? AND deleted_at IS NULL",
+                                                                     (workspace_id,folder['file_id']))}
+            for category in categories:
+                records[f'{root_name}/memory/{category}.md']=entries.get(f'{category}.md')
+            return records
+
     def list_files(
         self,
         workspace_id: str,
@@ -654,8 +679,21 @@ class WorkspaceStore:
             return cursor.rowcount > 0
 
     # -- revisions ----------------------------------------------------------------
-    def add_revision(self, record: Dict[str, Any]) -> None:
+    def add_revision(self, record: Dict[str, Any], *, replaces: Optional[Dict[str, Any]] = None,
+                     file_fields: Optional[Dict[str, Any]] = None) -> None:
         with self.write() as conn:
+            if replaces is not None and file_fields is not None:
+                columns = ', '.join(f'{key}=:{key}' for key in file_fields)
+                updated = conn.execute(
+                    f'UPDATE workspace_file SET {columns} WHERE workspace_id=:workspace_id AND file_id=:file_id '
+                    'AND deleted_at IS NULL AND revision=:prior_revision AND content_hash=:prior_hash '
+                    'AND name=:prior_name AND parent_id IS :prior_parent',
+                    {**file_fields, 'workspace_id': record['workspace_id'], 'file_id': record['file_id'],
+                     'prior_revision': replaces['revision'], 'prior_hash': replaces['content_hash'],
+                     'prior_name': replaces['name'], 'prior_parent': replaces['parent_id']},
+                )
+                if updated.rowcount != 1:
+                    raise sqlite3.IntegrityError('canonical revision changed')
             conn.execute(
                 """INSERT INTO workspace_file_revision(file_id, workspace_id, revision, content_hash, size_bytes,
                         blob_key, parser_version, created_at)

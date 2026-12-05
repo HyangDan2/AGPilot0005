@@ -106,6 +106,7 @@ class VerificationService:
         self._rules = rules
         self._lock = threading.Lock()
         self._tasks: Dict[str, asyncio.Task] = {}
+        self._active_runs: set[str] = set()
 
     # -- infrastructure -----------------------------------------------------------------
     def manager(self) -> Any:
@@ -154,6 +155,12 @@ class VerificationService:
         record = json.loads(path.read_text(encoding="utf-8"))
         if not self._same_scope(record, scope):
             raise VerificationError("verification_not_found", run_id, status=404)
+        if record['status'] == 'running' and run_id not in self._active_runs and run_id not in self._tasks:
+            interrupted = record.get('transaction', {}).get('state') == 'committing'
+            record.update(status='finished', verdict='UNVERIFIED',
+                          stop_reason='commit_outcome_unknown' if interrupted else 'verification_interrupted')
+            if interrupted:
+                record['transaction'].update(state='human_review', reason='commit_outcome_unknown')
         return record
 
     def evidence_file(self, run_id: str, name: str, scope: Any) -> Path:
@@ -220,16 +227,27 @@ class VerificationService:
 
     async def run(self, record: Dict[str, Any], scope: Any) -> Dict[str, Any]:
         deadline = time.monotonic() + record["limits"]["timeout_seconds"]
+        self._active_runs.add(record['run_id'])
         try:
             await asyncio.wait_for(self._loop(record, scope, deadline), timeout=record["limits"]["timeout_seconds"] + 5)
         except asyncio.TimeoutError:
-            record.update(status="finished", verdict=record.get("verdict") or "UNVERIFIED", stop_reason="timeout")
+            if record['transaction']['state'] != 'committed':
+                record['verdict'] = 'UNVERIFIED'
+            record.update(status='finished', stop_reason='timeout')
             self._event(record, "stopped", "시간 제한에 도달했습니다")
+        except asyncio.CancelledError:
+            if record['transaction']['state'] != 'committed':
+                record['verdict'] = 'UNVERIFIED'
+            record.update(status='finished', stop_reason='cancelled')
+            self._event(record, 'stopped', '검증이 취소되었습니다')
+            raise
         except Exception as exc:  # noqa: BLE001 - a broken run is reported, never a silent GO
             record.update(status="finished", verdict="UNVERIFIED", stop_reason=f"error:{type(exc).__name__}")
             self._event(record, "error", str(exc)[:300])
-        record["finished_at"] = time.time()
-        self._save(record)
+        finally:
+            record["finished_at"] = time.time()
+            self._save(record)
+            self._active_runs.discard(record['run_id'])
         return record
 
     def start_background(self, record: Dict[str, Any], scope: Any) -> None:
@@ -284,8 +302,7 @@ class VerificationService:
         self._event(record, "verdict", f"최종 판정 {record['verdict']}", verdict=record["verdict"],
                     stop_reason=record.get("stop_reason"))
         if artifact.get("original_revision") is not None:
-            record["artifact"]["final_revision"] = (record["iterations"][-1]["artifact"]["revision"]
-                                                    if record["iterations"] else artifact["original_revision"])
+            record['artifact']['final_revision'] = record['transaction'].get('committed_revision', artifact['original_revision'])
 
     async def _verify_once(self, record: Dict[str, Any], scope: Any, index: int) -> Dict[str, Any]:
         artifact = record["artifact"]
@@ -294,7 +311,7 @@ class VerificationService:
         content = await asyncio.to_thread(manager.read_file, artifact["workspace_id"], working["file_id"], scope,
                                           max_bytes=20 * 1024 * 1024)
         evidence_artifact = {"file_id": working["file_id"], "revision": content.revision,
-                             "content_hash": content.content_hash, "name": artifact["name"],
+                             "content_hash": 'sha256:' + hashlib.sha256(content.bytes).hexdigest(), "name": artifact["name"],
                              "staged": bool(working.get("staged"))}
         return await self._inspect_bytes(record, scope, index, evidence_artifact, content.bytes, keep_images=True)
 
@@ -566,8 +583,6 @@ class VerificationService:
 
     async def _resolve_transaction(self, record: Dict[str, Any], scope: Any) -> None:
         """GO on the staged copy → atomic commit (expected hash = original); otherwise keep the original."""
-        from app.workspace.contracts import WorkspaceWriteRequest
-
         if not record.get("working", {}).get("staged"):
             return
         artifact = record["artifact"]
@@ -575,23 +590,47 @@ class VerificationService:
         tx = record["transaction"]
         first = record["iterations"][0]["verdict"] if record["iterations"] else None
         if record.get("verdict") == "GO":
-            staged = await asyncio.to_thread(manager.read_file, artifact["workspace_id"], record["working"]["file_id"], scope,
-                                             max_bytes=20 * 1024 * 1024)
+            interrupted = False
             try:
-                written = await asyncio.to_thread(manager.write_file, artifact["workspace_id"], scope, WorkspaceWriteRequest(
-                    path=artifact["path"], content_base64=base64.b64encode(staged.bytes).decode("ascii"),
-                    expected_content_hash=tx.get("live_hash_before"), overwrite=True))
+                verified = record['iterations'][-1]
+                candidate = verified['artifact']
+                candidate_id = record['working']['file_id']
+                if verified['verdict'] != 'GO' or not candidate.get('staged') or candidate['file_id'] != candidate_id:
+                    raise VerificationError('candidate_verification_mismatch')
+                staged = await asyncio.to_thread(manager.read_file, artifact['workspace_id'], candidate_id, scope,
+                                                 max_bytes=20 * 1024 * 1024)
+                digest = 'sha256:' + hashlib.sha256(staged.bytes).hexdigest()
+                if staged.revision != candidate['revision'] or staged.content_hash != digest or candidate['content_hash'] != digest:
+                    raise VerificationError('candidate_verification_mismatch')
+                self._transition(record, 'committing', '검증된 바이트 반영을 시작합니다', verified_candidate=candidate)
+                self._save(record)
+                commit = asyncio.create_task(asyncio.to_thread(
+                    manager.commit_verified_bytes, artifact['workspace_id'], artifact['file_id'], scope, staged.bytes,
+                    expected_revision=artifact['original_revision'], expected_hash=artifact['original_hash'],
+                    expected_path=artifact['path'],
+                ))
+                try:
+                    written = await asyncio.shield(commit)
+                except asyncio.CancelledError:
+                    # A dispatched storage operation has a terminal outcome even if its caller disconnects.
+                    written = await commit
+                    interrupted = True
+                if written.content_hash != digest or written.revision != artifact['original_revision'] + 1:
+                    raise VerificationError('commit_outcome_unknown')
             except Exception as exc:  # noqa: BLE001 - e.g. the user edited the file meanwhile
                 self._transition(record, "human_review", "원본이 그사이 바뀌어 자동 반영하지 않았습니다 — 검토가 필요합니다",
                                  reason=f"commit_conflict:{getattr(exc, 'code', type(exc).__name__)}")
                 record["verdict"] = "UNVERIFIED"
                 record["stop_reason"] = "commit_conflict"
                 return
-            await self._delete_staged(record, scope)
             record["working"] = {"file_id": artifact["file_id"], "staged": False}
             self._transition(record, "committed", "검증된 수정본을 새 리비전으로 반영했습니다",
                              committed_revision=written.revision, live_hash_after=written.content_hash,
-                             staged_hash=staged.content_hash)
+                             staged_hash=digest)
+            self._save(record)
+            if interrupted:
+                raise asyncio.CancelledError
+            await self._delete_staged(record, scope)
             return
         improved = first == "NO_GO" and record.get("verdict") == "UNVERIFIED"
         if improved:

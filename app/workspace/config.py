@@ -164,6 +164,9 @@ class WorkspaceSettings:
     # No result above either floor → ``no_answer``. Calibrated on the benchmark *dev* split.
     search_evidence_min_coverage: float = field(default_factory=lambda: _env_float("SEARCH_EVIDENCE_MIN_COVERAGE", 0.5))
     search_evidence_min_similarity: float = field(default_factory=lambda: _env_float("SEARCH_EVIDENCE_MIN_SIMILARITY", 0.55))
+    adaptive_evidence_enabled: bool = field(default_factory=lambda: _env_bool("ADAPTIVE_EVIDENCE_ENABLED", False))
+    evidence_distillation_enabled: bool = field(default_factory=lambda: _env_bool("EVIDENCE_DISTILLATION_ENABLED", False))
+    adaptive_distillation_enabled: bool = field(default_factory=lambda: _env_bool("ADAPTIVE_DISTILLATION_ENABLED", False))
     vector_cache_max_bytes: int = field(default_factory=lambda: _env_int("VECTOR_CACHE_MAX_BYTES", 256 * 1024 * 1024))
     context_budget_tokens: int = field(
         default_factory=lambda: _env_int(

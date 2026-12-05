@@ -1,8 +1,10 @@
 """Shared Model and Tool Execution Nodes for AGCore LangGraph R1 Runtime."""
+import asyncio
 import json
+import os
 from typing import Any, Dict, Optional
 from app.gateway.client import AIGatewayClient, gateway_client, gateway_for_service
-from app.runtime.context import context_manager, is_context_overflow_error
+from app.runtime.context import BudgetFocus, context_manager, is_context_overflow_error
 from app.runtime.state import AgentState
 from app.runtime.public_grounding import public_outline_calls, public_section_calls, public_chunk_calls, public_grounded_messages
 from app.schemas.gateway import GatewayMessage, ToolCall, ToolDefinition, ToolFunctionDefinition
@@ -14,6 +16,22 @@ from app.core.auth import current_run_workspace_binding
 from app.core.session_attachments import is_session_attachment
 from app.config import settings
 from app.knowledge.references import EvidenceTracker, SynthesisBudget, enrichment_query, plan_enrichment, is_workspace_reference_id
+
+
+def _budget_focus(state: AgentState) -> Optional[BudgetFocus]:
+    if os.environ.get("AGCORE_ADAPTIVE_CONTEXT_BUDGET_ENABLED", "").lower() not in ("1", "true", "yes"):
+        return None
+    if state.content_first:
+        return "artifact"
+    if state.context_refs or (state.references and state.references.has_requested):
+        return "grounded"
+    if state.pending_tool_calls or state.tool_call_count:
+        return "tool"
+    from app.runtime.conversation_archive import asks_for_history
+
+    if state.archive_ref and asks_for_history(state.request_message):
+        return "recall"
+    return None
 
 
 def attachment_refs(state: AgentState) -> list[str]:
@@ -119,6 +137,8 @@ async def model_node(
     context_budget_override=None,
     reasoning_effort_override=None,
     disable_tools: bool = False,
+    evidence_strategy_override: Optional[str] = None,
+    allowed_tools_override: Optional[frozenset[str]] = None,
 ) -> Dict[str, Any]:
     """Invokes AI Gateway with current messages and tools."""
     state.step_count += 1
@@ -166,15 +186,70 @@ async def model_node(
             if effective_input_budget is not None
             else int(context_budget_override)
         )
+    public_grounding = state.service_id == "hd2ai-public" and bool(state.context_refs)
+    from app.runtime.grounded_synthesis import RESPONSE_FORMAT, deduplicate_grounding, packet_for, policy_evidence_features, verify_draft
+    from app.runtime.policy.ag_policy import EvidenceStrategy, adaptive_evidence_policy_enabled
+
+    selected = evidence_strategy_override
+    dedup_config = os.environ.get("AGCORE_CONTEXT_DEDUP_ENABLED")
+    dedup = str(dedup_config).lower() in {"1", "true", "yes"}
+    protected = bool(state.content_first or public_grounding or (state.evidence and state.evidence.incomplete))
+    if not protected and selected is None and adaptive_evidence_policy_enabled() and policy_evidence_features(state)["verification_required"]:
+        selected = EvidenceStrategy.SELECTIVE_VERIFICATION
+    packet = None if protected else packet_for(state.messages, state.request_message, inspect_only=selected is not None or dedup)
+    projected = False
+    if selected in (EvidenceStrategy.MINIMAL_EVIDENCE, EvidenceStrategy.MULTI_DOCUMENT) and packet and packet.passages:
+        # Recheck at execution as well as in ActionValidator. A policy cannot relax verification.
+        if not policy_evidence_features(state)["verification_required"]:
+            projected = True
+        else:
+            selected = EvidenceStrategy.SELECTIVE_VERIFICATION
+    synthesis_enabled = os.environ.get("AGCORE_GROUNDED_SYNTHESIS_ENABLED", "").lower() in {"1", "true", "yes"}
+    strict = bool(packet and ((selected is None and synthesis_enabled) or selected in (EvidenceStrategy.GROUNDED_SYNTHESIS,
+                                                                                       EvidenceStrategy.SELECTIVE_VERIFICATION)))
+    if selected == EvidenceStrategy.ABSTAIN and packet and packet.retrieval_complete and not packet.passages:
+        strict = True
+    focus = None if public_grounding else _budget_focus(state)
+    prompt_history = state.messages
+    if packet and dedup:
+        prompt_history = deduplicate_grounding(prompt_history, packet)
+    elif projected:
+        prompt_history = packet.project(prompt_history)
+    selection_mode = os.environ.get('AGCORE_CONTEXT_SELECTION','').lower()
+    if not protected and selection_mode in ('priority','relevance','utility'):
+        from app.runtime.context_selection import select_context
+
+        selection_budget = effective_input_budget or context_manager.budget_tokens
+        selection = select_context(prompt_history,selection_budget,
+                                   lambda m: context_manager.estimate_message_tokens(m, route=calibration_key), selection_mode)
+        prompt_history = selection.messages
+        if state.context_report is not None:
+            state.context_report['context_selection'] = {'strategy':selection_mode,'used_tokens':selection.used_tokens,
+                'mandatory_tokens':selection.mandatory_tokens,'dropped_turns':selection.dropped_turns}
     pruned_msgs, _report = context_manager.compact_with_report(
-        state.messages,
+        prompt_history,
         budget_tokens=effective_input_budget,
         route=calibration_key,
+        focus=focus,
+        preserve_mandatory=True,
     )
-    public_grounding = state.service_id == "hd2ai-public" and bool(state.context_refs)
     if public_grounding:
         max_body_chars = max(1200, int((route_budget.input_budget_tokens if has_contract else context_manager.budget_tokens) * 2))
         pruned_msgs = public_grounded_messages(state, max_body_chars=max_body_chars)
+    elif focus and state.context_report is not None:
+        budget = state.context_report.setdefault("adaptive_context_budget", [])
+        budget.append({"focus": focus, "before_tokens": _report.before_tokens, "after_tokens": _report.after_tokens,
+                       "input_budget": _report.input_budget, "compaction_stage": _report.stage_reached})
+    if selected is not None and state.context_report is not None:
+        state.context_report.setdefault("evidence_strategy", []).append({"chosen": evidence_strategy_override, "effective": selected,
+            "execution": "validated_synthesis" if strict else "projected_context" if projected else "existing_runtime",
+            "prompt_tokens_estimate": _report.after_tokens, "budget_tokens": _report.input_budget})
+    if dedup and prompt_history is not state.messages and state.context_report is not None:
+        state.context_report['context_dedup'] = {
+            'before': context_manager.estimate_messages_tokens(state.messages, route=calibration_key),
+            'after': context_manager.estimate_messages_tokens(prompt_history, route=calibration_key),
+            'retained_sources': len(packet.passages),
+        }
     
     # 2. Get tool definitions for this service
     tools = registry.get_definitions(service=state.service_id, binding=state.workspace_binding)
@@ -207,6 +282,8 @@ async def model_node(
     first_document_step = bool(document_tool_refs(state)) and state.tool_call_count == 0
     if first_document_step:
         tools = [tool for tool in tools if tool.function.name == "document.get_outline"]
+    if allowed_tools_override is not None:
+        tools = [tool for tool in tools if tool.function.name in allowed_tools_override]
     attachment_arguments: dict[str, frozenset[str]] = {}
     if state.workspace_binding is not None and attachment_ids:
         tools, attachment_arguments = _attachment_tool_definitions(tools, attachment_ids)
@@ -226,7 +303,7 @@ async def model_node(
         pending_enrichment = True
 
     
-    # 3. Call Client (with 1-shot reactive compaction recovery on context overflow)
+    # 3. Retry only this model step; never replay tools or the whole agent run.
     model_label = None
 
     def capture_label(label):
@@ -234,7 +311,9 @@ async def model_node(
         model_label = label
 
     label_options = {'on_model_label': capture_label} if isinstance(client, AIGatewayClient) else {}
-    allow_tools = (not disable_tools) and (not public_grounding) and state.tool_call_count < state.max_tool_calls
+    minimal_synthesis = projected and selected == EvidenceStrategy.MINIMAL_EVIDENCE
+    allow_tools = (not disable_tools and not public_grounding and not minimal_synthesis
+                   and state.tool_call_count < state.max_tool_calls)
     call_tools = tools if allow_tools else None
     # A continuation the user accepted is answered from a fresh read, never from memory: a live model
     # otherwise wrote the "next page" from its earlier answers (WO-UAT-01 live UAT-02).
@@ -280,10 +359,12 @@ async def model_node(
             if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
                 accumulated_usage[key] = accumulated_usage.get(key, 0) + val
 
-    async def _invoke_client(msgs, *, tools_arg, choice_arg, delta_cb):
+    async def _invoke_client(msgs, *, tools_arg, choice_arg, delta_cb, response_format=None):
         kw = dict(label_options)
         if structured_kw:
             kw[structured_kw] = True
+        if response_format:
+            kw['response_format'] = response_format
         raw = await client.execute(
             messages=msgs,
             tools=tools_arg,
@@ -312,33 +393,71 @@ async def model_node(
             return raw.content, raw.tool_calls, raw.finish_reason
         return raw
 
-    try:
-        content, tool_calls, finish_reason = await _invoke_client(
-            pruned_msgs,
-            tools_arg=call_tools,
-            choice_arg=call_choice,
-            delta_cb=(_guarded_on_delta if on_delta is not None else None) if not pending_enrichment else None,
-        )
-    except Exception as exc:
-        if not is_context_overflow_error(exc):
-            raise
-        if calibration_key is not None:
-            context_manager.bump_calibration_on_overflow(calibration_key)
-        pruned_msgs, _ = context_manager.compact_with_report(
-            pruned_msgs,
-            budget_tokens=effective_input_budget,
-            route=calibration_key,
-            force_ratio=0.72,
-        )
-        model_label = None
-        # FIX-207: Preserve effective_effort on retry and prevent duplicate streaming deltas
-        retry_delta_cb = None if streamed_any_delta else (_guarded_on_delta if on_delta is not None else None)
-        content, tool_calls, finish_reason = await _invoke_client(
-            pruned_msgs,
-            tools_arg=call_tools,
-            choice_arg=call_choice,
-            delta_cb=retry_delta_cb,
-        )
+    strict = strict and not pending_enrichment
+    synthesis_calls = 0
+
+    async def _grounded_step(messages):
+        nonlocal synthesis_calls
+        answer = None
+        citations = []
+        verdict = "no_evidence"
+        if packet.passages:
+            verdict = "missing_tool_pair"
+            if any(m.role == 'tool' and m.tool_call_id == packet.call_id for m in messages):
+                for _ in range(2 - synthesis_calls):
+                    candidate = packet.messages(messages, verdict if synthesis_calls else "", project_tool=dedup or dedup_config is None)
+                    cap = effective_input_budget or context_manager.budget_tokens
+                    if context_manager.estimate_messages_tokens(candidate, route=calibration_key) > cap:
+                        verdict = "budget"
+                        break
+                    synthesis_calls += 1
+                    drafted, _, _ = await _invoke_client(candidate, tools_arg=None, choice_arg="none", delta_cb=None,
+                                                          response_format=RESPONSE_FORMAT)
+                    answer, citations, verdict = verify_draft(drafted, packet)
+                    if answer is not None:
+                        break
+        if state.context_report is not None:
+            state.context_report['grounded_synthesis'] = {'verdict': verdict, 'citations': citations,
+                'abstain': verdict != 'supported', 'model_calls': synthesis_calls}
+        final = answer or packet.abstention()
+        if on_delta is not None:
+            await _guarded_on_delta(final)
+        return final, [], 'stop'
+
+    for context_attempt in range(3):
+        try:
+            content, tool_calls, finish_reason = await _grounded_step(pruned_msgs) if strict else await _invoke_client(
+                pruned_msgs,
+                tools_arg=call_tools,
+                choice_arg=call_choice,
+                delta_cb=(_guarded_on_delta if on_delta is not None else None) if not pending_enrichment else None,
+            )
+            break
+        except Exception as exc:
+            if context_attempt >= 2 or streamed_any_delta or not is_context_overflow_error(exc):
+                raise
+            if calibration_key is not None:
+                context_manager.bump_calibration_on_overflow(calibration_key)
+            details = getattr(exc, 'details', {})
+            retry_budget = effective_input_budget
+            reported_budget = details.get('max_input_tokens')
+            if type(reported_budget) is int and reported_budget > 0:
+                retry_budget = min(retry_budget, reported_budget) if retry_budget else reported_budget
+            original_current = next((m for m in reversed(pruned_msgs) if m.role == 'user'), None)
+            original_system = [m for m in pruned_msgs if m.role == 'system' and m._conversation_state_records is None]
+            candidate, retry_report = context_manager.compact_with_report(
+                pruned_msgs, budget_tokens=retry_budget, route=calibration_key, force_ratio=0.72, focus=focus,
+                preserve_mandatory=True,
+            )
+            # Critical caller instructions and the current request cannot be clipped for a retry.
+            if [m for m in candidate if m.role == 'system' and m._conversation_state_records is None] != original_system or (
+                original_current is not None and original_current not in candidate
+            ):
+                raise
+            pruned_msgs = candidate
+            if state.context_report is not None:
+                state.context_report['context_retry_count'] = context_attempt + 1
+            model_label = None
     if public_grounding and not content and not tool_calls:
         model_label = None
         retry_delta_cb = None if streamed_any_delta else (_guarded_on_delta if on_delta is not None else None)
@@ -435,7 +554,9 @@ async def tool_node(
         route_input_budget = min(route_input_budget, int(approved_context_budget))
     elif constraints is not None:
         route_input_budget = min(route_input_budget, int(constraints.context_budget_tokens))
-    est_used_tokens = max(0, sum(len((m.content or "")) for m in state.messages) // 4)
+    focus = _budget_focus(state)
+    est_used_tokens = (context_manager.estimate_messages_tokens(state.messages, route=state.service_id) if focus
+                       else max(0, sum(len((m.content or "")) for m in state.messages) // 4))
     # WO-R21-ADD-01: reserve the final synthesis budget before handing tokens to tool results.
     synthesis_reserve = max(0, int(state.synthesis_reserve_tokens or 0))
     evidence_budget = route_input_budget
@@ -456,6 +577,7 @@ async def tool_node(
         budget_tokens=evidence_budget,
         route=state.service_id,
         tool_count=max(1, len(calls)),
+        focus=focus,
     )
     if per_tool_budget is not None:
         per_tool_budget = min(int(per_tool_budget), remaining_input_tokens // max(1, len(calls)))
@@ -470,8 +592,11 @@ async def tool_node(
     workspace_token = current_run_workspace_binding.set(state.workspace_binding)
     # WO-UAT-01 WP-05: no identical retry of a failed call, no detour around a denial.
     from app.runtime.recovery import screen as _screen_calls
-    calls, refused_calls = _screen_calls(state.traces, calls)
+    identities = {}
     try:
+        calls, refused_calls = await asyncio.to_thread(
+            _screen_calls, state.traces, calls, scope=state.execution_scope, identities=identities,
+        )
         results = await dispatcher.execute_batch(
             calls=calls,
             step=state.step_count,
@@ -492,6 +617,7 @@ async def tool_node(
         document_owner_id.reset(owner_token)
     
     for res in results:
+        res.trace._workspace_target = identities.get(res.trace.tool_call_id)
         new_traces.append(res.trace)
         if tracker is not None:
             try:

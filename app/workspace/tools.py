@@ -1008,6 +1008,8 @@ class WorkspaceToolAdapter:
         )
         include_context = bool(arguments.get("include_context", True))
         payload = response.model_dump(mode="json")
+        if response.tentative_evidence:
+            payload["tentative_evidence"] = True
         payload["mode_effective"] = payload.get("mode_effective") or mode.value
         payload["citations"] = payload.get("sources", [])
         if not include_context:

@@ -539,11 +539,20 @@ class AgentRunner:
             if archive_ref is not None:
                 try:
                     from app.runtime import conversation_archive as ca
+                    from app.runtime import semantic_memory
 
                     archived = ca.archive().assemble(
                         tuple(archive_ref["key"]), branch_id=archive_ref["branch_id"],
                         turn_message_id=archive_ref["message_id"], budget_tokens=int(settings.CONTEXT_BUDGET_TOKENS),
                         query=req.message)
+                    if tuple(archive_ref['key'][:3]) == semantic_memory.approved_scope():
+                        from app.runtime.policy.ag_policy import action_policy_enabled
+                        semantic = '' if action_policy_enabled() else await asyncio.to_thread(semantic_memory.read_context,
+                            ca.archive(), tuple(archive_ref['key']), archive_ref['branch_id'], workspace_id, archive_ref['message_id'], req.message)
+                        if semantic:
+                            archived['summary_block'] += '\n' + semantic
+                        archived['report']['semantic_memory_enqueued'] = await asyncio.to_thread(semantic_memory.enqueue, ca.archive(),
+                            tuple(archive_ref['key']), archive_ref['branch_id'], workspace_id, archive_ref['message_id'])
                 except Exception:  # noqa: BLE001 - reported, never silent: the run goes on without history
                     archived = {"messages": [], "summary_block": "", "report": {"archive": "unavailable"}}
                 summary_block = archived["summary_block"]

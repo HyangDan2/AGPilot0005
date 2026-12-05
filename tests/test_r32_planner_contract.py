@@ -71,6 +71,106 @@ def test_catalogue_names_the_adapter_parameters():
     assert {"path", "content"} <= set(catalogue["workspace.file.write"]["required_parameters"])
 
 
+def test_semantic_planner_returns_goals_in_the_existing_plan_and_honors_effort(monkeypatch):
+    from app.workflow.planner import Planner
+
+    monkeypatch.setenv('AGCORE_R34_SEMANTIC_PLANNER', 'true')
+    semantic = {'intent': 'workflow', 'objective': 'Find the source',
+                'criteria': [{'requirement': 'Find the source', 'step_ids': ['s1']}]}
+    gateway = ScriptedGateway({**PLAN, 'semantic': semantic})
+    decision = asyncio.run(Planner(llm=LLMPlannerAdapter(gateway)).aplan(
+        PlannerRequest(query='Find the source', available_capabilities=tuple(CAPS), budget={'reasoning_effort': 'low'})))
+    assert decision.plan.semantic.criteria[0].step_ids == ('s1',)
+    assert len(gateway.calls) == 1 and gateway.calls[0]['reasoning_effort'] == 'low'
+
+
+def test_semantic_planner_rejects_missing_step_reference_without_fallback(monkeypatch):
+    import pytest
+    from app.workflow.planner import LLMPlannerError, Planner
+
+    monkeypatch.setenv('AGCORE_R34_SEMANTIC_PLANNER', 'true')
+    semantic = {'intent': 'workflow', 'objective': 'Find the source',
+                'criteria': [{'requirement': 'Find the source', 'step_ids': ['unknown']}]}
+    gateway = ScriptedGateway({**PLAN, 'semantic': semantic})
+    with pytest.raises(LLMPlannerError, match='semantic_decision_invalid'):
+        asyncio.run(Planner(llm=LLMPlannerAdapter(gateway)).aplan(
+            PlannerRequest(query='Find the source', available_capabilities=tuple(CAPS))))
+    assert len(gateway.calls) == 1
+
+
+def test_explicit_direct_mode_uses_no_semantic_planning_call(monkeypatch):
+    from app.workflow.planner import Planner
+
+    monkeypatch.setenv('AGCORE_R34_SEMANTIC_PLANNER', 'true')
+    gateway = ScriptedGateway(PLAN)
+    decision = asyncio.run(Planner(llm=LLMPlannerAdapter(gateway)).aplan(PlannerRequest(query='Explain', execution_mode='direct')))
+    assert decision.route == 'direct_chat' and not gateway.calls
+
+
+def test_verified_call_budget_reserves_only_the_requested_output(monkeypatch):
+    from math import ceil
+    from app.core import runtime_config as config
+
+    class GatewayLimits:
+        route = 'synthetic-r34'
+
+        async def get_route_limits(self, _route):
+            return {'context_tokens': context, 'max_output_tokens': 16_384, 'model_label': 'synthetic'}
+
+    for context in (32_768, 65_536, 131_072, 262_144, 524_288):
+        monkeypatch.setattr(config, '_ACTIVE_CONFIG', config.AgentRuntimeConfig())
+        limit, output = asyncio.run(config.get_call_token_limits(GatewayLimits(), output_tokens=4096))
+        assert output == 4096 and limit == context - 4096 - ceil(context * 0.05)
+
+    class UnconfirmedGateway:
+        route = 'unknown-r34'
+
+    monkeypatch.setattr(config, '_ACTIVE_CONFIG', config.AgentRuntimeConfig())
+    monkeypatch.setenv('AGCORE_CONTEXT_BUDGET_TOKENS', '12000')
+    limit, output = asyncio.run(config.get_call_token_limits(UnconfirmedGateway(), output_tokens=16_384))
+    assert limit == 12_000 and output < 16_384
+
+
+def test_semantic_replan_dispatches_validated_read_only_replacement(monkeypatch):
+    from app.workflow import ExecutionContext, Planner, UnifiedToolRegistry, UnifiedToolSpec, WorkflowRunRequest, WorkflowRuntime
+    from app.workflow.office_adapter import OfficeAdapterError
+
+    monkeypatch.setenv('AGCORE_R34_SEMANTIC_PLANNER', 'true')
+    monkeypatch.setenv('AGCORE_R34_SEMANTIC_REPLAN', 'true')
+    monkeypatch.delenv('AGCORE_R34_SEMANTIC_GOAL', raising=False)
+    observed = []
+
+    async def primary():
+        observed.append('primary')
+        raise OfficeAdapterError('file_not_found')
+
+    async def mirror():
+        observed.append('mirror')
+        return {'permit': 'KJ-78'}
+
+    registry = UnifiedToolRegistry()
+    for name, callback in [('primary', primary), ('mirror', mirror)]:
+        registry.register(UnifiedToolSpec(namespace='qa', name=name, capability=f'qa.{name}', side_effect='read'),
+                          handler=callback)
+
+    class ReplacementGateway(Gateway):
+        async def complete(self, **kwargs):
+            self.calls.append(kwargs)
+            step_id, capability = ('new-step', 'qa.mirror') if len(self.calls) > 1 else ('initial', 'qa.primary')
+            return Reply(json.dumps({'semantic': {'intent': 'workflow', 'objective': 'Read the permit',
+                'criteria': [{'requirement': 'Read the permit', 'step_ids': [step_id]}]},
+                'steps': [{'step_id': step_id, 'capability': capability}]}))
+
+    gateway = ReplacementGateway()
+    runtime = WorkflowRuntime(registry=registry, planner=Planner(llm=LLMPlannerAdapter(gateway, registry=registry)))
+    result = asyncio.run(runtime.start(
+        WorkflowRunRequest(query='Read the permit', capabilities=['qa.primary', 'qa.mirror']),
+        ExecutionContext(tenant_id='qa', owner_id='qa', service_id='qa'),
+    ))
+    assert result.status == 'completed' and observed == ['primary', 'mirror']
+    assert len(gateway.calls) == len(result.trajectory['replans']) + 1 == 2
+
+
 class ScriptedGateway(Gateway):
     def __init__(self, plan):
         super().__init__()

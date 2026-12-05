@@ -113,6 +113,22 @@ def env(tmp_path):
     )
 
 
+def test_distillation_keeps_late_passage_and_charges_rendered_context(env):
+    from app.workspace.context import ContextAssembler
+
+    target = "Escalation calls are routed to the duty engineer using relay code ST-71."
+    body = ("This background paragraph is repeated for archival logging. " * 65) + target
+    uploaded = env.manager.upload_file(env.workspace_id, env.scope, "routing.txt", [body.encode()])
+    env.indexer.run_pending(limit=10)
+    env.settings.evidence_distillation_enabled = True
+    response = ContextAssembler(env.store, env.settings, env.retriever).build(
+        env.workspace_id, "Which relay code routes escalation calls?", file_ids=[uploaded.file_id], token_budget=220)
+    assert response.sources and target in response.excerpts[0].text
+    assert response.sources[0].citation_id in response.context_text
+    assert response.used_tokens == estimate_tokens(response.context_text) <= 220
+    assert "archival logging" not in response.context_text
+
+
 # --------------------------------------------------------------------------- providers
 def test_local_embedding_is_deterministic_and_normalized(tmp_path):
     settings = WorkspaceSettings.for_testing(tmp_path, embedding_dimension=64)

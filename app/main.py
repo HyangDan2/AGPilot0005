@@ -5,6 +5,7 @@ import os
 import time
 from pathlib import Path
 from contextlib import asynccontextmanager
+from contextlib import suppress
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
@@ -40,7 +41,14 @@ async def lifespan(_app: FastAPI):
     await sync_contracts_from_gateway(gateway_client, list(dict.fromkeys([gateway_client.route, "hd2ai-beta", "hd2ai-public"])))
     await tool_policy.sync_all(registry)
     workspace = None
+    memory_worker = None
     try:
+        from app.runtime.semantic_memory import approved_scope, worker
+        if scope := approved_scope():
+            from app.gateway.client import gateway_for_service
+            from app.runtime.conversation_archive import archive
+
+            memory_worker = asyncio.create_task(worker(await asyncio.to_thread(archive), gateway_for_service(scope[2], gateway_client)))
         if is_workspace_enabled():
             workspace = await asyncio.to_thread(get_workspace_runtime)
             workspace.start_workers()
@@ -56,6 +64,10 @@ async def lifespan(_app: FastAPI):
                 logging.getLogger("agcore.library").exception("workflow stack could not be built at startup")
         yield
     finally:
+        if memory_worker is not None:
+            memory_worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await memory_worker
         if workspace is not None:
             await asyncio.to_thread(workspace.shutdown)
         from app.tracing.store import shutdown_default_trajectory_logger

@@ -18,6 +18,11 @@ class ActionType(str, Enum):
     DEFAULT_CONFIG = "DEFAULT_CONFIG"
     DENY = "DENY"
     TERMINATE = "TERMINATE"
+    RETRIEVE_MEMORY = "RETRIEVE_MEMORY"
+    PREPARE_READ = "PREPARE_READ"
+    VERIFY = "VERIFY"
+    ABSTAIN = "ABSTAIN"
+    DIRECT_ANSWER = "DIRECT_ANSWER"
 
 
 DEFAULT_ALLOWED_ACTIONS: FrozenSet[str] = frozenset(a.value for a in ActionType)

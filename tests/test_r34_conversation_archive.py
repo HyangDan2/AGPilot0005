@@ -194,18 +194,27 @@ async def test_run_endpoint_uses_archive_and_records_reply(store, monkeypatch):
         backfill = [{"client_message_id": f"m{i}", "role": "user" if i % 2 == 0 else "assistant",
                      "content": ("제 이름은 지수이고 예산은 300만원으로 확정했어요" if i == 0 else f"기존 메시지 {i}"),
                      "client_seq": i} for i in range(9)]
-        r = await client.post("/api/v1/agent/runs", headers=headers, json={
+        payload = {
             "message": "제 이름이 뭐였죠?", "conversation_id": "conv-r34", "history": [{"role": "user", "content": "IGNORED"}],
             "sync": {"client_message_id": "m9", "last_synced_message_id": "m8", "backfill": backfill,
-                     "assistant_message_id": "a9", "migration_complete": True}})
+                     "assistant_message_id": "a9", "migration_complete": True}}
+        r, duplicate = await asyncio.gather(*(client.post('/api/v1/agent/runs', headers=headers, json=payload) for _ in range(2)))
+        if r.status_code == 409 or r.json().get('replayed'):
+            r, duplicate = duplicate, r
         assert r.status_code in (200, 202), r.text
         run_id = r.json()["run_id"]
+        assert duplicate.status_code == 409 or duplicate.json().get('replayed')
         for _ in range(100):
             s = await client.get(f"/api/v1/agent/runs/{run_id}", headers=headers)
             if s.json().get("status") in ("completed", "failed"):
                 break
             await asyncio.sleep(0.05)
         assert s.json()["status"] == "completed", s.text
+        replay = await client.post('/api/v1/agent/runs', headers=headers, json={**payload, 'stream': True})
+        assert replay.status_code == 200 and replay.json()['replayed'] and replay.json()['answer'] == '기억해요'
+        conflict = await client.post('/api/v1/agent/runs', headers=headers, json={**payload, 'execution_mode': 'workflow'})
+        assert conflict.status_code == 409 and conflict.json()['detail']['code'] == 'execution_payload_conflict'
+    assert len(seen) == 1
     sent = seen[0]
     contents = [m.get("content") or "" for m in sent]
     assert any("300만원으로 확정" in c for c in contents)  # 9 archived messages reached the model (> legacy 16 cap not needed)
@@ -213,6 +222,17 @@ async def test_run_endpoint_uses_archive_and_records_reply(store, monkeypatch):
     hist = store.history(("default_tenant", "alice", "agcore-test", "conv-r34"))
     assert hist[-1]["role"] == "assistant" and hist[-1]["content"] == "기억해요" and hist[-2]["message_id"] == "m9"
     assert hist[-1]["message_id"] == "a9"  # the client's placeholder id: both transcripts share one id space
+
+
+def test_execution_reservation_survives_restart_before_or_after_binding(store):
+    sync = {'client_message_id': 'run-turn'}
+    assert not store.sync_turn(KEY, sync, 'Approved task', request_hash='first')['replayed']
+    reopened = ca.ConversationArchive(store.path)
+    assert reopened.sync_turn(KEY, sync, 'Approved task', request_hash='first')['run_id'] is None
+    store.bind_execution(KEY, 'main', 'run-turn', 'run-existing')
+    assert reopened.sync_turn(KEY, sync, 'Approved task', request_hash='first')['run_id'] == 'run-existing'
+    with pytest.raises(ca.SyncError, match='execution_payload_conflict'):
+        reopened.sync_turn(KEY, sync, 'Approved task', request_hash='other')
 
 
 def test_folded_evidence_is_recalled_only_on_its_own_branch(store):
