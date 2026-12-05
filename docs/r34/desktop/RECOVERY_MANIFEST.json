@@ -122,5 +122,18 @@
       "r34_integrated_qualification_v1": "5cbe0bd18b1f13a03922a34bfc0764d656fa8526501aef929f9c9f1ca89cd94c"
     }
   },
+  "ctq_closure": {
+    "work_order": "WO-R34-CTQ-CLOSURE Rev.1.0",
+    "start_remote_head": "d32eeef40399ab081950301c7183fe8ba78ba503",
+    "runtime_code_sha": "6f0ac8f090e331bc960bd1c951778e55b7d33ae6",
+    "qualification_test_sha": "2c899e9a7a9b4d9a09667a61785ecba7d0b32d05",
+    "documentation_sha": "2dcf01a73001281b9a0ce86ee8e4873564205348",
+    "report": "CTQ_CLOSURE.md",
+    "configuration_manifest": "CTQ_RC_MANIFEST.json",
+    "selected_configuration": "C0",
+    "desktop_rc": "BLOCKED",
+    "production_release": "HOLD",
+    "research_hub_local_export": "evidence/r34-ctq-research-hub.json"
+  },
   "detailed_local_evidence_published": false
 }
