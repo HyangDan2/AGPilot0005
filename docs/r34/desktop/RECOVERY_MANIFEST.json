@@ -104,5 +104,21 @@
     "po_continuation_status": "WAVE_2_AND_3_QA_CANDIDATES_INTEGRATED_QUALIFICATION_OPEN",
     "production_candidate_enabled": false
   },
+  "orchestration_completion": {
+    "work_order": "WO-R34-ORCHESTRATION-COMPLETION Rev.2.0",
+    "base_sha": "285a3ed013b35896f6d13e32156ad89dfd11f477",
+    "code_sha": "5f4f7d6fbb86a614af24796597adca4e2bfde1d9",
+    "documentation_sha": "e869ccff4143caf69ba0afbe5c0d40d65db0838e",
+    "report": "ORCHESTRATION_COMPLETION.md",
+    "local_research_export": "evidence/r34-orchestration-completion-scorecard.json",
+    "candidate": "QA_OPT_IN",
+    "desktop_qualification": "PARTIAL_INDEPENDENT_GROUNDED_REGRESSION",
+    "dataset_canonical_sha256": {
+      "r34_completion_validation_v1": "41629c494b12461f6c2942c8c8e642acecee361e0b0b321462b4e1502a05d708",
+      "r34_completion_confirmation_v1": "b4c83b714ce1f62821b034531e6ea8c976351147d349d06c401994e68da89948",
+      "r34_natural_memory_qualification_v1": "bd7d2f754c51f546dbda4551b47fc30d30730a414be384e3508dd99f8abd0ff0",
+      "r34_integrated_qualification_v1": "5cbe0bd18b1f13a03922a34bfc0764d656fa8526501aef929f9c9f1ca89cd94c"
+    }
+  },
   "detailed_local_evidence_published": false
 }
