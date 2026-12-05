@@ -49,6 +49,8 @@ def main():
     memory_original=read('r34-completion-memory')
     memory=read('r34-completion-memory-corrected')
     memory_extraction_original=read('r34-completion-memory-extraction')
+    independent_memory=read('r34-completion-memory-independent')
+    read('r34-completion-memory-independent-fixture')
     transport=read('r34-completion-transport')
     answer_docs={name:grounded(read(file)) for name,file in {
         'prior_baseline':'r34-completion-baseline','prior_dedup':'r34-completion-dedup',
@@ -65,12 +67,19 @@ def main():
     result={'schema':'agcore.r34.research-qualification/1','code_sha':args.code_sha,'release_status':'HOLD',
             'datasets':{'integrated':matrix['dataset_sha256'],'semantic_memory':memory['dataset_sha256'],
                         'independent':'41629c494b12461f6c2942c8c8e642acecee361e0b0b321462b4e1502a05d708',
-                        'confirmation':'b4c83b714ce1f62821b034531e6ea8c976351147d349d06c401994e68da89948'},
+                        'confirmation':'b4c83b714ce1f62821b034531e6ea8c976351147d349d06c401994e68da89948',
+                        'memory_identity_independent':independent_memory['dataset_sha256']},
             'grounding':answer_docs,'integrated':{mode:integrated(rows) for mode,rows in grouped.items()},
             'memory':{'foreground_calls':memory['foreground_calls'],'background_calls':memory['background_calls'],
                       'foreground_usage':usage(memory['rows']),'background_usage':usage(memory['background_jobs']),
                       'initial_extraction':memory_extraction_original['rows'],'development_retest_extraction':memory['extraction'],
                       'initial_background_usage':usage(memory_original['background_jobs']),
+                      'independent_identity':{
+                          'correct_cases':[sum(row['case_correct'] for row in independent_memory['rows']),len(independent_memory['rows'])],
+                          'fact_states':[sum(row['facts_correct'] for row in independent_memory['rows']),
+                                         sum(row['facts_expected'] for row in independent_memory['rows'])],
+                          'background_calls':independent_memory['background_attempts'],
+                          'usage':usage(job for row in independent_memory['rows'] for job in row['jobs'])},
                       'latency_median_ms':median(row['lag_ms'] for row in memory['background_jobs'] if row['lag_ms'] is not None),
                       'by_mode':{name:{probe:[sum(r['correct'] for r in rows),len(rows)]
                                       for probe in ('current','constraint','history')
