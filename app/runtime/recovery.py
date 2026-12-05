@@ -16,9 +16,14 @@ The recovery table is the contract the error codes promise (see the reader modul
 from __future__ import annotations
 
 import json
+import os
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 DENIAL_CODES = {"forbidden", "permission_denied", "access_denied", "capability_denied"}
+RETRYABLE_CODES = {"tool_timeout", "upstream_timeout", "temporarily_unavailable", "index_not_ready", "stale_reference"}
+_IDENTICAL_READ_RETRY = {"tool_timeout", "upstream_timeout", "temporarily_unavailable"}
+_REPLAY_SAFE_READS = {"workspace_retrieve", "workspace_read_file", "document.get_outline", "document.read_section", "document.read_chunk", "document.search"}
+_AMBIGUOUS = {"tool_timeout", "upstream_timeout", "execution_error"}
 TARGET_KEYS = ("file_id", "document_id", "doc_id", "workspace_id", "artifact_id", "path")
 
 RECOVERY: Dict[str, str] = {
@@ -50,16 +55,58 @@ def _targets(arguments: Dict[str, Any]) -> Iterable[Tuple[str, str]]:
             yield key, value
 
 
+def _workspace_write(name: str) -> bool:
+    from app.workspace.tools import WorkspaceToolAdapter
+
+    spec = WorkspaceToolAdapter.tool_spec(name)
+    return bool(spec and spec.get("side_effects") not in (None, "none"))
+
+
+def result_class(code: Optional[str], content: str = "") -> str:
+    if code in DENIAL_CODES or code == "access_denied_stop":
+        return "permission_denied"
+    if code in RETRYABLE_CODES:
+        return "retryable_error"
+    if code in ("invalid_arguments", "invalid_request", "cursor_invalid"):
+        return "invalid_argument"
+    if code in ("artifact_verification_required", "verification_failed"):
+        return "verification_failed"
+    if code in ("vision_unavailable", "capability_unavailable", "tool_not_found"):
+        return "capability_unavailable"
+    if code == "no_search_results":
+        return "insufficient_evidence"
+    if code:
+        return "permanent_error"
+    try:
+        data = json.loads(content)
+    except (TypeError, ValueError):
+        return "success"
+    if isinstance(data, dict):
+        result = data.get('result') if isinstance(data.get('result'), dict) else data
+        if result.get('no_search_results') or result.get('status') == 'insufficient_documents':
+            return "insufficient_evidence"
+        if result.get('status') == 'partial' or result.get('truncated'):
+            return "partial"
+    return "success"
+
+
 def screen(traces: Sequence[Any], calls: Sequence[Any]) -> Tuple[List[Any], List[Dict[str, Any]]]:
     """Split ``calls`` into (to_execute, refused). ``refused`` items carry call, code, payload."""
     failed: Dict[str, Optional[str]] = {}
+    attempts: Dict[str, int] = {}
+    retry_enabled = os.environ.get("AGCORE_RESULT_AWARE_RECOVERY_ENABLED", "").lower() in {"1", "true", "yes"}
     denied: Dict[Tuple[str, str], str] = {}
+    unresolved_writes = set()
     for trace in traces or ():
+        args = getattr(trace, "arguments", None) or {}
+        key = fingerprint(trace.tool_name, args)
+        attempts[key] = attempts.get(key, 0) + 1
         if getattr(trace, "status", None) != "failed":
             continue
-        args = getattr(trace, "arguments", None) or {}
         code = getattr(trace, "error_code", None)
-        failed[fingerprint(trace.tool_name, args)] = code
+        failed[key] = code
+        if retry_enabled and code in _AMBIGUOUS and _workspace_write(trace.tool_name):
+            unresolved_writes.update((args.get('workspace_id'), item) for item in _targets(args))
         if code in DENIAL_CODES:
             for target in _targets(args):
                 denied[target] = code
@@ -83,8 +130,19 @@ def screen(traces: Sequence[Any], calls: Sequence[Any]) -> Tuple[List[Any], List
             }})
             continue
         key = fingerprint(name, args)
+        if retry_enabled and isinstance(args, dict) and _workspace_write(name) and any(
+            (args.get('workspace_id'), item) in unresolved_writes for item in _targets(args)
+        ):
+            refused.append({"call":call, "code":"write_outcome_unconfirmed", "payload":{
+                "error":True, "code":"write_outcome_unconfirmed", "message":"A previous write may have completed. "
+                "Read the latest revision or report the unconfirmed outcome before another write."}})
+            continue
         if key in failed:
             previous = failed[key]
+            if retry_enabled and name in _REPLAY_SAFE_READS and previous in _IDENTICAL_READ_RETRY and attempts[key] == 1:
+                attempts[key] += 1
+                execute.append(call)
+                continue
             refused.append({"call": call, "code": "repeated_failure", "payload": {
                 "error": True, "code": "repeated_failure", "previous_code": previous,
                 "message": "this exact call already failed in this run and was not repeated",

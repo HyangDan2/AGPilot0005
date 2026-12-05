@@ -136,6 +136,7 @@ async def model_node(
     context_budget_override=None,
     reasoning_effort_override=None,
     disable_tools: bool = False,
+    evidence_strategy_override: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Invokes AI Gateway with current messages and tools."""
     state.step_count += 1
@@ -184,9 +185,28 @@ async def model_node(
             else int(context_budget_override)
         )
     public_grounding = state.service_id == "hd2ai-public" and bool(state.context_refs)
+    from app.runtime.grounded_synthesis import RESPONSE_FORMAT, packet_for, policy_evidence_features, verify_draft
+    from app.runtime.policy.ag_policy import EvidenceStrategy, adaptive_evidence_policy_enabled
+
+    selected = evidence_strategy_override
+    protected = bool(state.content_first or public_grounding or (state.evidence and state.evidence.incomplete))
+    if not protected and selected is None and adaptive_evidence_policy_enabled() and policy_evidence_features(state)["verification_required"]:
+        selected = EvidenceStrategy.SELECTIVE_VERIFICATION
+    packet = None if protected else packet_for(state.messages, state.request_message, inspect_only=selected is not None)
+    projected = False
+    if selected in (EvidenceStrategy.MINIMAL_EVIDENCE, EvidenceStrategy.MULTI_DOCUMENT) and packet and packet.passages:
+        # Recheck at execution as well as in ActionValidator. A policy cannot relax verification.
+        if not policy_evidence_features(state)["verification_required"]:
+            projected = True
+        else:
+            selected = EvidenceStrategy.SELECTIVE_VERIFICATION
+    strict = bool(packet and (selected is None or selected in (EvidenceStrategy.GROUNDED_SYNTHESIS,
+                                                                EvidenceStrategy.SELECTIVE_VERIFICATION)))
+    if selected == EvidenceStrategy.ABSTAIN and packet and packet.retrieval_complete and not packet.passages:
+        strict = True
     focus = None if public_grounding else _budget_focus(state)
     pruned_msgs, _report = context_manager.compact_with_report(
-        state.messages,
+        packet.project(state.messages) if projected else state.messages,
         budget_tokens=effective_input_budget,
         route=calibration_key,
         focus=focus,
@@ -198,6 +218,10 @@ async def model_node(
         budget = state.context_report.setdefault("adaptive_context_budget", [])
         budget.append({"focus": focus, "before_tokens": _report.before_tokens, "after_tokens": _report.after_tokens,
                        "input_budget": _report.input_budget, "compaction_stage": _report.stage_reached})
+    if selected is not None and state.context_report is not None:
+        state.context_report.setdefault("evidence_strategy", []).append({"chosen": evidence_strategy_override, "effective": selected,
+            "execution": "validated_synthesis" if strict else "projected_context" if projected else "existing_runtime",
+            "prompt_tokens_estimate": _report.after_tokens, "budget_tokens": _report.input_budget})
     
     # 2. Get tool definitions for this service
     tools = registry.get_definitions(service=state.service_id, binding=state.workspace_binding)
@@ -257,7 +281,9 @@ async def model_node(
         model_label = label
 
     label_options = {'on_model_label': capture_label} if isinstance(client, AIGatewayClient) else {}
-    allow_tools = (not disable_tools) and (not public_grounding) and state.tool_call_count < state.max_tool_calls
+    minimal_synthesis = projected and selected == EvidenceStrategy.MINIMAL_EVIDENCE
+    allow_tools = (not disable_tools and not public_grounding and not minimal_synthesis
+                   and state.tool_call_count < state.max_tool_calls)
     call_tools = tools if allow_tools else None
     # A continuation the user accepted is answered from a fresh read, never from memory: a live model
     # otherwise wrote the "next page" from its earlier answers (WO-UAT-01 live UAT-02).
@@ -337,9 +363,7 @@ async def model_node(
             return raw.content, raw.tool_calls, raw.finish_reason
         return raw
 
-    from app.runtime.grounded_synthesis import RESPONSE_FORMAT, packet_for, verify_draft
-
-    packet = None if pending_enrichment or public_grounding or state.content_first else packet_for(state.messages, state.request_message)
+    strict = strict and not pending_enrichment
     synthesis_calls = 0
 
     async def _grounded_step(messages):
@@ -372,7 +396,7 @@ async def model_node(
 
     for context_attempt in range(3):
         try:
-            content, tool_calls, finish_reason = await _grounded_step(pruned_msgs) if packet else await _invoke_client(
+            content, tool_calls, finish_reason = await _grounded_step(pruned_msgs) if strict else await _invoke_client(
                 pruned_msgs,
                 tools_arg=call_tools,
                 choice_arg=call_choice,

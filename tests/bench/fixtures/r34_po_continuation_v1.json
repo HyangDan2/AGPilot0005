@@ -1,0 +1,13 @@
+{
+  "identity": "r34-po-continuation-synthetic-v1",
+  "protocol": {"provider_calls_remaining": 2, "provider_tokens_remaining": 58155, "live_positive": 1, "live_negative": 1, "offline_ablation": "All cases, no generation"},
+  "documents": [
+    {"path":"archive/return.md","text":"The approved archive return location is the west counter. A return during the Friday evening shift must use locker code RW-32."},
+    {"path":"archive/drill.md","text":"The training drill on Tuesday uses the east counter and locker code RD-91. This is a drill procedure only."},
+    {"path":"archive/contacts.md","text":"The reading room has a sign outside the east door. Call the circulation desk for technical questions."}
+  ],
+  "questions": [
+    {"id":"p01","question":"Which locker code applies for an archive return during the Friday evening shift?","required":[["RW-32"]],"gold":["archive/return.md"]},
+    {"id":"p02","question":"What exact late fee is charged for an archive return on Sunday?","required":[],"gold":[]}
+  ]
+}

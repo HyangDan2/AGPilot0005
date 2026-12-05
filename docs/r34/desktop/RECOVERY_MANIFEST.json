@@ -100,6 +100,8 @@
     "wave_1_1_report": "GROUNDED_SYNTHESIS_WAVE_1_1.md",
     "wave_1_1_validation_canonical_sha256": "dd83e988a743af06492852a9ace332d9c5a41381a5b5173a08004a7b47ff88cc",
     "wave_1_1_status": "OPT_IN_CANDIDATE_INDEPENDENT_ACCURACY_UNQUALIFIED",
+    "po_continuation_report": "PO_CONTINUATION.md",
+    "po_continuation_status": "WAVE_2_AND_3_QA_CANDIDATES_INTEGRATED_QUALIFICATION_OPEN",
     "production_candidate_enabled": false
   },
   "detailed_local_evidence_published": false

@@ -389,6 +389,42 @@ def bench_memory_projection(manager, fixture, messages, compacted, budget):
             for name, metric in metrics.items()}
 
 
+def bench_natural_memory(out):
+    from app.runtime.conversation_archive import update_intelligence_state
+
+    specimens = [
+        ('en', 'The shift entrance is Birch Door.', 'The shift entrance moved from Birch Door to Ash Door.', 'Ash Door'),
+        ('ko', '배송 장소는 동쪽 창고입니다.', '배송 장소는 동쪽 창고에서 서쪽 창고로 변경했습니다.', '서쪽 창고'),
+    ]
+    configurations = []
+    env_key = 'AGCORE_NATURAL_MEMORY_ENABLED'
+    original = os.environ.get(env_key)
+    try:
+        for flag in ('false', 'true'):
+            os.environ[env_key] = flag
+            projection = []
+            for language, initial, revision, expected in specimens:
+                first = {'role':'user','message_id':'first','server_seq':1,'content':initial}
+                changed = {'role':'user','message_id':'changed','server_seq':2,'content':revision}
+                previous = update_intelligence_state([], [first])
+                timings = []
+                for _ in range(40):
+                    started = time.perf_counter()
+                    records = update_intelligence_state(previous, [changed])
+                    timings.append((time.perf_counter() - started) * 1000)
+                current = [item for item in records if item['status'] == 'active']
+                projection.append({'language':language,'correct_revision':len(current) == 1 and expected in current[0]['value'],
+                                   'superseded':sum(item['status'] == 'superseded' for item in records),
+                                   'p50_ms':pct(timings, .5),'p95_ms':pct(timings, .95),'samples':len(timings)})
+            configurations.append({'natural_memory_enabled':flag == 'true','projection':projection})
+    finally:
+        if original is None:
+            os.environ.pop(env_key, None)
+        else:
+            os.environ[env_key] = original
+    out['natural_memory'] = {'dataset':'r34-explicit-transitions-en-ko-v1','rows':configurations,'extra_model_calls':0}
+
+
 def main():
     # Never let a standalone desktop benchmark initialize server-default state paths.
     runtime_state = tempfile.TemporaryDirectory(prefix='r34-benchmark-runtime-')
@@ -404,6 +440,8 @@ def main():
     out = {"platform": {"system": platform.system(), "machine": platform.machine(), "python": platform.python_version()},
            "started_at": time.time()}
     only = set(args.only.split(","))
+    if "natural-memory" in only:
+        bench_natural_memory(out)
     if "context" in only:
         bench_context([50, 100, 200, 500], out)
     if "memory" in only:

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+import os
 from types import MappingProxyType
 from typing import Any, Dict, FrozenSet, Mapping, Optional, Protocol, Tuple
 
@@ -33,6 +34,39 @@ RESERVED_DECISION_TYPES: FrozenSet[str] = frozenset(
 )
 
 
+class EvidenceStrategy(str, Enum):
+    DIRECT_ANSWER = "direct_answer"
+    MINIMAL_EVIDENCE = "minimal_evidence"
+    EXPANDED_EVIDENCE = "expanded_evidence"
+    MULTI_DOCUMENT = "multi_document_evidence"
+    GROUNDED_SYNTHESIS = "grounded_synthesis"
+    SELECTIVE_VERIFICATION = "selective_verification"
+    ABSTAIN = "evidence_abstention"
+
+
+def adaptive_evidence_policy_enabled() -> bool:
+    return os.environ.get("AGCORE_ADAPTIVE_EVIDENCE_POLICY_ENABLED", "").lower() in {"1", "true", "yes"}
+
+
+def evidence_strategy(features: Mapping[str, Any]) -> EvidenceStrategy:
+    if features.get("protected_workflow") or features.get("verification_required"):
+        return EvidenceStrategy.SELECTIVE_VERIFICATION
+    if features.get("evidence_incomplete") or features.get("recoverable_failure"):
+        return EvidenceStrategy.EXPANDED_EVIDENCE
+    count = features.get("evidence_count")
+    if count == 0:
+        return EvidenceStrategy.ABSTAIN if features.get("retrieval_complete") else EvidenceStrategy.EXPANDED_EVIDENCE
+    if count is None:
+        return EvidenceStrategy.EXPANDED_EVIDENCE if features.get("references_requested") else EvidenceStrategy.DIRECT_ANSWER
+    if features.get("retrieval_complete") is False:
+        return EvidenceStrategy.EXPANDED_EVIDENCE
+    if features.get("multipart") and features.get("document_count", 0) > 1:
+        return EvidenceStrategy.MULTI_DOCUMENT
+    if features.get("multipart") or features.get("tentative"):
+        return EvidenceStrategy.GROUNDED_SYNTHESIS
+    return EvidenceStrategy.MINIMAL_EVIDENCE
+
+
 @dataclass(frozen=True)
 class StateView:
     """Immutable read-only projection of runtime state passed to AGPolicy and ActionValidator.
@@ -61,7 +95,7 @@ class StateView:
 
     def to_features_dict(self) -> Dict[str, Any]:
         """Privacy-safe numeric/categorical features for DecisionEvent/OutcomeEvent (REG-POL-20)."""
-        return {
+        features = {
             "service_id": self.service_id,
             "step_count": self.step_count,
             "tool_call_count": self.tool_call_count,
@@ -75,6 +109,12 @@ class StateView:
             "reasoning_effort": self.reasoning_effort,
             "last_tool_quality": self.last_tool_quality,
         }
+        for key in ("references_requested", "evidence_incomplete", "protected_workflow", "verification_required",
+                    "recoverable_failure", "multipart", "evidence_count", "document_count", "tentative", "retrieval_complete",
+                    "last_tool_outcome"):
+            if key in self.extra_features:
+                features[key] = self.extra_features[key]
+        return features
 
 
 @dataclass(frozen=True)
@@ -130,15 +170,19 @@ class DefaultAGPolicy:
                 action_probability=None,
             )
 
+        parameters = {"reasoning_effort": state_view.reasoning_effort or constraints.default_reasoning_effort,
+                      "context_budget_tokens": constraints.context_budget_tokens}
+        policy_version = self.version
+        if adaptive_evidence_policy_enabled():
+            selected = evidence_strategy(state_view.extra_features)
+            parameters["evidence_strategy"] = selected.value
+            policy_version = "agpolicy-r34-evidence-v1"
+            if selected is EvidenceStrategy.MINIMAL_EVIDENCE and state_view.estimated_context_tokens <= 2800:
+                parameters["context_budget_tokens"] = min(constraints.context_budget_tokens, 4096)
         return PolicyProposal(
             decision_type="step_action",
             chosen_action=ActionType.CALL_MODEL.value,
-            proposed_parameters=MappingProxyType(
-                {
-                    "reasoning_effort": state_view.reasoning_effort or constraints.default_reasoning_effort,
-                    "context_budget_tokens": constraints.context_budget_tokens,
-                }
-            ),
-            behavior_policy_version=self.version,
+            proposed_parameters=MappingProxyType(parameters),
+            behavior_policy_version=policy_version,
             action_probability=None,
         )

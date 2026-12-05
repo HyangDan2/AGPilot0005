@@ -6,6 +6,7 @@ import json
 import re
 import threading
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Callable, Dict, List, Literal, Optional, TypedDict
 
 from langchain_core.runnables import RunnableConfig
@@ -18,7 +19,7 @@ from app.runtime import content_first as cf_mode
 from app.runtime.context import context_manager
 from app.runtime.fence import HardDeadline, TerminalStateFence
 from app.runtime.graph import model_node, tool_node
-from app.runtime.policy.ag_policy import AGPolicy, DefaultAGPolicy, PolicyProposal, StateView
+from app.runtime.policy.ag_policy import AGPolicy, DefaultAGPolicy, PolicyProposal, StateView, adaptive_evidence_policy_enabled
 from app.runtime.policy.constraints import ActionType, ConstraintSpec
 from app.runtime.policy.validator import ActionValidator, FallbackAction, ValidatedAction, ValidationResult
 from app.runtime.state import AgentState
@@ -88,6 +89,11 @@ def _build_state_view(gstate: R1GraphState, ctx: _RunContext) -> StateView:
     deadline = ctx.deadline
     pending_names = tuple(tc.function.name for tc in (st.pending_tool_calls or []))
     pending_ids = tuple(tc.id for tc in (st.pending_tool_calls or []))
+    features = {}
+    if adaptive_evidence_policy_enabled():
+        from app.runtime.grounded_synthesis import policy_evidence_features
+
+        features = policy_evidence_features(st)
     return StateView(
         run_id=st.run_id,
         service_id=st.service_id or constraints.service_id,
@@ -106,6 +112,7 @@ def _build_state_view(gstate: R1GraphState, ctx: _RunContext) -> StateView:
         reasoning_effort=st.reasoning_effort or constraints.default_reasoning_effort,
         rejected_signatures=frozenset(gstate.get("rejected_signatures", [])),
         last_tool_quality=(gstate.get("last_tool_meta") or {}).get("quality"),
+        extra_features=MappingProxyType(features),
     )
 
 
@@ -469,6 +476,7 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
                     context_budget_override=effective_ctx_budget,
                     reasoning_effort_override=effective_effort,
                     disable_tools=is_safe_respond,
+                    **({"evidence_strategy_override": params["evidence_strategy"]} if "evidence_strategy" in params else {}),
                 )
 
             raw_usage = res.get("usage") or (

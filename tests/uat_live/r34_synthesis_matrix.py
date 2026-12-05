@@ -28,6 +28,8 @@ DIAGNOSTIC = {'v01': [['Bay C'], ['보라', 'purple', 'violet']], 'v05': [['VP-4
 
 
 def read_dataset(cohort):
+    if cohort == 'continuation':
+        return json.loads((FIXTURES / 'r34_po_continuation_v1.json').read_bytes())
     if cohort == 'fresh':
         return json.loads((FIXTURES / 'r34_synthesis_validation_v1.json').read_bytes())
     source = json.loads((FIXTURES / 'r34_wave1_independent_v1.json').read_bytes())
@@ -65,6 +67,8 @@ async def run(args, dataset, env, ws, paths, adapter, gateway):
     from app.runtime.state import AgentState
     from app.schemas.gateway import GatewayMessage as Message
     from app.workspace.tools import ToolInvocationContext
+    from app.runtime.grounded_synthesis import policy_evidence_features
+    from app.runtime.policy.ag_policy import evidence_strategy
 
     class ComparableClient(AIGatewayClient):
         def __init__(self):
@@ -135,7 +139,8 @@ async def run(args, dataset, env, ws, paths, adapter, gateway):
                   Message(role='tool', name='workspace_retrieve', tool_call_id='synthetic-search', content=json.dumps(tool, ensure_ascii=False))]
                 state = AgentState(run_id='synthetic-' + case['id'], service_id='portable', messages=messages,
                                    tool_call_count=1, reasoning_effort='off', custom_client=client, context_report={})
-                result = await model_node(state, disable_tools=True)
+                selected = evidence_strategy(policy_evidence_features(state)).value if args.adaptive_policy else None
+                result = await model_node(state, disable_tools=True, evidence_strategy_override=selected)
                 answer = result['messages'][-1].content
                 context = state.context_report
                 sent = {row['citation_id']: paths[row['file_id']] for row in payload.get('excerpts', [])}
@@ -167,19 +172,66 @@ async def run(args, dataset, env, ws, paths, adapter, gateway):
     print(json.dumps({'out':str(args.out), 'calls':report['provider_calls'], 'checks':len(report['rows'])}))
 
 
+def ablation(args, dataset, env, workspace, paths, adapter):
+    """Measure each wire transformation independently without consuming Provider calls."""
+    from app.runtime.context import ContextManager
+    from app.runtime.grounded_synthesis import RESPONSE_FORMAT, packet_for, verify_draft
+    from app.schemas.gateway import GatewayMessage as Message
+    from app.workspace.tools import ToolInvocationContext
+
+    manager = ContextManager()
+    rows = []
+    for case in dataset['questions']:
+        args_for_tool = {'workspace_id':workspace, 'query':case['question'], 'top_k':10, 'token_budget':1800}
+        for distilled in (False, True):
+            adapter.assembler.settings.evidence_distillation_enabled = distilled
+            start = time.perf_counter()
+            result = adapter.invoke('workspace_retrieve', args_for_tool, ToolInvocationContext(env.scope))
+            elapsed = (time.perf_counter() - start) * 1000
+            messages = [Message(role='user', content=case['question']),
+                        Message(role='assistant', tool_calls=[{'id':'ablation','function':{
+                            'name':'workspace_retrieve','arguments':json.dumps(args_for_tool,ensure_ascii=False)}}]),
+                        Message(role='tool',tool_call_id='ablation',content=json.dumps(result,ensure_ascii=False))]
+            packet = packet_for(messages, case['question'], inspect_only=True)
+            if packet is None:
+                continue
+            schema_tokens = manager.estimate_tokens(json.dumps(RESPONSE_FORMAT, ensure_ascii=False))
+            valid = {'parts': [], 'abstain': True}
+            invalid = None
+            if packet.passages:
+                citation, phrase = next(iter(packet.passages.items()))
+                quote = phrase[:160].strip()
+                valid = {'parts':[{'answer':quote, 'support':[{'citation_id':citation,'quote':quote}]}], 'abstain':False}
+                invalid = {'parts':[{'answer':quote,'support':[{'citation_id':'unlisted','quote':quote}]}], 'abstain':False}
+            verify_started = time.perf_counter()
+            verdict = verify_draft(json.dumps(valid, ensure_ascii=False), packet)[2]
+            verify_ms = (time.perf_counter() - verify_started) * 1000
+            rejection = verify_draft(json.dumps(invalid, ensure_ascii=False), packet)[2] if invalid else None
+            evidence_paths = {paths.get(item.get('file_id')) for item in result['result'].get('excerpts', [])}
+            rows.append({'id':case['id'], 'distilled':distilled, 'passage_count':len(packet.passages),
+                         'answerable':bool(case['gold']), 'gold_retained':set(case['gold']) <= evidence_paths,
+                         'assembly_ms':round(elapsed,2), 'raw_tool_tokens':manager.estimate_messages_tokens(messages),
+                         'projection_tokens':manager.estimate_messages_tokens(packet.project(messages)),
+                         'structured_tokens_estimate':manager.estimate_messages_tokens(packet.messages(messages)) + schema_tokens,
+                         'repair_tokens_estimate':manager.estimate_messages_tokens(packet.messages(messages,'citation')) + schema_tokens,
+                         'local_verification_ms':round(verify_ms,4), 'control_verdict':verdict, 'invalid_citation_verdict':rejection})
+    args.out.write_text(json.dumps({'cohort':dataset['identity'], 'provider_calls':0, 'rows':rows},indent=2), encoding='utf-8')
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--desktop-state', type=Path, required=True)
     parser.add_argument('--state', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
-    parser.add_argument('--cohort', choices=['diagnostic','fresh','post-holdout'], required=True)
-    parser.add_argument('--mode', choices=['matrix','runtime'], required=True)
+    parser.add_argument('--cohort', choices=['diagnostic','fresh','post-holdout','continuation'], required=True)
+    parser.add_argument('--mode', choices=['matrix','runtime','ablation'], required=True)
     parser.add_argument('--max-calls', type=int, default=32)
     parser.add_argument('--candidate', action='store_true')
+    parser.add_argument('--adaptive-policy', action='store_true')
     parser.add_argument('--negatives-only', action='store_true')
     parser.add_argument('--case', nargs='+', help='Restrict an explicitly reported diagnostic follow-up.')
     args = parser.parse_args()
-    if args.case and args.cohort == 'fresh':
+    if args.case and args.cohort in ('fresh','continuation'):
         parser.error('The independent cohort cannot be subsetted')
     if args.cohort == 'post-holdout' and (not args.case or args.mode != 'runtime'):
         parser.error('A post-holdout regression must name the previously measured diagnostic case')
@@ -195,9 +247,16 @@ def main():
     dataset = read_dataset('fresh' if args.cohort == 'post-holdout' else args.cohort)
     if args.cohort in ('fresh','post-holdout'):
         assert hashlib.sha256(json.dumps(dataset, ensure_ascii=False, sort_keys=True, separators=(',',':')).encode()).hexdigest() == 'dd83e988a743af06492852a9ace332d9c5a41381a5b5173a08004a7b47ff88cc'
+    if args.cohort == 'continuation':
+        assert hashlib.sha256(json.dumps(dataset,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()).hexdigest() == '3343aab62a5e42f4eba7336e99e116e6cd3258e009c276050962839f3993f7dd'
+        if args.mode == 'matrix' or (args.mode == 'runtime' and args.max_calls > dataset['protocol']['provider_calls_remaining']):
+            parser.error('Only two continuation generation calls were approved')
     if args.cohort == 'post-holdout':
         dataset = {**dataset, 'identity': 'r34-synthesis-v1-post-holdout-regression'}
     env, ws, paths, adapter = prepare_index(dataset, args.state, base, token)
+    if args.mode == 'ablation':
+        ablation(args, dataset, env, ws, paths, adapter)
+        return
     asyncio.run(run(args, dataset, env, ws, paths, adapter, {'base_url':base, 'route':'portable', 'token':token,
                                                          'socket_path':str(args.state / 'unused.sock')}))
 

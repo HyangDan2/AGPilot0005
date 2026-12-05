@@ -240,4 +240,5 @@ class ContextAssembler:
             injection_suspected=injection_hits,
             excerpts=excerpts,
             untrusted_data=True,
+            tentative_evidence=bool((search.evidence or {}).get('tentative')),
         )

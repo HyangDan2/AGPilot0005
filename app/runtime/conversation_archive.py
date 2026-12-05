@@ -410,8 +410,11 @@ class ConversationArchive:
         """History for the model before ``turn_message_id`` plus the summary block and a report."""
 
         started = time.perf_counter()
-        stateful = summarize is None and semantic_compaction_enabled()
-        method = STATE_METHOD if stateful else "deterministic"
+        from app.runtime.natural_memory import enabled as natural_memory_enabled
+
+        natural = summarize is None and natural_memory_enabled()
+        stateful = summarize is None and (natural or semantic_compaction_enabled())
+        method = "extractive-natural-v1" if natural else STATE_METHOD if stateful else "deterministic"
         summarize = summarize or (extract_state_summary if stateful else extract_summary)
         with self._lock, self._connect() as conn:
             cid = self._cid(conn, key, create=False)
@@ -472,20 +475,29 @@ class ConversationArchive:
             records = []
             folded_refs = set()
             outdated = {}
-            if stateful and summary:
-                previous = summary["fields"]["records"]
+            current_excerpts = {}
+            if stateful and (summary or natural):
+                previous = summary["fields"]["records"] if summary else []
                 folded_refs = {record["source_ref"] for record in previous}
                 delta = [{"message_id": mid, "server_seq": seq, "role": role, "content": contents[mid]}
                          for mid, seq, role, _, _ in tail]
                 records = update_intelligence_state(previous, delta)
                 if not history:
                     outdated = superseded_excerpts(records)
+                    for record in records:
+                        if record.get('source_text') and record['status'] in ('active', 'pending'):
+                            claim = record['value'] if record['status'] == 'active' else '[unconfirmed revision; current value unchanged]'
+                            current_excerpts.setdefault(record['source_ref'], []).append((record['source_text'], claim))
             related = self._archived_excerpts(
                 conn, cid, query, [row[0] for row in usable if summary and row[1] <= summary["covers_to_seq"] and row[0] not in outdated],
                 budget_tokens=max(0, min(1000, budget_tokens // 12)),
             )
-        messages = [{"role": row[2], "content": hide_superseded(contents[row[0]], outdated.get(row[0], ())),
-                     "message_id": row[0]} for row in tail]
+        messages = []
+        for mid, _, role, _, _ in tail:
+            text = hide_superseded(contents[mid], outdated.get(mid, ()))
+            for source, claim in current_excerpts.get(mid, ()):
+                text = text.replace(source, claim)
+            messages.append({"role": role, "content": text, "message_id": mid})
         block = (render_intelligence_state(records, int(SUMMARY_SHARE * budget_tokens), estimate_tokens,
                                            history=history, source_refs=folded_refs) if stateful
                  else render_summary(summary) if summary else "")
@@ -510,6 +522,9 @@ class ConversationArchive:
             "compaction": compaction, "extra_llm_calls": 0,
             "archive_load_ms": round((time.perf_counter() - started) * 1000, 2),
         }
+        if natural:
+            report['natural_memory'] = {status: sum(record['status'] == status for record in records)
+                                        for status in ('active', 'pending', 'superseded', 'conflict')}
         return {"messages": messages, "summary_block": block, "report": report}
 
     @staticmethod
@@ -628,6 +643,9 @@ def _state_statements(content: str) -> List[str]:
 
 def update_intelligence_state(previous: Iterable[Dict[str, Any]], delta: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Fold user assertions in source order. The caller supplies one conversation lineage."""
+    from app.runtime.natural_memory import enabled, matches_previous, parse_revision
+
+    natural = enabled()
     records = [dict(record) for record in previous]
     seen = {(record["source_ref"], record["value"]) for record in records}
     for message in delta:
@@ -636,6 +654,9 @@ def update_intelligence_state(previous: Iterable[Dict[str, Any]], delta: Iterabl
         for sentence in _state_statements(message["content"]):
             correction = _CORRECTION.match(sentence)
             value = sentence[correction.end():] if correction else sentence
+            revision = parse_revision(value) if natural else None
+            if revision:
+                value = revision.claim
             if (message["message_id"], value) in seen:
                 continue
             kinds = classify(value, "user")
@@ -643,22 +664,30 @@ def update_intelligence_state(previous: Iterable[Dict[str, Any]], delta: Iterabl
                 kinds.insert(0, "decisions")
             if _ADDITIONAL_CONSTRAINT.search(value):
                 kinds.append("constraints")
-            if value.endswith("?") or (not kinds and not _DECLARATIVE.search(value) and not correction):
+            if value.endswith("?") or (not kinds and not _DECLARATIVE.search(value) and not correction and not revision):
                 continue
             # Keep explicit assertions and the existing archive's constraints/decisions. Bare
             # requests and unclassified questions remain available in the original archive.
             substantive = [kind for kind in kinds if kind in ("decisions", "constraints", "facts", "open_items")]
-            if not substantive and not _DECLARATIVE.search(value) and not correction:
+            if not substantive and not _DECLARATIVE.search(value) and not correction and not revision:
                 continue
-            key = _fact_key(value)
+            key = _fact_key(revision.subject if revision else value)
             related = [record for record in records if record["status"] == "active" and record["fact_key"] == key
                        and record["value"] != value]
-            tentative = bool(_UNCONFIRMED.search(value))
+            tentative = bool(_UNCONFIRMED.search(sentence)) or bool(revision and revision.tentative)
             target = _revision_target(related, value, key) if correction and not tentative else None
+            if revision and not tentative:
+                matches = [r for r in related if matches_previous(r.get('asserted_value', r['value']), revision.previous_value)]
+                target = matches[0] if len(matches) == 1 else None
+            seq = message.get('server_seq')
+            if natural and type(seq) is int and any(type(r.get('source_revision')) is int and seq <= r['source_revision'] for r in related):
+                tentative, target = True, None
             kind = substantive[0] if substantive else "facts"
             fact_id = _hash(f'{message["message_id"]}\n{value}')[:20]
             status = "active"
             if tentative:
+                status = "pending"
+            elif revision and target is None:
                 status = "pending"
             elif related and target is None:
                 status = "conflict"
@@ -673,6 +702,8 @@ def update_intelligence_state(previous: Iterable[Dict[str, Any]], delta: Iterabl
                             "importance": "critical" if kind in ("decisions", "constraints") else "normal",
                             "confidence": "explicit_revision" if target else "extractive",
                             "status": status, "supersedes_id": target["fact_id"] if target else None})
+            if revision:
+                records[-1].update(source_text=sentence, asserted_value=revision.current_value)
             seen.add((message["message_id"], value))
     return records
 
@@ -711,7 +742,7 @@ def superseded_excerpts(records: Iterable[Dict[str, Any]]) -> Dict[str, List[str
     outdated: Dict[str, List[str]] = {}
     for record in records:
         if record["status"] == "superseded":
-            outdated.setdefault(record["source_ref"], []).append(record["value"])
+            outdated.setdefault(record["source_ref"], []).append(record.get("source_text", record["value"]))
     return outdated
 
 
