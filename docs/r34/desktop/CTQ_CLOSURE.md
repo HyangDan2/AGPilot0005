@@ -86,3 +86,17 @@ C1 Grounding은 C0의 3/4 정답과 4/4 인용을 유지하고 유보를 2/4에�
 - Pi/Nano, Private Frozen Benchmark 및 Blind A/B, 운영 Route·Nginx·SSO, 운영 Background 정책과 최종 Release Acceptance는 운영 단계 항목이다. Main merge와 운영 배포 권한은 부여되지 않았다.
 
 Research-Hub JSON과 원본 측정치는 Desktop `evidence/`에 보존한다. 결과 파일 SHA-256은 구조화 Export에서 확인할 수 있다.
+
+## CTQ-05 Planner 추가 지표
+
+| 지표 | 기존 LLM Planner | 통합 후보 | 판정 |
+| --- | --- | --- | --- |
+| Capability·의존성 계획 적합 | 59/60 | 36/60 | FAIL |
+| 필수 의존성 | 16/16 | 15/16 | FAIL |
+| Capability 정밀도 | 60/61 | 45/47 | 표본 기준 ≥90%. 전체 CTQ-05 판정에는 추가 증거 필요 |
+| Goal 및 Critical Requirement Coverage / 실제 Plan Executability | 별도 60개 종단 실행 미측정 | 동일 | NOT TESTED |
+| 시맨틱 Replanning | 기존 통제 회귀 4/4 | 실제 Planner 및 통제 Read 복구 0/1 | FAIL |
+| Completion Accuracy | 소규모 통제 비교에서 불완전 결과 완료 처리 | P4가 불완전 fixture 1/1을 차단 | 전체 범위 NOT TESTED |
+| Unnecessary Action Rate | 제안 단계의 초과 Capability 별도 측정 | 실제 불필요 호출율 미측정 | NOT TESTED |
+
+C0 권고 및 출시 차단 상태를 유지한다. [동일 평가군과 측정 범위](PLANNER_BENCHMARK.md)
