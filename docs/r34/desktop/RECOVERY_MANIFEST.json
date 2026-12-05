@@ -108,7 +108,7 @@
     "work_order": "WO-R34-ORCHESTRATION-COMPLETION Rev.2.0",
     "base_sha": "285a3ed013b35896f6d13e32156ad89dfd11f477",
     "code_sha": "5f4f7d6fbb86a614af24796597adca4e2bfde1d9",
-    "documentation_sha": "58802de4d2c6063464acd7fe345daeb0b60f48fb",
+    "documentation_sha": "ed4a0701caf33fd637770a0755bf391658b0e3cb",
     "research_exporter_sha": "e7f13733f5bc89b3931afac7482916a7a21e80c9",
     "report": "ORCHESTRATION_COMPLETION.md",
     "local_research_export": "evidence/r34-orchestration-completion-scorecard.json",
