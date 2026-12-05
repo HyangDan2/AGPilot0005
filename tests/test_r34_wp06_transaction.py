@@ -2,12 +2,19 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import io
+import json
+from types import SimpleNamespace
 
 import pytest
 
 from app.verification import integrity
+from app.runtime.recovery import screen, workspace_target
+from app.schemas.agent import ToolExecutionTrace
+from app.schemas.gateway import ToolCall
 from app.workspace.contracts import WorkspaceWriteRequest
+from app.workspace.manager import WorkspaceFailure
 
 from tests.test_r2_workspace_am01_folder import Scope, env  # noqa: F401 (fixture)
 from tests.test_r33_wp06_verification import capture_ok, judge_with, service
@@ -115,6 +122,81 @@ def test_a_concurrent_user_edit_is_never_overwritten(md):
     assert result["transaction"]["state"] == "human_review" and result["stop_reason"] == "commit_conflict"
     assert result["verdict"] == "UNVERIFIED"
     assert md.manager.read_file(md.ws, md.file_id, md.scope).bytes.decode() == ORIGINAL + "사용자 편집\n"
+
+
+def test_two_commits_for_the_same_canonical_revision_publish_only_one(md):
+    def commit(text):
+        try:
+            return md.manager.commit_verified_bytes(md.ws, md.file_id, md.scope, text.encode(),
+                expected_revision=1, expected_hash=md.live_hash, expected_path='reports/w.md')
+        except WorkspaceFailure as exc:
+            assert exc.error.code in ('revision_conflict', 'content_conflict')
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(commit, (FIXED, FIXED + 'Concurrent alternative\n')))
+    winner, = [result for result in results if result is not None]
+    live = md.manager.read_file(md.ws, md.file_id, md.scope)
+    assert live.revision == 2 and live.content_hash == winner.content_hash
+    assert md.manager.read_file(md.ws, md.file_id, md.scope, revision=1).bytes.decode() == ORIGINAL
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failure', ['timeout', 'cancelled'])
+async def test_verification_interruption_preserves_canonical_file(md, failure):
+    rendering = asyncio.Event()
+
+    async def capture(*_args):
+        rendering.set()
+        if failure == 'timeout':
+            raise asyncio.TimeoutError
+        await asyncio.Event().wait()
+
+    svc = service(md, capture=capture)
+    record = svc.create(md.scope, workspace_id=md.ws, file_id=md.file_id, auto_correct=True)
+    task = asyncio.create_task(svc.run(record, md.scope))
+    await rendering.wait()
+    if failure == 'cancelled':
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        await task
+    stored = service(md).load(record['run_id'], md.scope)
+    assert stored['verdict'] == 'UNVERIFIED' and stored['stop_reason'] == failure
+    assert md.manager.get_file_metadata(md.ws, md.file_id, md.scope).content_hash == md.live_hash
+
+
+def test_restart_exposes_interrupted_commit_without_replaying_it(md):
+    svc = service(md)
+    record = svc.create(md.scope, workspace_id=md.ws, file_id=md.file_id)
+    record['transaction']['state'] = 'committing'
+    record['verdict'] = 'GO'
+    svc._save(record)
+    stored = service(md).load(record['run_id'], md.scope)
+    assert stored['verdict'] == 'UNVERIFIED' and stored['transaction']['reason'] == 'commit_outcome_unknown'
+    assert md.manager.get_file_metadata(md.ws, md.file_id, md.scope).content_hash == md.live_hash
+
+
+def test_ambiguous_write_keeps_identity_across_rename_and_batch_aliases(md, monkeypatch):
+    monkeypatch.setattr('app.workspace.runtime.get_runtime', lambda: SimpleNamespace(manager=md.manager))
+    args = {'workspace_id': md.ws, 'path': 'reports/w.md'}
+    trace = ToolExecutionTrace(step=1, tool_name='workspace_patch_file', tool_call_id='old', arguments=args,
+                               status='failed', error_code='tool_timeout')
+    trace._workspace_target = workspace_target(args, md.scope)
+    assert trace._workspace_target == (md.ws, md.file_id)
+    md.manager.rename_file(md.ws, md.file_id, md.scope, 'renamed.md')
+
+    def call(mid, locator):
+        return ToolCall(id=mid, function={'name': 'workspace_patch_file', 'arguments': json.dumps({
+            'workspace_id': md.ws, **locator,
+        })})
+
+    calls = [call('by-file', {'file_id': md.file_id}), call('by-path', {'path': 'reports/renamed.md'})]
+    execute, refused = screen([trace], calls, scope=md.scope)
+    assert not execute and [reason['code'] for reason in refused] == ['write_outcome_unconfirmed'] * 2
+    execute, refused = screen([], calls, scope=md.scope)
+    assert execute == calls[:1] and refused[0]['code'] == 'duplicate_batch_write'
 
 
 def test_truncated_page_coverage_turns_a_visual_pass_into_unverified(md):
