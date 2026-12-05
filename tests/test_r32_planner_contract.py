@@ -131,6 +131,46 @@ def test_verified_call_budget_reserves_only_the_requested_output(monkeypatch):
     assert limit == 12_000 and output < 16_384
 
 
+def test_semantic_replan_dispatches_validated_read_only_replacement(monkeypatch):
+    from app.workflow import ExecutionContext, Planner, UnifiedToolRegistry, UnifiedToolSpec, WorkflowRunRequest, WorkflowRuntime
+    from app.workflow.office_adapter import OfficeAdapterError
+
+    monkeypatch.setenv('AGCORE_R34_SEMANTIC_PLANNER', 'true')
+    monkeypatch.setenv('AGCORE_R34_SEMANTIC_REPLAN', 'true')
+    monkeypatch.delenv('AGCORE_R34_SEMANTIC_GOAL', raising=False)
+    observed = []
+
+    async def primary():
+        observed.append('primary')
+        raise OfficeAdapterError('file_not_found')
+
+    async def mirror():
+        observed.append('mirror')
+        return {'permit': 'KJ-78'}
+
+    registry = UnifiedToolRegistry()
+    for name, callback in [('primary', primary), ('mirror', mirror)]:
+        registry.register(UnifiedToolSpec(namespace='qa', name=name, capability=f'qa.{name}', side_effect='read'),
+                          handler=callback)
+
+    class ReplacementGateway(Gateway):
+        async def complete(self, **kwargs):
+            self.calls.append(kwargs)
+            step_id, capability = ('new-step', 'qa.mirror') if len(self.calls) > 1 else ('initial', 'qa.primary')
+            return Reply(json.dumps({'semantic': {'intent': 'workflow', 'objective': 'Read the permit',
+                'criteria': [{'requirement': 'Read the permit', 'step_ids': [step_id]}]},
+                'steps': [{'step_id': step_id, 'capability': capability}]}))
+
+    gateway = ReplacementGateway()
+    runtime = WorkflowRuntime(registry=registry, planner=Planner(llm=LLMPlannerAdapter(gateway, registry=registry)))
+    result = asyncio.run(runtime.start(
+        WorkflowRunRequest(query='Read the permit', capabilities=['qa.primary', 'qa.mirror']),
+        ExecutionContext(tenant_id='qa', owner_id='qa', service_id='qa'),
+    ))
+    assert result.status == 'completed' and observed == ['primary', 'mirror']
+    assert len(gateway.calls) == len(result.trajectory['replans']) + 1 == 2
+
+
 class ScriptedGateway(Gateway):
     def __init__(self, plan):
         super().__init__()
