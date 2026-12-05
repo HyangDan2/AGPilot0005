@@ -66,6 +66,32 @@ def test_go_on_the_staged_copy_commits_atomically_as_a_new_revision(md):
     live = md.manager.read_file(md.ws, md.file_id, md.scope)
     assert live.bytes.decode() == FIXED and live.revision == 2
     assert md.manager.read_file(md.ws, md.file_id, md.scope, revision=1).bytes.decode() == ORIGINAL
+    assert live.content_hash == result['transaction']['verified_candidate']['content_hash']
+
+
+@pytest.mark.parametrize('target', ['staged_bytes', 'staged_revision', 'canonical_revision'])
+def test_verified_identity_cannot_change_before_commit(md, target):
+    staged = {}
+
+    async def corrector(task, scope):
+        staged.update(task)
+        md.manager.write_file(md.ws, scope, WorkspaceWriteRequest(path=task['path'], content=FIXED))
+        return {'run_id': 'correction'}
+
+    def verdict(content):
+        if content.decode() == ORIGINAL:
+            return 'fail'
+        path = 'reports/w.md' if target == 'canonical_revision' else staged['path']
+        replacement = {'canonical_revision': ORIGINAL, 'staged_revision': FIXED, 'staged_bytes': FIXED + '\nchanged'}[target]
+        md.manager.write_file(md.ws, md.scope, WorkspaceWriteRequest(path=path, content=replacement))
+        return 'pass'
+
+    svc = service(md, capture=capture_ok(pages=1, checks=MD_CHECKS), judge=judge_with(verdict), corrector=corrector)
+    record = svc.create(md.scope, workspace_id=md.ws, file_id=md.file_id, requirements='계획 절이 있을 것', auto_correct=True)
+    result = asyncio.run(svc.run(record, md.scope))
+    assert result['verdict'] == 'UNVERIFIED' and result['transaction']['state'] == 'human_review'
+    live = md.manager.read_file(md.ws, md.file_id, md.scope)
+    assert live.bytes.decode() == ORIGINAL and live.revision == (2 if target == 'canonical_revision' else 1)
 
 
 def test_a_concurrent_user_edit_is_never_overwritten(md):

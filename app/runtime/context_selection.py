@@ -6,6 +6,7 @@ from typing import Callable
 
 from app.schemas.gateway import GatewayMessage
 from app.workspace.textutil import evidence_coverage, evidence_terms
+from app.runtime.conversation_archive import _sentences, is_critical
 
 
 @dataclass(frozen=True)
@@ -22,6 +23,11 @@ def select_context(messages: list[GatewayMessage], budget: int, count: Callable[
     costs = [count(message) for message in messages]
     last_user = next((i for i in range(len(messages)-1,-1,-1) if messages[i].role=='user'),len(messages))
     mandatory = {i for i,m in enumerate(messages) if m.role=='system' or i>=last_user}
+    if any(m.role == 'user' and any(is_critical(sentence) for sentence in _sentences(m.content or ''))
+           for m in messages[:last_user]):
+        # Let the existing context compactor carry source and revision state forward.
+        total = sum(costs)
+        return ContextSelection(messages, total, sum(costs[i] for i in mandatory), 0)
     must = sum(costs[i] for i in mandatory)
     total = sum(costs)
     if total<=budget or must>budget:

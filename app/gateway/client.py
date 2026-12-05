@@ -90,12 +90,16 @@ class AIGatewayClient:
         token: Optional[str] = None,
         route: Optional[str] = None,
         mock_mode: bool = False,
+        require_real: bool = False,
     ):
+        if mock_mode and require_real:
+            raise ValueError('real_model_required')
         self.base_url = (base_url or settings.GATEWAY_URL).rstrip("/")
         self.socket_path = socket_path or settings.GATEWAY_SOCKET
         self.route = route or settings.GATEWAY_ROUTE
         self.token = token or settings.GATEWAY_TOKEN
         self.mock_mode = mock_mode
+        self.require_real = require_real
 
     def _get_transport(self) -> Optional[httpx.AsyncHTTPTransport]:
         if os.path.exists(self.socket_path):
@@ -136,7 +140,8 @@ class AIGatewayClient:
         """
         if self.mock_mode:
             result = await self._mock_completion(messages, tools, on_content_delta)
-            return ModelReply(content=result[0], tool_calls=result[1], finish_reason=result[2]) if _structured else result
+            return ModelReply(content=result[0], tool_calls=result[1], finish_reason=result[2],
+                              provider_id='mock', model_label='mock-gateway') if _structured else result
 
         if not self.route:
             raise GatewayRouteNotConfigured()
@@ -171,12 +176,13 @@ class AIGatewayClient:
                     return await self._stream_request(client, url, req_body, on_content_delta, codec, on_reasoning_delta, _structured, on_model_label)
                 else:
                     return await self._unary_request(client, url, req_body, codec, structured=_structured, on_reasoning_delta=on_reasoning_delta, on_model_label=on_model_label)
-        except (httpx.ConnectError, httpx.TimeoutException, httpx.HTTPStatusError, httpx.HTTPError, OSError) as e:
-            if not self.mock_mode and not settings.ALLOW_MOCK_FALLBACK:
+        except (httpx.HTTPError, OSError) as exc:
+            if self.require_real or not settings.ALLOW_MOCK_FALLBACK or isinstance(exc, httpx.HTTPStatusError):
                 raise
             # Fallback to simulated execution if mock mode or explicitly allowed in local dev/test environment
             result = await self._mock_completion(messages, tools, on_content_delta)
-            return ModelReply(content=result[0], tool_calls=result[1], finish_reason=result[2]) if _structured else result
+            return ModelReply(content=result[0], tool_calls=result[1], finish_reason=result[2],
+                              provider_id='mock', model_label='mock-gateway') if _structured else result
 
     async def complete(self, **kwargs) -> ModelReply:
         """Typed nonstreaming port; legacy execute tuple contract stays compatible."""

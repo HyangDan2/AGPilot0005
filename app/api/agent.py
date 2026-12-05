@@ -21,6 +21,7 @@ from app.schemas.agent import AgentRunRequest, AgentRunResponse
 from app.tools.registry import registry
 from app.runtime.tasks.bootstrap import services
 from app.tracing.store import get_trajectory_logger
+import hashlib
 import json
 import re
 import time
@@ -61,6 +62,7 @@ async def _create_workflow_run(req: AgentRunRequest, scope):
         raise HTTPException(403, exc.code) from exc
     except WorkflowRuntimeError as exc:
         raise HTTPException(exc.http_status, exc.code) from exc
+    await _bind_conversation_execution(req, result.run_id)
     status = AGENT_STATUS_MAP.get(result.status, "running")
     coverage = dict(getattr(result, "evidence_coverage", {}) or {})
     partial = bool(getattr(result, "partial", False))
@@ -128,7 +130,11 @@ async def _apply_conversation_sync(req: AgentRunRequest, scope) -> Optional[JSON
     store = ca.archive()
     sync = req.sync.model_dump()
     try:
-        result = await run_in_threadpool(store.sync_turn, key, sync, req.message)
+        payload = req.model_dump(mode='json', exclude={'sync', 'history', 'stream'})
+        payload['assistant_message_id'] = req.sync.assistant_message_id
+        request_hash = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False,
+                                                 separators=(',', ':')).encode('utf-8')).hexdigest()
+        result = await run_in_threadpool(store.sync_turn, key, sync, req.message, request_hash=request_hash)
     except ca.SyncError as exc:
         raise HTTPException(exc.status, exc.detail) from exc
     if req.sync.migration_complete:
@@ -138,9 +144,22 @@ async def _apply_conversation_sync(req: AgentRunRequest, scope) -> Optional[JSON
         return JSONResponse({"replayed": True, "conversation": {"user_message_id": result["message_id"],
                              "branch_id": result["branch_id"], **{k: assistant[k] for k in ("message_id", "server_seq")}},
                              "answer": assistant["content"]})
+    if result['replayed']:
+        if result.get('run_id'):
+            return JSONResponse({'replayed': True, 'run_id': result['run_id'], 'status': 'existing_run'}, status_code=202)
+        # A process may have ended after dispatch, before the run ID was recorded.
+        raise HTTPException(409, {'code': 'execution_outcome_unknown', 'message_id': result['message_id']})
     req._archive_ref = {"key": list(key), "branch_id": result["branch_id"], "message_id": result["message_id"],
                         "assistant_message_id": req.sync.assistant_message_id}
     return None
+
+
+async def _bind_conversation_execution(req: AgentRunRequest, run_id: str) -> None:
+    ref = req._archive_ref
+    if ref is not None:
+        from app.runtime import conversation_archive as ca
+
+        await run_in_threadpool(ca.archive().bind_execution, ref['key'], ref['branch_id'], ref['message_id'], run_id)
 
 
 @router.post("/runs")
@@ -242,6 +261,7 @@ async def create_agent_run(req: AgentRunRequest, request: Request):
             current_run_conversation_id.reset(conversation_token)
             current_execution_scope.reset(tok)
         run_id = 'run-' + job['job_id'][4:]
+        await _bind_conversation_execution(req, run_id)
         if req.stream:
             async def deferred():
                 yield 'event: run.started\ndata: ' + json.dumps({'run_id': run_id, 'executor': 'document'}) + '\n\n'
@@ -293,6 +313,7 @@ async def create_agent_run(req: AgentRunRequest, request: Request):
         if str(exc) == "active_run_limit_exceeded":
             raise HTTPException(status_code=429, detail="active_run_limit_exceeded") from exc
         raise
+    await _bind_conversation_execution(req, session.state.run_id)
     await runner.start_run(session)
     
     if req.stream:

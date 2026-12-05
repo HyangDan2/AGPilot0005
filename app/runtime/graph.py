@@ -1,4 +1,5 @@
 """Shared Model and Tool Execution Nodes for AGCore LangGraph R1 Runtime."""
+import asyncio
 import json
 import os
 from typing import Any, Dict, Optional
@@ -230,6 +231,7 @@ async def model_node(
         budget_tokens=effective_input_budget,
         route=calibration_key,
         focus=focus,
+        preserve_mandatory=True,
     )
     if public_grounding:
         max_body_chars = max(1200, int((route_budget.input_budget_tokens if has_contract else context_manager.budget_tokens) * 2))
@@ -445,6 +447,7 @@ async def model_node(
             original_system = [m for m in pruned_msgs if m.role == 'system' and m._conversation_state_records is None]
             candidate, retry_report = context_manager.compact_with_report(
                 pruned_msgs, budget_tokens=retry_budget, route=calibration_key, force_ratio=0.72, focus=focus,
+                preserve_mandatory=True,
             )
             # Critical caller instructions and the current request cannot be clipped for a retry.
             if [m for m in candidate if m.role == 'system' and m._conversation_state_records is None] != original_system or (
@@ -589,8 +592,11 @@ async def tool_node(
     workspace_token = current_run_workspace_binding.set(state.workspace_binding)
     # WO-UAT-01 WP-05: no identical retry of a failed call, no detour around a denial.
     from app.runtime.recovery import screen as _screen_calls
-    calls, refused_calls = _screen_calls(state.traces, calls)
+    identities = {}
     try:
+        calls, refused_calls = await asyncio.to_thread(
+            _screen_calls, state.traces, calls, scope=state.execution_scope, identities=identities,
+        )
         results = await dispatcher.execute_batch(
             calls=calls,
             step=state.step_count,
@@ -611,6 +617,7 @@ async def tool_node(
         document_owner_id.reset(owner_token)
     
     for res in results:
+        res.trace._workspace_target = identities.get(res.trace.tool_call_id)
         new_traces.append(res.trace)
         if tracker is not None:
             try:

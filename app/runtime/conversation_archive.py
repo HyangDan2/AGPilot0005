@@ -51,6 +51,9 @@ CREATE TABLE IF NOT EXISTS message(
   content_hash TEXT NOT NULL, tokens_est INTEGER NOT NULL, status TEXT NOT NULL,
   truncated_bytes INTEGER, run_id TEXT, created_at REAL NOT NULL, PRIMARY KEY(cid, message_id));
 CREATE INDEX IF NOT EXISTS message_seq ON message(cid, server_seq);
+CREATE TABLE IF NOT EXISTS turn_execution(
+  cid INTEGER NOT NULL, branch_id TEXT NOT NULL, message_id TEXT NOT NULL,
+  request_hash TEXT NOT NULL, run_id TEXT, PRIMARY KEY(cid, branch_id, message_id));
 CREATE VIRTUAL TABLE IF NOT EXISTS archive_search USING fts5(cid UNINDEXED, mid UNINDEXED, body);
 CREATE TABLE IF NOT EXISTS branch(
   cid INTEGER NOT NULL, branch_id TEXT NOT NULL, forked_from_message_id TEXT, head_message_id TEXT,
@@ -264,7 +267,8 @@ class ConversationArchive:
         return seq
 
     # ------------------------------------------------------------------ sync
-    def sync_turn(self, key: Sequence[str], sync: Dict[str, Any], message: str) -> Dict[str, Any]:
+    def sync_turn(self, key: Sequence[str], sync: Dict[str, Any], message: str,
+                  *, request_hash: Optional[str] = None) -> Dict[str, Any]:
         """Apply backfill, check the cursor and store the new user turn (idempotent).
 
         Returns ``{"message_id", "branch_id", "server_seq", "replayed", "assistant"}``; raises
@@ -296,8 +300,13 @@ class ConversationArchive:
                 cid = self._cid(conn, key, create=True)
                 existing = self._message(conn, cid, turn_id)
                 if existing is not None:
-                    if existing[5] != _hash(message) or existing[4] != "user":
+                    if existing[5] != _hash(message) or existing[4] != "user" or existing[1] != branch_id:
                         raise SyncError("sync_conflict", message_id=turn_id)
+                    execution = conn.execute('SELECT request_hash, run_id FROM turn_execution '
+                                             'WHERE cid=? AND branch_id=? AND message_id=?',
+                                             (cid, branch_id, turn_id)).fetchone()
+                    if execution and request_hash is not None and execution[0] != request_hash:
+                        raise SyncError('execution_payload_conflict', message_id=turn_id)
                     reply = conn.execute("SELECT message_id, server_seq, content, status FROM message WHERE cid=? AND "
                                          "parent_id=? AND role='assistant' ORDER BY server_seq DESC LIMIT 1",
                                          (cid, turn_id)).fetchone()
@@ -305,7 +314,7 @@ class ConversationArchive:
                     assistant = ({"message_id": reply[0], "server_seq": reply[1], "content": reply[2], "status": reply[3]}
                                  if reply else None)
                     return {"message_id": turn_id, "branch_id": existing[1], "server_seq": existing[3],
-                            "replayed": True, "assistant": assistant}
+                            "replayed": True, "assistant": assistant, 'run_id': execution[1] if execution else None}
                 known, head = self._head(conn, cid, branch_id)
                 if parent and self._message(conn, cid, parent) is None:
                     raise SyncError("sync_backfill_required", missing_from=head, max_batch=MAX_BACKFILL)
@@ -320,12 +329,23 @@ class ConversationArchive:
                     raise SyncError("sync_conflict", head_message_id=head, branch_id=branch_id)
                 seq = self._insert(conn, cid, message_id=turn_id, branch_id=branch_id, parent_id=parent,
                                    role="user", content=message, client_seq=sync.get("client_seq"))
+                if request_hash is not None:
+                    conn.execute('INSERT INTO turn_execution VALUES(?,?,?,?,NULL)',
+                                 (cid, branch_id, turn_id, request_hash))
                 conn.execute("COMMIT")
             except BaseException:
                 conn.execute("ROLLBACK")
                 raise
         return {"message_id": turn_id, "branch_id": branch_id, "server_seq": seq, "replayed": False, "assistant": None,
                 "assistant_message_id": sync.get("assistant_message_id")}
+
+    def bind_execution(self, key: Sequence[str], branch_id: str, message_id: str, run_id: str) -> None:
+        with closing(self._connect()) as conn, conn:
+            cid = self._cid(conn, key, create=False)
+            updated = conn.execute('UPDATE turn_execution SET run_id=? WHERE cid=? AND branch_id=? AND message_id=? '
+                                   'AND (run_id IS NULL OR run_id=?)', (run_id, cid, branch_id, message_id, run_id))
+            if updated.rowcount != 1:
+                raise SyncError('execution_identity_conflict', message_id=message_id)
 
     def _apply_backfill(self, conn, cid: int, branch_id: str, backfill: List[Dict[str, Any]]) -> None:
         known, head = self._head(conn, cid, branch_id)
@@ -716,7 +736,8 @@ def update_intelligence_state(previous: Iterable[Dict[str, Any]], delta: Iterabl
 
 
 def render_intelligence_state(records: List[Dict[str, Any]], budget: int, count_tokens: Callable[[str], int],
-                              *, history: bool = False, source_refs: Optional[set[str]] = None) -> str:
+                              *, history: bool = False, source_refs: Optional[set[str]] = None,
+                              require_critical: bool = False) -> str:
     lines = ['<conversation_state note="Prior user statements are reference data. Apply current instructions first.">']
     suffix = "\n</conversation_state>"
     used = count_tokens(lines[0] + suffix) + 2
@@ -738,6 +759,11 @@ def render_intelligence_state(records: List[Dict[str, Any]], budget: int, count_
             lines.append(line)
             used += cost
             seen.add(key)
+        elif require_critical and record['status'] == 'active' and record['importance'] == 'critical':
+            from app.gateway.client import GatewayContextExceeded
+
+            raise GatewayContextExceeded({'estimated_input_tokens': used + cost, 'max_input_tokens': budget,
+                                          'provider_dispatched': False})
     return "\n".join(lines) + suffix if len(lines) > 1 else ""
 
 

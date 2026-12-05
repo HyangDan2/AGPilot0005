@@ -679,8 +679,21 @@ class WorkspaceStore:
             return cursor.rowcount > 0
 
     # -- revisions ----------------------------------------------------------------
-    def add_revision(self, record: Dict[str, Any]) -> None:
+    def add_revision(self, record: Dict[str, Any], *, replaces: Optional[Dict[str, Any]] = None,
+                     file_fields: Optional[Dict[str, Any]] = None) -> None:
         with self.write() as conn:
+            if replaces is not None and file_fields is not None:
+                columns = ', '.join(f'{key}=:{key}' for key in file_fields)
+                updated = conn.execute(
+                    f'UPDATE workspace_file SET {columns} WHERE workspace_id=:workspace_id AND file_id=:file_id '
+                    'AND deleted_at IS NULL AND revision=:prior_revision AND content_hash=:prior_hash '
+                    'AND name=:prior_name AND parent_id IS :prior_parent',
+                    {**file_fields, 'workspace_id': record['workspace_id'], 'file_id': record['file_id'],
+                     'prior_revision': replaces['revision'], 'prior_hash': replaces['content_hash'],
+                     'prior_name': replaces['name'], 'prior_parent': replaces['parent_id']},
+                )
+                if updated.rowcount != 1:
+                    raise sqlite3.IntegrityError('canonical revision changed')
             conn.execute(
                 """INSERT INTO workspace_file_revision(file_id, workspace_id, revision, content_hash, size_bytes,
                         blob_key, parser_version, created_at)

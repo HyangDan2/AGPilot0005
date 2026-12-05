@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import closing
+from email.utils import parsedate_to_datetime
 import hashlib
 import json
 import logging
 import os
 import re
+import sqlite3
 import time
 from uuid import uuid4
 
@@ -76,8 +78,12 @@ def validated_records(previous: list, proposals, source: str, source_ref: str, s
         if head is None and not previous_id:
             head = next((r for r in reversed(records) if r['status']=='active'
                          and normalized(r['entity'])==normalized(entity) and normalized(r['attribute'])==normalized(attribute)), None)
-        if head and normalized(head['attribute']) != normalized(attribute):
-            continue
+        if head and (normalized(head['attribute']) != normalized(attribute) or normalized(head['entity']) != normalized(entity)):
+            head = None
+            operation = 'uncertain'
+        if head and operation in ('revise', 'forget') and normalized(head['entity']) not in normalized(quote):
+            head = None
+            operation = 'uncertain'
         if head and head['source_revision'] >= seq:
             continue
         if head and normalized(value)==normalized(head['value']) and operation != 'forget':
@@ -140,13 +146,19 @@ def claim(archive):
         return None
     with closing(archive._connect()) as conn, conn:
         conn.execute('BEGIN IMMEDIATE')
+        now = time.time()
+        blocked = conn.execute("SELECT 1 FROM semantic_memory_job j JOIN conversation c ON c.cid=j.cid "
+            "WHERE c.tenant_id=? AND c.owner_id=? AND c.service_id=? AND j.lease_until>? "
+            "AND j.error IN ('retry:rate_limited','rate_limited') LIMIT 1", (*scope, now)).fetchone()
+        if blocked:
+            return None
         row=conn.execute('SELECT j.cid,j.branch_id,j.workspace,j.source_ref,j.source_seq,j.created_at,m.content FROM semantic_memory_job j '
             'JOIN conversation c ON c.cid=j.cid JOIN message m ON m.cid=j.cid AND m.message_id=j.source_ref '
-            'WHERE c.tenant_id=? AND c.owner_id=? AND c.service_id=? AND (j.status=\'pending\' OR '
+            'WHERE c.tenant_id=? AND c.owner_id=? AND c.service_id=? AND ((j.status=\'pending\' AND COALESCE(j.lease_until,0)<=?) OR '
             '(j.status=\'running\' AND j.lease_until<?)) AND NOT EXISTS (SELECT 1 FROM semantic_memory_job prev '
             'WHERE prev.cid=j.cid AND prev.branch_id=j.branch_id AND prev.workspace=j.workspace '
             'AND prev.source_seq<j.source_seq AND prev.status IN (\'pending\',\'running\')) ORDER BY j.created_at,j.source_seq LIMIT 1',
-            (*scope,time.time())).fetchone()
+            (*scope,now,now)).fetchone()
         if not row:
             return None
         cid,branch,workspace,mid,seq,created,source=row
@@ -156,11 +168,11 @@ def claim(archive):
         return (cid,branch,workspace,mid,seq,created,source,lease,_snapshot(conn,cid,branch,workspace)[1])
 
 
-def commit(archive, job, claims, usage=None, error=None):
+def commit(archive, job, claims, usage=None, error=None, *, retry_after=None):
     cid,branch,workspace,mid,seq,created,source,lease,_=job
     with closing(archive._connect()) as conn, conn:
         conn.execute('BEGIN IMMEDIATE')
-        match=conn.execute('SELECT lease FROM semantic_memory_job WHERE cid=? AND branch_id=? AND workspace=? AND source_ref=?',
+        match=conn.execute('SELECT lease,error FROM semantic_memory_job WHERE cid=? AND branch_id=? AND workspace=? AND source_ref=?',
                            (cid,branch,workspace,mid)).fetchone()
         if not match or match[0] != lease:
             return False
@@ -172,9 +184,12 @@ def commit(archive, job, claims, usage=None, error=None):
             conn.execute('INSERT INTO summary VALUES(?,?,?,?,?,?,?,?,?,?)',
                          (cid,branch,revision,seq,seq,mid,json.dumps({'records':records},ensure_ascii=False),
                           method(workspace),hashlib.sha256(source.encode()).hexdigest(),time.time()))
-        conn.execute('UPDATE semantic_memory_job SET status=?,lease=NULL,finished_at=?,usage_json=?,error=? '
+        retry = retry_after is not None and not (match[1] or '').startswith('retry:')
+        status = 'pending' if retry else 'failed' if error else 'complete'
+        conn.execute('UPDATE semantic_memory_job SET status=?,lease=NULL,lease_until=?,finished_at=?,usage_json=?,error=? '
                      'WHERE cid=? AND branch_id=? AND workspace=? AND source_ref=?',
-                     ('failed' if error else 'complete',time.time(),json.dumps(usage or {}),error,cid,branch,workspace,mid))
+                     (status,retry_after,None if retry else time.time(),json.dumps(usage or {}),
+                      f'retry:{error}' if retry else error,cid,branch,workspace,mid))
         return True
 
 
@@ -187,14 +202,17 @@ def read_context(archive, key, branch, workspace, turn_message_id, query, *, bud
         cid=archive._cid(conn,key,create=False)
         if not cid:
             return ''
-        if conn.execute("SELECT 1 FROM semantic_memory_job WHERE cid=? AND branch_id=? AND workspace=? AND status IN ('pending','running') LIMIT 1",
-                        (cid,branch,workspace or '')).fetchone():
-            return ''  # newest verbatim user statements remain available while a revision is pending
         timeline=archive.lineage(conn,cid,turn_message_id)
         if not timeline:
             return ''
         _,records=_snapshot(conn,cid,branch,workspace or '',timeline[-1][1])
         lineage={row[0] for row in timeline}
+        unresolved = conn.execute("SELECT source_ref FROM semantic_memory_job WHERE cid=? AND branch_id=? AND workspace=? "
+                                  "AND status IN ('pending','running','failed')", (cid,branch,workspace or ''))
+        if any(row[0] in lineage for row in unresolved) or any(
+            row['status'] in ('pending', 'conflict') and row['source_ref'] in lineage for row in records
+        ):
+            return ''  # The current user turn and original archive provide the authoritative context.
     historical=asks_for_history(query)
     terms=evidence_terms(query)
     history_states={'active','superseded'} if historical else {'active'}
@@ -206,6 +224,18 @@ def read_context(archive, key, branch, workspace, turn_message_id, query, *, bud
         if estimate_tokens('\n'.join([*lines,text,'</semantic_memory>']))<=budget:
             lines.append(text)
     return '\n'.join([*lines,'</semantic_memory>']) if len(lines)>1 else ''
+
+
+def retry_deadline(header: str | None, *, now: float) -> float:
+    if header:
+        try:
+            return now + max(1, int(header))
+        except ValueError:
+            try:
+                return max(now + 1, parsedate_to_datetime(header).timestamp())
+            except (ValueError, TypeError, OverflowError):
+                pass
+    return now + 60
 
 
 async def process_one(archive, client):
@@ -224,10 +254,16 @@ async def process_one(archive, client):
         return await asyncio.to_thread(commit,archive,job,claims,usage)
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code==429:
-            await asyncio.to_thread(commit,archive,job,[],None,'rate_limited')
+            deadline = retry_deadline(exc.response.headers.get('Retry-After'), now=time.time())
+            await asyncio.to_thread(commit,archive,job,[],None,'rate_limited',retry_after=deadline)
             raise
+        LOG.warning('semantic_memory_provider_error status=%s', exc.response.status_code)
         return await asyncio.to_thread(commit,archive,job,[],None,'provider_error')
+    except (httpx.TimeoutException, httpx.TransportError):
+        LOG.warning('semantic_memory_provider_transport_error')
+        return await asyncio.to_thread(commit,archive,job,[],usage,'transport_error',retry_after=time.time()+30)
     except (ValueError,KeyError,TypeError,httpx.HTTPError):
+        LOG.warning('semantic_memory_invalid_or_unavailable')
         return await asyncio.to_thread(commit,archive,job,[],usage,'invalid_or_unavailable')
 
 
@@ -237,5 +273,8 @@ async def worker(archive, client):
             if not await process_one(archive,client):
                 await asyncio.sleep(1)
         except httpx.HTTPStatusError:
-            LOG.warning('semantic_memory_paused_provider_rate_limit')
-            return
+            LOG.warning('semantic_memory_paused_provider_rate_limit; durable cooldown recorded')
+            await asyncio.sleep(1)
+        except sqlite3.Error:
+            LOG.exception('semantic_memory_queue_unavailable')
+            await asyncio.sleep(5)

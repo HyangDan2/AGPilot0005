@@ -78,7 +78,7 @@ async def run(args, dataset, env, ws, paths, adapter, gateway):
 
     class ComparableClient(AIGatewayClient):
         def __init__(self):
-            super().__init__(**gateway)
+            super().__init__(**gateway, require_real=True)
             self.attempts = []
 
         async def execute(self, *, _structured=False, **kwargs):
@@ -115,6 +115,8 @@ async def run(args, dataset, env, ws, paths, adapter, gateway):
                 raise
             entry['usage'] = reply.usage.model_dump() if reply.usage else {}
             entry['model_label'] = reply.model_label
+            entry['provider_id'] = reply.provider_id
+            entry['finish_reason'] = reply.finish_reason
             return reply
 
     report = {'cohort': dataset['identity'], 'mode': args.mode, 'rows': [], 'provider_calls': 0,

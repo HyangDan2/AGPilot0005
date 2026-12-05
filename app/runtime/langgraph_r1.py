@@ -891,12 +891,16 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
                 from app.runtime.context_selection import select_context
 
                 selection=select_context(st.messages,target_budget,context_manager.estimate_message_tokens,strategy)
-                st.messages=selection.messages
+                st.messages, _ = context_manager.compact_with_report(
+                    selection.messages, budget_tokens=target_budget, route=st.service_id, preserve_mandatory=True,
+                )
                 if st.context_report is not None:
                     st.context_report['fallback_context_selection']={'strategy':strategy,'used_tokens':selection.used_tokens,
                                                                     'dropped_turns':selection.dropped_turns}
             else:
-                st.messages, _ = context_manager.compact_with_report(st.messages,budget_tokens=target_budget,route=st.service_id)
+                st.messages, _ = context_manager.compact_with_report(
+                    st.messages,budget_tokens=target_budget,route=st.service_id,preserve_mandatory=True,
+                )
             context_compacted = True
 
         elif action == ActionType.DENY.value:

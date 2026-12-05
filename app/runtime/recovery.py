@@ -109,13 +109,34 @@ def recovery_read(trace):
     return None
 
 
-def screen(traces: Sequence[Any], calls: Sequence[Any]) -> Tuple[List[Any], List[Dict[str, Any]]]:
+def workspace_target(arguments: dict, scope) -> tuple[str, str] | None:
+    workspace = arguments.get('workspace_id')
+    if scope is None or not isinstance(workspace, str) or not workspace:
+        return None
+    locator = {k: arguments[k] for k in ('file_id', 'path') if isinstance(arguments.get(k), str) and arguments[k]}
+    if not locator:
+        return None
+    from app.workspace.manager import WorkspaceFailure
+    from app.workspace.runtime import get_runtime
+    from app.workspace.tools import resolve_file
+
+    try:
+        return workspace, resolve_file(get_runtime().manager, workspace, scope, **locator).file_id
+    except WorkspaceFailure:
+        return None
+
+
+def screen(traces: Sequence[Any], calls: Sequence[Any], *, scope=None, identities=None) -> Tuple[List[Any], List[Dict[str, Any]]]:
     """Split ``calls`` into (to_execute, refused). ``refused`` items carry call, code, payload."""
     failed: Dict[str, Optional[str]] = {}
     attempts: Dict[str, int] = {}
     retry_enabled = os.environ.get("AGCORE_RESULT_AWARE_RECOVERY_ENABLED", "").lower() in {"1", "true", "yes"}
     denied: Dict[Tuple[str, str], str] = {}
+    denied_resources = {}
     unresolved_writes = set()
+    unresolved_resources = set()
+    unresolved_workspaces = set()
+    batch_writes = set()
     for trace in traces or ():
         args = getattr(trace, "arguments", None) or {}
         key = fingerprint(trace.tool_name, args)
@@ -124,9 +145,16 @@ def screen(traces: Sequence[Any], calls: Sequence[Any]) -> Tuple[List[Any], List
             continue
         code = getattr(trace, "error_code", None)
         failed[key] = code
-        if retry_enabled and code in _AMBIGUOUS and _workspace_write(trace.tool_name):
+        identity = getattr(trace, '_workspace_target', None)
+        if code in _AMBIGUOUS and _workspace_write(trace.tool_name):
             unresolved_writes.update((args.get('workspace_id'), item) for item in _targets(args))
+            if identity:
+                unresolved_resources.add(identity)
+            elif args.get('workspace_id'):
+                unresolved_workspaces.add(args['workspace_id'])
         if code in DENIAL_CODES:
+            if identity:
+                denied_resources[identity] = code
             for target in _targets(args):
                 denied[target] = code
 
@@ -139,6 +167,14 @@ def screen(traces: Sequence[Any], calls: Sequence[Any]) -> Tuple[List[Any], List
         except (TypeError, ValueError):
             execute.append(call)  # the dispatcher reports malformed arguments itself
             continue
+        workspace = args.get('workspace_id') if isinstance(args, dict) else None
+        identity = workspace_target(args, scope) if workspace else None
+        if identities is not None and identity is not None:
+            identities[call.id] = identity
+        if identity in denied_resources:
+            refused.append({'call': call, 'code': 'access_denied_stop', 'payload': {
+                'error': True, 'code': 'access_denied_stop', 'previous_code': denied_resources[identity]}})
+            continue
         hit = next((t for t in _targets(args if isinstance(args, dict) else {}) if t in denied), None)
         if hit is not None:
             refused.append({"call": call, "code": "access_denied_stop", "payload": {
@@ -149,9 +185,11 @@ def screen(traces: Sequence[Any], calls: Sequence[Any]) -> Tuple[List[Any], List
             }})
             continue
         key = fingerprint(name, args)
-        if retry_enabled and isinstance(args, dict) and _workspace_write(name) and any(
-            (args.get('workspace_id'), item) in unresolved_writes for item in _targets(args)
-        ):
+        write = bool(workspace) and _workspace_write(name)
+        write_identity = identity or (workspace, ('path', args['path'].casefold()) if write and isinstance(args.get('path'),str) else None)
+        if write and (workspace in unresolved_workspaces or identity in unresolved_resources or any(
+            (workspace, item) in unresolved_writes for item in _targets(args)
+        )):
             refused.append({"call":call, "code":"write_outcome_unconfirmed", "payload":{
                 "error":True, "code":"write_outcome_unconfirmed", "message":"A previous write may have completed. "
                 "Read the latest revision or report the unconfirmed outcome before another write."}})
@@ -168,5 +206,11 @@ def screen(traces: Sequence[Any], calls: Sequence[Any]) -> Tuple[List[Any], List
                 "recovery": RECOVERY.get(previous or "", "change the arguments or report the failure"),
             }})
             continue
+        if write and write_identity in batch_writes:
+            refused.append({'call': call, 'code': 'duplicate_batch_write', 'payload': {
+                'error': True, 'code': 'duplicate_batch_write'}})
+            continue
+        if write:
+            batch_writes.add(write_identity)
         execute.append(call)
     return execute, refused

@@ -1,5 +1,6 @@
 import json
 
+import httpx
 import pytest
 
 from app.runtime.context import ContextManager
@@ -104,6 +105,61 @@ def test_old_fact_is_retained_and_visible_for_identity_resolution():
     assert len(validated_records(previous, [], 'Routine note.', 'last', 300)) == 261
     match = identity_context(previous, 'The release gate moved from Aspen Room to Juniper Hall.')
     assert len(match) == 40 and first[0]['fact_id'] in {record['fact_id'] for record in match}
+
+
+def test_memory_cross_entity_revision_is_held_pending():
+    old = 'We decided the release gate is Aspen Room.'
+    new = 'The training gate was changed to Spruce Room.'
+    existing = validated_records([], [_claim(old, 'Aspen Room')], old, 'first', 1)
+    candidate = {**_claim(new, 'Spruce Room', existing[0]['fact_id'], 'revise'), 'entity': 'training gate'}
+    records = validated_records(existing, [candidate], new, 'second', 2)
+    assert [(row['status'], row['value']) for row in records] == [('active', 'Aspen Room'), ('pending', 'Spruce Room')]
+
+
+def test_failed_revision_stays_hidden_and_respects_durable_cooldown(monkeypatch,tmp_path):
+    from app.runtime import semantic_memory as memory
+
+    key = ('t','o','s','conversation')
+    monkeypatch.setenv('AGCORE_SEMANTIC_MEMORY_SCOPE','t|o|s')
+    clock = [memory.time.time()]
+    monkeypatch.setattr(memory.time, 'time', lambda: clock[0])
+    archive = ConversationArchive(tmp_path/'archive.sqlite3')
+    first = 'We decided the release gate is Aspen Room.'
+    second = 'We decided the release gate is now Maple Room.'
+    _append(archive,key,'m1',first,None)
+    _append(archive,key,'m2',second,'m1')
+    _append(archive,key,'m3','Where is the current gate?','m2')
+    for mid in ('m1','m2'):
+        assert enqueue(archive,key,'main','ws',mid)
+    assert commit(archive,claim(archive),[_claim(first,'Aspen Room')])
+    job = claim(archive)
+    assert commit(archive,job,[],error='rate_limited',retry_after=memory.retry_deadline('8', now=clock[0]))
+    reopened = ConversationArchive(archive.path)
+    assert claim(reopened) is None
+    assert not read_context(reopened,key,'main','ws','m3','Where is the current gate?')
+    clock[0] += 9
+    assert commit(reopened,claim(reopened),[],error='rate_limited',retry_after=clock[0]+8)
+    clock[0] += 9
+    assert claim(reopened) is None
+    assert not read_context(reopened,key,'main','ws','m3','Where is the current gate?')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status', [401, 429, None])
+async def test_real_qualification_never_returns_mock_on_http_or_transport_failure(monkeypatch,status):
+    from app.config import settings
+    from app.gateway.client import AIGatewayClient
+
+    def fail(request):
+        if status is None:
+            raise httpx.ReadTimeout('timed out', request=request)
+        return httpx.Response(status, json={'error': 'synthetic'}, headers={'Retry-After': '7'})
+
+    monkeypatch.setattr(settings,'ALLOW_MOCK_FALLBACK',True)
+    client = AIGatewayClient(base_url='http://mock-gw', route='test', require_real=True)
+    monkeypatch.setattr(client,'_get_transport',lambda: httpx.MockTransport(fail))
+    with pytest.raises(httpx.ReadTimeout if status is None else httpx.HTTPStatusError):
+        await client.complete(messages=[Message(role='user',content='synthetic')])
 
 
 @pytest.mark.asyncio

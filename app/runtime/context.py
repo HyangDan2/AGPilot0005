@@ -308,7 +308,7 @@ class ContextManager:
             content=f"[컨텍스트 압축 요약]\n{body}" if body else "[컨텍스트 압축 요약] 이전 대화 생략됨",
         )
 
-    def _project_conversation_state(self, system_msgs, dropped, kept, summary_cap, route):
+    def _project_conversation_state(self, system_msgs, dropped, kept, summary_cap, route, *, require_critical=False):
         from app.runtime.conversation_archive import (
             asks_for_history, hide_superseded, render_intelligence_state, superseded_excerpts, update_intelligence_state,
         )
@@ -327,7 +327,7 @@ class ContextManager:
         records = update_intelligence_state(previous, delta)
         refs = {r["source_ref"] for r in previous} | {source(message) for message in folded}
         summary = render_intelligence_state(records, summary_cap, lambda text: self.estimate_tokens(text, route=route),
-                                            history=historical, source_refs=refs)
+                                            history=historical, source_refs=refs, require_critical=require_critical)
         if summary:
             envelope = GatewayMessage(role="system", content=summary)
             envelope._conversation_state_records = [r for r in records if r["source_ref"] in refs][-512:]
@@ -382,9 +382,10 @@ class ContextManager:
         route: Optional[str | tuple[str, str]] = None,
         force_ratio: Optional[float] = None,
         focus: Optional[BudgetFocus] = None,
+        preserve_mandatory: bool = False,
     ) -> Tuple[List[GatewayMessage], CompactionReport]:
         """Execute 3-stage dynamic compaction and return (messages, CompactionReport)."""
-        from app.runtime.conversation_archive import semantic_compaction_enabled
+        from app.runtime.conversation_archive import _sentences, is_critical, semantic_compaction_enabled
 
         stateful = semantic_compaction_enabled()
         effective_budget = max(64, int(budget_tokens if budget_tokens is not None else self.budget_tokens))
@@ -417,14 +418,14 @@ class ContextManager:
 
         last_request = next((m for m in reversed(messages) if m.role == "user"), None)
         active_tool_ids = set()
-        if focus:
+        if focus or preserve_mandatory:
             for message in reversed(messages):
                 if message is last_request:
                     break
                 if message.tool_calls:
                     active_tool_ids = {call.id for call in message.tool_calls}
                     break
-        protected = tuple(m for m in messages if (stateful or focus) and (
+        protected = tuple(m for m in messages if (stateful or focus or preserve_mandatory) and (
             m is last_request or m.role == "tool" and m.tool_call_id in active_tool_ids))
 
         def split_oldest(system_msgs, groups, threshold):
@@ -435,7 +436,7 @@ class ContextManager:
             cut = 0
             # On an agent step the latest group may be a tool call. Preserve its request too.
             end = next((index for index in range(len(groups) - 1, -1, -1)
-                        if groups[index][0].role == "user"), len(groups) - 1) if stateful or focus else len(groups) - 1
+                        if groups[index][0].role == "user"), len(groups) - 1) if stateful or focus or preserve_mandatory else len(groups) - 1
             while cut < end and remaining > threshold:
                 remaining -= costs[cut]
                 cut += 1
@@ -474,11 +475,18 @@ class ContextManager:
 
             if compacted_groups:
                 summary_cap = max(32, alloc.summary_budget or int(alloc.available_tokens * 0.2))
-                if stateful:
+                protects_critical = preserve_mandatory and any(
+                    m.role == 'user' and any(is_critical(sentence) for sentence in _sentences(m.content or ''))
+                    for group in compacted_groups for m in group
+                )
+                if stateful or protects_critical:
                     mandatory = [m for m in system_msgs if m._conversation_state_records is None]
                     residual = alloc.hard_cap - self.estimate_messages_tokens(mandatory + (groups[-1] if groups else []), route=route)
+                    if protects_critical:
+                        summary_cap = max(summary_cap, residual)
                     working = self._project_conversation_state(system_msgs, compacted_groups, groups,
-                                                               max(0, min(summary_cap, residual)), route)
+                                                               max(0, min(summary_cap, residual)), route,
+                                                               require_critical=preserve_mandatory)
                 else:
                     summary_msg = self._build_rolling_summary(compacted_groups, summary_cap, route=route)
                     working = system_msgs + [summary_msg] + [m for g in groups for m in g]

@@ -42,7 +42,7 @@ async def run(args):
     if not url.startswith('http://127.0.0.1:'):
         raise ValueError('Use the existing loopback Desktop gateway')
     token=json.loads((args.desktop_state/'gateway/callers.json').read_bytes())['portable']
-    gateway=AIGatewayClient(base_url=url,route='portable',token=token,socket_path=str(args.state/'unavailable.sock'))
+    gateway=AIGatewayClient(base_url=url,route='portable',token=token,socket_path=str(args.state/'unavailable.sock'),require_real=True)
     archive=ConversationArchive(args.state/'conversation.db')
     report={'dataset':'r34-natural-memory-qualification-v1','dataset_sha256':hashlib.sha256(json.dumps(SETTINGS).encode()).hexdigest(),
             'model':'nvidia/nemotron-3.5-super-vl-120b-a12b','foreground_calls':0,'background_calls':0,'rows':[],'extraction':[]}
