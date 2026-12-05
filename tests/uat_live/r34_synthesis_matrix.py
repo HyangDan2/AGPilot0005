@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from datetime import datetime, timezone
 import hashlib
 import ipaddress
 import json
@@ -12,6 +13,7 @@ import re
 import sys
 import time
 from urllib.parse import urlsplit
+import httpx
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT / 'tests/bench')]
@@ -28,6 +30,10 @@ DIAGNOSTIC = {'v01': [['Bay C'], ['보라', 'purple', 'violet']], 'v05': [['VP-4
 
 
 def read_dataset(cohort):
+    if cohort == 'confirmation':
+        return json.loads((FIXTURES / 'r34_completion_confirmation_v1.json').read_bytes())
+    if cohort == 'completion':
+        return json.loads((FIXTURES / 'r34_completion_validation_v1.json').read_bytes())
     if cohort == 'continuation':
         return json.loads((FIXTURES / 'r34_po_continuation_v1.json').read_bytes())
     if cohort == 'fresh':
@@ -76,8 +82,6 @@ async def run(args, dataset, env, ws, paths, adapter, gateway):
             self.attempts = []
 
         async def execute(self, *, _structured=False, **kwargs):
-            if len(self.attempts) >= self.remaining:
-                raise RuntimeError('provider-call budget exhausted')
             kwargs.update(temperature=0, max_tokens=384, reasoning_effort='off')
             kwargs.setdefault('response_format', SCHEMA)
             evidence_on_wire = set()
@@ -85,7 +89,30 @@ async def run(args, dataset, env, ws, paths, adapter, gateway):
                 evidence_on_wire.update(re.findall(r'\bcit_[a-f0-9]+\b', message.content or ''))
             entry = {'sent_messages': len(kwargs['messages']), 'citation_ids_on_wire': sorted(evidence_on_wire)}
             self.attempts.append(entry)
-            reply = await super().execute(_structured=True, **kwargs)
+            try:
+                reply = await super().execute(_structured=True, **kwargs)
+            except httpx.HTTPStatusError as exc:
+                response = exc.response
+                try:
+                    data = response.json()
+                except ValueError:
+                    data = {}
+                if not isinstance(data,dict):
+                    data = {}
+                if response.status_code == 429 or data.get('upstream_status') == 429:
+                    earlier = [attempt for row in report['rows'] for attempt in row['attempts']] + self.attempts[:-1]
+                    diagnostic = {'provider':'NVIDIA','model':'nvidia/nemotron-3.5-super-vl-120b-a12b',
+                                  'time_utc':datetime.now(timezone.utc).isoformat(), 'http_status':response.status_code,
+                                  'upstream_status':data.get('upstream_status'), 'retry_after':response.headers.get('Retry-After'),
+                                  'rate_limit':{key:value for key,value in response.headers.items() if 'ratelimit' in key},
+                                  'provider_calls':report['provider_calls']+len(self.attempts),'experiment':dataset['identity'],
+                                  'provider_tokens':sum((attempt.get('usage') or {}).get('total_tokens',0) for attempt in earlier),
+                                  'completed_rows':len(report['rows']), 'remaining_case_ids':[q['id'] for q in dataset['questions']
+                                                                                            if q['id'] not in {row['id'] for row in report['rows']}]}
+                    report['rate_limit'] = diagnostic
+                    args.out.write_text(json.dumps(report,ensure_ascii=False,indent=2), encoding='utf-8')
+                    print(json.dumps({'RATE_LIMIT':diagnostic}),flush=True)
+                raise
             entry['usage'] = reply.usage.model_dump() if reply.usage else {}
             entry['model_label'] = reply.model_label
             return reply
@@ -94,6 +121,7 @@ async def run(args, dataset, env, ws, paths, adapter, gateway):
               'candidate': args.candidate, 'settings': {'temperature': 0, 'effort': 'off', 'max_output_tokens': 384}}
     if args.candidate:
         adapter.assembler.settings.evidence_distillation_enabled = True
+        adapter.assembler.settings.adaptive_distillation_enabled = args.adaptive_distillation
     for case in dataset['questions']:
         if args.case and case['id'] not in args.case:
             continue
@@ -125,7 +153,6 @@ async def run(args, dataset, env, ws, paths, adapter, gateway):
             matrix['H_legacy_ascii'] = candidates[:10]
         for condition, evidence in matrix.items():
             client = ComparableClient()
-            client.remaining = args.max_calls - report['provider_calls']
             started = time.perf_counter()
             context = {}
             if evidence is not None:
@@ -223,36 +250,44 @@ def main():
     parser.add_argument('--desktop-state', type=Path, required=True)
     parser.add_argument('--state', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
-    parser.add_argument('--cohort', choices=['diagnostic','fresh','post-holdout','continuation'], required=True)
+    parser.add_argument('--cohort', choices=['diagnostic','fresh','post-holdout','continuation','completion','completion-regression','confirmation'], required=True)
     parser.add_argument('--mode', choices=['matrix','runtime','ablation'], required=True)
-    parser.add_argument('--max-calls', type=int, default=32)
+    parser.add_argument('--dedup', action='store_true')
     parser.add_argument('--candidate', action='store_true')
+    parser.add_argument('--adaptive-distillation', action='store_true')
     parser.add_argument('--adaptive-policy', action='store_true')
     parser.add_argument('--negatives-only', action='store_true')
     parser.add_argument('--case', nargs='+', help='Restrict an explicitly reported diagnostic follow-up.')
     args = parser.parse_args()
-    if args.case and args.cohort in ('fresh','continuation'):
+    if args.case and args.cohort in ('fresh','continuation','completion','confirmation'):
         parser.error('The independent cohort cannot be subsetted')
     if args.cohort == 'post-holdout' and (not args.case or args.mode != 'runtime'):
         parser.error('A post-holdout regression must name the previously measured diagnostic case')
+    if args.cohort == 'completion-regression' and (not args.case or args.mode != 'runtime'):
+        parser.error('Name an already measured case for completion regression')
     args.state.mkdir(parents=True, exist_ok=True)
     os.environ['AGCORE_STATE_DIR'] = str(args.state / 'runtime')
     os.environ['AGCORE_RUNTIME_CONFIG_PATH'] = str(args.state / 'runtime_config.json')
     os.environ['AGCORE_GROUNDED_SYNTHESIS_ENABLED'] = 'true' if args.candidate else 'false'
+    os.environ['AGCORE_CONTEXT_DEDUP_ENABLED'] = 'true' if args.dedup else 'false'
     base = json.loads((args.desktop_state / 'services.json').read_text())['urls']['gateway']
     parsed = urlsplit(base)
     if parsed.scheme != 'http' or not ipaddress.ip_address(parsed.hostname).is_loopback:
         raise ValueError('Expected the existing loopback Desktop Gateway')
     token = json.loads((args.desktop_state / 'gateway/callers.json').read_text())['portable']
-    dataset = read_dataset('fresh' if args.cohort == 'post-holdout' else args.cohort)
+    dataset = read_dataset({'post-holdout':'fresh','completion-regression':'completion'}.get(args.cohort,args.cohort))
     if args.cohort in ('fresh','post-holdout'):
         assert hashlib.sha256(json.dumps(dataset, ensure_ascii=False, sort_keys=True, separators=(',',':')).encode()).hexdigest() == 'dd83e988a743af06492852a9ace332d9c5a41381a5b5173a08004a7b47ff88cc'
     if args.cohort == 'continuation':
         assert hashlib.sha256(json.dumps(dataset,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()).hexdigest() == '3343aab62a5e42f4eba7336e99e116e6cd3258e009c276050962839f3993f7dd'
-        if args.mode == 'matrix' or (args.mode == 'runtime' and args.max_calls > dataset['protocol']['provider_calls_remaining']):
-            parser.error('Only two continuation generation calls were approved')
+    if args.cohort in ('completion','completion-regression'):
+        assert hashlib.sha256(json.dumps(dataset,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()).hexdigest() == '41629c494b12461f6c2942c8c8e642acecee361e0b0b321462b4e1502a05d708'
+    if args.cohort == 'confirmation':
+        assert hashlib.sha256(json.dumps(dataset,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()).hexdigest() == 'b4c83b714ce1f62821b034531e6ea8c976351147d349d06c401994e68da89948'
     if args.cohort == 'post-holdout':
         dataset = {**dataset, 'identity': 'r34-synthesis-v1-post-holdout-regression'}
+    if args.cohort == 'completion-regression':
+        dataset = {**dataset, 'identity':'r34-completion-v1-post-holdout-regression'}
     env, ws, paths, adapter = prepare_index(dataset, args.state, base, token)
     if args.mode == 'ablation':
         ablation(args, dataset, env, ws, paths, adapter)

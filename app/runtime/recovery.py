@@ -27,7 +27,7 @@ _AMBIGUOUS = {"tool_timeout", "upstream_timeout", "execution_error"}
 TARGET_KEYS = ("file_id", "document_id", "doc_id", "workspace_id", "artifact_id", "path")
 
 RECOVERY: Dict[str, str] = {
-    "index_not_ready": "read the original: workspace_read_file with mode=direct_parse",
+    "index_not_ready": "read the original: workspace_read_file with mode=auto (raw text or direct_parse)",
     "no_search_results": "read the document directly instead of concluding it lacks the content",
     "text_not_available": "the page has no text layer: use the vision capability for that page",
     "stale_reference": "the file changed: read it again from the start without the old cursor",
@@ -88,6 +88,25 @@ def result_class(code: Optional[str], content: str = "") -> str:
         if result.get('status') == 'partial' or result.get('truncated'):
             return "partial"
     return "success"
+
+
+def recovery_read(trace):
+    """Derive a read-only recovery proposal from a previously validated call's scope."""
+    if trace is None or trace.status != 'failed':
+        return None
+    code, name, args = trace.error_code, trace.tool_name, dict(trace.arguments or {})
+    if code == 'index_not_ready' and name in {'workspace_read_file','workspace_retrieve'}:
+        lookup = {k:args[k] for k in ('workspace_id','file_id','path') if args.get(k)}
+        return ('workspace_read_file',{**lookup,'mode':'auto'}) if lookup.get('workspace_id') and len(lookup)>1 else None
+    if code in {'stale_reference','cursor_invalid'} and name == 'workspace_read_file' and args.get('cursor'):
+        args.pop('cursor')
+        return (name,args)
+    if code in _AMBIGUOUS and _workspace_write(name):
+        locator = {k:args[k] for k in ('workspace_id','file_id','path') if args.get(k)}
+        return ('workspace_read_file',{**locator,'mode':'auto'}) if locator.get('workspace_id') and len(locator)>1 else None
+    if code in _IDENTICAL_READ_RETRY and name in _REPLAY_SAFE_READS and os.environ.get('AGCORE_RESULT_AWARE_RECOVERY_ENABLED','').lower() in {'1','true','yes'}:
+        return name,args
+    return None
 
 
 def screen(traces: Sequence[Any], calls: Sequence[Any]) -> Tuple[List[Any], List[Dict[str, Any]]]:

@@ -51,7 +51,7 @@ def _best_window(text: str, terms: list[str], budget: int) -> str:
 
 
 def select_passages(query: str, candidates: list[tuple[SearchResult, dict[str, Any], str]], *,
-                    semantic: bool, budget: int) -> list[Passage]:
+                    semantic: bool, budget: int, adaptive: bool = False) -> list[Passage]:
     """Stable MMR-like selection with distinct facet support and limited corroboration."""
     facets = query_facets(query)
     terms = list(dict.fromkeys(term for facet in facets for term in facet))
@@ -76,12 +76,19 @@ def select_passages(query: str, candidates: list[tuple[SearchResult, dict[str, A
     leader = max(pool, key=lambda item: item.relevance, default=None)
     direct = leader and evidence_coverage(leader.text, terms) >= 0.6
     minimum = 2 if direct and not multipart else 4
+    if adaptive and leader and not multipart and direct and len(leader.result.matched_by) > 1:
+        rivals = [p.relevance for p in pool if p.result.file_id != leader.result.file_id]
+        if not rivals or leader.relevance - max(rivals) >= 0.16:
+            minimum, limit = 1, 2
+    if adaptive and multipart:
+        limit = min(8, max(limit, 2 * len(facets)))
     while pool and len(selected) < limit:
         def utility(item):
             # Identical-topic duplicates are less valuable than a source with another facet.
             overlap = max((len(item.terms & prior.terms) / max(1, len(item.terms | prior.terms))
                            for prior in selected), default=0.0)
-            return item.relevance + 0.11 * len(item.facets - covered) - 0.16 * overlap
+            diversity = 0.06 if adaptive and multipart and all(p.result.file_id != item.result.file_id for p in selected) else 0.0
+            return item.relevance + 0.11 * len(item.facets - covered) - 0.16 * overlap + diversity
 
         item = max(pool, key=utility)
         pool.remove(item)

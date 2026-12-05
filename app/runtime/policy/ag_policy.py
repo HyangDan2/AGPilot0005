@@ -48,6 +48,19 @@ def adaptive_evidence_policy_enabled() -> bool:
     return os.environ.get("AGCORE_ADAPTIVE_EVIDENCE_POLICY_ENABLED", "").lower() in {"1", "true", "yes"}
 
 
+def action_policy_enabled() -> bool:
+    return os.environ.get('AGCORE_ACTION_POLICY_ENABLED','').lower() in {'1','true','yes'}
+
+
+ACTION_PRECONDITIONS = {
+    ActionType.RETRIEVE_MEMORY.value: 'can_retrieve_memory',
+    ActionType.PREPARE_READ.value: 'can_prepare_read',
+    ActionType.VERIFY.value: 'can_verify_packet',
+    ActionType.ABSTAIN.value: 'can_abstain',
+    ActionType.DIRECT_ANSWER.value: 'can_direct_answer',
+}
+
+
 def evidence_strategy(features: Mapping[str, Any]) -> EvidenceStrategy:
     if features.get("protected_workflow") or features.get("verification_required"):
         return EvidenceStrategy.SELECTIVE_VERIFICATION
@@ -114,6 +127,9 @@ class StateView:
                     "last_tool_outcome"):
             if key in self.extra_features:
                 features[key] = self.extra_features[key]
+        for key in ACTION_PRECONDITIONS.values():
+            if key in self.extra_features:
+                features[key] = bool(self.extra_features[key])
         return features
 
 
@@ -169,6 +185,12 @@ class DefaultAGPolicy:
                 behavior_policy_version=self.version,
                 action_probability=None,
             )
+
+        if action_policy_enabled():
+            for action, feature in ACTION_PRECONDITIONS.items():
+                if state_view.extra_features.get(feature) and action in constraints.allowed_actions:
+                    return PolicyProposal(decision_type='step_action',chosen_action=action,
+                        proposed_parameters=MappingProxyType({'reason':feature}), behavior_policy_version='agpolicy-r34-action-v1')
 
         parameters = {"reasoning_effort": state_view.reasoning_effort or constraints.default_reasoning_effort,
                       "context_budget_tokens": constraints.context_budget_tokens}

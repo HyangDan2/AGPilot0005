@@ -139,6 +139,7 @@ class WorkspaceRetriever:
         file_ids: Optional[Sequence[str]] = None,
         mime_types: Optional[Sequence[str]] = None,
         min_score: float = 0.0,
+        embedding_query: Optional[str] = None,
     ) -> List[SearchResult]:
         if not self.embedder_available():
             return []
@@ -157,7 +158,7 @@ class WorkspaceRetriever:
             entry = self.vector_cache.get(self.store, workspace_id, index_key)
             if entry is None:
                 return []
-            q_vals = [float(v) for v in self.embedder.embed_query(query)]
+            q_vals = [float(v) for v in self.embedder.embed_query(embedding_query or query)]
             approx = vector_index.top_candidates(entry, q_vals, set(files), max(top_k * 4, 40))
             rows = self.store.vector_rows_by_ids(workspace_id, index_key, [chunk_id for chunk_id, _ in approx])
             candidates: List[Tuple[float, Dict[str, Any]]] = []
@@ -171,7 +172,7 @@ class WorkspaceRetriever:
                 row["_cosine"] = similarity
                 candidates.append((score, row))
         else:
-            candidates = self._scan_vectors(workspace_id, index_key, query, files, min_score)
+            candidates = self._scan_vectors(workspace_id, index_key, embedding_query or query, files, min_score)
         candidates.sort(key=lambda item: -item[0])
         ev_terms = evidence_terms(query)
         results: List[SearchResult] = []
@@ -297,6 +298,7 @@ class WorkspaceRetriever:
         mime_types: Optional[Sequence[str]] = None,
         min_score: Optional[float] = None,
         allow_degraded: bool = True,
+        embedding_query: Optional[str] = None,
     ) -> SearchResponse:
         from app.workspace.manager import WorkspaceFailure
         from app.workspace.contracts import WorkspaceErrorCode
@@ -351,6 +353,7 @@ class WorkspaceRetriever:
                     file_ids=file_ids,
                     mime_types=mime_types,
                     min_score=threshold,
+                    **({'embedding_query':embedding_query} if embedding_query else {}),
                 )
                 if effective is SearchMode.HYBRID and not vector_results:
                     index_key = getattr(

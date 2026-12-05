@@ -137,6 +137,7 @@ async def model_node(
     reasoning_effort_override=None,
     disable_tools: bool = False,
     evidence_strategy_override: Optional[str] = None,
+    allowed_tools_override: Optional[frozenset[str]] = None,
 ) -> Dict[str, Any]:
     """Invokes AI Gateway with current messages and tools."""
     state.step_count += 1
@@ -185,14 +186,16 @@ async def model_node(
             else int(context_budget_override)
         )
     public_grounding = state.service_id == "hd2ai-public" and bool(state.context_refs)
-    from app.runtime.grounded_synthesis import RESPONSE_FORMAT, packet_for, policy_evidence_features, verify_draft
+    from app.runtime.grounded_synthesis import RESPONSE_FORMAT, deduplicate_grounding, packet_for, policy_evidence_features, verify_draft
     from app.runtime.policy.ag_policy import EvidenceStrategy, adaptive_evidence_policy_enabled
 
     selected = evidence_strategy_override
+    dedup_config = os.environ.get("AGCORE_CONTEXT_DEDUP_ENABLED")
+    dedup = str(dedup_config).lower() in {"1", "true", "yes"}
     protected = bool(state.content_first or public_grounding or (state.evidence and state.evidence.incomplete))
     if not protected and selected is None and adaptive_evidence_policy_enabled() and policy_evidence_features(state)["verification_required"]:
         selected = EvidenceStrategy.SELECTIVE_VERIFICATION
-    packet = None if protected else packet_for(state.messages, state.request_message, inspect_only=selected is not None)
+    packet = None if protected else packet_for(state.messages, state.request_message, inspect_only=selected is not None or dedup)
     projected = False
     if selected in (EvidenceStrategy.MINIMAL_EVIDENCE, EvidenceStrategy.MULTI_DOCUMENT) and packet and packet.passages:
         # Recheck at execution as well as in ActionValidator. A policy cannot relax verification.
@@ -200,13 +203,30 @@ async def model_node(
             projected = True
         else:
             selected = EvidenceStrategy.SELECTIVE_VERIFICATION
-    strict = bool(packet and (selected is None or selected in (EvidenceStrategy.GROUNDED_SYNTHESIS,
-                                                                EvidenceStrategy.SELECTIVE_VERIFICATION)))
+    synthesis_enabled = os.environ.get("AGCORE_GROUNDED_SYNTHESIS_ENABLED", "").lower() in {"1", "true", "yes"}
+    strict = bool(packet and ((selected is None and synthesis_enabled) or selected in (EvidenceStrategy.GROUNDED_SYNTHESIS,
+                                                                                       EvidenceStrategy.SELECTIVE_VERIFICATION)))
     if selected == EvidenceStrategy.ABSTAIN and packet and packet.retrieval_complete and not packet.passages:
         strict = True
     focus = None if public_grounding else _budget_focus(state)
+    prompt_history = state.messages
+    if packet and dedup:
+        prompt_history = deduplicate_grounding(prompt_history, packet)
+    elif projected:
+        prompt_history = packet.project(prompt_history)
+    selection_mode = os.environ.get('AGCORE_CONTEXT_SELECTION','').lower()
+    if not protected and selection_mode in ('priority','relevance','utility'):
+        from app.runtime.context_selection import select_context
+
+        selection_budget = effective_input_budget or context_manager.budget_tokens
+        selection = select_context(prompt_history,selection_budget,
+                                   lambda m: context_manager.estimate_message_tokens(m, route=calibration_key), selection_mode)
+        prompt_history = selection.messages
+        if state.context_report is not None:
+            state.context_report['context_selection'] = {'strategy':selection_mode,'used_tokens':selection.used_tokens,
+                'mandatory_tokens':selection.mandatory_tokens,'dropped_turns':selection.dropped_turns}
     pruned_msgs, _report = context_manager.compact_with_report(
-        packet.project(state.messages) if projected else state.messages,
+        prompt_history,
         budget_tokens=effective_input_budget,
         route=calibration_key,
         focus=focus,
@@ -222,6 +242,12 @@ async def model_node(
         state.context_report.setdefault("evidence_strategy", []).append({"chosen": evidence_strategy_override, "effective": selected,
             "execution": "validated_synthesis" if strict else "projected_context" if projected else "existing_runtime",
             "prompt_tokens_estimate": _report.after_tokens, "budget_tokens": _report.input_budget})
+    if dedup and prompt_history is not state.messages and state.context_report is not None:
+        state.context_report['context_dedup'] = {
+            'before': context_manager.estimate_messages_tokens(state.messages, route=calibration_key),
+            'after': context_manager.estimate_messages_tokens(prompt_history, route=calibration_key),
+            'retained_sources': len(packet.passages),
+        }
     
     # 2. Get tool definitions for this service
     tools = registry.get_definitions(service=state.service_id, binding=state.workspace_binding)
@@ -254,6 +280,8 @@ async def model_node(
     first_document_step = bool(document_tool_refs(state)) and state.tool_call_count == 0
     if first_document_step:
         tools = [tool for tool in tools if tool.function.name == "document.get_outline"]
+    if allowed_tools_override is not None:
+        tools = [tool for tool in tools if tool.function.name in allowed_tools_override]
     attachment_arguments: dict[str, frozenset[str]] = {}
     if state.workspace_binding is not None and attachment_ids:
         tools, attachment_arguments = _attachment_tool_definitions(tools, attachment_ids)
@@ -375,7 +403,7 @@ async def model_node(
             verdict = "missing_tool_pair"
             if any(m.role == 'tool' and m.tool_call_id == packet.call_id for m in messages):
                 for _ in range(2 - synthesis_calls):
-                    candidate = packet.messages(messages, verdict if synthesis_calls else "")
+                    candidate = packet.messages(messages, verdict if synthesis_calls else "", project_tool=dedup or dedup_config is None)
                     cap = effective_input_budget or context_manager.budget_tokens
                     if context_manager.estimate_messages_tokens(candidate, route=calibration_key) > cap:
                         verdict = "budget"

@@ -104,6 +104,14 @@ class ContextAssembler:
                 budget_tokens=budget,
                 degraded=search.degraded,
             )
+        if (self.settings.evidence_distillation_enabled and self.settings.adaptive_distillation_enabled and
+                not search.results and search.semantic and not search.degraded and not file_ids):
+            # One bounded alternative dense query. The original lexical query and both evidence
+            # floors stay in force; this does not turn a retrieval miss into permission to answer.
+            alternate = self.retriever.search(workspace_id,query,mode=mode,top_k=min(top_k*2,self.settings.search_max_top_k),
+                allow_degraded=allow_degraded,embedding_query='Instruct: Retrieve directly supporting passages across languages.\nQuery: '+query)
+            if alternate.results:
+                search=alternate
 
         header = CONTEXT_HEADER
         if (search.evidence or {}).get("tentative"):
@@ -133,7 +141,8 @@ class ContextAssembler:
                 file_row = file_cache[file_id]
                 if file_row and file_row["revision"] == chunk["file_revision"]:
                     candidates.append((result, chunk, sanitize_document_text(chunk["content"])))
-            passages = select_passages(query, candidates, semantic=search.semantic, budget=budget - header_tokens)
+            passages = select_passages(query, candidates, semantic=search.semantic, budget=budget - header_tokens,
+                                       adaptive=self.settings.adaptive_distillation_enabled)
         selections = ((p.result, p.chunk, p.text) for p in passages) if distilled else (
             (r, self.store.get_chunk(r.chunk_id), None) for r in search.results)
 

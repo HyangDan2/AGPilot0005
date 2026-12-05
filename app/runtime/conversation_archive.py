@@ -72,6 +72,13 @@ CREATE TABLE IF NOT EXISTS summary(
   covers_to_seq INTEGER NOT NULL, covers_to_message_id TEXT NOT NULL, fields_json TEXT NOT NULL,
   method TEXT NOT NULL, source_hash TEXT NOT NULL, created_at REAL NOT NULL,
   PRIMARY KEY(cid, branch_id, revision));
+CREATE INDEX IF NOT EXISTS summary_method_lookup ON summary(cid, branch_id, method, covers_to_seq DESC);
+CREATE TABLE IF NOT EXISTS semantic_memory_job(
+  cid INTEGER NOT NULL, branch_id TEXT NOT NULL, workspace TEXT NOT NULL, source_ref TEXT NOT NULL,
+  source_seq INTEGER NOT NULL, created_at REAL NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+  lease TEXT, lease_until REAL, finished_at REAL, usage_json TEXT, error TEXT,
+  PRIMARY KEY(cid, branch_id, workspace, source_ref));
+CREATE INDEX IF NOT EXISTS semantic_memory_job_queue ON semantic_memory_job(status, lease_until, created_at);
 """
 
 
