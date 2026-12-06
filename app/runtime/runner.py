@@ -447,12 +447,17 @@ class AgentRunner:
                     current_execution_scope.reset(scope_token)
                 document_owner_id.reset(owner_token)
 
+            from app.runtime.delivery_gate import DELIVERY_CONTRACT_HARNESS_INSTRUCTION
+
             active_tool_names = [t.name for t in registry.list_tools(service=service_id)]
-            base_sys = (
-                system_prompt_override
-                if system_prompt_override is not None
-                else ContextAdapter.build_system_message(active_tool_names)
-            )
+            if system_prompt_override is not None:
+                base_sys = system_prompt_override
+            else:
+                base_sys = (
+                    ContextAdapter.build_system_message(active_tool_names)
+                    + "\n\n"
+                    + DELIVERY_CONTRACT_HARNESS_INSTRUCTION
+                )
             messages = [GatewayMessage(role="system", content=base_sys)]
             # FIX-02 P1: the ordinary Omni path sees the same Skills / Rules / Tool Registry /
             # MCP catalogue as the workflow path.  Pure context (no tool execution, no model
@@ -760,7 +765,25 @@ class AgentRunner:
 
     async def cancel_run(self, run_id: str) -> bool:
         session = self.get_session(run_id)
-        if not session or not session.task or session.task.done():
+        if not session:
+            return False
+        # RC-02: Normalize cancellation while paused in AWAITING_APPROVAL (task has exited cleanly)
+        if session.state.status == "awaiting_approval":
+            shared = session.state.shared_runtime
+            if shared is not None:
+                shared.pending_approval = None
+            session.state.paused_tool_calls = []
+            session.state.pending_tool_calls = []
+            if session.fence.try_finalize("cancelled"):
+                session.state.status = "cancelled"
+                session.finished_at = time.time()
+                session.event_bus.publish_terminal(
+                    "run.cancelled",
+                    "cancelled",
+                    {"run_id": run_id, "message": "User requested cancellation while awaiting approval"},
+                )
+            return True
+        if not session.task or session.task.done():
             return False
         session.task.cancel()
         if session.fence.try_finalize("cancelled"):
@@ -884,10 +907,39 @@ class AgentRunner:
                 return
             session.finished_at = time.time()
 
-            # G-03: AWAITING_APPROVAL is a resumable NON-TERMINAL state!
-            # Close active SSE transport via publish_pause without finalizing fence or terminal_event.
+            # G-03 / RC-02: AWAITING_APPROVAL is a resumable NON-TERMINAL state!
+            # Record server-side contract_revision and target file revision so resume revalidation
+            # cannot be bypassed by omitting optional client fields.
             pending_approval = getattr(shared_runtime, "pending_approval", None) if shared_runtime is not None else None
             if pending_approval is not None:
+                from dataclasses import replace as _dc_replace
+
+                recorded_contract_rev = ((state.context_report or {}).get("provider_contract") or {}).get("contract_revision")
+                recorded_file_id: Optional[str] = None
+                recorded_target_rev: Optional[int] = None
+                cand_file_id = (pending_approval.arguments or {}).get("file_id")
+                if cand_file_id and state.workspace_id and state.execution_scope is not None:
+                    try:
+                        from app.workspace.runtime import get_runtime as _get_ws_runtime
+
+                        ws_ident = _get_ws_runtime().manager.get_file_metadata(
+                            state.workspace_id, str(cand_file_id), state.execution_scope
+                        )
+                        recorded_file_id = str(ws_ident.file_id)
+                        recorded_target_rev = int(ws_ident.revision)
+                    except Exception:  # noqa: BLE001 - non-workspace file_id stays None
+                        recorded_file_id = str(cand_file_id)
+                        recorded_target_rev = None
+                pol_dec = shared_runtime.policy_for(pending_approval.tool_name, arguments=pending_approval.arguments)
+                pending_approval = _dc_replace(
+                    pending_approval,
+                    capability=pol_dec.capability or pending_approval.tool_name,
+                    contract_revision=str(recorded_contract_rev) if recorded_contract_rev is not None else None,
+                    target_file_id=recorded_file_id,
+                    target_revision=recorded_target_rev,
+                )
+                shared_runtime.pending_approval = pending_approval
+
                 state.status = "awaiting_approval"
                 state.delivery_verdict = {
                     "status": "awaiting_approval",
@@ -903,7 +955,11 @@ class AgentRunner:
                         "approval_id": pending_approval.approval_id,
                         "run_id": state.run_id,
                         "tool_name": pending_approval.tool_name,
+                        "capability": pending_approval.capability,
                         "args_hash": pending_approval.args_hash,
+                        "contract_revision": pending_approval.contract_revision,
+                        "target_file_id": pending_approval.target_file_id,
+                        "target_revision": pending_approval.target_revision,
                         "reason": pending_approval.reason,
                         "resumable": True,
                         "runtime_engine": "langgraph_r1",
@@ -1178,30 +1234,43 @@ class AgentRunner:
         if expected_args_hash is not None and str(expected_args_hash) != str(pending.args_hash):
             raise ValueError("approval_args_hash_mismatch")
 
-        # Revalidate active capability & non-stale contract in registry
+        # Revalidate active capability, live policy, and per-group stale contract in registry (RC-01 / RC-02)
         reg = getattr(shared, "registry", None)
         if reg is not None:
-            stale_reason = getattr(reg, "agtools_stale_reason", None)
-            if stale_reason:
-                raise ValueError(f"capability_contract_stale:{stale_reason}")
-            if reg.get(pending.tool_name) is None:
+            spec = reg.get(pending.tool_name)
+            if spec is None:
                 raise ValueError(f"capability_unavailable:{pending.tool_name}")
+            if spec.source == "agtools":
+                stale_fn = getattr(reg, "tool_stale_reason", None)
+                stale_reason = stale_fn(pending.tool_name) if callable(stale_fn) else getattr(reg, "agtools_stale_reason", None)
+                if stale_reason:
+                    raise ValueError(f"capability_contract_stale:{stale_reason}")
+            if hasattr(shared, "_policy_allows") and not shared._policy_allows(spec):
+                raise PermissionError(f"capability_not_permitted:{pending.tool_name}")
+        if hasattr(shared, "rules") and shared.rules is not None:
+            try:
+                shared.rules.check_tool(pending.tool_name)
+            except Exception as exc:  # noqa: BLE001
+                raise PermissionError(f"rule_denied:{pending.tool_name}:{exc}") from exc
 
-        # Revalidate provider contract revision if supplied
-        if expected_contract_revision is not None:
-            cur_rev = ((state.context_report or {}).get("provider_contract") or {}).get("contract_revision")
-            if str(cur_rev or "") != str(expected_contract_revision):
-                raise ValueError("contract_revision_changed")
+        # RC-02: Server-side contract_revision revalidation (cannot be bypassed by omitting client field)
+        cur_rev = ((state.context_report or {}).get("provider_contract") or {}).get("contract_revision")
+        if pending.contract_revision is not None and str(cur_rev or "") != str(pending.contract_revision):
+            raise ValueError("contract_revision_changed")
+        if expected_contract_revision is not None and str(cur_rev or "") != str(expected_contract_revision):
+            raise ValueError("contract_revision_changed")
 
-        # Revalidate workspace target file revision if supplied (detect concurrent edit while paused)
-        if expected_target_revision is not None and state.workspace_id and state.execution_scope is not None:
-            target_file_id = (pending.arguments or {}).get("file_id")
-            if target_file_id:
+        # RC-02: Server-side Workspace target file revision revalidation (ALWAYS checked when recorded at pause!)
+        target_file_id = pending.target_file_id or (pending.arguments or {}).get("file_id")
+        if target_file_id and state.workspace_id and state.execution_scope is not None:
+            if pending.target_revision is not None or expected_target_revision is not None:
                 from app.workspace.runtime import get_runtime as get_workspace_runtime
 
                 ws_manager = get_workspace_runtime().manager
                 ident = ws_manager.get_file_metadata(state.workspace_id, str(target_file_id), state.execution_scope)
-                if int(ident.revision) != int(expected_target_revision):
+                if pending.target_revision is not None and int(ident.revision) != int(pending.target_revision):
+                    raise ValueError(f"target_revision_changed:{ident.revision}!={pending.target_revision}")
+                if expected_target_revision is not None and int(ident.revision) != int(expected_target_revision):
                     raise ValueError(f"target_revision_changed:{ident.revision}!={expected_target_revision}")
 
         # Pre-validate approval token BEFORE mutating state or spawning execution (zero side effects on failure)

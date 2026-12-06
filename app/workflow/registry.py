@@ -224,8 +224,10 @@ class UnifiedToolRegistry:
         self._agtools_manifest_hash: Optional[str] = None
         self._agtools_manifest_version: Optional[str] = None
         self._agtools_stale_reason: Optional[str] = None
+        self._agtools_stale_by_group: Dict[str, str] = {}
         self._agtools_endpoints: Dict[str, Dict[str, Any]] = {}
         self._agtools_groups: Dict[str, set[str]] = {}
+        self._agtools_tool_group: Dict[str, str] = {}
 
     # -- registration ------------------------------------------------------------------
     def register(
@@ -418,12 +420,35 @@ class UnifiedToolRegistry:
     def all_schemas(self) -> List[Dict[str, Any]]:
         return [spec.schema_payload() for spec in self.list_specs()]
 
-    def mark_agtools_stale(self, reason: str) -> None:
-        """Mark AGTools manifest stale on refresh failure so side-effecting calls fail closed."""
-        self._agtools_stale_reason = str(reason or "manifest_refresh_failed")
+    def _refresh_stale_aggregate(self) -> None:
+        if not self._agtools_stale_by_group:
+            self._agtools_stale_reason = None
+        else:
+            # Deterministic aggregate summary across stale manifest groups
+            first_key = next(iter(self._agtools_stale_by_group))
+            self._agtools_stale_reason = self._agtools_stale_by_group[first_key]
+
+    def mark_agtools_stale(self, reason: str, *, manifest_group: Optional[str] = None) -> None:
+        """RC-01: Mark a specific AGTools manifest group (or default) stale on refresh failure."""
+        group = (manifest_group or "default").strip() or "default"
+        self._agtools_stale_by_group[group] = str(reason or "manifest_refresh_failed")
+        self._refresh_stale_aggregate()
 
     @property
     def agtools_stale_reason(self) -> Optional[str]:
+        return self._agtools_stale_reason
+
+    @property
+    def agtools_stale_groups(self) -> Dict[str, str]:
+        return dict(self._agtools_stale_by_group)
+
+    def group_stale_reason(self, manifest_group: str) -> Optional[str]:
+        return self._agtools_stale_by_group.get(manifest_group) or self._agtools_stale_by_group.get("default")
+
+    def tool_stale_reason(self, qualified_name: str) -> Optional[str]:
+        group = self._agtools_tool_group.get(qualified_name)
+        if group is not None:
+            return self._agtools_stale_by_group.get(group) or self._agtools_stale_by_group.get("default")
         return self._agtools_stale_reason
 
     def endpoint_for(self, qualified_name: str) -> Optional[Dict[str, Any]]:
@@ -450,14 +475,14 @@ class UnifiedToolRegistry:
         import json as _json
 
         if not isinstance(manifest, dict):
-            self.mark_agtools_stale("invalid_manifest_payload")
+            self.mark_agtools_stale("invalid_manifest_payload", manifest_group=manifest_group)
             raise ToolSpecError("invalid_manifest_payload")
 
         raw_entries = manifest.get("capabilities")
         if raw_entries is None:
             raw_entries = manifest.get("tools")
         if not isinstance(raw_entries, list):
-            self.mark_agtools_stale("manifest_missing_entries")
+            self.mark_agtools_stale("manifest_missing_entries", manifest_group=manifest_group)
             raise ToolSpecError("manifest_missing_entries")
 
         # --- Phase 1: Validate every entry BEFORE any mutation (atomic all-or-nothing) ---
@@ -469,7 +494,8 @@ class UnifiedToolRegistry:
             for idx, entry in enumerate(raw_entries):
                 if not isinstance(entry, dict):
                     raise ToolSpecError(f"invalid_manifest_entry:{idx}")
-                raw_name = str(entry.get("name") or "").strip()
+                # RC-01: Actual AGTools r3/office/capabilities uses "capability" without "name"
+                raw_name = str(entry.get("name") or entry.get("capability") or "").strip()
                 raw_ns = str(entry.get("namespace") or "").strip()
                 if not raw_name:
                     raise ToolSpecError(f"missing_tool_name:{idx}")
@@ -483,6 +509,10 @@ class UnifiedToolRegistry:
                     ns, short_name = "agtools", raw_name
                     qualified = f"agtools.{raw_name}"
 
+                entry_status = entry.get("status")
+                if entry_status is not None and str(entry_status).strip().lower() != "provided":
+                    disabled_names.add(qualified)
+                    continue
                 enabled = entry.get("enabled", True)
                 available = entry.get("available", True)
                 if not enabled or not available:
@@ -524,7 +554,23 @@ class UnifiedToolRegistry:
                     permission = "read" if side_effect in ("none", "read") else "write"
 
                 output_schema = entry.get("output_schema") or {"type": "object"}
-                endpoint = entry.get("endpoint") if isinstance(entry.get("endpoint"), dict) else {}
+                raw_ep = entry.get("endpoint")
+                if isinstance(raw_ep, dict):
+                    endpoint = {
+                        **raw_ep,
+                        "method": str(raw_ep.get("method") or entry.get("method") or "POST").upper(),
+                        "path": str(raw_ep.get("path") or "").strip(),
+                        "timeout_seconds": float(raw_ep.get("timeout_seconds") or entry.get("timeout_seconds") or 30.0),
+                    }
+                elif isinstance(raw_ep, str) and raw_ep.strip():
+                    # RC-01: Actual AGTools r3/office/capabilities publishes string endpoint + sibling method
+                    endpoint = {
+                        "method": str(entry.get("method") or "POST").upper(),
+                        "path": raw_ep.strip(),
+                        "timeout_seconds": float(entry.get("timeout_seconds") or 30.0),
+                    }
+                else:
+                    endpoint = {}
                 timeout = float(entry.get("timeout_seconds") or endpoint.get("timeout_seconds") or 30.0)
                 error_contract = entry.get("error_contract") or {
                     "type": "object",
@@ -561,7 +607,7 @@ class UnifiedToolRegistry:
                     handler = _bound_invoker
                 staged_specs.append((qualified, spec, handler, endpoint))
         except (ToolSpecError, ToolCollisionError, ValueError) as exc:
-            self.mark_agtools_stale(f"manifest_validation_failed:{exc}")
+            self.mark_agtools_stale(f"manifest_validation_failed:{exc}", manifest_group=manifest_group)
             raise
 
         # --- Phase 2: Transactional Commit with Full Snapshot Rollback on Failure (A2-01) ---
@@ -571,6 +617,7 @@ class UnifiedToolRegistry:
         snap_namespaces = dict(self._namespaces)
         snap_endpoints = {k: dict(v) for k, v in self._agtools_endpoints.items()}
         snap_groups = {k: set(v) for k, v in self._agtools_groups.items()}
+        snap_tool_group = dict(self._agtools_tool_group)
 
         active_names: set[str] = set()
         added: List[str] = []
@@ -584,6 +631,7 @@ class UnifiedToolRegistry:
                 self.register(spec, handler=handler, supersede=supersede)
                 if endpoint:
                     self._agtools_endpoints[qualified] = dict(endpoint)
+                self._agtools_tool_group[qualified] = manifest_group
                 active_names.add(qualified)
                 (updated if existed else added).append(qualified)
 
@@ -594,6 +642,7 @@ class UnifiedToolRegistry:
                 if existing_spec is not None and existing_spec.source == "agtools":
                     self.unregister(name_to_drop)
                     self._agtools_endpoints.pop(name_to_drop, None)
+                    self._agtools_tool_group.pop(name_to_drop, None)
                     removed.append(name_to_drop)
 
             self._agtools_groups[manifest_group] = set(active_names)
@@ -604,14 +653,17 @@ class UnifiedToolRegistry:
             self._namespaces = snap_namespaces
             self._agtools_endpoints = snap_endpoints
             self._agtools_groups = snap_groups
-            self.mark_agtools_stale(f"commit_rollback:{exc}")
+            self._agtools_tool_group = snap_tool_group
+            self.mark_agtools_stale(f"commit_rollback:{exc}", manifest_group=manifest_group)
             raise
         digest = hashlib.sha256(
             _json.dumps(manifest, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
         ).hexdigest()[:16]
         self._agtools_manifest_hash = digest
         self._agtools_manifest_version = str(manifest.get("version") or "1.0.0")
-        self._agtools_stale_reason = None
+        # RC-01: Clear stale status ONLY for this manifest_group (never wipe other groups' stale state)
+        self._agtools_stale_by_group.pop(manifest_group, None)
+        self._refresh_stale_aggregate()
         return {
             "group": manifest_group,
             "version": self._agtools_manifest_version,
@@ -641,8 +693,10 @@ class UnifiedToolRegistry:
         permission it was granted (a read-only workflow cannot call a write tool).
         """
         spec = self.require(qualified_name)
-        if spec.source == "agtools" and self._agtools_stale_reason:
-            raise RuntimeError(f"agtools_contract_stale: {self._agtools_stale_reason}")
+        if spec.source == "agtools":
+            stale = self.tool_stale_reason(qualified_name)
+            if stale:
+                raise RuntimeError(f"agtools_contract_stale: {stale}")
         if _PERMISSIONS.index(spec.permission) > _PERMISSIONS.index(granted_permission):
             raise PermissionError(f"permission_denied: {qualified_name} requires {spec.permission}")
         handler = self._legacy_handlers.get(qualified_name)

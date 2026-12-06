@@ -12,7 +12,11 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
 from app.gateway.client import AIGatewayClient
-from app.runtime.delivery_gate import DeliveryVerdict, verify_actual_delivery
+from app.runtime.delivery_gate import (
+    DELIVERY_CONTRACT_HARNESS_INSTRUCTION,
+    DeliveryVerdict,
+    verify_actual_delivery,
+)
 from app.schemas.agent import ToolExecutionTrace
 from app.workflow.hooks import HookRegistry
 from app.workflow.ledger import ExecutionLedger
@@ -49,7 +53,7 @@ def build_harness_system_prompt(
         "4. If a search returns 0 hits or no matching evidence, do NOT fabricate information and do NOT claim task completion; clearly report insufficient evidence.",
         "5. Interpret tool errors autonomously: if a read-only tool returns a retryable transient error (e.g. transient_backend), retry the same call once; if a tool returns an unavailable/template error and an allowed fallback tool can satisfy the user's fallback instruction, invoke that fallback tool. Never blindly retry ambiguous write/side-effect failures.",
         "6. When finished, provide a concise, grounded final answer containing the actual observed facts, numbers, or saved artifact paths.",
-        "7. When the user explicitly requests creating a deliverable file in natural language (e.g. a report, spreadsheet, or slide deck), you may declare the required deliverable in structured JSON as `<delivery_contract>{\"required_artifacts\":[{\"path\":\"...\",\"format\":\"...\"}]}</delivery_contract>` and must actually create and verify it; for general Q&A or read-only queries, do NOT create unnecessary files.",
+        f"7. {DELIVERY_CONTRACT_HARNESS_INSTRUCTION}",
     ]
     if workspace_id:
         sections.append(f"Active workspace_id: `{workspace_id}`. Always pass this exact workspace_id when a tool requires it.")

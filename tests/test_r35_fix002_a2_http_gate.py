@@ -989,3 +989,466 @@ async def test_a2_04_http_real_workspace_artifacts_and_general_chat(
         assert r5.status_code == 202
         done5 = await _wait_for_status(client, r5.json()["run_id"], alice_headers, {"completed", "failed"})
         assert done5["status"] == "completed", done5
+
+
+# --------------------------------------------------------------------------------------
+# RC-01: Actual AGPilot0006 (231197a) r3/office/capabilities contract compatibility &
+#        per-group stale isolation (no invented fixture-only manifest schema)
+# --------------------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_rc01_actual_agtools_r3_office_manifest_and_group_stale_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RC-01: Load actual AGPilot0006 r3_office PROVIDED contract (capability without name,
+    string endpoint + method) and verify HTTP product entrypoint + per-group stale isolation.
+    """
+    from pathlib import Path
+    import importlib.util
+
+    _install_trusted_proxy(monkeypatch)
+
+    # Load actual PROVIDED dict directly from AGPilot0006 (231197a) source if available in workspace
+    agtools_r3_path = Path("A:/HD2Lab/Server-HQ/AGPilot0006/app/api/v1/r3_office.py")
+    assert agtools_r3_path.exists(), f"AGPilot0006 r3_office.py not found at {agtools_r3_path}"
+    # Parse PROVIDED literal safely via AST (zero side effects or cross-repo runtime import coupling)
+    import ast
+
+    tree = ast.parse(agtools_r3_path.read_text(encoding="utf-8"))
+    provided_dict: Optional[Dict[str, Any]] = None
+    contract_val = "r3-office/v1"
+    for node in tree.body:
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "PROVIDED":
+            # Evaluate constant dict with R3_OFFICE_CONTRACT substituted
+            src = ast.unparse(node.value).replace("R3_OFFICE_CONTRACT", repr(contract_val))
+            provided_dict = ast.literal_eval(src)
+            break
+    assert isinstance(provided_dict, dict) and "office.xlsx.analyze" in provided_dict
+
+    actual_r3_office_payload = {
+        "contract": contract_val,
+        "service": "agtools",
+        "capabilities": [{"capability": name, **detail} for name, detail in provided_dict.items()],
+        "elsewhere": [
+            {"capability": "workspace.rag.search", "service": "agcore"},
+            {"capability": "workspace.file.write", "service": "agcore"},
+        ],
+    }
+
+    recorded: List[Dict[str, Any]] = []
+    manifest_mode = {"tools_status": 500}
+
+    class _ActualAGToolsHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/api/v1/tools/manifest":
+                if manifest_mode["tools_status"] != 200:
+                    self.send_response(manifest_mode["tools_status"])
+                    self.end_headers()
+                    return
+                body = json.dumps({"version": "1.0.0", "tools": []}).encode("utf-8")
+            elif self.path == "/api/v1/r3/office/capabilities":
+                body = json.dumps(actual_r3_office_payload).encode("utf-8")
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length else b"{}"
+            recorded.append({"method": "POST", "path": self.path, "json": json.loads(raw.decode("utf-8"))})
+            body = json.dumps({"capability": "office.xlsx.analyze", "ok": True, "data": {"row_count": 37}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _ActualAGToolsHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        monkeypatch.setattr(settings, "AGTOOLS_ENABLED", True)
+        monkeypatch.setattr(settings, "AGTOOLS_URL", f"http://127.0.0.1:{server.server_port}/api/v1")
+        monkeypatch.setattr(settings, "AGTOOLS_TIMEOUT_SECONDS", 5.0)
+
+        reg = UnifiedToolRegistry(bridge_legacy=False)
+        gw = _ScriptedGatewayClient([
+            ModelReply(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="tc_xlsx_1",
+                        function=FunctionCall(
+                            name="office.xlsx.analyze",
+                            arguments=json.dumps({"file_ref": "budget.xlsx", "operations": ["summary"]}),
+                        ),
+                    )
+                ],
+                finish_reason="tool_calls",
+                model_label="test-model",
+            ),
+            ModelReply(content="Row count is 37.", tool_calls=[], finish_reason="stop", model_label="test-model"),
+        ])
+        _install_gateway(monkeypatch, gw)
+
+        from types import SimpleNamespace
+        from app.workflow.authorization import RuleEnforcer
+        from app.workflow.hooks import HookRegistry
+        from app.workflow.ledger import ExecutionLedger
+
+        class _Svc:
+            tool_policy = None
+            runtime = SimpleNamespace(
+                registry=reg,
+                mcp=None,
+                hooks=HookRegistry(),
+                skills=None,
+                rules=RuleEnforcer({}),
+                office=None,
+                approvals=ApprovalAuthority("test-secret-rc01"),
+                execution_ledger=ExecutionLedger(),
+            )
+
+            def office_availability(self) -> Dict[str, Any]:
+                return {}
+
+        bridge = OmniRuntimeBridge(_Svc())
+        monkeypatch.setattr("app.workflow.omni.get_omni_bridge", lambda create=False: bridge)
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            resp = await client.post(
+                "/api/v1/agent/runs",
+                headers=_auth_headers(),
+                json={"message": "Analyze budget.xlsx", "stream": False},
+            )
+            assert resp.status_code == 202, resp.text
+            done = await _wait_for_status(client, resp.json()["run_id"], _auth_headers(), {"completed", "failed"})
+            assert done["status"] == "completed", done
+
+        # Actual r3/office/capabilities entries normalized & registered cleanly
+        assert reg.get("office.xlsx.analyze") is not None
+        assert reg.get("office.docx.compare") is not None
+        assert reg.get("office.pptx.generate") is not None
+        assert reg.endpoint_for("office.xlsx.analyze") == {
+            "method": "POST",
+            "path": "/api/v1/xlsx/analyze",
+            "timeout_seconds": 30.0,
+        }
+        # Per-group stale isolation: tools_manifest (HTTP 500) stayed stale even after r3_office succeeded!
+        assert reg.group_stale_reason("tools_manifest") is not None
+        assert reg.group_stale_reason("r3_office") is None
+        assert reg.tool_stale_reason("office.xlsx.analyze") is None
+        assert len(recorded) == 1 and recorded[0]["path"] == "/api/v1/xlsx/analyze"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+# --------------------------------------------------------------------------------------
+# RC-02: Server-side approval revalidation without client fields + cancel while paused
+# --------------------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_rc02_server_side_revalidation_without_client_fields_and_cancel_paused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_trusted_proxy(monkeypatch)
+    monkeypatch.setattr(settings, "AGTOOLS_ENABLED", False)
+    monkeypatch.setattr(settings, "WORKSPACE_ENABLED", True)
+    monkeypatch.setattr(settings, "WORKSPACE_ALLOWED_SERVICES", "agcore-test")
+
+    from types import SimpleNamespace
+    from app.workflow.authorization import RuleEnforcer
+    from app.workflow.hooks import HookRegistry
+    from app.workflow.ledger import ExecutionLedger
+    from app.workspace.runtime import get_runtime as get_ws_runtime
+
+    ws_mgr = get_ws_runtime().manager
+    alice_scope = ExecutionScope(
+        authenticated=True,
+        auth_source="trusted_proxy",
+        tenant_id="tenant-a",
+        owner_id="alice",
+        service_id="agcore-test",
+        role="user",
+    )
+    ws = ws_mgr.create_workspace(alice_scope, "rc02-ws")
+    stored = ws_mgr.upload_file(ws.workspace_id, alice_scope, "target.txt", [b"rev-1"], overwrite=True)
+    assert stored.revision == 1
+
+    side_effects = {"count": 0}
+    reg = UnifiedToolRegistry(bridge_legacy=False)
+
+    async def _mutating_op(**kwargs: Any) -> Dict[str, Any]:
+        side_effects["count"] += 1
+        return {"file_id": stored.file_id, "status": "ok"}
+
+    reg.register(
+        UnifiedToolSpec(
+            name="mutate_file",
+            namespace="custom",
+            capability="custom.mutate_file",
+            description="Approval-gated file mutation",
+            source="builtin",
+            permission="write",
+            side_effect="write",
+            approval_required=True,
+            input_schema={
+                "type": "object",
+                "properties": {"file_id": {"type": "string"}},
+                "required": ["file_id"],
+            },
+        ),
+        handler=_mutating_op,
+        supersede=True,
+    )
+
+    class _Svc:
+        tool_policy = None
+        runtime = SimpleNamespace(
+            registry=reg,
+            mcp=None,
+            hooks=HookRegistry(),
+            skills=None,
+            rules=RuleEnforcer({}),
+            office=None,
+            approvals=ApprovalAuthority("test-secret-rc02"),
+            execution_ledger=ExecutionLedger(),
+        )
+
+        def office_availability(self) -> Dict[str, Any]:
+            return {}
+
+    bridge = OmniRuntimeBridge(_Svc())
+    monkeypatch.setattr("app.workflow.omni.get_omni_bridge", lambda create=False: bridge)
+    _install_gateway(
+        monkeypatch,
+        _ScriptedGatewayClient([
+            ModelReply(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="tc_rc02",
+                        function=FunctionCall(
+                            name="custom.mutate_file",
+                            arguments=json.dumps({"file_id": stored.file_id}),
+                        ),
+                    )
+                ],
+                finish_reason="tool_calls",
+                model_label="test-model",
+            ),
+        ]),
+    )
+
+    alice_headers = _auth_headers(user="alice", tenant="tenant-a")
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        r = await client.post(
+            "/api/v1/agent/runs",
+            headers=alice_headers,
+            json={"message": "Mutate target", "workspace_id": ws.workspace_id, "stream": False},
+        )
+        assert r.status_code == 202
+        run_id = r.json()["run_id"]
+        await _wait_for_status(client, run_id, alice_headers, {"awaiting_approval"})
+
+        # Mutate the workspace file while paused -> revision advances 1 -> 2
+        updated_file = ws_mgr.upload_file(ws.workspace_id, alice_scope, "target.txt", [b"rev-2"], overwrite=True)
+        assert updated_file.revision == 2
+
+        # Client OMITS all optional expected_* fields -> server MUST STILL block with 409!
+        r_bypass = await client.post(
+            f"/api/v1/agent/runs/{run_id}/approve",
+            headers=alice_headers,
+            json={"decision": "approve"},
+        )
+        assert r_bypass.status_code == 409, r_bypass.text
+        assert "target_revision_changed" in r_bypass.text
+        assert side_effects["count"] == 0
+
+        # Normal Cancel API while in AWAITING_APPROVAL -> 200 cancelled, 0 side effects!
+        r_cancel = await client.post(f"/api/v1/agent/runs/{run_id}/cancel", headers=alice_headers)
+        assert r_cancel.status_code == 200, r_cancel.text
+        assert r_cancel.json()["status"] == "cancelled"
+        assert side_effects["count"] == 0
+        sse = await client.get(f"/api/v1/agent/runs/{run_id}/events", headers=alice_headers)
+        assert "run.cancelled" in [e["event"] for e in _parse_sse_events(sse.text)]
+
+
+# --------------------------------------------------------------------------------------
+# RC-03: Ordinary product prompt carries delivery_contract instruction, malformed
+#        contract fails closed, and same-tool unrelated artifact does NOT count as recovery
+# --------------------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_rc03_delivery_contract_malformed_and_requirement_bound_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_trusted_proxy(monkeypatch)
+    monkeypatch.setattr(settings, "AGTOOLS_ENABLED", False)
+    monkeypatch.setattr(settings, "WORKSPACE_ENABLED", True)
+    monkeypatch.setattr(settings, "WORKSPACE_ALLOWED_SERVICES", "agcore-test")
+
+    from types import SimpleNamespace
+    from app.workflow.authorization import RuleEnforcer
+    from app.workflow.hooks import HookRegistry
+    from app.workflow.ledger import ExecutionLedger
+    from app.workspace.runtime import get_runtime as get_ws_runtime
+
+    ws_mgr = get_ws_runtime().manager
+    alice_scope = ExecutionScope(
+        authenticated=True,
+        auth_source="trusted_proxy",
+        tenant_id="tenant-a",
+        owner_id="alice",
+        service_id="agcore-test",
+        role="user",
+    )
+    ws = ws_mgr.create_workspace(alice_scope, "rc03-ws")
+
+    reg = UnifiedToolRegistry(bridge_legacy=False)
+
+    async def _write_or_fail(**kwargs: Any) -> Dict[str, Any]:
+        fn = str(kwargs["filename"])
+        if fn == "target.docx":
+            raise RuntimeError("disk_write_error")
+        saved = ws_mgr.upload_file(ws.workspace_id, alice_scope, fn, [b"unrelated text"], overwrite=True)
+        return {
+            "file_id": saved.file_id,
+            "path": saved.relative_path or saved.path.lstrip("/"),
+            "revision": saved.revision,
+            "format": fn.rsplit(".", 1)[-1].lower(),
+        }
+
+    reg.register(
+        UnifiedToolSpec(
+            name="write_doc",
+            namespace="workspace_ops",
+            capability="workspace_ops.write_doc",
+            description="Write file into WorkspaceManager",
+            source="builtin",
+            permission="write",
+            side_effect="write",
+            approval_required=False,
+            input_schema={
+                "type": "object",
+                "properties": {"filename": {"type": "string"}},
+                "required": ["filename"],
+            },
+        ),
+        handler=_write_or_fail,
+        supersede=True,
+    )
+
+    class _Svc:
+        tool_policy = None
+        runtime = SimpleNamespace(
+            registry=reg,
+            mcp=None,
+            hooks=HookRegistry(),
+            skills=None,
+            rules=RuleEnforcer({}),
+            office=None,
+            approvals=ApprovalAuthority("test-secret-rc03"),
+            execution_ledger=ExecutionLedger(),
+        )
+
+        def office_availability(self) -> Dict[str, Any]:
+            return {}
+
+    bridge = OmniRuntimeBridge(_Svc())
+    orig_build = bridge.build_tool_runtime
+
+    def _no_gate(*args: Any, **kwargs: Any) -> OmniToolRuntime:
+        rt = orig_build(*args, **kwargs)
+        rt.side_effects_require_approval = False
+        return rt
+
+    bridge.build_tool_runtime = _no_gate  # type: ignore[method-assign]
+    monkeypatch.setattr("app.workflow.omni.get_omni_bridge", lambda create=False: bridge)
+
+    alice_headers = _auth_headers(user="alice", tenant="tenant-a")
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        # 1. Malformed <delivery_contract> MUST fail closed (never silently ignored as normal completion)
+        _install_gateway(
+            monkeypatch,
+            _ScriptedGatewayClient([
+                ModelReply(
+                    content="Report ready. <delivery_contract>{malformed_json</delivery_contract>",
+                    tool_calls=[],
+                    finish_reason="stop",
+                    model_label="test-model",
+                )
+            ]),
+        )
+        r_bad = await client.post(
+            "/api/v1/agent/runs",
+            headers=alice_headers,
+            json={"message": "Create a report", "workspace_id": ws.workspace_id, "stream": False},
+        )
+        assert r_bad.status_code == 202
+        run_bad = r_bad.json()["run_id"]
+        done_bad = await _wait_for_status(client, run_bad, alice_headers, {"completed", "failed"})
+        assert done_bad["status"] == "failed", done_bad
+        assert "delivery_contract_invalid" in (done_bad.get("error") or {}).get("code", "")
+        # Also verify ordinary product system prompt includes the <delivery_contract> harness instruction
+        sess_bad = runner.get_session(run_bad)
+        assert sess_bad is not None
+        assert "<delivery_contract>" in (sess_bad.state.messages[0].content or "")
+
+        # 2. Failed write on target.docx followed by same-tool write on unrelated.txt MUST NOT count as recovery
+        _install_gateway(
+            monkeypatch,
+            _ScriptedGatewayClient([
+                ModelReply(
+                    content="",
+                    tool_calls=[
+                        ToolCall(
+                            id="tc_fail_target",
+                            function=FunctionCall(
+                                name="workspace_ops.write_doc",
+                                arguments=json.dumps({"filename": "target.docx"}),
+                            ),
+                        )
+                    ],
+                    finish_reason="tool_calls",
+                    model_label="test-model",
+                ),
+                ModelReply(
+                    content="",
+                    tool_calls=[
+                        ToolCall(
+                            id="tc_ok_unrelated",
+                            function=FunctionCall(
+                                name="workspace_ops.write_doc",
+                                arguments=json.dumps({"filename": "unrelated.txt"}),
+                            ),
+                        )
+                    ],
+                    finish_reason="tool_calls",
+                    model_label="test-model",
+                ),
+                ModelReply(content="Done.", tool_calls=[], finish_reason="stop", model_label="test-model"),
+            ]),
+        )
+        r_rec = await client.post(
+            "/api/v1/agent/runs",
+            headers=alice_headers,
+            json={"message": "Write target.docx", "workspace_id": ws.workspace_id, "stream": False},
+        )
+        assert r_rec.status_code == 202
+        done_rec = await _wait_for_status(client, r_rec.json()["run_id"], alice_headers, {"completed", "failed"})
+        assert done_rec["status"] == "failed", done_rec
+        assert (done_rec.get("error") or {}).get("code") == "tool_failed_unrecovered"

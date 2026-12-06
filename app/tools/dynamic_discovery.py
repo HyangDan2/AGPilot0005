@@ -142,15 +142,58 @@ class DynamicCapabilityDiscovery:
             registered.append(spec.qualified_name)
         return registered
 
+    @staticmethod
+    def _normalize_entry(meta: Mapping[str, Any], *, fallback_name: str = "", default_version: str = "1.0.0") -> Dict[str, Any]:
+        """RC-01: Normalize both AGTools /tools/manifest and /r3/office/capabilities entries."""
+        cap_name = str(meta.get("name") or meta.get("capability") or fallback_name).strip()
+        raw_ep = meta.get("endpoint")
+        if isinstance(raw_ep, Mapping):
+            endpoint: Any = {
+                **dict(raw_ep),
+                "method": str(raw_ep.get("method") or meta.get("method") or "POST").upper(),
+                "path": str(raw_ep.get("path") or "").strip(),
+                "timeout_seconds": float(raw_ep.get("timeout_seconds") or meta.get("timeout_seconds") or 30.0),
+            }
+        elif isinstance(raw_ep, str) and raw_ep.strip():
+            endpoint = {
+                "method": str(meta.get("method") or "POST").upper(),
+                "path": raw_ep.strip(),
+                "timeout_seconds": float(meta.get("timeout_seconds") or 30.0),
+            }
+        else:
+            endpoint = {}
+        out = dict(meta)
+        if cap_name:
+            out["name"] = cap_name
+            out.setdefault("capability", cap_name)
+        out["version"] = str(meta.get("version") or default_version)
+        out["endpoint"] = endpoint
+        return out
+
     def normalize_agtools_payload(self, payload: Mapping[str, Any]) -> Dict[str, Any]:
         """Normalize either `/api/v1/tools/manifest` or `/api/v1/r3/office/capabilities` payloads."""
         if not isinstance(payload, Mapping):
             raise ToolSpecError("invalid_manifest_payload")
+        default_ver = str(payload.get("version") or "1.0.0")
         if isinstance(payload.get("tools"), list):
-            return dict(payload)
+            normalized_tools = [
+                self._normalize_entry(item, default_version=default_ver)
+                if isinstance(item, Mapping)
+                else item
+                for item in payload["tools"]
+            ]
+            return {**dict(payload), "tools": normalized_tools}
         if isinstance(payload.get("capabilities"), list):
-            return dict(payload)
-        # AGTools /api/v1/r3/office/capabilities returns {"capabilities": {name: {...}}}
+            normalized_caps: List[Any] = []
+            for item in payload["capabilities"]:
+                if isinstance(item, Mapping):
+                    if item.get("status") is not None and str(item.get("status")).strip().lower() != "provided":
+                        continue
+                    normalized_caps.append(self._normalize_entry(item, default_version=default_ver))
+                else:
+                    normalized_caps.append(item)
+            return {**dict(payload), "capabilities": normalized_caps}
+        # Legacy dict-shaped capabilities map: {"capabilities": {name: {...}}}
         caps_map = payload.get("capabilities")
         if isinstance(caps_map, Mapping):
             entries: List[Dict[str, Any]] = []
@@ -159,27 +202,8 @@ class DynamicCapabilityDiscovery:
                     continue
                 if meta.get("status") != "provided":
                     continue
-                entries.append({
-                    "name": cap_name,
-                    "capability": cap_name,
-                    "enabled": bool(meta.get("enabled", True)),
-                    "available": bool(meta.get("available", True)),
-                    "version": str(meta.get("version") or payload.get("version") or "1.0.0"),
-                    "description": str(meta.get("description") or "").strip(),
-                    "input_schema": meta.get("input_schema"),
-                    "output_schema": dict(meta.get("output_schema") or {"type": "object"}),
-                    "permission": meta.get("permission"),
-                    "side_effect": meta.get("side_effect"),
-                    "approval_required": bool(meta.get("approval_required", False)),
-                    "timeout_seconds": float(meta.get("timeout_seconds") or 30.0),
-                    "error_contract": dict(meta.get("error_contract") or {}),
-                    "endpoint": {
-                        "method": str(meta.get("method") or "POST"),
-                        "path": str(meta.get("endpoint") or ""),
-                        "timeout_seconds": float(meta.get("timeout_seconds") or 30.0),
-                    },
-                })
-            return {"version": str(payload.get("version") or "1.0.0"), "capabilities": entries}
+                entries.append(self._normalize_entry(meta, fallback_name=str(cap_name), default_version=default_ver))
+            return {"version": default_ver, "capabilities": entries}
         raise ToolSpecError("manifest_missing_entries")
 
     async def sync_agtools_from_http(
@@ -195,29 +219,29 @@ class DynamicCapabilityDiscovery:
     ) -> Dict[str, Any]:
         """G-01: Fetch authenticated AGTools manifest via settings-injected config and atomically sync."""
         resolved_base = (base_url or self.agtools_base_url or "").rstrip("/")
+        group = manifest_group or manifest_path.strip("/").replace("/", "_")
         if not resolved_base:
-            self.registry.mark_agtools_stale("missing_agtools_base_url")
+            self.registry.mark_agtools_stale("missing_agtools_base_url", manifest_group=group)
             raise ToolSpecError("missing_agtools_base_url")
         resolved_headers = self._default_headers(headers)
         resolved_timeout = float(timeout_seconds or self.timeout_seconds)
-        group = manifest_group or manifest_path.strip("/").replace("/", "_")
         url = resolved_base + "/" + manifest_path.lstrip("/")
         owns_client = http_client is None
         client = http_client or httpx.AsyncClient(timeout=resolved_timeout)
         try:
             resp = await client.get(url, headers=resolved_headers)
             if resp.status_code != 200:
-                self.registry.mark_agtools_stale(f"http_{resp.status_code}")
+                self.registry.mark_agtools_stale(f"http_{resp.status_code}", manifest_group=group)
                 raise ToolSpecError(f"agtools_manifest_http_{resp.status_code}")
             raw_payload = resp.json()
             normalized = self.normalize_agtools_payload(raw_payload)
         except ToolSpecError as exc:
-            # A2-01: Explicitly mark stale on normalization/contract failure too
-            if not self.registry.agtools_stale_reason:
-                self.registry.mark_agtools_stale(f"normalize_error:{exc}")
+            # RC-01: Mark THIS manifest_group stale on normalization/contract failure
+            if not self.registry.group_stale_reason(group):
+                self.registry.mark_agtools_stale(f"normalize_error:{exc}", manifest_group=group)
             raise
         except Exception as exc:  # noqa: BLE001
-            self.registry.mark_agtools_stale(f"fetch_error:{type(exc).__name__}")
+            self.registry.mark_agtools_stale(f"fetch_error:{type(exc).__name__}", manifest_group=group)
             raise ToolSpecError(f"agtools_manifest_fetch_failed:{exc}") from exc
         finally:
             if owns_client:

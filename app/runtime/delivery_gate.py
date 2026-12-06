@@ -19,7 +19,21 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from app.runtime.state import AgentState
 
-__all__ = ["DeliveryVerdict", "validate_artifact_format", "verify_actual_delivery"]
+__all__ = [
+    "DELIVERY_CONTRACT_HARNESS_INSTRUCTION",
+    "DeliveryVerdict",
+    "validate_artifact_format",
+    "verify_actual_delivery",
+]
+
+DELIVERY_CONTRACT_HARNESS_INSTRUCTION = (
+    "Structured deliverable contract: When the user explicitly asks to create or save a deliverable file "
+    "(e.g. report, document, spreadsheet, JSON/CSV, or slide deck), declare the required deliverable in "
+    "structured JSON as `<delivery_contract>{\"required_artifacts\":[{\"path\":\"...\",\"format\":\"...\"}]}</delivery_contract>` "
+    "and actually create and verify that exact file before finishing. "
+    "Never drop or weaken user-declared required_artifacts. "
+    "For general Q&A or read-only requests, do NOT emit a delivery_contract and do NOT create unnecessary files."
+)
 
 
 @dataclass
@@ -188,20 +202,22 @@ def _read_backing_artifact(
     return None, f"artifact_unverified:{target}"
 
 
-def _extract_llm_delivery_contract(state: AgentState) -> List[Dict[str, Any]]:
-    """Amendment §1: Parse optional structured ``<delivery_contract>{...}</delivery_contract>`` JSON
+def _extract_llm_delivery_contract(state: AgentState) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """RC-03 / Amendment §1: Parse optional structured ``<delivery_contract>{...}</delivery_contract>`` JSON
     emitted by the LLM harness for natural-language deliverable requests.
 
     Zero regex/keyword heuristics on user prompt text; strictly structured JSON declared by the model.
+    Malformed or incomplete ``<delivery_contract>`` blocks are reported as errors (never silently ignored).
     """
     extracted: List[Dict[str, Any]] = []
+    errors: List[str] = []
     start_tag = "<delivery_contract>"
     end_tag = "</delivery_contract>"
     texts: List[str] = []
     for msg in list(getattr(state, "messages", ()) or ()):
         if getattr(msg, "role", None) == "assistant" and isinstance(getattr(msg, "content", None), str):
             texts.append(msg.content)
-    if isinstance(getattr(state, "final_answer", None), str):
+    if isinstance(getattr(state, "final_answer", None), str) and state.final_answer not in texts:
         texts.append(state.final_answer)
     for text in texts:
         idx = 0
@@ -211,20 +227,54 @@ def _extract_llm_delivery_contract(state: AgentState) -> List[Dict[str, Any]]:
                 break
             e = text.find(end_tag, s + len(start_tag))
             if e < 0:
+                errors.append("delivery_contract_unclosed")
                 break
             raw = text[s + len(start_tag):e].strip()
             idx = e + len(end_tag)
             try:
                 parsed = json.loads(raw)
             except (ValueError, TypeError):
+                errors.append("delivery_contract_invalid_json")
                 continue
-            if isinstance(parsed, Mapping):
-                items = parsed.get("required_artifacts")
-                if isinstance(items, list):
-                    for item in items:
-                        if isinstance(item, Mapping):
-                            extracted.append(dict(item))
-    return extracted
+            if not isinstance(parsed, Mapping):
+                errors.append("delivery_contract_invalid_object")
+                continue
+            items = parsed.get("required_artifacts")
+            if not isinstance(items, list):
+                errors.append("delivery_contract_missing_required_artifacts")
+                continue
+            for item in items:
+                if not isinstance(item, Mapping) or not (item.get("path") or item.get("format")):
+                    errors.append("delivery_contract_invalid_artifact_entry")
+                    continue
+                extracted.append(dict(item))
+    return extracted, errors
+
+
+_RECOVERY_TARGET_KEYS = ("path", "filename", "output_path", "file_id", "doc_id", "base_ref", "target_ref", "query")
+
+
+def _same_recovery_target(failed_args: Mapping[str, Any], succeeded_args: Mapping[str, Any]) -> bool:
+    """RC-03: Same tool name counts as retry recovery ONLY when the target/arguments match."""
+    f_args = dict(failed_args or {})
+    s_args = dict(succeeded_args or {})
+    f_targets = {k: f_args[k] for k in _RECOVERY_TARGET_KEYS if f_args.get(k) not in (None, "")}
+    s_targets = {k: s_args[k] for k in _RECOVERY_TARGET_KEYS if s_args.get(k) not in (None, "")}
+    if f_targets or s_targets:
+        return f_targets == s_targets
+    return f_args == s_args
+
+
+def _artifact_produced_by_trace(trace_args: Mapping[str, Any], verified_artifacts: List[Dict[str, Any]]) -> bool:
+    """RC-03: Check that a subsequent fallback trace actually corresponds to a verified artifact of this run."""
+    t_args = dict(trace_args or {})
+    t_path = t_args.get("path") or t_args.get("filename") or t_args.get("output_path")
+    t_fid = t_args.get("file_id")
+    if t_path:
+        return any(str(v.get("path") or "") == str(t_path) for v in verified_artifacts)
+    if t_fid:
+        return any(str(v.get("file_id") or "") == str(t_fid) for v in verified_artifacts)
+    return False
 
 
 def verify_actual_delivery(
@@ -290,7 +340,16 @@ def verify_actual_delivery(
         for item in sc_contract.get("required_artifacts") or ():
             if isinstance(item, Mapping):
                 effective_required.append(dict(item))
-    for item in _extract_llm_delivery_contract(state):
+    llm_required, contract_errors = _extract_llm_delivery_contract(state)
+    if contract_errors:
+        return DeliveryVerdict(
+            status="failed",
+            partial=False,
+            outcome="delivery_contract_invalid",
+            reasons=contract_errors,
+            verified_artifacts=verified_artifacts,
+        )
+    for item in llm_required:
         effective_required.append(item)
 
     missing_required: List[str] = []
@@ -340,18 +399,36 @@ def verify_actual_delivery(
             verified_artifacts=verified_artifacts,
         )
 
-    # 4. Generic unrecovered tool failure check (ZERO hardcoded tool/benchmark names!)
+    # 4. RC-03: Requirement-bound unrecovered tool failure check (ZERO hardcoded tool/benchmark names!)
     # A failed operation is recovered ONLY if:
-    # (a) the same tool subsequently completed (retry recovery), OR
-    # (b) a subsequent side-effecting/write operation produced a verified artifact (fallback delivery).
+    # (a) the same tool subsequently completed on the SAME target/arguments (retry recovery), OR
+    # (b) a subsequent DIFFERENT fallback tool produced a verified artifact of THIS run that
+    #     corresponds to that fallback call (never an unrelated pre-existing artifact or mismatched path).
     for idx, tr in enumerate(state.traces):
         if tr.status != "failed":
             continue
         subsequent = state.traces[idx + 1 :]
-        same_tool_recovered = any(s.status == "completed" and s.tool_name == tr.tool_name for s in subsequent)
-        fallback_artifact_recovered = bool(verified_artifacts) and any(
-            s.status == "completed" and s.tool_name != tr.tool_name for s in subsequent
+        same_tool_recovered = any(
+            s.status == "completed"
+            and s.tool_name == tr.tool_name
+            and _same_recovery_target(tr.arguments, s.arguments)
+            for s in subsequent
         )
+        failed_path = (tr.arguments or {}).get("path") or (tr.arguments or {}).get("filename") or (tr.arguments or {}).get("output_path")
+        fallback_artifact_recovered = False
+        if verified_artifacts:
+            for s in subsequent:
+                if s.status != "completed" or s.tool_name == tr.tool_name:
+                    continue
+                if not _artifact_produced_by_trace(s.arguments, verified_artifacts):
+                    continue
+                # If the failed call targeted a specific file path, an unrelated path does NOT recover it
+                # unless explicit required_artifacts were already declared & fully satisfied above.
+                s_path = (s.arguments or {}).get("path") or (s.arguments or {}).get("filename") or (s.arguments or {}).get("output_path")
+                if failed_path and s_path and str(failed_path) != str(s_path) and not effective_required:
+                    continue
+                fallback_artifact_recovered = True
+                break
         if not (same_tool_recovered or fallback_artifact_recovered):
             return DeliveryVerdict(
                 status="failed",

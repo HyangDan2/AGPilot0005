@@ -379,9 +379,12 @@ async def get_agent_run(run_id: str, request: Request):
     require_run_session(session, request)
     state = session.state
     status = state.status
-    # The graph terminates before the runner runs verify_actual_delivery(), persists the reply,
-    # and publishes the terminal event; never expose completed/partial before finalization.
+    # The graph terminates before the runner runs verify_actual_delivery(), records approval pause
+    # revisions, persists the reply, and publishes the terminal/pause event; never expose
+    # completed/partial/awaiting_approval before the event bus has published that transition.
     if status in ("completed", "partial") and not session.event_bus.is_finalized:
+        status = "running"
+    elif status == "awaiting_approval" and getattr(session.event_bus, "_paused_seq", None) is None:
         status = "running"
     coverage = state.evidence.for_report() if state.evidence is not None else None
     return AgentRunResponse(

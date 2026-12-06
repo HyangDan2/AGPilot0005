@@ -98,6 +98,10 @@ class ApprovalPause:
     arguments: Dict[str, Any]
     args_hash: str
     reason: str = "approval_required"
+    capability: Optional[str] = None
+    contract_revision: Optional[str] = None
+    target_file_id: Optional[str] = None
+    target_revision: Optional[int] = None
 
 
 class OmniToolRuntime:
