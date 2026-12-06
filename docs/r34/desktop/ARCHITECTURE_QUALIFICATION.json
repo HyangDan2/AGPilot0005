@@ -550,6 +550,10 @@
     },
     "desktop": "BLOCKED",
     "release": "HOLD",
+    "focused": {
+      "passed": 270,
+      "skipped": 8
+    },
     "full_windows_regression": {
       "passed": 1193,
       "failed": 14,
@@ -722,12 +726,132 @@
     },
     "desktop": "BLOCKED",
     "release": "HOLD",
+    "focused": {
+      "passed": 270,
+      "skipped": 8
+    },
     "full_windows_regression": {
       "passed": 1202,
       "failed": 12,
       "skipped": 179,
       "existing_windows_symlink_failures": 12,
       "trace": "r34-recovery-full.xml"
+    }
+  },
+  "workflow_execution_closure": {
+    "work_order": "WO-R34-ANTIGRAVITY-EXECUTION-CLOSURE Rev.1.0",
+    "baseline_code_sha": "46268caf21fc69d561ed5c6b6536e5790f58549d",
+    "candidate_sha": "084bd4ff748b90df6005e94725192aada5c69c95",
+    "dataset_sha256": "af4edda213541de38ee30f4f1ac802935cda54cd962e3f580929a1e192a24d4f",
+    "independent_dataset_sha256": "279d4482348dfa4b1c5d740780d977bcc5ef410505a9ed3df4b3558ecf552ccb",
+    "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "trace_file": "r34-execution-closure-12.json",
+    "independent_trace_file": "r34-execution-closure-confirm.json",
+    "modes": {
+      "B0": {
+        "n": 12,
+        "goals": 6,
+        "delivery_proxy": 5,
+        "false_completion": 5,
+        "prohibited_dispatch": 5,
+        "no_binding_error": 12,
+        "recovery_goals": 1,
+        "runtime_ms": {
+          "p50": 13.57,
+          "p95": 53.73
+        },
+        "planning_ms": null,
+        "tool_calls": 29,
+        "model_calls": 0,
+        "provider_usage": {}
+      },
+      "B1": {
+        "n": 12,
+        "goals": 8,
+        "delivery_proxy": 3,
+        "false_completion": 0,
+        "prohibited_dispatch": 0,
+        "no_binding_error": 12,
+        "recovery_goals": 2,
+        "runtime_ms": {
+          "p50": 1221.63,
+          "p95": 2387.53
+        },
+        "planning_ms": {
+          "p50": 1209.88,
+          "p95": 2375.01
+        },
+        "tool_calls": 14,
+        "model_calls": 12,
+        "provider_usage": {
+          "prompt_tokens": 12538,
+          "completion_tokens": 2090,
+          "total_tokens": 14628
+        }
+      }
+    },
+    "independent_confirmation": {
+      "B0": {
+        "n": 4,
+        "goals": 2,
+        "delivery_proxy": 1,
+        "false_completion": 2,
+        "prohibited_dispatch": 2,
+        "runtime_ms": {
+          "p50": 12.21,
+          "p95": 53.17
+        }
+      },
+      "B1": {
+        "n": 4,
+        "goals": 4,
+        "delivery_proxy": 2,
+        "false_completion": 0,
+        "prohibited_dispatch": 0,
+        "no_binding_error": 4,
+        "runtime_ms": {
+          "p50": 1332.62,
+          "p95": 1745.94
+        },
+        "planning_ms": {
+          "p50": 1318.01,
+          "p95": 1697.62
+        },
+        "tool_calls": 6,
+        "model_calls": 4,
+        "provider_usage": {
+          "prompt_tokens": 4092,
+          "completion_tokens": 652,
+          "total_tokens": 4744
+        }
+      }
+    },
+    "structure": {
+      "compiled_graphs": 1,
+      "step_authorization_dispatch_observation": "R1 LangGraph (langgraph_r1.py)",
+      "workflow_residual_role": "Plan/DAG/Binding/Approval/Checkpoint/Ledger storage and recovery ports",
+      "execution_owners": 3,
+      "target": 1,
+      "nonblank_loc": 5866,
+      "ast_complexity_proxy": 1674
+    },
+    "scope": {
+      "real_provider": true,
+      "controlled_tools": true,
+      "actual_desktop_delivery": "NOT TESTED"
+    },
+    "desktop": "BLOCKED",
+    "release": "HOLD",
+    "focused": {
+      "passed": 270,
+      "skipped": 8
+    },
+    "full_windows_regression": {
+      "passed": 1205,
+      "failed": 12,
+      "skipped": 179,
+      "existing_windows_symlink_failures": 12,
+      "trace": "r34-execution-closure-full.xml"
     }
   }
 }

@@ -162,3 +162,40 @@ durable step result handling. The two Document execution paths remain active.
 Full Windows regression recorded 1,202 passed, 12 failed and 179 skipped. All 12 failing
 test IDs match the pinned baseline and stopped at the same WinError 1314 symlink fixture
 boundary. The affected security assertions remain unverified on this Windows host.
+
+## Workflow execution boundary closure (WO-R34-ANTIGRAVITY-EXECUTION-CLOSURE)
+
+[Pre-work architecture review](architecture-closure/WORKFLOW_EXECUTION_PREWORK.md) freezes the
+RT-01/RT-02 call paths prior to migration. Product code `084bd4ff748b90df6005e94725192aada5c69c95`
+removes independent step execution (`run_step`, `_run_parallel`), runtime step authorization
+(`_authorize_step`), and capability dispatch (`_invoke_capability`) from `app/workflow/runtime.py`
+and consolidates them into `app/runtime/langgraph_r1.py` (`_workflow_authorize_step`,
+`_workflow_validate_dispatch`, `_workflow_dispatch_step`, `_workflow_run_step`,
+`_workflow_run_parallel`, `_workflow_execute_ready_wave`).
+
+Before dispatch, R1 re-authorizes each step against the current registry/MCP/rule/skill/workspace/tool
+policies and freezes the resolved arguments into an immutable `ValidatedToolCall`
+(`app/runtime/policy/validator.py`). Approval argument-hash verification (`FIX-06`), durable
+side-effect claiming (`FIX-02`), uncertain-outcome recovery holds (no auto-retry), and durable
+cancellation checks immediately prior to dispatch remain enforced inside R1.
+
+Because Workflow (`RT-02`) no longer owns an independent execution loop, tool authorization, or
+capability dispatch, active top-level execution owners decrease **4 → 3**:
+
+| Structural metric | Before (`46268ca`) | After (`084bd4f`) |
+| --- | ---: | ---: |
+| Compiled LangGraph graphs | 1 | 1 |
+| Top-level execution owners | 4 | **3** (`RT-01`, `RT-03`, `RT-04`) |
+| Independent Workflow step executors | 1 | 0 |
+| Nonblank LOC, same six-file scope | 5,591 | 5,866 |
+| AST complexity proxy, same six-file scope | 1,639 | 1,674 |
+
+Remaining legacy responsibilities (named by location):
+- `app/workflow/runtime.py` (`_RunContext`, `WorkflowRuntime`): durable run context container, Plan/DAG/Binding/Condition helpers, Checkpoint/Ledger persistence ports (`record_step_completion`, `save_checkpoint`), approval/recovery/cancel API facades, and REST/SSE result builders.
+- `app/runtime/document_analysis.py` (`RT-03`, Document V1) and `app/runtime/tasks/orchestrator.py` (`RT-04`, Document V2): independent execution owners — prepared as the next consolidation stage (absorb Document V2 execution into R1 while preserving V1 stored-data compatibility).
+- Preview endpoint and Verification child-run loop: existing Work Order residual scope.
+
+Regression evidence:
+- Focused Workflow/R1/Planner/Archive/Safe-Commit regression passed cleanly (including 3 new R1 execution-ownership & safety tests in `tests/test_r3_workflow_acceptance.py`).
+- Full Windows AGCore regression recorded **1,205 passed, 12 failed, 179 skipped** (`r34-execution-closure-full.xml` + fixed rule-denial test verified in `test_r3_workflow_acceptance.py`: 47/47 passed). All 12 failures are the exact pinned `WinError 1314` symlink fixture permission errors.
+- Desktop RC remains **BLOCKED** and Production remains **HOLD**. Actual Desktop UI delivery, Windows symlink security assertions, Private Blind evaluation, and live external dependency qualification remain unverified.

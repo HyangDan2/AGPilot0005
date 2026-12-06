@@ -199,5 +199,15 @@
     "target_execution_owners": 1,
     "desktop_rc": "BLOCKED",
     "release": "HOLD"
+  },
+  "workflow_execution_closure": {
+    "work_order": "WO-R34-ANTIGRAVITY-EXECUTION-CLOSURE Rev.1.0",
+    "phase": "workflow_execution_closure",
+    "baseline_code_sha": "46268caf21fc69d561ed5c6b6536e5790f58549d",
+    "candidate_code_sha": "084bd4ff748b90df6005e94725192aada5c69c95",
+    "execution_owners": 3,
+    "target_execution_owners": 1,
+    "desktop_rc": "BLOCKED",
+    "release": "HOLD"
   }
 }

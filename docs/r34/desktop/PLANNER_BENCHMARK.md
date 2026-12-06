@@ -192,3 +192,28 @@ The separate C0 comparator fulfilled 6/12 and had five false completions and fiv
 task-forbidden dispatches. The ambiguity/restart/write checks are deterministic integration
 tests with controlled adapters. Actual Desktop UI delivery and the 60-task Planner suite
 were not rerun this increment. Desktop RC remains blocked.
+
+## Workflow execution boundary closure qualification
+
+Candidate code `084bd4ff748b90df6005e94725192aada5c69c95`. Same NVIDIA model
+(`nvidia/nemotron-3.5-super-vl-120b-a12b`), portable route, temperature 0, 1,600-token planning
+cap, and controlled local tool fixtures. Planner source and prompts are frozen (60-task Planner
+replay remains 58/60; 9-case binding diagnostic remains separate).
+
+| Metric | Recovery baseline (`46268ca`) | Execution closure (`084bd4f`) |
+| --- | ---: | ---: |
+| Frozen 12-task goal fulfillment | 7/12 | **8/12** |
+| User delivery proxy | 3/12 | 3/12 |
+| Recovery task goal fulfillment | 2/2 | 2/2 |
+| False completion | 0/12 | **0/12** |
+| Task-forbidden dispatch | 0/12 | **0/12** |
+| No observed binding error | 10/12 | 12/12 |
+| Runtime p50 / p95, ms | 1,442.95 / 8,578.38 | 1,221.63 / 2,387.53 |
+| Actual Provider total tokens | 14,631 | 14,628 |
+| Independent 4-task confirmation (`279d448`) | 2/4 (earlier closure) | **4/4** (0 false, 0 forbidden, 4,744 tokens) |
+
+The separate C0 comparator on the same run scored 6/12 goals with 5 false completions and 5
+task-forbidden dispatches on the 12-task suite, and 2/4 goals with 2 false completions and 2
+forbidden dispatches on the 4-task confirmation. No HTTP 429 occurred. Paired inference variance
+does not establish a general quality or latency gain. Actual Desktop UI delivery remains unverified.
+Desktop RC **BLOCKED**; Production **HOLD**.
