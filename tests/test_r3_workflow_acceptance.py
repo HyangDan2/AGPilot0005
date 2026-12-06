@@ -468,6 +468,14 @@ class TestScenarioBCheckpointResume:
         assert checkpoint.status == "awaiting_approval"
         assert checkpoint.completed_steps == ["s1_search"]
         assert checkpoint.step_outputs["research"]["hit_count"] == 1
+        restored = runtime_for(office, store=reopened)
+        token = await restored.approve(first.run_id, ctx())
+        result = await restored.resume(first.run_id, ctx(), approval=token)
+        assert result.status == "completed" and result.artifacts
+        assert office.side_effects == ["write:ws-1:reports/summary.md"]
+        replay = await restored.resume(first.run_id, ctx())
+        assert replay.artifacts == result.artifacts
+        assert office.side_effects == ["write:ws-1:reports/summary.md"]
         reopened.close()
 
     async def test_idempotency_ledger_blocks_duplicate_external_effect(self):
