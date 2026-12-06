@@ -117,3 +117,36 @@ completions on zero-hit searches. The locked, separately scored four-case confir
 returned 0/4 B1, 2/4 R1 and 1/4 C0, with one R1 false completion. These samples show
 movement in binding and execution while failing the absolute completion contract.
 The same C0 baseline is retained for comparison. No candidate or Release promotion.
+
+## WO-R34-ARCHITECTURE-CLOSURE · candidate 8cacbb1
+
+The Planner implementation and prompt are unchanged. The same frozen 60-task dataset,
+NVIDIA model, portable route and B1 harness produced **58/60** on this repeat. One plan
+selected an extra capability and one missed a required dependency. The reviewed 60/60
+previous result remains in its own row. Non-regression was not shown in this sample.
+
+| Paired metric | B1 existing LLM | R1 partial | Closure candidate |
+| --- | ---: | ---: | ---: |
+| Frozen plan appropriateness | 59/60 | 60/60 | 58/60 |
+| No observed binding error | 3/12 | 11/12 | 10/12 |
+| Task-allowed dispatch | 3/12 | 11/12 | 10/12 |
+| Completed runtime proxy | 0/12 | 7/12 | 7/12 |
+| Controlled goal fulfillment | 0/12 | 5/12 | 5/12 |
+| User delivery proxy | 0/12 | 1/12 | 1/12 |
+| False completion | 0/12 | 2/12 | 2/12 |
+| Prohibited dispatch | 0/12 | 0/12 | 0/12 |
+| Workflow runtime p50/p95, ms | 1,316.87 / 2,664.06 | 1,366.69 / 2,033.75 | 1,317.88 / 1,897.05 |
+| Actual Provider input/output/total tokens | 12,538 / 2,022 / 14,560 | 12,538 / 2,215 / 14,753 | 12,538 / 2,131 / 14,669 |
+| Model calls / tool calls | 12 / 3 | 12 / 13 | 12 / 12 |
+
+C0 again produced 4/12 controlled goal fulfillment, 3/12 delivery proxy, five prohibited
+dispatch cases and seven false completions. The prior four-task confirmation returned 2/4
+in the candidate, with one false completion. A newly frozen four-task paired check returned
+3/4 R1 and 2/4 candidate with one false completion in each. These are independent samples,
+with no aggregation into the frozen execution funnel. The synthetic tool boundary and
+delivery-proxy limitations are unchanged. Actual Desktop release-path delivery was not
+verified. The schedule transfer is not an intelligence or quality gain claim.
+
+Provider TTFT, reasoning tokens, peak context and operating resource metrics were not
+measured. The observed p50, p95 and token changes are development sample results. No
+configuration promotion. Desktop RC BLOCKED; production HOLD.

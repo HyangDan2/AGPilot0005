@@ -32,3 +32,16 @@
    - Context Budget 관리(12,000 토큰 등) 및 호출 상한(max_tool_calls: 6, max_steps: 10) 준수.
    - 내부 Chain-of-Thought는 노출하지 않고 명확한 Tool Execution Trace 및 SSE 스트리밍 제공.
    - 사용자 취소 시 안전한 자원 해제.
+
+## HDAI Architecture Review Gate
+
+구조 변경이 있는 Work Order는 코드 리뷰 전에 아래 항목을 같은 Work Order 기록과 그림에 연결한다.
+기존 Architecture, Qualification 및 Research-Hub 자료를 갱신한다.
+
+1. **GATE-01 기준선** — 제품 코드 SHA, 문서 SHA, 의존성, 환경, 현재 UML 및 실행·상태·예산·완료 소유권을 고정한다.
+2. **GATE-02 영향도** — Component ID로 변경·제거·이관, 호환 계약, 안전 영향 및 목표 지표를 표시한다.
+3. **GATE-03 구현** — 승인 범위 내에서 구현한다. 새로운 상위 실행 엔진은 대안 및 영향도를 먼저 문서화하고 PO 승인 없이 추가하지 않는다.
+4. **GATE-04 실제 Diff** — 현재와 제안 그림을 분리하고 지점별 상태와 증거를 기록한다.
+5. **GATE-05 검증** — 동일 평가군과 기준선에서 CTQ 및 성능을 비교한다. 실측·추정·대리지표·미검증을 구분한다.
+6. **GATE-06 Research-Hub** — 비식별 승인 집계 및 Architecture Snapshot, Diff, 측정과 증거 연결을 갱신한다.
+7. **GATE-07 PO 리뷰** — 그림에서 실제 책임과 변경을 먼저 리뷰하고 연결된 코드와 평가를 확인한다. 누락된 증거와 불일치는 완료 판정에 포함하지 않는다.

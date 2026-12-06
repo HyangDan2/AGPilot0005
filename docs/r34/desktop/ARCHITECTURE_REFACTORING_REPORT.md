@@ -78,3 +78,35 @@ with independent, real external-path and platform qualification still open.
 The eight affected test files were replayed on the detached baseline `4a62159`.
 All 12 test IDs failed at the same Windows symlink fixture boundary. This confirms
 the local environment limitation without qualifying the underlying security behavior.
+
+## WO-R34-ARCHITECTURE-CLOSURE · Workflow scheduling increment
+
+[Pre-work review](architecture-closure/PRE_WORK_REVIEW.md) records the frozen baseline
+and separates planned ownership from current implementation. Code `8cacbb1` removes
+`_RunContext._run_dag` from the Workflow runtime. The existing R1 graph now schedules one
+ready dependency wave per superstep and selects the next graph transition from the wave outcome.
+The side-effect ledger, approvals, capability dispatch, Step retry, checkpoint, recovery and
+public Workflow result contracts use their existing implementation. A long conditional DAG
+regression exercises more than 50 waves against a graph limit derived from the run budget and
+bounded replan count. An unreachable pending frontier now fails explicitly.
+
+| Structural metric | Before | After |
+| --- | ---: | ---: |
+| Compiled LangGraph | 1 | 1 |
+| Independent Workflow DAG scheduling loops | 1 | 0 |
+| Product execution / completion owners | 4 | 4 |
+| Document orchestrators | 2 | 2 |
+| Workflow planner modes | 2 | 2 |
+| Production nonblank LOC, same six-file scope | 5,581 | 5,591 |
+| Branching AST proxy, same method and scope | 1,644 | 1,639 |
+
+The AST proxy counts functions, conditional/loop/handler/comprehension nodes and the number
+of branch operands after the first in Boolean operations. Workflow retains its authoritative
+execution context and terminal delivery. Document V1 and V2 still own their jobs and model
+invocations. The independent Preview endpoint remains because the HD2AI frontend has current
+call sites. Verification retains its correction child-run loop. Unified Agent state and
+model budget authority remain open. No runtime is counted as absorbed based solely on this
+scheduling change.
+
+Focused Windows regression passed 146 tests with three skips. The combined regression,
+benchmark and still-open CTQ findings are in [the Planner report](PLANNER_BENCHMARK.md).

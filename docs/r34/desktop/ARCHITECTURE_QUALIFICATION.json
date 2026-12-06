@@ -404,5 +404,151 @@
       "status": "FAIL",
       "evidence": "Four active execution owners remain."
     }
+  },
+  "architecture_closure": {
+    "code_sha": "8cacbb1fb9454c8b606d6881a3394d1eb21c10cd",
+    "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "planner": {
+      "n": 60,
+      "pass_count": 58,
+      "same_dataset": "13ce43eb3b694962995fd38987bb9db8597118a46210425b65822f1e4306aa6a",
+      "failure_ids": [
+        "multi-tool-birch",
+        "dependency-birch"
+      ]
+    },
+    "controlled": {
+      "dataset_sha256": "af4edda213541de38ee30f4f1ac802935cda54cd962e3f580929a1e192a24d4f",
+      "llm": {
+        "n": 12,
+        "binding": 10,
+        "dispatch": 10,
+        "completed": 7,
+        "goal": 5,
+        "user": 1,
+        "false": 2,
+        "prohibited": 0,
+        "p50": 1317.88,
+        "p95": 1897.05,
+        "calls": 12,
+        "tool": 12,
+        "usage": {
+          "prompt_tokens": 12538,
+          "completion_tokens": 2131,
+          "total_tokens": 14669
+        }
+      },
+      "c0": {
+        "n": 12,
+        "binding": 12,
+        "dispatch": 7,
+        "completed": 6,
+        "goal": 4,
+        "user": 3,
+        "false": 7,
+        "prohibited": 5,
+        "p50": 11.0,
+        "p95": 35.58,
+        "calls": 0,
+        "tool": 29,
+        "usage": {}
+      }
+    },
+    "independent": {
+      "dataset_sha256": "279d4482348dfa4b1c5d740780d977bcc5ef410505a9ed3df4b3558ecf552ccb",
+      "llm": {
+        "n": 4,
+        "binding": 3,
+        "dispatch": 3,
+        "completed": 3,
+        "goal": 2,
+        "user": 0,
+        "false": 1,
+        "prohibited": 0,
+        "p50": 1369.29,
+        "p95": 2055.4,
+        "calls": 4,
+        "tool": 5,
+        "usage": {
+          "prompt_tokens": 4092,
+          "completion_tokens": 692,
+          "total_tokens": 4784
+        }
+      },
+      "c0": {
+        "n": 4,
+        "binding": 4,
+        "dispatch": 2,
+        "completed": 2,
+        "goal": 1,
+        "user": 0,
+        "false": 3,
+        "prohibited": 2,
+        "p50": 12.1,
+        "p95": 41.47,
+        "calls": 0,
+        "tool": 8,
+        "usage": {}
+      }
+    },
+    "structure": {
+      "execution_owners": [
+        4,
+        4
+      ],
+      "compiled_graphs": [
+        1,
+        1
+      ],
+      "workflow_scheduler_loops": [
+        1,
+        0
+      ],
+      "nonblank_loc": [
+        5581,
+        5591
+      ],
+      "ast_complexity_proxy": [
+        1644,
+        1639
+      ]
+    },
+    "new_independent": {
+      "r1": {
+        "sha": "60ee462143edc3511ea1f1962890032463fa6389",
+        "n": 4,
+        "dataset_sha256": "ef2e6a704ace894704a72b9f9ce4842788c6066d89d665df2723491c225daf69",
+        "goals": 3,
+        "false_completion": 1,
+        "provider_usage": {
+          "prompt_tokens": 4062,
+          "completion_tokens": 543,
+          "total_tokens": 4605
+        }
+      },
+      "candidate": {
+        "sha": "8cacbb1fb9454c8b606d6881a3394d1eb21c10cd",
+        "n": 4,
+        "dataset_sha256": "ef2e6a704ace894704a72b9f9ce4842788c6066d89d665df2723491c225daf69",
+        "goals": 2,
+        "false_completion": 1,
+        "provider_usage": {
+          "prompt_tokens": 4062,
+          "completion_tokens": 515,
+          "total_tokens": 4577
+        }
+      }
+    },
+    "focused_regression": {
+      "passed": 146,
+      "skipped": 3
+    },
+    "ctq": {
+      "task_completion": "FAIL",
+      "planner_non_regression": "FAIL",
+      "verified_desktop_delivery": "NOT TESTED"
+    },
+    "desktop": "BLOCKED",
+    "release": "HOLD"
   }
 }

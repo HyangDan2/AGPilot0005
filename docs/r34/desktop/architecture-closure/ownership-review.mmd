@@ -1,0 +1,30 @@
+flowchart LR
+  subgraph Before["CURRENT · AGCore 60ee462 · 4 execution owners"]
+    FE["HD2AI"]
+    FE --> R1["RT-01 · R1 LangGraph<br/>AgentState · Chat / Workspace"]
+    FE --> WF["RT-02 · Workflow<br/>DAG state · checkpoint · completion"]
+    FE --> D["Document Analysis API"]
+    D --> V1["RT-03 · Document V1<br/>Job state · resume · completion"]
+    D --> V2["RT-04 · Document V2<br/>Task state · resume · completion"]
+    WF -->|stage dispatch| R1
+    Q["RT-06 · Verification"] -->|NO_GO → child Agent Run| R1
+    P["RT-05 · Preview · non-production"] -. development .-> FE
+  end
+  subgraph Target["TARGET · PROPOSED · 1 execution owner"]
+    T["RT-01 · R1 LangGraph<br/>One Agent State · Model Budget · Completion"]
+    T --> W["RT-02 · Workflow Plan<br/>DAG · approval · ledger"]
+    T --> J["RT-04 · Document Capability<br/>Evidence · checkpoints · citations"]
+    J -. legacy data .-> L["RT-03 · V1 compatibility<br/>Read or migrate persisted jobs"]
+    T --> V["RT-06 · Verification<br/>Result · Safe Commit"]
+    T --> A["AGPolicy · Future RL interface"]
+  end
+  R1 -. planned transfer .-> T
+  WF -. planned transfer .-> T
+  V1 -. planned transfer .-> T
+  V2 -. planned transfer .-> T
+  classDef retained fill:#193b34,stroke:#58bd97,color:#ecfff9
+  classDef current fill:#3d292b,stroke:#dc7875,color:#fff1eb
+  classDef pending fill:#44372a,stroke:#dfab60,color:#fff3d6,stroke-dasharray:5 3
+  class R1 retained
+  class WF,V1,V2,Q,P current
+  class T,W,J,L,V,A pending
