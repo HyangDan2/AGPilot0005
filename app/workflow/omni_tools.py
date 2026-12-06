@@ -386,11 +386,6 @@ class OmniToolRuntime:
                     arguments=dict(arguments),
                     args_hash=digest,
                 )
-                raise OmniToolError(
-                    "awaiting_approval",
-                    f"Human approval required before executing {name}.",
-                    context=delegation,
-                )
             raise OmniToolError(
                 "approval_required",
                 f"{name}: {decision.reason or 'side_effect_requires_approval'}",

@@ -169,6 +169,8 @@ async def test_run_endpoint_uses_archive_and_records_reply(store, monkeypatch):
     seen = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/limits"):
+            return httpx.Response(200, json={"context_tokens": 32768, "max_output_tokens": 4096, "provider_id": "mock", "model": "mock"})
         body = json.loads(request.content.decode("utf-8"))
         seen.append(body["messages"])
         return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "기억해요"},

@@ -168,8 +168,12 @@ def _mock_provider_contract_fixture(monkeypatch):
 
     Production code defaults to fail-closed ``require_provider_contract=True`` with zero
     test-env bypasses; tests that exercise fail-closed behavior inject their own failing client.
+    Teardown restores runtime_config token_budgets so mock contracts never leak across tests.
     """
+    from app.core.runtime_config import get_runtime_config
     from app.gateway.client import gateway_client
+
+    prev_budgets = dict(get_runtime_config().token_budgets)
 
     async def _mock_limits(route=None):
         return {
@@ -181,3 +185,5 @@ def _mock_provider_contract_fixture(monkeypatch):
         }
 
     monkeypatch.setattr(gateway_client, "get_route_limits", _mock_limits)
+    yield
+    get_runtime_config().token_budgets = prev_budgets

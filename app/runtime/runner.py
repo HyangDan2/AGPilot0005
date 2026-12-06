@@ -1082,7 +1082,7 @@ class AgentRunner:
             m for m in state.messages if not (m.role == "tool" and m.tool_call_id in paused_ids)
         ]
         state.traces = [
-            t for t in state.traces if not (t.tool_call_id in paused_ids and t.error_code == "awaiting_approval")
+            t for t in state.traces if not (t.tool_call_id in paused_ids and t.error_code in ("awaiting_approval", "approval_required"))
         ]
         state.pending_tool_calls = list(state.paused_tool_calls)
         state.paused_tool_calls = []
