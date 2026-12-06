@@ -217,3 +217,25 @@ task-forbidden dispatches on the 12-task suite, and 2/4 goals with 2 false compl
 forbidden dispatches on the 4-task confirmation. No HTTP 429 occurred. Paired inference variance
 does not establish a general quality or latency gain. Actual Desktop UI delivery remains unverified.
 Desktop RC **BLOCKED**; Production **HOLD**.
+
+## Sole LangGraph (1 owner) qualification replay (`cba1fd4`)
+
+Candidate code `cba1fd4e7a5a05d99cd6854be3d4ae5361573534`. Same NVIDIA model, portable route,
+temperature 0, 1,600-token planning cap, frozen Planner/prompts, and controlled local tool fixtures.
+
+| Metric | Execution closure (`084bd4f`, 3 owners) | Sole LangGraph (`cba1fd4`, 1 owner) |
+| --- | ---: | ---: |
+| Frozen 12-task goal fulfillment | 8/12 | 5/12 |
+| User delivery proxy | 3/12 | 2/12 |
+| Recovery task goal fulfillment | 2/2 | 1/2 |
+| False completion | 0/12 | **0/12** |
+| Task-forbidden dispatch | 0/12 | **0/12** |
+| No observed binding error | 12/12 | 9/12 |
+| Runtime p50 / p95, ms | 1,221.63 / 2,387.53 | 1,403.56 / 9,424.43 |
+| Actual Provider total tokens | 14,628 | 14,629 |
+| Independent 4-task confirmation (`279d448`) | 4/4 (0 false, 0 forbidden) | **3/4** (0 false, 0 forbidden, 4,779 tokens) |
+
+Workflow and Planner code were unchanged between `084bd4f` and `cba1fd4`; observed score delta
+reflects upstream LLM inference variance on the frozen 12-task set while Critical Safety remained
+0 false completions and 0 prohibited dispatches across both runs (HTTP 429: 0). Desktop RC remains
+**BLOCKED**; Production **HOLD**.

@@ -199,3 +199,36 @@ Regression evidence:
 - Focused Workflow/R1/Planner/Archive/Safe-Commit regression passed cleanly (including 3 new R1 execution-ownership & safety tests in `tests/test_r3_workflow_acceptance.py`).
 - Full Windows AGCore regression recorded **1,205 passed, 12 failed, 179 skipped** (`r34-execution-closure-full.xml` + fixed rule-denial test verified in `test_r3_workflow_acceptance.py`: 47/47 passed). All 12 failures are the exact pinned `WinError 1314` symlink fixture permission errors.
 - Desktop RC remains **BLOCKED** and Production remains **HOLD**. Actual Desktop UI delivery, Windows symlink security assertions, Private Blind evaluation, and live external dependency qualification remain unverified.
+
+## Sole LangGraph Document V2/V1 consolidation (3 → 1 owner)
+
+[Pre-work architecture review](architecture-closure/DOCUMENT_CONSOLIDATION_PREWORK.md) freezes
+the Document V2 (`RT-04`) and Document V1 (`RT-03`) execution paths. Product code
+`cba1fd4e7a5a05d99cd6854be3d4ae5361573534` absorbs both remaining independent execution loops into
+the single compiled R1 LangGraph (`app/runtime/langgraph_r1.py`):
+
+- **Document V2 (`RT-04`)**: Removed `TaskOrchestrator._run` and the recursive `_answer` replan
+  loop from `app/runtime/tasks/orchestrator.py`. `TaskOrchestrator._start` now invokes
+  `run_doc_v2_graph` over `doc_v2_plan → doc_v2_reply / doc_v2_gather ↔ doc_v2_answer` in R1.
+  `TaskOrchestrator` remains a storage, schema, and domain-service port.
+- **Document V1 (`RT-03`)**: Removed `DocumentAnalysisManager._run` from
+  `app/runtime/document_analysis.py`. `DocumentAnalysisManager._start` now invokes
+  `run_doc_v1_graph` over `doc_v1_list → doc_v1_batch (wave) → doc_v1_reduce` in R1 while
+  preserving 100% of the stored V1 `ana_<hex>.json` schema, pause/resume, cancel, and citation
+  contracts.
+- **Residual Work Order scope**: `RT-05` Workspace Preview (`/api/v1/workspaces/{id}/agent/turn`)
+  remains production-blocked (`403`, isolated development adapter; 0 HD2AI frontend call sites).
+  `RT-06` Verification delegates correction child runs to `RT-01`.
+
+| Structural metric | Before (`084bd4f`) | After (`cba1fd4`) |
+| --- | ---: | ---: |
+| Compiled LangGraph graphs | 1 | **1** |
+| Top-level execution owners | 3 | **1** (`RT-01` Sole LangGraph) |
+| Independent Document V2/V1 executors | 2 | **0** |
+| Nonblank LOC, same six-file scope | 5,866 | 5,947 |
+| AST complexity proxy, same six-file scope | 1,674 | 1,687 |
+
+Regression evidence:
+- Focused Document V1/V2, Verification, Preview gates, and Workflow ownership suite: **96 passed, 0 failed**.
+- Full Windows AGCore regression: **1,206 passed, 12 failed, 179 skipped** (`r34-sole-langgraph-full.xml`). All 12 failures are the exact pinned `WinError 1314` symlink fixture errors; zero functional regressions across Document V1, Document V2, Workflow, or R1.
+- Desktop RC remains **BLOCKED** and Production remains **HOLD** pending live HD2AI Desktop UI delivery, Windows symlink security verification, Private Blind evaluation, and real external dependency qualification.

@@ -205,7 +205,18 @@
     "phase": "workflow_execution_closure",
     "baseline_code_sha": "46268caf21fc69d561ed5c6b6536e5790f58549d",
     "candidate_code_sha": "084bd4ff748b90df6005e94725192aada5c69c95",
+    "documentation_sha": "bf973cfe5d72f24289586d7566d502880ee67b13",
     "execution_owners": 3,
+    "target_execution_owners": 1,
+    "desktop_rc": "BLOCKED",
+    "release": "HOLD"
+  },
+  "sole_langgraph_document_consolidation": {
+    "work_order": "WO-R34-ANTIGRAVITY-EXECUTION-CLOSURE Rev.1.0",
+    "phase": "sole_langgraph_document_consolidation",
+    "baseline_code_sha": "084bd4ff748b90df6005e94725192aada5c69c95",
+    "candidate_code_sha": "cba1fd4e7a5a05d99cd6854be3d4ae5361573534",
+    "execution_owners": 1,
     "target_execution_owners": 1,
     "desktop_rc": "BLOCKED",
     "release": "HOLD"

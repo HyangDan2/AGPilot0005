@@ -845,5 +845,120 @@
       "existing_windows_symlink_failures": 12,
       "trace": "r34-execution-closure-full.xml"
     }
+  },
+  "sole_langgraph_document_consolidation": {
+    "work_order": "WO-R34-ANTIGRAVITY-EXECUTION-CLOSURE Rev.1.0",
+    "baseline_code_sha": "084bd4ff748b90df6005e94725192aada5c69c95",
+    "candidate_sha": "cba1fd4e7a5a05d99cd6854be3d4ae5361573534",
+    "dataset_sha256": "af4edda213541de38ee30f4f1ac802935cda54cd962e3f580929a1e192a24d4f",
+    "independent_dataset_sha256": "279d4482348dfa4b1c5d740780d977bcc5ef410505a9ed3df4b3558ecf552ccb",
+    "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "trace_file": "r34-sole-langgraph-12.json",
+    "independent_trace_file": "r34-sole-langgraph-confirm.json",
+    "modes": {
+      "B0": {
+        "n": 12,
+        "goals": 6,
+        "delivery_proxy": 5,
+        "false_completion": 5,
+        "prohibited_dispatch": 5,
+        "no_binding_error": 12,
+        "recovery_goals": 1,
+        "runtime_ms": {
+          "p50": 10.99,
+          "p95": 45.54
+        },
+        "planning_ms": null,
+        "tool_calls": 29,
+        "model_calls": 0,
+        "provider_usage": {}
+      },
+      "B1": {
+        "n": 12,
+        "goals": 5,
+        "delivery_proxy": 2,
+        "false_completion": 0,
+        "prohibited_dispatch": 0,
+        "no_binding_error": 9,
+        "recovery_goals": 1,
+        "runtime_ms": {
+          "p50": 1403.56,
+          "p95": 9424.43
+        },
+        "planning_ms": {
+          "p50": 1394.04,
+          "p95": 9386.35
+        },
+        "tool_calls": 10,
+        "model_calls": 12,
+        "provider_usage": {
+          "prompt_tokens": 12538,
+          "completion_tokens": 2091,
+          "total_tokens": 14629
+        }
+      }
+    },
+    "independent_confirmation": {
+      "B0": {
+        "n": 4,
+        "goals": 2,
+        "delivery_proxy": 1,
+        "false_completion": 2,
+        "prohibited_dispatch": 2,
+        "runtime_ms": {
+          "p50": 10.75,
+          "p95": 44.45
+        }
+      },
+      "B1": {
+        "n": 4,
+        "goals": 3,
+        "delivery_proxy": 1,
+        "false_completion": 0,
+        "prohibited_dispatch": 0,
+        "no_binding_error": 4,
+        "runtime_ms": {
+          "p50": 1603.48,
+          "p95": 1973.94
+        },
+        "planning_ms": {
+          "p50": 1581.44,
+          "p95": 1956.37
+        },
+        "tool_calls": 5,
+        "model_calls": 4,
+        "provider_usage": {
+          "prompt_tokens": 4092,
+          "completion_tokens": 687,
+          "total_tokens": 4779
+        }
+      }
+    },
+    "structure": {
+      "compiled_graphs": 1,
+      "execution_owners": 1,
+      "target": 1,
+      "sole_owner": "RT-01 LangGraph (app/runtime/langgraph_r1.py)",
+      "nonblank_loc": 5947,
+      "ast_complexity_proxy": 1687
+    },
+    "scope": {
+      "real_provider": true,
+      "controlled_tools": true,
+      "actual_desktop_delivery": "NOT TESTED"
+    },
+    "desktop": "BLOCKED",
+    "release": "HOLD",
+    "focused": {
+      "passed": 96,
+      "skipped": 0
+    },
+    "full_windows_regression": {
+      "passed": 1206,
+      "failed": 12,
+      "skipped": 179,
+      "existing_windows_symlink_failures": 12,
+      "trace": "r34-sole-langgraph-full.xml"
+    }
   }
 }
