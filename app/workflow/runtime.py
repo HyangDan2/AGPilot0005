@@ -699,9 +699,10 @@ class _RunContext:
         if self.skills is None:
             return
         held = [str(item) for item in self.request.capabilities]
+        resolved = set(self.completed_steps) | set(self.skipped_steps)
         for step in plan.steps:
             name = step.skill_name
-            if not name:
+            if not name or name in self.skill_grants or step.step_id in resolved:
                 continue
             try:
                 grant = self.skills.authorize_execution(name, held)
@@ -729,6 +730,10 @@ class _RunContext:
         rules = await self.rules_resolve(state)
         if rules.get("status") == "failed":
             return rules
+        try:
+            await self._bind_skills(self.plan)
+        except PlannerError as exc:
+            return await self._fail_phase("authorization", exc.code, str(exc))
         if checkpoint.pending_approval_id:
             pending = (checkpoint.metadata or {}).get("pending_approval") or {}
             step_id = pending.get("step_id") or self.runtime._pending_step_id(checkpoint, self.plan)
