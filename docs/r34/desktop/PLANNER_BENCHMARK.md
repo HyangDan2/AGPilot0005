@@ -150,3 +150,22 @@ verified. The schedule transfer is not an intelligence or quality gain claim.
 Provider TTFT, reasoning tokens, peak context and operating resource metrics were not
 measured. The observed p50, p95 and token changes are development sample results. No
 configuration promotion. Desktop RC BLOCKED; production HOLD.
+
+## Workflow approval and completion qualification
+
+Same NVIDIA model, frozen 12 tasks, same 1,600-token planning cap and controlled tool fixtures.
+
+| Metric | Previous closure | Lifecycle first run | Lifecycle final |
+| --- | ---: | ---: | ---: |
+| Controlled goal fulfillment | 5/12 | 6/12 | 5/12 |
+| User delivery proxy | 1/12 | 3/12 | 2/12 |
+| False completion | 2/12 | 0/12 | 0/12 |
+| Task-forbidden dispatch | 0/12 | 0/12 | 0/12 |
+| Workflow p50 / p95, ms | 1,317.88 / 1,897.05 | 1,210.64 / 2,974.88 | 1,309.18 / 2,913.63 |
+| Actual Provider total tokens | 14,669 | 14,601 | 14,486 |
+
+Both empty-evidence cases in both lifecycle runs returned a partial/no-results outcome.
+The final C0 comparator achieved 6/12 goals and still recorded five forbidden dispatch cases
+and five false completions. Paired inference samples vary and do not establish a general quality
+or latency gain. No planner change, new 60-task evaluation, full Windows rerun or actual Desktop
+UI result delivery claim is made. The prior Planner replay remains 58/60.

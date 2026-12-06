@@ -115,3 +115,25 @@ Final full Windows run had **1,193 passed, 14 failed, 179 skipped**. Twelve fail
 the established Windows symlink setup errors. In two larger schema-v1 Document fixtures, the
 full suite observed `partial` where `completed` was expected. All 12 Document tests passed when
 run separately on both candidate and baseline. The full-suite Document discrepancy remains open.
+
+## Workflow lifecycle increment
+
+The change review uses [the pre-work snapshot](architecture-closure/WORKFLOW_LIFECYCLE_PREWORK.md).
+Product code `5ac7df4` adds R1 resume admission and terminal status/event selection.
+The API checks scope, obtains the run lease and reloads the stored checkpoint before passing a resume
+to the graph. Resume re-resolves rules, restores pending skill grants and checks the actual bound
+arguments before token consumption. The step authorization checks the argument digest again before
+dispatch. Completed steps and conditionally skipped steps retain their state across resume. The
+existing approval, recovery, checkpoint and Ledger formats remain readable.
+
+An empty search-only result receives an explicit `no_results` outcome and uses the existing partial
+projection in the REST response, checkpoint replay and terminal SSE. A completed mixed-result
+workflow is evaluated via its existing evidence/verification contracts. This change does not infer
+general semantic goal fulfillment from an empty search.
+
+The API regression replays SSE after the approval event and observes one terminal completion and
+one write. A SQLite reopen test reissues the pending approval on the recovered run, verifies the
+artifact reference and confirms no duplicate write on completed replay.
+The shared graph now admits resumed work and selects terminal delivery. Workflow still owns the
+durable run context, active approval records, tool dispatch helpers and API result construction.
+Its product-owner count remains **4 / target 1**. Document migration is still pending.

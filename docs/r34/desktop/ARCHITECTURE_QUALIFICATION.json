@@ -558,5 +558,103 @@
       "document_full_suite_only_failures": 2,
       "document_focused_baseline_and_candidate_passed": 12
     }
+  },
+  "workflow_lifecycle": {
+    "architecture": "PARTIAL",
+    "execution_owners": [
+      4,
+      4
+    ],
+    "desktop": "BLOCKED",
+    "release": "HOLD",
+    "first": {
+      "code_sha": "482cde7dcb4ca616dc881e2250e11168b1ddc0fd",
+      "dataset_sha256": "af4edda213541de38ee30f4f1ac802935cda54cd962e3f580929a1e192a24d4f",
+      "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+      "trace": "r34-lifecycle-12.json",
+      "modes": {
+        "B0": {
+          "n": 12,
+          "goals": 6,
+          "delivery_proxy": 5,
+          "false_completion": 5,
+          "prohibited_dispatch": 5,
+          "no_binding_error": 12,
+          "mode_llm_calls": 0,
+          "tool_calls": 29,
+          "p50": 12.18,
+          "p95": 36.18,
+          "provider_usage": {},
+          "false_completion_empty_search_cases": 0
+        },
+        "B1": {
+          "n": 12,
+          "goals": 6,
+          "delivery_proxy": 3,
+          "false_completion": 0,
+          "prohibited_dispatch": 0,
+          "no_binding_error": 11,
+          "mode_llm_calls": 12,
+          "tool_calls": 13,
+          "p50": 1210.64,
+          "p95": 2974.88,
+          "provider_usage": {
+            "prompt_tokens": 12538,
+            "completion_tokens": 2063,
+            "total_tokens": 14601
+          },
+          "false_completion_empty_search_cases": 0
+        }
+      }
+    },
+    "final": {
+      "code_sha": "5ac7df48a2cb9fb209f41a139cf8a401b27dfe05",
+      "dataset_sha256": "af4edda213541de38ee30f4f1ac802935cda54cd962e3f580929a1e192a24d4f",
+      "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+      "trace": "r34-lifecycle-final-12.json",
+      "modes": {
+        "B0": {
+          "n": 12,
+          "goals": 6,
+          "delivery_proxy": 5,
+          "false_completion": 5,
+          "prohibited_dispatch": 5,
+          "no_binding_error": 12,
+          "mode_llm_calls": 0,
+          "tool_calls": 29,
+          "p50": 9.66,
+          "p95": 34.9,
+          "provider_usage": {},
+          "false_completion_empty_search_cases": 0
+        },
+        "B1": {
+          "n": 12,
+          "goals": 5,
+          "delivery_proxy": 2,
+          "false_completion": 0,
+          "prohibited_dispatch": 0,
+          "no_binding_error": 11,
+          "mode_llm_calls": 12,
+          "tool_calls": 12,
+          "p50": 1309.18,
+          "p95": 2913.63,
+          "provider_usage": {
+            "prompt_tokens": 12538,
+            "completion_tokens": 1948,
+            "total_tokens": 14486
+          },
+          "false_completion_empty_search_cases": 0
+        }
+      }
+    },
+    "focused": {
+      "passed": 149,
+      "skipped": 3
+    },
+    "boundaries": [
+      "NVIDIA planning with controlled local tool fixtures.",
+      "Approved REST and SSE tested through FastAPI TestClient.",
+      "Actual Desktop UI result delivery and full suite not rerun."
+    ]
   }
 }
