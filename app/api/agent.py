@@ -379,8 +379,9 @@ async def get_agent_run(run_id: str, request: Request):
     require_run_session(session, request)
     state = session.state
     status = state.status
-    # The graph terminates before the runner persists the reply and publishes the terminal event.
-    if state.archive_ref is not None and status in ("completed", "partial") and not session.event_bus.is_finalized:
+    # The graph terminates before the runner runs verify_actual_delivery(), persists the reply,
+    # and publishes the terminal event; never expose completed/partial before finalization.
+    if status in ("completed", "partial") and not session.event_bus.is_finalized:
         status = "running"
     coverage = state.evidence.for_report() if state.evidence is not None else None
     return AgentRunResponse(
