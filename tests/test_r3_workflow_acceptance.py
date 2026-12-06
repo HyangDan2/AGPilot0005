@@ -1407,3 +1407,17 @@ class TestR1WorkflowExecutionOwnership:
         assert "reports/x.md" not in office.files
         assert office.side_effects == []
 
+    def test_sole_langgraph_owns_document_v1_and_v2_execution(self):
+        from app.runtime import document_analysis, langgraph_r1
+        from app.runtime.tasks import orchestrator as doc_v2
+
+        assert not hasattr(doc_v2.TaskOrchestrator, "_run"), "RT-04 still owns _run"
+        assert not hasattr(doc_v2.TaskOrchestrator, "_answer"), "RT-04 still owns recursive _answer"
+        assert not hasattr(document_analysis.DocumentAnalysisManager, "_run"), "RT-03 still owns _run"
+        for r1_fn in ("run_doc_v2_graph", "run_doc_v1_graph", "_doc_v2_plan", "_doc_v2_gather", "_doc_v2_answer", "_doc_v1_list", "_doc_v1_batch", "_doc_v1_reduce"):
+            assert callable(getattr(langgraph_r1, r1_fn, None)), f"RT-01 missing {r1_fn}"
+        compiled = langgraph_r1._get_compiled_graph()
+        assert compiled is not None
+        assert langgraph_r1.get_graph_compile_count() == 1
+
+

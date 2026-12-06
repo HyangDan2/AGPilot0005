@@ -117,7 +117,9 @@ class TaskOrchestrator:
 
     def _start(self, job_id):
         if job_id not in self.tasks or self.tasks[job_id].done():
-            self.tasks[job_id] = asyncio.create_task(self._run(job_id))
+            from app.runtime.langgraph_r1 import run_doc_v2_graph
+
+            self.tasks[job_id] = asyncio.create_task(run_doc_v2_graph(self, job_id))
 
     async def _document(self, task, name, *args):
         task.budget.reserve('document', self.clock())
@@ -276,7 +278,7 @@ class TaskOrchestrator:
         if group: groups.append(group)
         return groups
 
-    async def _answer(self, task):
+    async def _answer_step(self, task) -> str:
         groups = self._groups(task)
         if task.plan.intent == 'extract' and task.plan.entity_type == 'api' and self.evidence_selector:
             groups = await self.evidence_selector.groups(task, groups)
@@ -337,9 +339,7 @@ class TaskOrchestrator:
                 task.replans += 1
                 task.plan = task.plan.model_copy(update={'scope': 'all', 'revision': task.plan.revision + 1})
                 self.repository.save(task)
-                await self._select(task)
-                await self._read(task)
-                return await self._answer(task)
+                return 'replan'
             raise ValueError('answer_requirements_unsatisfied')
         if task.requires_composition():
             if self.composer is None:
@@ -352,6 +352,7 @@ class TaskOrchestrator:
         task.complete()
         task.answer = self.presenter.render(task)
         self.repository.save(task)
+        return 'completed'
 
     async def _reply(self, task):
         if self.responder is None:
@@ -361,51 +362,3 @@ class TaskOrchestrator:
         task.status = 'verifying'
         task.complete()
         self.repository.save(task)
-
-    async def _run(self, job_id):
-        task = self.repository.load(job_id)
-        try:
-            async with self.capacity:
-                async with asyncio.timeout(max(0, task.budget.deadline - self.clock())):
-                    if task.plan is None:
-                        task.status = 'planning'
-                        self.progress.phase(task, 'planning', '요청 의도 확인')
-                        metadata = []
-                        for d in task.document_ids:
-                            cached_headings = []
-                            for ev in task.evidence.values():
-                                if ev.doc_id == d:
-                                    for m in re.findall(r'^(?:#+\s*|PART\s+\d+[^\n]*|Chapter\s+\d+[^\n]*)', ev.content, re.M):
-                                        h = m.lstrip('#').strip()[:120]
-                                        if h and h not in cached_headings and len(cached_headings) < 30:
-                                            cached_headings.append(h)
-                            metadata.append({'doc_id': d, 'headings': cached_headings})
-                        await self.planner.plan(task, metadata)
-                        self.repository.save(task)
-                    if task.plan.scope == 'none':
-                        await self._reply(task)
-                    else:
-                        self.progress.phase(task, 'read', '문서 근거 확인')
-                        await self._metadata(task)
-                        await self._manifest(task)
-                        await self._select(task)
-                        await self._read(task)
-                        await self._answer(task)
-                    self.progress.event(task, 'run', '응답 완료' if task.status == 'completed' else '사용자 확인 필요', status='done')
-        except asyncio.CancelledError:
-            latest = self.repository.load(job_id)
-            if latest.status != 'cancelled':
-                latest.status = 'cancelled'; self.repository.save(latest)
-        except Exception as exc:
-            latest = self.repository.load(job_id)
-            if latest.status == 'cancelled': return
-            latest.status = 'partial' if latest.evidence else 'failed'
-            latest.error_code = ('task_deadline_exceeded' if isinstance(exc, TimeoutError)
-                                 else str(exc) if isinstance(exc, ValueError) else 'task_execution_failed')
-            # Expose only stable codes; never provider bodies or private document content.
-            if not re.fullmatch(r'[a-z_0-9]{1,80}', latest.error_code): latest.error_code = 'task_contract_invalid'
-            if latest.requires_composition():
-                latest.answer = None
-            else:
-                latest.answer = '\n\n'.join(d.render() for k, d in latest.drafts.items() if k in latest.verified_groups) or None
-            self.repository.save(latest)
