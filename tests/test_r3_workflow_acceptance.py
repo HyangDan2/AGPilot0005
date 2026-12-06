@@ -280,6 +280,32 @@ class TestScenarioAMultiStepDocumentWorkflow:
         # Two 0.2 s analyses would take >= 0.4 s sequentially.
         assert elapsed < 0.36, f"parallel fan-out missing: {elapsed:.3f}s"
 
+    async def test_graph_schedules_a_long_chain_of_conditionally_skipped_steps(self):
+        runtime = runtime_for(office_adapter())
+        steps = [
+            PlanStep(
+                step_id=f"step_{i}",
+                capability="workspace.rag.search",
+                condition="$context.run_search == true",
+                depends_on=(f"step_{i - 1}",) if i else (),
+            )
+            for i in range(55)
+        ]
+        request = WorkflowRunRequest(
+            query="conditional workflow",
+            execution_mode="workflow",
+            context={"run_search": False},
+            capabilities=["workspace.rag.search"],
+            plan_steps=steps,
+            max_steps=len(steps),
+        )
+
+        result = await runtime.start(request, ctx())
+
+        assert result.status == "completed", result.error
+        assert [step["status"] for step in result.steps] == ["skipped"] * len(steps)
+        assert not result.trajectory["tool_calls"]
+
     async def test_plan_is_validated_dag_with_step_budget(self):
         planner = Planner(max_steps=4)
         request = PlannerRequest(

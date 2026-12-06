@@ -716,55 +716,13 @@ class _RunContext:
             )
 
     # -- phase 5: DAG execution -------------------------------------------------------
-    async def execute_dag(self, state: R1GraphState) -> R1GraphState:
-        if self.status == "direct_chat":
-            return {"stage": "execute_dag", "status": "direct_chat"}
-        if self.plan is None:
-            return await self._fail_phase("planner", "missing_plan", "no plan to execute")
-        self.status = await self._run_dag()
-        if self.status == "failed" and self.error is None:
-            self.error = {"code": "workflow_failed", "message": "workflow failed"}
+    def dag_result(self, status: str) -> R1GraphState:
+        self.status = status
         return {
             "stage": "execute_dag",
-            "status": self.status,
+            "status": status,
             "plan_id": self.plan.plan_id if self.plan else None,
         }
-
-    async def _run_dag(self) -> str:
-        while True:
-            if self.runtime.is_cancelled(self.run_id):
-                return await self._cancel_run()
-            assert self.plan is not None
-            pending = [
-                step for step in self.plan.steps
-                if step.step_id not in self.completed_steps and step.step_id not in self.skipped_steps
-            ]
-            if not pending:
-                return "completed"
-            ready = [
-                step for step in pending
-                if all(dep in self.completed_steps or dep in self.skipped_steps for dep in step.depends_on)
-            ]
-            if not ready:
-                for step in pending:
-                    self._mark_skipped(step, "dependency_unavailable")
-                await self.save_checkpoint()
-                return "completed"
-
-            parallel = [step for step in ready if step.parallel_group]
-            sequential = [step for step in ready if not step.parallel_group]
-            if parallel:
-                outcome = await self._run_parallel(parallel)
-                if outcome in ("awaiting_approval", "failed", "cancelled", "recovery_required"):
-                    return outcome
-                if outcome == "replanned":
-                    continue
-            for step in sequential:
-                outcome = await self.run_step(step)
-                if outcome in ("awaiting_approval", "failed", "cancelled", "recovery_required"):
-                    return outcome
-                if outcome == "replanned":
-                    break
 
     async def _run_parallel(self, steps: Sequence[PlanStep]) -> str:
         groups: Dict[str, List[PlanStep]] = {}
@@ -2219,8 +2177,18 @@ class WorkflowRuntime:
             "run_id": rc.run_id, "entry": entry, "stage": "init",
             "status": rc.status, "route": rc.route,
         }
+        # A graph transition now schedules each ready wave. Preserve the existing
+        # execution allowance, including plans with conditional skips and bounded replans.
+        max_steps = max(
+            rc.budget.max_step_budget,
+            rc.plan.max_steps if rc.plan else len(rc.request.plan_steps or ()),
+        )
+        recursion_limit = max(50, 10 + (max_steps + 1) * (self.max_replans + 1))
         try:
-            await compiled.ainvoke(init, config={"configurable": {"run_ctx": rc}, "recursion_limit": 50})
+            await compiled.ainvoke(
+                init,
+                config={"configurable": {"run_ctx": rc}, "recursion_limit": recursion_limit},
+            )
         except asyncio.CancelledError:
             rc.status = "cancelled"
             await rc.save_checkpoint(status="cancelled")

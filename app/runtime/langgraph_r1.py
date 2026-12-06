@@ -1063,7 +1063,7 @@ def get_graph_compile_count() -> int:
 
 _WORKFLOW_NODES = {
     'context_resolve': 'context_resolve', 'rules_resolve': 'rules_resolve',
-    'capability_discover': 'capability_discover', 'plan': 'plan_node', 'execute_dag': 'execute_dag',
+    'capability_discover': 'capability_discover', 'plan': 'plan_node',
     'validate_hooks': 'validate_hooks', 'store_artifacts': 'store_artifacts', 'report': 'report',
 }
 
@@ -1072,6 +1072,43 @@ def _workflow_node(method: str):
     async def run(state: R1GraphState, config: RunnableConfig):
         return await getattr(config['configurable']['run_ctx'], method)(state)
     return run
+
+
+async def _workflow_execute_ready_wave(_state: R1GraphState, config: RunnableConfig) -> R1GraphState:
+    """Advance one Workflow dependency frontier. LangGraph schedules the next frontier."""
+    ctx = config['configurable']['run_ctx']
+    if ctx.status == 'direct_chat':
+        return ctx.dag_result('direct_chat')
+    if ctx.runtime.is_cancelled(ctx.run_id):
+        return ctx.dag_result(await ctx._cancel_run())
+    if ctx.plan is None:
+        return await ctx._fail_phase('planner', 'missing_plan', 'no plan to execute')
+
+    resolved = set(ctx.completed_steps) | set(ctx.skipped_steps)
+    pending = [step for step in ctx.plan.steps if step.step_id not in resolved]
+    if not pending:
+        return ctx.dag_result('completed')
+    ready = [step for step in pending if resolved.issuperset(step.depends_on)]
+    if not ready:
+        return await ctx._fail_phase('execute_dag', 'dependency_unavailable', 'no pending step can run')
+
+    terminal = {'awaiting_approval', 'failed', 'cancelled', 'recovery_required'}
+    parallel = [step for step in ready if step.parallel_group]
+    if parallel:
+        outcome = await ctx._run_parallel(parallel)
+        if outcome in terminal:
+            return ctx.dag_result(outcome)
+        if outcome == 'replanned':
+            return ctx.dag_result('running')
+    for step in ready:
+        if step.parallel_group:
+            continue
+        outcome = await ctx.run_step(step)
+        if outcome in terminal:
+            return ctx.dag_result(outcome)
+        if outcome == 'replanned':
+            break
+    return ctx.dag_result('running')
 
 
 def _entry(state: R1GraphState) -> str:
@@ -1091,6 +1128,7 @@ def _get_compiled_graph() -> Any:
             workflow.add_node("propose", _propose_node)
             workflow.add_node("validate", _validate_node)
             workflow.add_node("execute", _execute_node)
+            workflow.add_node("workflow_execute_dag", _workflow_execute_ready_wave)
             for stage, method in _WORKFLOW_NODES.items():
                 workflow.add_node('workflow_' + stage, _workflow_node(method))
             workflow.add_conditional_edges(START, _entry, {
@@ -1105,8 +1143,14 @@ def _get_compiled_graph() -> Any:
             workflow.add_conditional_edges('workflow_plan', lambda s: s.get('status') == 'failed', {
                 True: 'workflow_report', False: 'workflow_execute_dag',
             })
-            workflow.add_conditional_edges('workflow_execute_dag', lambda s: s.get('status') == 'completed', {
-                True: 'workflow_validate_hooks', False: 'workflow_report',
+            workflow.add_conditional_edges('workflow_execute_dag', lambda s: s.get('status'), {
+                'running': 'workflow_execute_dag',
+                'completed': 'workflow_validate_hooks',
+                'direct_chat': 'workflow_report',
+                'awaiting_approval': 'workflow_report',
+                'recovery_required': 'workflow_report',
+                'failed': 'workflow_report',
+                'cancelled': 'workflow_report',
             })
             workflow.add_edge('workflow_validate_hooks', 'workflow_store_artifacts')
             workflow.add_edge('workflow_store_artifacts', 'workflow_report')
