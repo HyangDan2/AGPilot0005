@@ -550,10 +550,6 @@
     },
     "desktop": "BLOCKED",
     "release": "HOLD",
-    "focused": {
-      "passed": 270,
-      "skipped": 8
-    },
     "full_windows_regression": {
       "passed": 1193,
       "failed": 14,
@@ -726,10 +722,6 @@
     },
     "desktop": "BLOCKED",
     "release": "HOLD",
-    "focused": {
-      "passed": 270,
-      "skipped": 8
-    },
     "full_windows_regression": {
       "passed": 1202,
       "failed": 12,
