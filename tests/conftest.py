@@ -160,3 +160,24 @@ only_without_sandbox = pytest.mark.skipif(
     SANDBOX_HOST, reason="host has a read-confining sandbox (bwrap); covered by the sandbox-host tests")
 only_with_sandbox = pytest.mark.skipif(
     not SANDBOX_HOST, reason="needs a read-confining sandbox (Linux bwrap/unshare)")
+
+
+@pytest.fixture(autouse=True)
+def _mock_provider_contract_fixture(monkeypatch):
+    """G-02: Explicit test-side Mock Provider Contract fixture for legacy unit tests.
+
+    Production code defaults to fail-closed ``require_provider_contract=True`` with zero
+    test-env bypasses; tests that exercise fail-closed behavior inject their own failing client.
+    """
+    from app.gateway.client import gateway_client
+
+    async def _mock_limits(route=None):
+        return {
+            "route": route or getattr(gateway_client, "route", "agcore-test") or "agcore-test",
+            "provider_id": "test-mock-provider",
+            "model": "test-mock-model",
+            "context_tokens": 32768,
+            "max_output_tokens": 4096,
+        }
+
+    monkeypatch.setattr(gateway_client, "get_route_limits", _mock_limits)

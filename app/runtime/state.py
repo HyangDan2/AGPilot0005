@@ -49,9 +49,10 @@ class AgentState(BaseModel):
     max_steps: int = 20
     max_tool_calls: int = 16
     
-    # State tracking
-    status: Literal["queued", "running", "completed", "partial", "failed", "cancelled"] = "queued"
+    # State tracking (G-03: awaiting_approval is a resumable non-terminal state)
+    status: Literal["queued", "running", "awaiting_approval", "completed", "partial", "failed", "cancelled"] = "queued"
     pending_tool_calls: List[ToolCall] = Field(default_factory=list)
+    paused_tool_calls: List[ToolCall] = Field(default_factory=list)
     final_answer: Optional[str] = None
     model_label: Optional[str] = None
     error: Optional[Dict[str, str]] = None
@@ -77,11 +78,12 @@ class AgentState(BaseModel):
     shared_context: Dict[str, Any] = Field(default_factory=dict)
     # FIX-05 / A-06: single executable shared tool runtime (OmniToolRuntime).
     shared_runtime: Optional[Any] = None
-    # A-04 / A-05: provider contract & actual delivery hard gate fields on unified AgentState
-    require_provider_contract: bool = False
+    # G-02 / G-04: fail-closed provider contract default & generic required artifacts contract
+    require_provider_contract: bool = True
     context_budget_override: Optional[int] = None
     check_live_tool_policy: bool = True
     backing_store: Optional[Any] = None
+    required_artifacts: List[Dict[str, Any]] = Field(default_factory=list)
     delivery_verdict: Optional[Dict[str, Any]] = None
 
     model_config = {"arbitrary_types_allowed": True}

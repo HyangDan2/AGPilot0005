@@ -99,7 +99,7 @@ async def run_autonomous_agent(
     client: AIGatewayClient,
     authenticated: bool = False,
     check_live_tool_policy: bool = True,
-    require_provider_contract: bool = False,
+    require_provider_contract: bool = True,
     caller_permission: str = "write",
     office: Any = None,
     mcp: Any = None,
@@ -119,6 +119,7 @@ async def run_autonomous_agent(
     run_id: Optional[str] = None,
     is_cancelled: Optional[Callable[[], bool]] = None,
     backing_store: Any = None,
+    required_artifacts: Optional[Sequence[Mapping[str, Any]]] = None,
 ) -> AutonomousRunResult:
     """Thin facade delegating directly to AgentRunner (create_run -> start_run -> _run_loop)."""
     from app.runtime.runner import runner
@@ -150,4 +151,5 @@ async def run_autonomous_agent(
         run_id=run_id,
         is_cancelled=is_cancelled,
         backing_store=backing_store,
+        required_artifacts=required_artifacts,
     )

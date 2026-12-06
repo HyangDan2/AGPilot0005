@@ -49,6 +49,7 @@ class RunEventBus:
         self._buffer: Deque[Tuple[int, SSEEvent]] = deque(maxlen=self.max_buffer_size)
         self._terminal_seq: Optional[int] = None
         self.terminal_event: Optional[SSEEvent] = None
+        self._paused_seq: Optional[int] = None
         self._subscribers: Set[int] = set()
         self._sub_map: Dict[int, _Subscriber] = {}
         self._sub_counter: int = 0
@@ -108,9 +109,24 @@ class RunEventBus:
         """Publishes a non-terminal event. Blocked automatically after terminal event (R1-FIX-04 B.5)."""
         if self.terminal_event is not None:
             return None
+        self._paused_seq = None
         seq, evt = self._next_event(event_name, status, data)
         self._buffer.append((seq, evt))
         self._fanout(evt, is_terminal=False)
+        return evt
+
+    def publish_pause(self, event_name: str, status: str, data: Dict[str, Any]) -> Optional[SSEEvent]:
+        """G-03: Publishes a resumable pause event (e.g. run.awaiting_approval).
+
+        Closes active and replay SSE transport streams cleanly without locking ``terminal_event``,
+        so the same ``run_id`` can resume and continue emitting events after human approval.
+        """
+        if self.terminal_event is not None:
+            return None
+        seq, evt = self._next_event(event_name, status, data)
+        self._paused_seq = seq
+        self._buffer.append((seq, evt))
+        self._fanout(evt, is_terminal=True)
         return evt
 
     def publish_terminal(self, event_name: str, status: str, data: Dict[str, Any]) -> Optional[SSEEvent]:
@@ -215,6 +231,8 @@ class RunEventBus:
                     last_sent_seq = ev_s
                     yield evt.to_sse()
                     if self.terminal_event is not None and evt.event_id == self.terminal_event.event_id:
+                        return
+                    if self.terminal_event is None and self._paused_seq is not None and last_sent_seq >= self._paused_seq:
                         return
 
                 if self.terminal_event is not None:

@@ -343,10 +343,11 @@ class AgentRunner:
         run_id_override: Optional[str] = None,
         shared_runtime_override: Optional[Any] = None,
         system_prompt_override: Optional[str] = None,
-        require_provider_contract: bool = False,
+        require_provider_contract: bool = True,
         context_budget_override: Optional[int] = None,
         check_live_tool_policy: bool = True,
         backing_store: Optional[Any] = None,
+        required_artifacts: Optional[List[Dict[str, Any]]] = None,
         skip_workspace_open: bool = False,
     ) -> AgentRunSession:
         # FIX-202 & CR-02: Fail-closed authentication check & immutable ExecutionScope propagation
@@ -385,6 +386,27 @@ class AgentRunner:
 
         committed = False
         try:
+            # G-02: Provider Contract Precedence — resolve provider /limits & budget BEFORE Context Assembly!
+            from app.core.runtime_config import ProviderContractUnavailableError, resolve_provider_context_budget
+            from app.gateway.client import gateway_client as _default_gateway_client
+
+            effective_client = custom_client if custom_client is not None else _default_gateway_client
+            provider_budget = await resolve_provider_context_budget(
+                effective_client,
+                route=getattr(effective_client, "route", None) or service_id,
+                require_contract=bool(require_provider_contract),
+            )
+            confirmed_input_budget = int(provider_budget["input_budget_tokens"])
+            if context_budget_override is not None:
+                if provider_budget.get("confirmed") and int(context_budget_override) > confirmed_input_budget:
+                    raise ProviderContractUnavailableError(
+                        "context_budget_exceeds_provider_limit",
+                        f"requested {context_budget_override} > provider limit {confirmed_input_budget}",
+                    )
+                effective_context_budget = int(context_budget_override)
+            else:
+                effective_context_budget = confirmed_input_budget
+
             opts = req.options
             refs = list(dict.fromkeys(req.context_refs))
             if len(refs) > 10 or any(not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", ref) for ref in refs):
@@ -524,7 +546,7 @@ class AgentRunner:
                 missing_explicit=workspace_missing,
             )
             synthesis_reserve = (
-                max(256, int(settings.CONTEXT_BUDGET_TOKENS * float(settings.SYNTHESIS_RESERVE_RATIO)))
+                max(256, int(effective_context_budget * float(settings.SYNTHESIS_RESERVE_RATIO)))
                 if resolution.has_requested else 0
             )
             if resolution.has_requested:
@@ -662,6 +684,7 @@ class AgentRunner:
                 context_budget_override=context_budget_override,
                 check_live_tool_policy=bool(check_live_tool_policy),
                 backing_store=backing_store,
+                required_artifacts=list(required_artifacts or ()),
                 approvals=list(req.approvals or ()),
                 document_titles=titles,
                 messages=messages,
@@ -679,7 +702,12 @@ class AgentRunner:
                 custom_client=custom_client,
                 archive_ref=archive_ref,
                 content_first=content_first_state,
-                context_report=_context_report(messages, archived, summary_block, memory_block, req),
+                context_report={
+                    **_context_report(messages, archived, summary_block, memory_block, req),
+                    "provider_contract": provider_budget,
+                    "effective_input_budget_tokens": effective_context_budget,
+                    "entrypoint": "AgentRunner._run_loop",
+                },
             )
             session = AgentRunSession(initial_state, shared_services=shared_services)
             async with self._lock:
@@ -746,13 +774,18 @@ class AgentRunner:
             from app.runtime.policy.constraints import ConstraintSpec
             from app.tracing.store import get_trajectory_logger
 
-            # A-04: Provider-driven dynamic context budget on the common product execution path
-            effective_client = state.custom_client if state.custom_client is not None else _default_gateway_client
-            provider_budget = await resolve_provider_context_budget(
-                effective_client,
-                route=getattr(effective_client, "route", None) or state.service_id,
-                require_contract=bool(state.require_provider_contract),
-            )
+            # G-02: Provider Contract already resolved in create_run() before Context Assembly;
+            # re-verify if absent or refresh if provider changed, never falling back to hardcoded defaults.
+            pre_contract = (state.context_report or {}).get("provider_contract")
+            if isinstance(pre_contract, dict) and pre_contract.get("confirmed"):
+                provider_budget = pre_contract
+            else:
+                effective_client = state.custom_client if state.custom_client is not None else _default_gateway_client
+                provider_budget = await resolve_provider_context_budget(
+                    effective_client,
+                    route=getattr(effective_client, "route", None) or state.service_id,
+                    require_contract=bool(state.require_provider_contract),
+                )
             confirmed_input_budget = int(provider_budget["input_budget_tokens"])
             if state.context_budget_override is not None:
                 if provider_budget.get("confirmed") and int(state.context_budget_override) > confirmed_input_budget:
@@ -761,10 +794,8 @@ class AgentRunner:
                         f"requested {state.context_budget_override} > provider limit {confirmed_input_budget}",
                     )
                 effective_context_budget = int(state.context_budget_override)
-            elif provider_budget.get("confirmed"):
-                effective_context_budget = confirmed_input_budget
             else:
-                effective_context_budget = int(settings.CONTEXT_BUDGET_TOKENS)
+                effective_context_budget = confirmed_input_budget
 
             state.context_report = {
                 **(state.context_report or {}),
@@ -820,10 +851,11 @@ class AgentRunner:
                 return
             session.finished_at = time.time()
 
-            # A-01: Approval pause handling on the unified execution path
+            # G-03: AWAITING_APPROVAL is a resumable NON-TERMINAL state!
+            # Close active SSE transport via publish_pause without finalizing fence or terminal_event.
             pending_approval = getattr(shared_runtime, "pending_approval", None) if shared_runtime is not None else None
             if pending_approval is not None:
-                state.status = "partial"
+                state.status = "awaiting_approval"
                 state.delivery_verdict = {
                     "status": "awaiting_approval",
                     "partial": False,
@@ -831,19 +863,19 @@ class AgentRunner:
                     "reasons": ["awaiting_approval"],
                     "verified_artifacts": [],
                 }
-                session.event_bus.publish_terminal(
+                session.event_bus.publish_pause(
                     "run.awaiting_approval",
                     "awaiting_approval",
                     {
                         "approval_id": pending_approval.approval_id,
+                        "run_id": state.run_id,
                         "tool_name": pending_approval.tool_name,
                         "args_hash": pending_approval.args_hash,
                         "reason": pending_approval.reason,
-                        "terminal_status": "awaiting_approval",
+                        "resumable": True,
                         "runtime_engine": "langgraph_r1",
                     },
                 )
-                session.fence.try_finalize("partial")
                 return
 
             # A-05: Actual Delivery Hard Gate executed inside _run_loop() before run.completed
@@ -990,7 +1022,7 @@ class AgentRunner:
             if state.archive_ref is not None and not state.archive_ref.get("recorded"):
                 # cancelled / timed out / crashed: the user turn stays, with a stub reply (no silent loss)
                 _archive_assistant(state, "cancelled" if state.status == "cancelled" else "failed", "")
-            if not session.event_bus.is_finalized:
+            if state.status != "awaiting_approval" and not session.event_bus.is_finalized:
                 session.event_bus.publish_terminal("run.failed", state.status, state.error or {"code": "terminated", "message": "실행이 종료되었습니다."})
             # FIX-02 P1: the common hooks fire on the ordinary Omni path as well.
             from app.workflow.hooks import HookEvent as _HookEvent
@@ -1010,6 +1042,56 @@ class AgentRunner:
                 )
             self.evict_expired_sessions()
 
+    async def resume_run(
+        self,
+        run_id: str,
+        *,
+        approval_tokens: Dict[str, Any],
+        caller_scope: Any,
+    ) -> AgentRunSession:
+        """G-03: Minimal resumable entry for an ``awaiting_approval`` run on the exact same ``run_id``.
+
+        Reuses existing AgentRunSession, OmniToolRuntime, ApprovalAuthority, and ExecutionLedger
+        without creating a new generic checkpoint engine.
+        """
+        session = self.get_session(run_id)
+        if session is None:
+            raise KeyError(f"run_not_found:{run_id}")
+        state = session.state
+        if state.status != "awaiting_approval":
+            raise ValueError(f"run_not_awaiting_approval:{state.status}")
+        if (
+            getattr(caller_scope, "tenant_id", None) != state.tenant_id
+            or getattr(caller_scope, "owner_id", None) != state.owner_id
+            or getattr(caller_scope, "service_id", None) != state.service_id
+            or not getattr(caller_scope, "authenticated", False)
+        ):
+            raise PermissionError("resume_scope_mismatch")
+
+        shared = state.shared_runtime
+        if shared is None or getattr(shared, "pending_approval", None) is None:
+            raise ValueError("missing_pending_approval")
+
+        # Inject human-signed approval tokens for ApprovalAuthority verification in OmniToolRuntime
+        shared.approval_grants.update(dict(approval_tokens or {}))
+        shared.pending_approval = None
+
+        # Strip the temporary awaiting_approval tool error message & failed trace so the paused call executes cleanly
+        paused_ids = {tc.id for tc in state.paused_tool_calls}
+        state.messages = [
+            m for m in state.messages if not (m.role == "tool" and m.tool_call_id in paused_ids)
+        ]
+        state.traces = [
+            t for t in state.traces if not (t.tool_call_id in paused_ids and t.error_code == "awaiting_approval")
+        ]
+        state.pending_tool_calls = list(state.paused_tool_calls)
+        state.paused_tool_calls = []
+        state.delivery_verdict = None
+        state.status = "running"
+
+        await self.start_run(session)
+        return session
+
     async def run_autonomous(
         self,
         *,
@@ -1019,7 +1101,7 @@ class AgentRunner:
         client: Any,
         authenticated: bool = False,
         check_live_tool_policy: bool = True,
-        require_provider_contract: bool = False,
+        require_provider_contract: bool = True,
         caller_permission: str = "write",
         office: Any = None,
         mcp: Any = None,
@@ -1039,6 +1121,7 @@ class AgentRunner:
         run_id: Optional[str] = None,
         is_cancelled: Any = None,
         backing_store: Any = None,
+        required_artifacts: Any = None,
     ) -> Any:
         """A-01 Thin Facade: delegates 100% of execution to create_run() -> start_run() -> _run_loop()."""
         from app.core.auth import ExecutionScope
@@ -1152,21 +1235,42 @@ class AgentRunner:
         )
 
         # A-01: Execute strictly through the single product body: create_run() -> start_run() -> _run_loop()
-        session = await self.create_run(
-            req,
-            service_id=context.service_id,
-            custom_client=client,
-            owner_id=context.owner_id,
-            caller_scope=scope,
-            run_id_override=rid,
-            shared_runtime_override=omni_runtime,
-            system_prompt_override=system_prompt,
-            require_provider_contract=require_provider_contract,
-            context_budget_override=context_budget_tokens,
-            check_live_tool_policy=check_live_tool_policy,
-            backing_store=backing_store if backing_store is not None else office,
-            skip_workspace_open=True,
-        )
+        from app.core.runtime_config import ProviderContractUnavailableError
+
+        try:
+            session = await self.create_run(
+                req,
+                service_id=context.service_id,
+                custom_client=client,
+                owner_id=context.owner_id,
+                caller_scope=scope,
+                run_id_override=rid,
+                shared_runtime_override=omni_runtime,
+                system_prompt_override=system_prompt,
+                require_provider_contract=require_provider_contract,
+                context_budget_override=context_budget_tokens,
+                check_live_tool_policy=check_live_tool_policy,
+                backing_store=backing_store if backing_store is not None else office,
+                required_artifacts=list(required_artifacts or ()),
+                skip_workspace_open=True,
+            )
+        except ProviderContractUnavailableError as exc:
+            elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
+            return AutonomousRunResult(
+                run_id=rid,
+                status="failed",
+                partial=False,
+                outcome=exc.code,
+                final_answer=None,
+                traces=[],
+                verified_artifacts=[],
+                pending_approval=None,
+                hook_events=[],
+                step_count=0,
+                tool_call_count=0,
+                elapsed_ms=elapsed_ms,
+                error={"code": exc.code, "message": str(exc)},
+            )
         await self.start_run(session)
         if session.task is not None:
             await session.task

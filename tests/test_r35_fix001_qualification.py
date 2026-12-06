@@ -30,7 +30,9 @@ class _DynamicLimitsClient:
     def __init__(self, turns: List[GatewayMessage], *, limits: Dict[str, Any] | None = None, fail_limits: bool = False):
         self._turns = list(turns)
         self.route = "portable"
-        self.limits = limits
+        self.limits = limits if limits is not None else {
+            "context_tokens": 32768, "max_output_tokens": 4096, "provider_id": "test-aq", "model": "test-model",
+        }
         self.fail_limits = fail_limits
         self.seen_tools: List[List[str]] = []
 

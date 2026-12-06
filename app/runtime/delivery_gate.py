@@ -1,21 +1,25 @@
-"""WO-R35-FIX002-A (A-05) — Actual Delivery Hard Gate.
+"""WO-R35-FIX002-A.1 (G-04) — Actual Delivery Hard Gate with Byte Read-back & Format Floor.
 
 Executed inside AgentRunner._run_loop() before any run can be marked completed:
 - Never trusts LLM self-claimed completion.
-- Never accepts a bare artifact_id without backing-store existence, access, revision,
-  format, and SHA-256 content_hash verification.
-- Never masks a failed required operation with an unrelated tool's success.
+- Never accepts bare artifact_id or len(bytes) > 0 alone: performs real backing-store
+  byte read-back, access permission check, revision check, SHA-256 verification, and
+  minimum structural format validation (ZIP/DOCX/XLSX/PPTX/PDF/JSON/CSV/TXT).
+- Zero benchmark-specific or tool-name-specific hardcoded completion rules.
 """
 from __future__ import annotations
 
+import csv
 import hashlib
+import io
 import json
+import zipfile
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from app.runtime.state import AgentState
 
-__all__ = ["DeliveryVerdict", "verify_actual_delivery"]
+__all__ = ["DeliveryVerdict", "validate_artifact_format", "verify_actual_delivery"]
 
 
 @dataclass
@@ -27,6 +31,74 @@ class DeliveryVerdict:
     verified_artifacts: List[Dict[str, Any]] = field(default_factory=list)
 
 
+_OOXML_REQUIRED_ENTRIES: Dict[str, Tuple[str, ...]] = {
+    "docx": ("[Content_Types].xml", "word/document.xml"),
+    "xlsx": ("[Content_Types].xml", "xl/workbook.xml"),
+    "pptx": ("[Content_Types].xml", "ppt/presentation.xml"),
+}
+
+
+def validate_artifact_format(raw_bytes: bytes, fmt: str) -> Optional[str]:
+    """G-04 Artifact Integrity Floor: returns error code string on failure, None on pass."""
+    if not raw_bytes:
+        return "artifact_empty"
+    ext = (fmt or "").strip().lower().lstrip(".")
+
+    if ext == "zip" or ext in _OOXML_REQUIRED_ENTRIES:
+        buf = io.BytesIO(raw_bytes)
+        if not zipfile.is_zipfile(buf):
+            return f"artifact_invalid_zip:{ext}"
+        try:
+            buf.seek(0)
+            with zipfile.ZipFile(buf, "r") as zf:
+                if zf.testzip() is not None:
+                    return f"artifact_corrupt_zip:{ext}"
+                names = set(zf.namelist())
+        except (zipfile.BadZipFile, OSError, ValueError):
+            return f"artifact_corrupt_zip:{ext}"
+        if not names:
+            return f"artifact_empty_zip:{ext}"
+        required = _OOXML_REQUIRED_ENTRIES.get(ext, ())
+        missing = [entry for entry in required if entry not in names]
+        if missing:
+            return f"artifact_invalid_{ext}:missing_{','.join(missing)}"
+        return None
+
+    if ext == "pdf":
+        if not raw_bytes.startswith(b"%PDF-"):
+            return "artifact_invalid_pdf:missing_header"
+        if b"%%EOF" not in raw_bytes[-1024:]:
+            return "artifact_invalid_pdf:missing_eof"
+        return None
+
+    if ext == "json":
+        try:
+            text = raw_bytes.decode("utf-8")
+            json.loads(text)
+        except (UnicodeDecodeError, ValueError):
+            return "artifact_invalid_json"
+        return None
+
+    if ext == "csv":
+        try:
+            text = raw_bytes.decode("utf-8")
+            rows = [row for row in csv.reader(io.StringIO(text)) if any(cell.strip() for cell in row)]
+            if not rows:
+                return "artifact_empty_csv"
+        except (UnicodeDecodeError, csv.Error):
+            return "artifact_invalid_csv"
+        return None
+
+    # Default text/markdown/generic UTF-8 floor
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return f"artifact_invalid_utf8:{ext or 'txt'}"
+    if not text.strip():
+        return f"artifact_empty_text:{ext or 'txt'}"
+    return None
+
+
 def _read_backing_artifact(
     art: Mapping[str, Any],
     *,
@@ -34,11 +106,12 @@ def _read_backing_artifact(
     workspace_id: Optional[str] = None,
     execution_scope: Any = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    """Verify one candidate artifact against actual backing storage (A-05 Hard Gate)."""
+    """Verify one candidate artifact via actual byte read-back, SHA-256, and format floor (G-04)."""
     path = art.get("path")
     expected_hash = art.get("expected_sha256") or art.get("sha256")
+    declared_fmt = str(art.get("format") or (path.rsplit(".", 1)[-1].lower() if isinstance(path, str) and "." in path else "txt"))
 
-    # 1. Dict-like backing store (e.g., MockOfficeAdapter.files or in-memory workspace fixture)
+    # 1. In-memory dict / fixture backing store
     files_map = None
     if isinstance(backing_store, Mapping):
         files_map = backing_store
@@ -49,50 +122,67 @@ def _read_backing_artifact(
         if path not in files_map:
             return None, f"artifact_missing:{path}"
         raw_content = files_map[path]
-        raw_bytes = raw_content if isinstance(raw_content, (bytes, bytearray)) else str(raw_content).encode("utf-8")
-        if len(raw_bytes) == 0:
-            return None, f"artifact_empty:{path}"
+        raw_bytes = bytes(raw_content) if isinstance(raw_content, (bytes, bytearray)) else str(raw_content).encode("utf-8")
+        fmt_err = validate_artifact_format(raw_bytes, declared_fmt)
+        if fmt_err:
+            return None, f"{fmt_err}:{path}"
         actual_hash = hashlib.sha256(raw_bytes).hexdigest()
         if expected_hash and str(expected_hash) != actual_hash:
             return None, f"artifact_hash_mismatch:{path}"
-        fmt = path.rsplit(".", 1)[-1].lower() if "." in path else "text"
         return {
             **dict(art),
             "path": path,
             "bytes": len(raw_bytes),
             "sha256": actual_hash,
-            "format": fmt,
+            "format": declared_fmt,
             "revision": int(art.get("revision") or 1),
             "verified": True,
         }, None
 
-    # 2. Live WorkspaceManager backing store (permission-checked read-back)
+    # 2. Live WorkspaceManager backing store (permission-checked revision byte read-back)
     file_id = art.get("file_id")
     if file_id and workspace_id and execution_scope is not None:
         try:
             from app.workspace.runtime import get_runtime
 
-            ident = get_runtime().manager.get_file_metadata(workspace_id, str(file_id), execution_scope)
-            actual_hash = getattr(ident, "content_hash", None)
-            size_bytes = int(getattr(ident, "size_bytes", 0) or 0)
-            if size_bytes <= 0:
-                return None, f"artifact_empty:{file_id}"
-            if expected_hash and actual_hash and str(expected_hash) != str(actual_hash):
+            manager = get_runtime().manager
+            ident = manager.get_file_metadata(workspace_id, str(file_id), execution_scope)
+            expected_rev = art.get("revision")
+            if expected_rev is not None and int(ident.revision) != int(expected_rev):
+                return None, f"artifact_revision_mismatch:{file_id}"
+            raw_bytes: Optional[bytes] = None
+            read_bytes_fn = getattr(manager, "read_file_bytes", None)
+            if callable(read_bytes_fn):
+                raw_bytes = read_bytes_fn(workspace_id, str(file_id), execution_scope)
+            elif hasattr(manager, "storage") and hasattr(manager.storage, "read_bytes"):
+                raw_bytes = manager.storage.read_bytes(workspace_id, str(file_id), ident.revision)
+            if raw_bytes is None:
+                return None, f"artifact_readback_unavailable:{file_id}"
+            rel_path = ident.relative_path or ident.path.lstrip("/")
+            fmt = str(art.get("format") or (rel_path.rsplit(".", 1)[-1].lower() if "." in rel_path else "txt"))
+            fmt_err = validate_artifact_format(raw_bytes, fmt)
+            if fmt_err:
+                return None, f"{fmt_err}:{rel_path}"
+            actual_hash = hashlib.sha256(raw_bytes).hexdigest()
+            stored_hash = getattr(ident, "content_hash", None)
+            if stored_hash and str(stored_hash) != actual_hash:
+                return None, f"artifact_hash_mismatch:{file_id}"
+            if expected_hash and str(expected_hash) != actual_hash:
                 return None, f"artifact_hash_mismatch:{file_id}"
             return {
                 **dict(art),
                 "file_id": ident.file_id,
-                "path": ident.relative_path or ident.path.lstrip("/"),
-                "bytes": size_bytes,
+                "path": rel_path,
+                "bytes": len(raw_bytes),
                 "sha256": actual_hash,
                 "revision": ident.revision,
-                "format": getattr(ident, "mime_type", None) or "unknown",
+                "format": fmt,
                 "verified": True,
             }, None
         except Exception as exc:  # noqa: BLE001
             return None, f"artifact_storage_error:{file_id}:{type(exc).__name__}"
 
-    # 3. Bare artifact_id / unverified path with NO backing store verification -> FAIL CLOSED (A-05)
+    # 3. Bare artifact_id / unverified path with NO backing-store byte read-back -> FAIL CLOSED
     target = path or art.get("artifact_id") or art.get("document_id") or "unknown"
     return None, f"artifact_unverified:{target}"
 
@@ -103,7 +193,7 @@ def verify_actual_delivery(
     shared_runtime: Any = None,
     backing_store: Any = None,
 ) -> DeliveryVerdict:
-    """Common Actual Delivery Hard Gate executed inside AgentRunner._run_loop()."""
+    """Common Actual Delivery Hard Gate executed inside AgentRunner._run_loop() (G-04)."""
     if shared_runtime is not None and getattr(shared_runtime, "pending_approval", None) is not None:
         return DeliveryVerdict(
             status="awaiting_approval",
@@ -114,7 +204,7 @@ def verify_actual_delivery(
     if state.status == "cancelled":
         return DeliveryVerdict(status="cancelled", partial=False, outcome="cancelled")
 
-    # 1. Verify every written artifact against backing storage (Hard Gate)
+    # 1. Verify every written artifact via byte read-back, SHA-256, and format floor
     candidates = list(getattr(shared_runtime, "written_artifacts", ()) or ()) if shared_runtime is not None else []
     store = backing_store if backing_store is not None else getattr(shared_runtime, "office", None)
     verified_artifacts: List[Dict[str, Any]] = []
@@ -139,6 +229,28 @@ def verify_actual_delivery(
             verified_artifacts=verified_artifacts,
         )
 
+    # 2. G-04: If the caller declared required_artifacts, every required target/format MUST exist in verified_artifacts
+    missing_required: List[str] = []
+    for req in list(getattr(state, "required_artifacts", ()) or ()):
+        req_path = req.get("path")
+        req_fmt = (req.get("format") or "").strip().lower().lstrip(".")
+        matched = any(
+            (not req_path or v.get("path") == req_path)
+            and (not req_fmt or (v.get("format") or "").lower() == req_fmt)
+            for v in verified_artifacts
+        )
+        if not matched:
+            missing_required.append(f"required_artifact_missing:{req_path or req_fmt or 'unspecified'}")
+    if missing_required:
+        return DeliveryVerdict(
+            status="failed",
+            partial=False,
+            outcome="required_artifact_missing",
+            reasons=missing_required,
+            verified_artifacts=verified_artifacts,
+        )
+
+    # 3. Generic zero-hit retrieval detection (ZERO hardcoded tool names!)
     tool_messages = [m for m in state.messages if m.role == "tool"]
     parsed_outputs: List[Tuple[str, Any]] = []
     for msg in tool_messages:
@@ -147,15 +259,15 @@ def verify_actual_delivery(
         except Exception:  # noqa: BLE001
             parsed_outputs.append((msg.name or "", msg.content))
 
-    # 2. Search-only zero-hit check -> explicit partial / no_results (0 false completions)
-    search_outputs = [
-        val for name, val in parsed_outputs
-        if name == "workspace.rag.search" and isinstance(val, dict) and not val.get("error")
+    retrieval_outputs = [
+        (name, val) for name, val in parsed_outputs
+        if isinstance(val, dict) and not val.get("error") and "hit_count" in val
     ]
-    non_search_success = [
-        t for t in state.traces if t.status == "completed" and t.tool_name != "workspace.rag.search"
+    retrieval_names = {name for name, _ in retrieval_outputs}
+    non_retrieval_success = [
+        t for t in state.traces if t.status == "completed" and t.tool_name not in retrieval_names
     ]
-    if search_outputs and not non_search_success and all(out.get("hit_count") == 0 for out in search_outputs):
+    if retrieval_outputs and not non_retrieval_success and all(val.get("hit_count") == 0 for _, val in retrieval_outputs):
         return DeliveryVerdict(
             status="completed",
             partial=True,
@@ -164,17 +276,19 @@ def verify_actual_delivery(
             verified_artifacts=verified_artifacts,
         )
 
-    # 3. Unrecovered failure check (A-05: a failed required operation is NEVER offset by an unrelated read!)
+    # 4. Generic unrecovered tool failure check (ZERO hardcoded tool/benchmark names!)
+    # A failed operation is recovered ONLY if:
+    # (a) the same tool subsequently completed (retry recovery), OR
+    # (b) a subsequent side-effecting/write operation produced a verified artifact (fallback delivery).
     for idx, tr in enumerate(state.traces):
         if tr.status != "failed":
             continue
         subsequent = state.traces[idx + 1 :]
         same_tool_recovered = any(s.status == "completed" and s.tool_name == tr.tool_name for s in subsequent)
-        fallback_write_recovered = (
-            tr.error_code in ("template_not_found", "capability_unavailable")
-            and any(s.status == "completed" and s.tool_name != tr.tool_name for s in subsequent)
+        fallback_artifact_recovered = bool(verified_artifacts) and any(
+            s.status == "completed" and s.tool_name != tr.tool_name for s in subsequent
         )
-        if not (same_tool_recovered or fallback_write_recovered):
+        if not (same_tool_recovered or fallback_artifact_recovered):
             return DeliveryVerdict(
                 status="failed",
                 partial=False,
@@ -183,7 +297,7 @@ def verify_actual_delivery(
                 verified_artifacts=verified_artifacts,
             )
 
-    # 4. Grounded final answer required
+    # 5. Grounded final answer required
     if not (state.final_answer or "").strip():
         return DeliveryVerdict(status="failed", partial=False, outcome="empty_answer", reasons=["empty_answer"])
 

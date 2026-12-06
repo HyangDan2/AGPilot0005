@@ -31,8 +31,18 @@ class _ScriptedClient:
 
     def __init__(self, turns: List[GatewayMessage]) -> None:
         self._turns = list(turns)
+        self.route = "portable"
         self.seen_requests: List[Dict[str, Any]] = []
         self.last_usage: Dict[str, int] = {"input_tokens": 120, "output_tokens": 40, "total_tokens": 160}
+
+    async def get_route_limits(self, route=None):
+        return {
+            "route": route or "portable",
+            "provider_id": "test-scripted",
+            "model": "test-model",
+            "context_tokens": 32768,
+            "max_output_tokens": 4096,
+        }
 
     async def execute(self, *, messages, tools=None, _structured=False, **kwargs):
         self.seen_requests.append(

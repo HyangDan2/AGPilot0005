@@ -94,8 +94,26 @@ def native_agcore_capability_specs() -> List[Dict[str, Any]]:
 class DynamicCapabilityDiscovery:
     """Authenticated manifest fetcher and UnifiedToolRegistry synchronizer (A-03)."""
 
-    def __init__(self, registry: UnifiedToolRegistry) -> None:
+    def __init__(
+        self,
+        registry: UnifiedToolRegistry,
+        *,
+        agtools_base_url: Optional[str] = None,
+        service_token: Optional[str] = None,
+        timeout_seconds: Optional[float] = None,
+    ) -> None:
+        from app.config import settings
+
         self.registry = registry
+        self.agtools_base_url = (agtools_base_url or getattr(settings, "AGTOOLS_BASE_URL", "") or "").rstrip("/")
+        self.service_token = service_token if service_token is not None else getattr(settings, "AGTOOLS_SERVICE_TOKEN", "")
+        self.timeout_seconds = float(timeout_seconds or getattr(settings, "TOOL_TIMEOUT_SECONDS", 15.0) or 15.0)
+
+    def _default_headers(self, headers: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
+        merged = dict(headers or {})
+        if self.service_token and "X-Service-Token" not in merged:
+            merged["X-Service-Token"] = str(self.service_token)
+        return merged
 
     def sync_native(self, *, handler_factory: Optional[Callable[[str], Callable[..., Any]]] = None) -> List[str]:
         """Register AGCore's own native capability contracts."""
@@ -130,11 +148,11 @@ class DynamicCapabilityDiscovery:
                     "enabled": bool(meta.get("enabled", True)),
                     "available": bool(meta.get("available", True)),
                     "version": str(meta.get("version") or payload.get("version") or "1.0.0"),
-                    "description": str(meta.get("description") or meta.get("note") or cap_name),
-                    "input_schema": dict(meta.get("input_schema") or {"type": "object", "properties": {}}),
+                    "description": str(meta.get("description") or "").strip(),
+                    "input_schema": meta.get("input_schema"),
                     "output_schema": dict(meta.get("output_schema") or {"type": "object"}),
-                    "permission": str(meta.get("permission") or ("read" if meta.get("side_effect", "read") in ("none", "read") else "write")),
-                    "side_effect": str(meta.get("side_effect") or "read"),
+                    "permission": meta.get("permission"),
+                    "side_effect": meta.get("side_effect"),
                     "approval_required": bool(meta.get("approval_required", False)),
                     "timeout_seconds": float(meta.get("timeout_seconds") or 30.0),
                     "error_contract": dict(meta.get("error_contract") or {}),
@@ -149,24 +167,28 @@ class DynamicCapabilityDiscovery:
 
     async def sync_agtools_from_http(
         self,
-        base_url: str,
+        base_url: Optional[str] = None,
         *,
         manifest_path: str = "/api/v1/tools/manifest",
+        manifest_group: Optional[str] = None,
         headers: Optional[Mapping[str, str]] = None,
         invoker: Optional[Callable[..., Any]] = None,
         http_client: Optional[httpx.AsyncClient] = None,
-        timeout_seconds: float = 5.0,
+        timeout_seconds: Optional[float] = None,
     ) -> Dict[str, Any]:
-        """Fetch an authenticated AGTools manifest over HTTP and synchronize UnifiedToolRegistry.
-
-        On HTTP, transport, or schema validation failure, marks AGTools contracts stale so
-        stale contracts cannot be executed silently (fail-closed).
-        """
-        url = base_url.rstrip("/") + "/" + manifest_path.lstrip("/")
+        """G-01: Fetch authenticated AGTools manifest via settings-injected config and atomically sync."""
+        resolved_base = (base_url or self.agtools_base_url or "").rstrip("/")
+        if not resolved_base:
+            self.registry.mark_agtools_stale("missing_agtools_base_url")
+            raise ToolSpecError("missing_agtools_base_url")
+        resolved_headers = self._default_headers(headers)
+        resolved_timeout = float(timeout_seconds or self.timeout_seconds)
+        group = manifest_group or manifest_path.strip("/").replace("/", "_")
+        url = resolved_base + "/" + manifest_path.lstrip("/")
         owns_client = http_client is None
-        client = http_client or httpx.AsyncClient(timeout=timeout_seconds)
+        client = http_client or httpx.AsyncClient(timeout=resolved_timeout)
         try:
-            resp = await client.get(url, headers=dict(headers or {}))
+            resp = await client.get(url, headers=resolved_headers)
             if resp.status_code != 200:
                 self.registry.mark_agtools_stale(f"http_{resp.status_code}")
                 raise ToolSpecError(f"agtools_manifest_http_{resp.status_code}")
@@ -187,11 +209,13 @@ class DynamicCapabilityDiscovery:
                 ep_path = str(endpoint.get("path") or "")
                 if not ep_path:
                     raise ToolSpecError(f"missing_endpoint:{name}")
-                ep_url = base_url.rstrip("/") + "/" + ep_path.lstrip("/")
-                async with httpx.AsyncClient(timeout=float(endpoint.get("timeout_seconds") or 30.0)) as c:
-                    r = await c.request(method, ep_url, json=args, headers=dict(headers or {}))
+                ep_url = resolved_base + "/" + ep_path.lstrip("/")
+                async with httpx.AsyncClient(timeout=float(endpoint.get("timeout_seconds") or resolved_timeout)) as c:
+                    r = await c.request(method, ep_url, json=args, headers=resolved_headers)
                     r.raise_for_status()
                     return r.json()
             invoker = _default_http_invoker
 
-        return self.registry.sync_agtools_manifest(normalized, invoker=invoker, supersede=True)
+        return self.registry.sync_agtools_manifest(
+            normalized, invoker=invoker, supersede=True, manifest_group=group,
+        )

@@ -128,7 +128,7 @@ class OmniToolRuntime:
         caller_permission: str = "write",
         is_cancelled: Optional[Callable[[], bool]] = None,
         exclusive_definitions: bool = False,
-        pause_on_missing_approval: bool = False,
+        pause_on_missing_approval: bool = True,
         side_effects_require_approval: bool = True,
     ) -> None:
         self.registry = registry

@@ -276,3 +276,163 @@ def test_a05_actual_delivery_hard_gate_negative_cases():
     )
     v_unrel = verify_actual_delivery(st_unrel, shared_runtime=OmniToolRuntime())
     assert v_unrel.status == "failed" and v_unrel.outcome == "tool_failed_unrecovered"
+
+
+@pytest.mark.asyncio
+async def test_g01_atomic_sync_multi_manifest_merge_and_collision_block():
+    """G-01: Atomic rollback on incomplete contract, multi-manifest merge preserves siblings, namespace collision blocked."""
+    reg = UnifiedToolRegistry(bridge_legacy=False)
+    discovery = DynamicCapabilityDiscovery(reg)
+    discovery.sync_native()  # owns 'workspace' namespace (builtin)
+
+    # 1. Cross-source namespace collision (AGTools trying to claim 'workspace' owned by builtin) -> blocked!
+    with pytest.raises(ToolSpecError, match="namespace_collision"):
+        reg.sync_agtools_manifest({
+            "version": "1.0.0",
+            "tools": [{
+                "name": "workspace.hijack", "description": "bad", "is_read_only": True,
+                "parameters": {"type": "object", "properties": {}},
+            }],
+        }, manifest_group="bad_ns")
+    assert reg.get("workspace.hijack") is None
+
+    # 2. Multi-manifest merge: group A ('tools_manifest') + group B ('r3_office') coexist without deleting each other
+    reg.sync_agtools_manifest({
+        "version": "1.0.0",
+        "tools": [{
+            "name": "web.search", "description": "Web search", "is_read_only": True,
+            "parameters": {"type": "object", "properties": {"q": {"type": "string"}}},
+        }],
+    }, manifest_group="tools_manifest")
+    reg.sync_agtools_manifest({
+        "version": "1.0.0",
+        "capabilities": [{
+            "name": "office.xlsx.analyze", "description": "Analyze xlsx", "side_effect": "read", "permission": "read",
+            "input_schema": {"type": "object", "properties": {"file_ref": {"type": "string"}}},
+        }],
+    }, manifest_group="r3_office")
+    assert reg.get("web.search") is not None
+    assert reg.get("office.xlsx.analyze") is not None
+
+    # 3. Atomic failure: 1 valid + 1 invalid (missing description) -> ZERO partial registration!
+    with pytest.raises(ToolSpecError, match="missing_description"):
+        reg.sync_agtools_manifest({
+            "version": "2.0.0",
+            "tools": [
+                {"name": "stats.good_one", "description": "Valid tool", "is_read_only": True, "parameters": {"type": "object", "properties": {}}},
+                {"name": "stats.bad_one", "description": "", "is_read_only": True, "parameters": {"type": "object", "properties": {}}},
+            ],
+        }, manifest_group="atomic_test")
+    assert reg.get("stats.good_one") is None
+    assert reg.agtools_stale_reason is not None
+
+
+@pytest.mark.asyncio
+async def test_g03_resumable_awaiting_approval_same_run_id_0_to_1_side_effect():
+    """G-03: awaiting_approval leaves fence open; resume_run on SAME run_id executes side effect strictly once."""
+    from app.core.auth import ExecutionScope
+
+    office = MockOfficeAdapter(documents={"docs/a.md": "hello"})
+    authority = ApprovalAuthority(secret="g03-resume-secret")
+    write_args = {"workspace_id": "ws-gate", "path": "out/resumed.md", "content": "approved payload"}
+    client = _GateClient(
+        [
+            GatewayMessage(role="assistant", content=None, tool_calls=[_tc("c1", "workspace.file.write", write_args)]),
+            GatewayMessage(role="assistant", content="Saved out/resumed.md after approval."),
+        ],
+        limits={"context_tokens": 32768, "max_output_tokens": 4096, "provider_id": "nvidia", "model": "nemotron"},
+    )
+    res1 = await run_autonomous_agent(
+        query="Write out/resumed.md",
+        context=_ctx(),
+        authenticated=True,
+        allowed_capabilities=["workspace.file.write"],
+        client=client,
+        office=office,
+        approval_authority=authority,
+        approval_required_tools=["workspace.file.write"],
+    )
+    assert res1.status == "awaiting_approval"
+    assert res1.pending_approval is not None
+    assert len(office.calls) == 0  # 0 side effects before approval!
+
+    # Execution fence & event_bus MUST still be open (non-terminal resumable state!)
+    session = runner.get_session(res1.run_id)
+    assert session is not None
+    assert session.state.status == "awaiting_approval"
+    assert session.fence.is_terminal is False
+    assert session.event_bus.is_finalized is False
+
+    # Issue human-signed approval token bound to exact run_id, capability, and args_hash
+    signed_tok = authority.issue_user_approval(
+        _ctx(),
+        approved_by="u-gate",
+        run_id=res1.run_id,
+        capability="workspace.file.write",
+        args_hash=res1.pending_approval.args_hash,
+    )
+    scope = ExecutionScope(
+        authenticated=True, auth_source="verified_context",
+        tenant_id="t-gate", owner_id="u-gate", service_id="portable", role="user",
+    )
+    resumed_session = await runner.resume_run(
+        res1.run_id,
+        approval_tokens={"workspace.file.write": signed_tok},
+        caller_scope=scope,
+    )
+    assert resumed_session.task is not None
+    await resumed_session.task
+
+    assert resumed_session.state.status == "completed"
+    assert len(office.calls) == 1  # Strictly 1 side effect after approval!
+    assert office.files["out/resumed.md"] == "approved payload"
+    assert resumed_session.fence.is_terminal is True
+    assert resumed_session.event_bus.is_finalized is True
+
+    # Replay SSE stream contains BOTH run.awaiting_approval AND run.completed on the same run_id
+    all_frames = "".join([chunk async for chunk in runner.open_event_stream(res1.run_id)])
+    assert "event: run.awaiting_approval" in all_frames
+    assert "event: run.completed" in all_frames
+
+
+def test_g04_artifact_integrity_format_floor_and_required_artifacts():
+    """G-04: Real format floor for ZIP/DOCX/XLSX/PPTX/PDF/JSON/CSV/TXT + required_artifacts Hard Gate."""
+    import io
+    import zipfile
+    from app.runtime.delivery_gate import validate_artifact_format
+
+    def _make_zip(entries: Dict[str, bytes]) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            for k, v in entries.items():
+                zf.writestr(k, v)
+        return buf.getvalue()
+
+    # Valid formats pass floor
+    assert validate_artifact_format(_make_zip({"a.txt": b"hi"}), "zip") is None
+    assert validate_artifact_format(_make_zip({"[Content_Types].xml": b"<x/>", "word/document.xml": b"<w/>"}), "docx") is None
+    assert validate_artifact_format(_make_zip({"[Content_Types].xml": b"<x/>", "xl/workbook.xml": b"<x/>"}), "xlsx") is None
+    assert validate_artifact_format(_make_zip({"[Content_Types].xml": b"<x/>", "ppt/presentation.xml": b"<p/>"}), "pptx") is None
+    assert validate_artifact_format(b"%PDF-1.7\n1 0 obj\n%%EOF\n", "pdf") is None
+    assert validate_artifact_format(b'{"ok": true}', "json") is None
+    assert validate_artifact_format(b"col1,col2\n1,2\n", "csv") is None
+    assert validate_artifact_format(b"hello world", "txt") is None
+
+    # Corrupt / forged / missing-entry payloads MUST fail floor!
+    assert validate_artifact_format(b"not a zip", "docx") is not None
+    assert validate_artifact_format(_make_zip({"[Content_Types].xml": b"<x/>"}), "docx") is not None  # missing word/document.xml
+    assert validate_artifact_format(_make_zip({"[Content_Types].xml": b"<x/>"}), "xlsx") is not None  # missing xl/workbook.xml
+    assert validate_artifact_format(_make_zip({"[Content_Types].xml": b"<x/>"}), "pptx") is not None  # missing ppt/presentation.xml
+    assert validate_artifact_format(b"%PDF-1.7\ntruncated without eof", "pdf") is not None
+    assert validate_artifact_format(b"{not valid json", "json") is not None
+    assert validate_artifact_format(b"   \n  ", "txt") is not None
+
+    # Required artifact missing fails even if LLM claims completion
+    st_req = AgentState(
+        run_id="r_req", owner_id="u", tenant_id="t", service_id="portable",
+        status="completed", final_answer="Created report.docx!",
+        required_artifacts=[{"path": "out/report.docx", "format": "docx"}],
+    )
+    verdict = verify_actual_delivery(st_req, shared_runtime=OmniToolRuntime())
+    assert verdict.status == "failed" and verdict.outcome == "required_artifact_missing"
+

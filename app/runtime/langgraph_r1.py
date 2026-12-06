@@ -847,8 +847,9 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
                         },
                     )
             if getattr(st.shared_runtime, "pending_approval", None) is not None:
-                if run_fence.try_finalize("partial"):
-                    st.status = "partial"
+                # G-03: awaiting_approval is a resumable non-terminal state; NEVER finalize run_fence!
+                st.status = "awaiting_approval"
+                st.paused_tool_calls = list(validated_tc_objs)
                 terminal_status = "awaiting_approval"
                 outcome = "awaiting_approval"
             elif any_tool_err:
