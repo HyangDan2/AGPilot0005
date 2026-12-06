@@ -424,6 +424,45 @@ class AIGatewayClient:
         try:
             async with httpx.AsyncClient(transport=transport, timeout=5.0) as client:
                 resp = await client.get(url, headers=self._get_headers())
+                if resp.status_code == 404 and target == "provider-adapter":
+                    # Desktop Provider Adapter separates process /health from /limits (no Gateway /status).
+                    health_resp = await client.get(f"{self.base_url}/health")
+                    if health_resp.status_code != 200:
+                        return {
+                            "ok": False,
+                            "status_code": health_resp.status_code,
+                            "route": target,
+                            "error": f"Desktop Provider Adapter health 오류 (HTTP {health_resp.status_code})",
+                        }
+                    limits_resp = await client.get(
+                        f"{self.base_url}/internal/{target}/limits",
+                        headers=self._get_headers(),
+                    )
+                    limits_data = limits_resp.json() if limits_resp.status_code == 200 else {}
+                    if not isinstance(limits_data, dict):
+                        limits_data = {}
+                    has_limits = (
+                        limits_resp.status_code == 200
+                        and "context_tokens" in limits_data
+                        and "max_output_tokens" in limits_data
+                    )
+                    return {
+                        "ok": True,
+                        "status_code": 200,
+                        "route": target,
+                        "data": {
+                            "ready": has_limits,
+                            "health": "ok",
+                            "model_label": safe_model_label(
+                                limits_data.get("model_label") or limits_data.get("model")
+                            ),
+                            "context_tokens": limits_data.get("context_tokens"),
+                            "max_output_tokens": limits_data.get("max_output_tokens"),
+                            "reasoning_effort": limits_data.get("reasoning_effort"),
+                            "version": limits_data.get("version"),
+                            "revision": limits_data.get("revision"),
+                        },
+                    }
                 if resp.status_code != 200:
                     return {
                         "ok": False,
@@ -446,6 +485,36 @@ class AIGatewayClient:
                 return {"ok": True, "status_code": 200, "route": target, "data": safe_data}
         except Exception as e:
             return {"ok": False, "status_code": 503, "route": target, "error": f"AI Gateway 통신 실패: {type(e).__name__}"}
+
+    async def rerank(
+        self,
+        query: str,
+        documents: List[str],
+        *,
+        model: Optional[str] = None,
+        top_n: Optional[int] = None,
+        route: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Call ``POST /internal/{route}/rerank`` on the Desktop Provider Adapter or Gateway."""
+        if self.mock_mode:
+            return {
+                "results": [{"index": idx, "relevance_score": round(1.0 / (idx + 1), 4)} for idx in range(len(documents))],
+            }
+        target = (route or self.route or "").strip()
+        if not target:
+            raise GatewayRouteNotConfigured()
+        payload: Dict[str, Any] = {"query": query, "documents": list(documents)}
+        if model:
+            payload["model"] = model
+        if top_n is not None:
+            payload["top_n"] = int(top_n)
+        url = f"{self.base_url}/internal/{target}/rerank"
+        transport = self._get_transport()
+        async with httpx.AsyncClient(transport=transport, timeout=httpx.Timeout(30.0, connect=5.0)) as client:
+            resp = await client.post(url, json=payload, headers=self._get_headers())
+            resp.raise_for_status()
+            data = resp.json()
+            return data if isinstance(data, dict) else {"results": []}
 
     async def get_route_limits(self, route: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """Fetch active token limits for a route from AI Gateway."""
