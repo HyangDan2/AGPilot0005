@@ -35,7 +35,8 @@
 
 ## HDAI Architecture Review Gate
 
-구조 변경이 있는 Work Order는 코드 리뷰 전에 아래 항목을 같은 Work Order 기록과 그림에 연결한다.
+모든 HDAI Work Order는 코드 리뷰 전에 아래 항목을 같은 Work Order 기록과 그림에 연결한다.
+구조 변경이 없는 경우 현재 Snapshot을 참조하고 UNCHANGED를 기록한다.
 기존 Architecture, Qualification 및 Research-Hub 자료를 갱신한다.
 
 1. **GATE-01 기준선** — 제품 코드 SHA, 문서 SHA, 의존성, 환경, 현재 UML 및 실행·상태·예산·완료 소유권을 고정한다.
