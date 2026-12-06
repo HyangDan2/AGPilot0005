@@ -188,5 +188,16 @@
     "target_execution_owners": 1,
     "desktop_rc": "BLOCKED",
     "release": "HOLD"
+  },
+  "workflow_recovery": {
+    "work_order": "WO-R34-ARCHITECTURE-CLOSURE Rev.1.0",
+    "phase": "workflow_recovery",
+    "baseline_code_sha": "5ac7df48a2cb9fb209f41a139cf8a401b27dfe05",
+    "candidate_code_sha": "46268caf21fc69d561ed5c6b6536e5790f58549d",
+    "documentation_sha": "ee87c27e6d15227b2586f29ffb529a0e5d6c654a",
+    "execution_owners": 4,
+    "target_execution_owners": 1,
+    "desktop_rc": "BLOCKED",
+    "release": "HOLD"
   }
 }

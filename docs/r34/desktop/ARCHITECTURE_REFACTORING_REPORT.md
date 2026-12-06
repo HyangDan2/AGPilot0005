@@ -158,3 +158,7 @@ SQLite reopen, cross-runtime cancellation before dispatch, stale and completed L
 and REST/SSE abandonment were covered by controlled regression. The execution owner count
 remains **4 / target 1**. Workflow continues to own tool authorization, tool dispatch and
 durable step result handling. The two Document execution paths remain active.
+
+Full Windows regression recorded 1,202 passed, 12 failed and 179 skipped. All 12 failing
+test IDs match the pinned baseline and stopped at the same WinError 1314 symlink fixture
+boundary. The affected security assertions remain unverified on this Windows host.

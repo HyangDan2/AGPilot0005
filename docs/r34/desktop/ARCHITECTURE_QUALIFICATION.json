@@ -721,6 +721,13 @@
       "actual_desktop_delivery": "NOT TESTED"
     },
     "desktop": "BLOCKED",
-    "release": "HOLD"
+    "release": "HOLD",
+    "full_windows_regression": {
+      "passed": 1202,
+      "failed": 12,
+      "skipped": 179,
+      "existing_windows_symlink_failures": 12,
+      "trace": "r34-recovery-full.xml"
+    }
   }
 }
