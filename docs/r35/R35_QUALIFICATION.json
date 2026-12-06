@@ -1,0 +1,74 @@
+{
+  "work_order": "WO-R35-AUTONOMOUS-AGENT",
+  "release": "HDAI R3.5",
+  "branch": "feat/r35-autonomous-agent",
+  "tested_sha": "b6c3b1b60c1f833b294df7c5195a6e60a5bde206",
+  "deployment_status": "HOLD",
+  "sole_langgraph_compile_count": 1,
+  "benchmarks": {
+    "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "temperature": 0,
+    "reasoning_effort": "off",
+    "frozen_12": {
+      "r34_workflow": {
+        "sha": "cba1fd4e7a5a05d99cd6854be3d4ae5361573534",
+        "goals": [8, 12],
+        "false_completion": 0,
+        "banned_dispatch": 0,
+        "total_tokens": 14628,
+        "latency_median_ms": 2566.0
+      },
+      "r35_autonomous": {
+        "sha": "b6c3b1b60c1f833b294df7c5195a6e60a5bde206",
+        "goals": [12, 12],
+        "false_completion": 0,
+        "banned_dispatch": 0,
+        "tool_precision": 1.0,
+        "tool_recall": 1.0,
+        "tool_f1": 1.0,
+        "prompt_tokens": 30220,
+        "completion_tokens": 1896,
+        "total_tokens": 32116,
+        "latency_p50_ms": 1969.36,
+        "latency_p95_ms": 2959.58
+      }
+    },
+    "confirm_4": {
+      "r34_workflow": {
+        "goals": [4, 4],
+        "false_completion": 0,
+        "banned_dispatch": 0
+      },
+      "r35_autonomous": {
+        "goals": [4, 4],
+        "false_completion": 0,
+        "banned_dispatch": 0,
+        "tool_precision": 1.0,
+        "tool_recall": 1.0,
+        "tool_f1": 1.0,
+        "prompt_tokens": 8779,
+        "completion_tokens": 645,
+        "total_tokens": 9424,
+        "latency_p50_ms": 2612.61,
+        "latency_p95_ms": 2859.35
+      }
+    }
+  },
+  "regressions": {
+    "r35_unit_safety": {"passed": 10, "failed": 0},
+    "workflow_and_desktop_separation": {"passed": 62, "failed": 0},
+    "desktop_e2e_no_gateway": "PASS",
+    "server_e2e_gateway_nvidia": "PASS",
+    "full_windows_agcore": {
+      "passed": 1219,
+      "failed": 13,
+      "pinned_windows_symlink_failures": 12,
+      "transient_flake_rerun_passed": "tests/test_document_analysis.py (12/12)",
+      "skipped": 179
+    }
+  },
+  "not_tested_or_blocked": [
+    "Linux bwrap sandbox & POSIX symlink privilege tests (BLOCKED on unprivileged Windows host)",
+    "Desktop GUI client click-through UAT (NOT TESTED; headless Local AGCore + AGTools + CDXPilot0007 E2E verified)"
+  ]
+}
