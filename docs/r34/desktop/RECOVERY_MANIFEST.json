@@ -166,5 +166,15 @@
     "structural_acceptance": "INCOMPLETE",
     "desktop_rc": "BLOCKED",
     "production_release": "HOLD"
+  },
+  "architecture_closure": {
+    "work_order": "WO-R34-ARCHITECTURE-CLOSURE Rev.1.0",
+    "baseline_code_sha": "60ee462143edc3511ea1f1962890032463fa6389",
+    "baseline_documentation_sha": "d2c32658f69e33c76b82094d5ec0ad7e9ebeaee7",
+    "candidate_code_sha": "8cacbb1fb9454c8b606d6881a3394d1eb21c10cd",
+    "report_documentation_sha": "5ebe5ea",
+    "branch": "recovery/r34-desktop",
+    "desktop_rc": "BLOCKED",
+    "release": "HOLD"
   }
 }

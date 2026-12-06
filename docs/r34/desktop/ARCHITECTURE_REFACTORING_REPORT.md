@@ -110,3 +110,8 @@ scheduling change.
 
 Focused Windows regression passed 146 tests with three skips. The combined regression,
 benchmark and still-open CTQ findings are in [the Planner report](PLANNER_BENCHMARK.md).
+
+Final full Windows run had **1,193 passed, 14 failed, 179 skipped**. Twelve failures repeated
+the established Windows symlink setup errors. In two larger schema-v1 Document fixtures, the
+full suite observed `partial` where `completed` was expected. All 12 Document tests passed when
+run separately on both candidate and baseline. The full-suite Document discrepancy remains open.

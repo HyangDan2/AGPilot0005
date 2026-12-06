@@ -549,6 +549,14 @@
       "verified_desktop_delivery": "NOT TESTED"
     },
     "desktop": "BLOCKED",
-    "release": "HOLD"
+    "release": "HOLD",
+    "full_windows_regression": {
+      "passed": 1193,
+      "failed": 14,
+      "skipped": 179,
+      "symlink_fixture_failures": 12,
+      "document_full_suite_only_failures": 2,
+      "document_focused_baseline_and_candidate_passed": 12
+    }
   }
 }
