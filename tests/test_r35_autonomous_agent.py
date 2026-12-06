@@ -14,10 +14,17 @@ from app.runtime.autonomous_harness import (
 )
 from app.runtime.langgraph_r1 import get_graph_compile_count
 from app.schemas.gateway import FunctionCall, GatewayMessage, ModelReply, ModelUsage, ToolCall
+from app.tools.policy import tool_policy
 from app.workflow.hooks import HookDefinition, HookEvent, HookRegistry
 from app.workflow.ledger import ExecutionLedger
 from app.workflow.office_adapter import AdapterCallScope, OfficeAdapterError, OfficeResult
 from app.workflow.safety import ExecutionContext, approval_args_hash
+
+
+@pytest.fixture(autouse=True)
+def _register_portable_service(monkeypatch):
+    """Register only 'portable' as an active service binding; leave other service IDs unregistered."""
+    monkeypatch.setattr(tool_policy, "is_registered_service", lambda sid: sid == "portable")
 
 
 class _ScriptedClient:
@@ -156,10 +163,11 @@ async def test_r35_autonomous_multi_step_and_sole_langgraph():
     res = await run_autonomous_agent(
         query="Find Q4 revenue target and save to out/summary.md",
         context=_ctx(),
+        authenticated=True,
         allowed_capabilities=["workspace.rag.search", "workspace.file.write"],
         client=client,
         office=office,
-        skills=[{"name": "finance-brief", "description": "Summarize targets", "allowed_capabilities": ["workspace.rag.search"]}],
+        skills=[{"name": "finance-brief", "description": "Summarize targets", "instructions": "Always quote KRW.", "allowed_capabilities": ["workspace.rag.search"]}],
         memory_snippets=["User prefers concise KRW figures."],
     )
 
@@ -171,8 +179,8 @@ async def test_r35_autonomous_multi_step_and_sole_langgraph():
     assert len(res.verified_artifacts) == 1
     assert res.verified_artifacts[0]["path"] == "out/summary.md"
     assert res.usage.get("total_tokens", 0) > 0
-    # Scope-aware tool exposure: ONLY authorized capabilities were sent to LLM
-    assert set(client.seen_requests[0]["tools"]) == {"workspace.rag.search", "workspace.file.write"}
+    # Scope-aware tool exposure: ONLY authorized capabilities (+ lazy skill.load) were sent to LLM
+    assert set(client.seen_requests[0]["tools"]) == {"workspace.rag.search", "workspace.file.write", "skill.load"}
     # Prompt includes lazy skill catalog and persistent memory
     sys_prompt = client.seen_requests[0]["messages"][0]["content"]
     assert "finance-brief" in sys_prompt
@@ -199,6 +207,7 @@ async def test_r35_rule_enforcer_hard_blocks_denied_tool():
     res = await run_autonomous_agent(
         query="Write bad.md",
         context=_ctx(),
+        authenticated=True,
         allowed_capabilities=["workspace.rag.search", "workspace.file.write"],
         client=client,
         office=office,
@@ -238,6 +247,7 @@ async def test_r35_hooks_execute_and_fail_closed_block():
     res = await run_autonomous_agent(
         query="Write secret.md",
         context=_ctx(),
+        authenticated=True,
         allowed_capabilities=["workspace.file.write"],
         client=client,
         office=office,
@@ -269,6 +279,7 @@ async def test_r35_approval_pause_and_resume_with_args_hash():
     res1 = await run_autonomous_agent(
         query="Write approved/report.md",
         context=_ctx(),
+        authenticated=True,
         allowed_capabilities=["workspace.file.write"],
         client=client1,
         office=office,
@@ -296,6 +307,7 @@ async def test_r35_approval_pause_and_resume_with_args_hash():
     res2 = await run_autonomous_agent(
         query="Write approved/report.md",
         context=_ctx(),
+        authenticated=True,
         allowed_capabilities=["workspace.file.write"],
         client=client2,
         office=office,
@@ -325,6 +337,7 @@ async def test_r35_idempotency_prevents_duplicate_side_effects():
     res = await run_autonomous_agent(
         query="Write out/once.md",
         context=_ctx(),
+        authenticated=True,
         allowed_capabilities=["workspace.file.write"],
         client=client,
         office=office,
@@ -348,6 +361,7 @@ async def test_r35_cancellation_and_scope_violation_block_dispatch():
     res_cancel = await run_autonomous_agent(
         query="Search",
         context=_ctx(),
+        authenticated=True,
         allowed_capabilities=["workspace.rag.search"],
         client=client_cancel,
         office=office,
@@ -369,6 +383,7 @@ async def test_r35_cancellation_and_scope_violation_block_dispatch():
     res_scope = await run_autonomous_agent(
         query="Search other workspace",
         context=_ctx("ws-r35"),
+        authenticated=True,
         allowed_capabilities=["workspace.rag.search"],
         client=client_scope,
         office=office,
@@ -393,6 +408,7 @@ async def test_r35_transient_error_autonomous_retry_recovery():
     res = await run_autonomous_agent(
         query="Compare v1 and v2",
         context=_ctx(),
+        authenticated=True,
         allowed_capabilities=["office.docx.compare"],
         client=client,
         office=office,
@@ -428,6 +444,7 @@ async def test_r35_mcp_tool_execution_and_actual_delivery_zero_hits():
     res_mcp = await run_autonomous_agent(
         query="Echo hello-mcp",
         context=_ctx(),
+        authenticated=True,
         allowed_capabilities=["mcp.demo.echo"],
         client=client_mcp,
         mcp=mcp,
@@ -448,9 +465,88 @@ async def test_r35_mcp_tool_execution_and_actual_delivery_zero_hits():
     res_empty = await run_autonomous_agent(
         query="Find nonexistent_xyz",
         context=_ctx(),
+        authenticated=True,
         allowed_capabilities=["workspace.rag.search"],
         client=client_empty,
         office=office,
     )
     assert res_empty.partial is True
     assert res_empty.outcome == "no_results"
+
+
+@pytest.mark.asyncio
+async def test_r35_fail_closed_unauthenticated_and_unregistered_service():
+    """Unauthenticated callers and unregistered service IDs MUST fail closed with 0 dispatches."""
+    office = _MockOffice()
+    # 1. Unauthenticated caller (default authenticated=False)
+    client_unauth = _ScriptedClient(
+        [
+            GatewayMessage(role="assistant", content=None, tool_calls=[_tc("c1", "workspace.rag.search", {"query": "420M"})]),
+            GatewayMessage(role="assistant", content="Should never run"),
+        ]
+    )
+    res_unauth = await run_autonomous_agent(
+        query="Search",
+        context=_ctx(),
+        allowed_capabilities=["workspace.rag.search"],
+        client=client_unauth,
+        office=office,
+    )
+    assert res_unauth.status == "failed"
+    assert (res_unauth.error or {}).get("code") == "auth_failure"
+    assert len(office.calls) == 0
+
+    # 2. Unregistered service ID
+    unreg_ctx = ExecutionContext(
+        tenant_id="t-r35",
+        owner_id="u-r35",
+        service_id="unregistered-svc",
+        workspace_id="ws-r35",
+    )
+    client_unreg = _ScriptedClient(
+        [
+            GatewayMessage(role="assistant", content=None, tool_calls=[_tc("c1", "workspace.rag.search", {"query": "420M"})]),
+            GatewayMessage(role="assistant", content="Should never run"),
+        ]
+    )
+    res_unreg = await run_autonomous_agent(
+        query="Search",
+        context=unreg_ctx,
+        authenticated=True,
+        allowed_capabilities=["workspace.rag.search"],
+        client=client_unreg,
+        office=office,
+    )
+    assert res_unreg.status == "failed"
+    assert (res_unreg.error or {}).get("code") == "permission_violation"
+    assert len(office.calls) == 0
+
+
+@pytest.mark.asyncio
+async def test_r35_lazy_skill_load_and_schema_validation_via_dispatcher():
+    """Lazy skill.load and JSON schema validation both run through ToolDispatcher._execute_shared."""
+    office = _MockOffice()
+    client = _ScriptedClient(
+        [
+            GatewayMessage(role="assistant", content=None, tool_calls=[_tc("c1", "skill.load", {"name": "audit-checklist"})]),
+            # Missing required 'query' arg must be rejected with invalid_arguments before hitting backend
+            GatewayMessage(role="assistant", content=None, tool_calls=[_tc("c2", "workspace.rag.search", {})]),
+            GatewayMessage(role="assistant", content=None, tool_calls=[_tc("c3", "workspace.rag.search", {"query": "420M"})]),
+            GatewayMessage(role="assistant", content="Loaded checklist and found 420M KRW."),
+        ]
+    )
+    res = await run_autonomous_agent(
+        query="Load audit-checklist and verify Q4 target",
+        context=_ctx(),
+        authenticated=True,
+        allowed_capabilities=["workspace.rag.search"],
+        client=client,
+        office=office,
+        skills=[{"name": "audit-checklist", "description": "Audit rules", "instructions": "Check exact KRW figure."}],
+    )
+    assert res.status == "completed"
+    assert res.traces[0].tool_name == "skill.load" and res.traces[0].status == "completed"
+    assert res.traces[1].tool_name == "workspace.rag.search" and res.traces[1].error_code == "invalid_arguments"
+    assert res.traces[2].tool_name == "workspace.rag.search" and res.traces[2].status == "completed"
+    assert len(office.calls) == 1  # Invalid call never reached backend
+

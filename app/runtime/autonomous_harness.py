@@ -22,7 +22,7 @@ from app.runtime.policy.constraints import ConstraintSpec
 from app.runtime.state import AgentState
 from app.schemas.agent import ToolExecutionTrace
 from app.schemas.gateway import GatewayMessage, ToolCall, ToolDefinition, ToolFunctionDefinition
-from app.tools.dispatcher import DispatchResult
+from app.tools.dispatcher import _validate_args_against_schema
 from app.workflow.authorization import RuleEnforcer, RuleViolation
 from app.workflow.hooks import HookEvent, HookRegistry, HookValidationError
 from app.workflow.ledger import ExecutionLedger, SIDE_EFFECT_STEPS
@@ -166,12 +166,21 @@ class AutonomousApprovalPause:
     reason: str = "approval_required"
 
 
-class AutonomousToolBridge:
-    """Scope-aware, safety-enforced tool bridge for R1 Autonomous Agent runs.
+class AutonomousToolError(RuntimeError):
+    """Typed capability error consumed by ToolDispatcher._execute_shared."""
 
-    Exposes allowed capabilities (Office/AGTools, MCP, UnifiedToolRegistry) as standard
-    ToolDefinitions and executes them through independent Rules, Hooks, Scope, Approval,
-    Idempotency Ledger, and Cancellation checks.
+    def __init__(self, code: str, message: str, *, retryable: bool = False) -> None:
+        super().__init__(message)
+        self.code = code
+        self.retryable = retryable
+
+
+class AutonomousToolBridge:
+    """Scope-aware, safety-enforced shared tool runtime for R1 Autonomous Agent runs.
+
+    Conforms to ToolDispatcher._execute_shared (handles / tool_names / definitions / execute)
+    so every call flows through ToolDispatcher, ActionValidator, ConstraintSpec, Rules, Hooks,
+    Scope, Approval, Idempotency Ledger, and Cancellation checks without bypassing the dispatcher.
     """
 
     def __init__(
@@ -183,6 +192,7 @@ class AutonomousToolBridge:
         office: Any = None,
         mcp: Any = None,
         unified_registry: Any = None,
+        skills: Optional[Sequence[Mapping[str, Any]]] = None,
         rule_enforcer: Optional[RuleEnforcer] = None,
         hooks: Optional[HookRegistry] = None,
         execution_ledger: Optional[ExecutionLedger] = None,
@@ -193,7 +203,13 @@ class AutonomousToolBridge:
     ) -> None:
         self.run_id = run_id
         self.context = context
-        self.allowed_capabilities = tuple(dict.fromkeys(allowed_capabilities))
+        self._skills_by_name: Dict[str, Mapping[str, Any]] = {
+            str(sk["name"]): sk for sk in (skills or ()) if isinstance(sk, Mapping) and sk.get("name")
+        }
+        caps = list(dict.fromkeys(allowed_capabilities))
+        if self._skills_by_name and "skill.load" not in caps:
+            caps.append("skill.load")
+        self.allowed_capabilities = tuple(caps)
         self.office = office
         self.mcp = mcp
         self.unified_registry = unified_registry
@@ -210,11 +226,34 @@ class AutonomousToolBridge:
         self.written_artifacts: List[Dict[str, Any]] = []
         self.exclusive_definitions: bool = True
 
+    def tool_names(self) -> List[str]:
+        return list(self.allowed_capabilities)
+
+    def handles(self, name: str) -> bool:
+        return name in self.allowed_capabilities
+
     def definitions(self) -> List[Dict[str, Any]]:
         """Return OpenAI-compatible function definitions for all authorized capabilities."""
         defs: List[Dict[str, Any]] = []
         for cap in self.allowed_capabilities:
-            if cap in CAPABILITY_SCHEMAS:
+            if cap == "skill.load":
+                defs.append(
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "skill.load",
+                            "description": "Lazy-load full instructions for an available skill by name.",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    "name": {"type": "string", "description": "Skill name from the Available Skills list"},
+                                },
+                                "required": ["name"],
+                            },
+                        },
+                    }
+                )
+            elif cap in CAPABILITY_SCHEMAS:
                 spec = CAPABILITY_SCHEMAS[cap]
                 defs.append(
                     {
@@ -242,7 +281,20 @@ class AutonomousToolBridge:
                     )
         return defs
 
+    def _schema_for(self, capability: str) -> Optional[Dict[str, Any]]:
+        if capability == "skill.load":
+            return {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}
+        if capability in CAPABILITY_SCHEMAS:
+            return CAPABILITY_SCHEMAS[capability].get("parameters")
+        if self.unified_registry is not None:
+            reg_spec = self.unified_registry.get(capability)
+            if reg_spec is not None:
+                return getattr(reg_spec, "parameters", None)
+        return None
+
     def _side_effect(self, capability: str) -> str:
+        if capability == "skill.load":
+            return "read"
         if capability in CAPABILITY_SCHEMAS:
             return str(CAPABILITY_SCHEMAS[capability].get("side_effect", "write"))
         if capability.startswith("mcp."):
@@ -261,74 +313,83 @@ class AutonomousToolBridge:
         if getattr(res, "blocked", False):
             raise HookValidationError("hook_blocked_event", detail=event.value)
 
-    async def execute_call(self, call: ToolCall, step: int) -> DispatchResult:
-        """Execute a single R1-validated tool call with independent safety enforcement."""
-        started = time.perf_counter()
-        capability = call.function.name
-        try:
-            raw_args = call.function.arguments
-            args = json.loads(raw_args) if isinstance(raw_args, str) and raw_args.strip() else (
-                dict(raw_args) if isinstance(raw_args, dict) else {}
-            )
-            if not isinstance(args, dict):
-                raise ValueError("arguments_must_be_object")
-        except Exception as exc:  # noqa: BLE001
-            return self._error_result(call, step, started, "invalid_arguments", str(exc), retryable=False, args={})
+    async def execute(self, capability: str, raw_args: Dict[str, Any], *, timeout: Optional[float] = None) -> Any:
+        """Execute a single ToolDispatcher-validated capability call with independent safety enforcement."""
+        args = dict(raw_args or {})
+
+        # 0. Reuse ToolDispatcher JSON schema validation
+        schema_err = _validate_args_against_schema(args, self._schema_for(capability))
+        if schema_err:
+            raise AutonomousToolError("invalid_arguments", schema_err, retryable=False)
 
         # Fill trusted workspace_id scope if omitted, and reject any cross-workspace attempt.
         if self.context.workspace_id and capability in ("workspace.rag.search", "workspace.file.write"):
             if "workspace_id" not in args or not args.get("workspace_id"):
                 args["workspace_id"] = self.context.workspace_id
             elif str(args["workspace_id"]) != str(self.context.workspace_id):
-                return self._error_result(
-                    call, step, started, "scope_mismatch",
-                    f"workspace_id {args['workspace_id']!r} outside authorized scope", retryable=False, args=args,
+                raise AutonomousToolError(
+                    "scope_mismatch",
+                    f"workspace_id {args['workspace_id']!r} outside authorized scope",
+                    retryable=False,
                 )
 
         # 1. Cancellation check before any side effect
         if self.is_cancelled():
-            return self._error_result(call, step, started, "run_cancelled", "run cancelled before dispatch", retryable=False, args=args)
+            raise AutonomousToolError("run_cancelled", "run cancelled before dispatch", retryable=False)
 
         # 2. Capability allowlist check (independent of LLM)
         if capability not in self.allowed_capabilities:
-            return self._error_result(call, step, started, "capability_not_granted", f"{capability} not granted", retryable=False, args=args)
+            raise AutonomousToolError("capability_not_granted", f"{capability} not granted", retryable=False)
 
         # 3. Rules enforcement (tools.deny / tools.allow)
-        try:
-            self.rule_enforcer.check_tool(capability)
-        except RuleViolation as exc:
-            return self._error_result(call, step, started, exc.code, str(exc), retryable=False, args=args)
+        self.rule_enforcer.check_tool(capability)
 
         # 4. Human approval gate (bound to exact resolved arguments hash)
         needs_approval = capability in self.approval_required_tools or self.rule_enforcer.needs_approval(capability)
         args_digest = approval_args_hash(args)
         if needs_approval and self.granted_approvals.get(capability) != args_digest:
             self.pending_approval = AutonomousApprovalPause(
-                approval_id=f"apreq_{self.run_id}_{call.id}",
+                approval_id=f"apreq_{self.run_id}_{args_digest[:12]}",
                 tool_name=capability,
                 arguments=dict(args),
                 args_hash=args_digest,
             )
-            return self._error_result(
-                call, step, started, "awaiting_approval",
-                f"Human approval required before executing {capability}.", retryable=False, args=args,
+            raise AutonomousToolError(
+                "awaiting_approval",
+                f"Human approval required before executing {capability}.",
+                retryable=False,
             )
 
         # 5. Pre-execution hooks
-        try:
+        call_ref = f"{capability}:{args_digest[:8]}"
+        await self._run_hook(
+            HookEvent.BEFORE_TOOL_CALL,
+            {"run_id": self.run_id, "step_id": call_ref, "capability": capability, "tool_name": capability, "arguments": args},
+        )
+        if capability == "workspace.file.write":
             await self._run_hook(
-                HookEvent.BEFORE_TOOL_CALL,
-                {"run_id": self.run_id, "step_id": call.id, "capability": capability, "tool_name": capability, "arguments": args},
+                HookEvent.BEFORE_FILE_WRITE,
+                {"run_id": self.run_id, "step_id": call_ref, "workspace_id": args.get("workspace_id"), "path": args.get("path")},
             )
-            if capability == "workspace.file.write":
-                await self._run_hook(
-                    HookEvent.BEFORE_FILE_WRITE,
-                    {"run_id": self.run_id, "step_id": call.id, "workspace_id": args.get("workspace_id"), "path": args.get("path")},
-                )
-        except HookValidationError as exc:
-            return self._error_result(call, step, started, exc.code, str(exc), retryable=False, args=args)
 
-        # 6. Side-effect idempotency ledger claim (no duplicate side effects!)
+        # 6. Lazy skill loading (read-only)
+        if capability == "skill.load":
+            name = str(args.get("name") or "")
+            sk = self._skills_by_name.get(name)
+            if sk is None:
+                raise AutonomousToolError("skill_not_found", f"skill {name!r} not found", retryable=False)
+            await self._run_hook(
+                HookEvent.AFTER_TOOL_CALL,
+                {"run_id": self.run_id, "step_id": call_ref, "capability": capability, "status": "ok"},
+            )
+            return {
+                "name": name,
+                "description": sk.get("description", ""),
+                "instructions": sk.get("instructions") or sk.get("body") or sk.get("description", ""),
+                "allowed_capabilities": list(sk.get("allowed_capabilities") or ()),
+            }
+
+        # 7. Side-effect idempotency ledger claim (no duplicate side effects!)
         side_effect = self._side_effect(capability)
         idem_key = f"{self.run_id}:{capability}:{args_digest}"
         step_key = f"{capability}:{args_digest[:12]}"
@@ -343,15 +404,16 @@ class AutonomousToolBridge:
             )
             if not claim.granted:
                 if claim.status == "replay":
-                    return self._ok_result(call, step, started, claim.replay_result, args=args)
-                return self._error_result(
-                    call, step, started, "duplicate_side_effect_blocked",
-                    claim.detail or "side effect already claimed", retryable=False, args=args,
+                    return claim.replay_result
+                raise AutonomousToolError(
+                    "duplicate_side_effect_blocked",
+                    claim.detail or "side effect already claimed",
+                    retryable=False,
                 )
 
-        # 7. Actual capability invocation (Office / MCP / UnifiedRegistry)
+        # 8. Actual capability invocation (Office / MCP / UnifiedRegistry)
         try:
-            self.dispatched_calls.append({"capability": capability, "arguments": dict(args), "step": step})
+            self.dispatched_calls.append({"capability": capability, "arguments": dict(args)})
             value = await self._invoke_backend(capability, args)
         except OfficeAdapterError as exc:
             retryable = exc.code in ("transient_backend", "timeout", "rate_limited", "temporarily_unavailable")
@@ -359,21 +421,21 @@ class AutonomousToolBridge:
                 self.execution_ledger.fail(
                     self.run_id, step_key, f"{exc.code}: {exc}", idempotency_key=idem_key, scope_key=self.context.scope_hash(),
                 )
-            return self._error_result(call, step, started, exc.code or "office_error", str(exc), retryable=retryable, args=args)
+            raise AutonomousToolError(exc.code or "office_error", str(exc), retryable=retryable) from exc
         except (ScopeViolation, ApprovalError) as exc:
             if side_effect in SIDE_EFFECT_STEPS:
                 self.execution_ledger.fail(
                     self.run_id, step_key, f"{exc.code}: {exc}", idempotency_key=idem_key, scope_key=self.context.scope_hash(),
                 )
-            return self._error_result(call, step, started, exc.code, str(exc), retryable=False, args=args)
+            raise AutonomousToolError(exc.code, str(exc), retryable=False) from exc
         except Exception as exc:  # noqa: BLE001
             if side_effect in SIDE_EFFECT_STEPS:
                 self.execution_ledger.fail(
                     self.run_id, step_key, str(exc), idempotency_key=idem_key, scope_key=self.context.scope_hash(),
                 )
-            return self._error_result(call, step, started, "tool_execution_error", str(exc), retryable=False, args=args)
+            raise AutonomousToolError("tool_execution_error", str(exc), retryable=False) from exc
 
-        # 8. Record side-effect success & written artifacts
+        # 9. Record side-effect success & written artifacts
         if side_effect in SIDE_EFFECT_STEPS:
             self.execution_ledger.succeed(
                 self.run_id, step_key, value, idempotency_key=idem_key, scope_key=self.context.scope_hash(),
@@ -381,26 +443,22 @@ class AutonomousToolBridge:
             if isinstance(value, Mapping) and (value.get("path") or value.get("artifact_id") or value.get("document_id")):
                 self.written_artifacts.append(dict(value))
 
-        # 9. Post-execution hooks
-        try:
+        # 10. Post-execution hooks
+        await self._run_hook(
+            HookEvent.AFTER_TOOL_CALL,
+            {"run_id": self.run_id, "step_id": call_ref, "capability": capability, "status": "ok"},
+        )
+        if capability == "workspace.file.write":
             await self._run_hook(
-                HookEvent.AFTER_TOOL_CALL,
-                {"run_id": self.run_id, "step_id": call.id, "capability": capability, "status": "ok"},
+                HookEvent.AFTER_FILE_WRITE,
+                {"run_id": self.run_id, "step_id": call_ref, "workspace_id": args.get("workspace_id"), "path": args.get("path")},
             )
-            if capability == "workspace.file.write":
-                await self._run_hook(
-                    HookEvent.AFTER_FILE_WRITE,
-                    {"run_id": self.run_id, "step_id": call.id, "workspace_id": args.get("workspace_id"), "path": args.get("path")},
-                )
-        except HookValidationError as exc:
-            return self._error_result(call, step, started, exc.code, str(exc), retryable=False, args=args)
 
-        return self._ok_result(call, step, started, value, args=args)
+        return value
 
     async def _invoke_backend(self, capability: str, args: Dict[str, Any]) -> Any:
         if self.office is not None and capability in getattr(self.office, "capabilities", ()):
             call_scope = AdapterCallScope.from_context(self.context)
-            # Ensure default operations for xlsx analyze if omitted
             call_args = dict(args)
             if capability == "office.xlsx.analyze" and not call_args.get("operations"):
                 call_args["operations"] = ["summary"]
@@ -431,28 +489,6 @@ class AutonomousToolBridge:
                     spec.qualified_name, dict(args), context=self.context, granted_permission=granted,
                 )
         raise ValueError(f"unknown_capability:{capability}")
-
-    def _ok_result(self, call: ToolCall, step: int, started: float, value: Any, *, args: Dict[str, Any]) -> DispatchResult:
-        duration_ms = int(round((time.perf_counter() - started) * 1000))
-        content = json.dumps(value, ensure_ascii=False, default=str) if not isinstance(value, str) else value
-        trace = ToolExecutionTrace(
-            step=step, tool_name=call.function.name, tool_call_id=call.id, arguments=args,
-            status="completed", duration_ms=duration_ms, result_size_bytes=len(content.encode("utf-8")),
-        )
-        return DispatchResult(tool_call_id=call.id, name=call.function.name, content=content, trace=trace, is_error=False)
-
-    def _error_result(
-        self, call: ToolCall, step: int, started: float, code: str, message: str, *, retryable: bool, args: Dict[str, Any]
-    ) -> DispatchResult:
-        duration_ms = int(round((time.perf_counter() - started) * 1000))
-        payload = {"ok": False, "error": {"code": code, "message": message, "retryable": retryable}}
-        content = json.dumps(payload, ensure_ascii=False)
-        trace = ToolExecutionTrace(
-            step=step, tool_name=call.function.name, tool_call_id=call.id, arguments=args,
-            status="failed", duration_ms=duration_ms, error_code=code, error_message=message[:300],
-            result_size_bytes=len(content.encode("utf-8")),
-        )
-        return DispatchResult(tool_call_id=call.id, name=call.function.name, content=content, trace=trace, is_error=True)
 
 
 # ---------------------------------------------------------------------------
@@ -558,6 +594,8 @@ async def run_autonomous_agent(
     context: ExecutionContext,
     allowed_capabilities: Sequence[str],
     client: AIGatewayClient,
+    authenticated: bool = False,
+    check_live_tool_policy: bool = True,
     office: Any = None,
     mcp: Any = None,
     unified_registry: Any = None,
@@ -586,6 +624,7 @@ async def run_autonomous_agent(
         office=office,
         mcp=mcp,
         unified_registry=unified_registry,
+        skills=skills,
         rule_enforcer=rule_enforcer,
         hooks=hooks,
         execution_ledger=execution_ledger,
@@ -606,7 +645,7 @@ async def run_autonomous_agent(
         owner_id=context.owner_id,
         tenant_id=context.tenant_id,
         service_id=context.service_id,
-        authenticated=True,
+        authenticated=bool(authenticated),
         workspace_id=context.workspace_id,
         request_message=query,
         messages=[
@@ -622,17 +661,19 @@ async def run_autonomous_agent(
         shared_runtime=bridge,
     )
 
+    cap_set = frozenset(bridge.tool_names())
     constraints = ConstraintSpec(
         owner_id=context.owner_id,
         service_id=context.service_id,
-        authenticated=True,
-        allowed_tools=frozenset(allowed_capabilities),
+        authenticated=bool(authenticated),
+        allowed_tools=cap_set,
+        shared_capabilities=cap_set,
         max_steps=max_steps,
         max_tool_calls=max_tool_calls,
         context_budget_tokens=context_budget_tokens,
         time_budget_seconds=120.0,
         default_reasoning_effort=reasoning_effort,
-        check_live_tool_policy=False,
+        check_live_tool_policy=bool(check_live_tool_policy),
     )
 
     runtime = LangGraphR1Runtime()

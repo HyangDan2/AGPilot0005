@@ -51,6 +51,7 @@ class ConstraintSpec:
     safety_reason: Optional[str] = None
     default_reasoning_effort: str = "default"
     check_live_tool_policy: bool = True
+    shared_capabilities: FrozenSet[str] = field(default_factory=frozenset)
 
     def check_tool_permission(self, tool_name: str) -> Tuple[bool, Optional[str]]:
         """Authoritative tool permission check referencing ConstraintSpec + live ToolPolicyStore."""
@@ -61,9 +62,13 @@ class ConstraintSpec:
         if tool_name not in self.allowed_tools:
             return False, f"tool_not_in_constraint_spec:{tool_name}"
         if self.check_live_tool_policy:
-            allowed, deny_reason = tool_policy.is_tool_allowed(tool_name, self.service_id)
-            if not allowed:
-                return False, deny_reason or f"tool_policy_denied:{tool_name}"
+            if tool_name in self.shared_capabilities:
+                if self.service_id and not tool_policy.is_registered_service(self.service_id):
+                    return False, "unregistered_service"
+            else:
+                allowed, deny_reason = tool_policy.is_tool_allowed(tool_name, self.service_id)
+                if not allowed:
+                    return False, deny_reason or f"tool_policy_denied:{tool_name}"
         return True, None
 
     def to_summary_dict(self) -> Dict[str, Any]:

@@ -453,19 +453,26 @@ class ToolDispatcher:
             trace.duration_ms = int((time.monotonic() - start_time) * 1000)
             trace.error_code = str(getattr(exc, "code", "tool_denied"))
             trace.error_message = str(exc)
+            payload = {"error": True, "code": trace.error_code, "message": str(exc)}
+            if hasattr(exc, "retryable"):
+                payload["retryable"] = bool(getattr(exc, "retryable"))
             return DispatchResult(
                 call_id, func_name,
-                json.dumps({"error": True, "code": trace.error_code, "message": str(exc)}, ensure_ascii=False),
+                json.dumps(payload, ensure_ascii=False),
                 trace, is_error=True,
             )
         except Exception as exc:  # noqa: BLE001 - classified, never escapes the dispatcher
             trace.status = "failed"
             trace.duration_ms = int((time.monotonic() - start_time) * 1000)
-            trace.error_code = "execution_error"
+            code = str(getattr(exc, "code", "") or "execution_error")
+            trace.error_code = code
             trace.error_message = f"{type(exc).__name__}: {exc}"
+            payload = {"error": True, "code": code, "message": str(exc)}
+            if hasattr(exc, "retryable"):
+                payload["retryable"] = bool(getattr(exc, "retryable"))
             return DispatchResult(
                 call_id, func_name,
-                json.dumps({"error": True, "code": "execution_error", "message": str(exc)}, ensure_ascii=False),
+                json.dumps(payload, ensure_ascii=False),
                 trace, is_error=True,
             )
         duration_ms = int((time.monotonic() - start_time) * 1000)
@@ -537,6 +544,8 @@ class ToolDispatcher:
                 constraints=constraints,
                 shared=shared,
             )
+            if shared is not None and getattr(shared, "pending_approval", None) is not None:
+                break
 
         return [r for r in results if r is not None]
 

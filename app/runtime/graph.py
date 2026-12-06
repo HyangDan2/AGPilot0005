@@ -600,45 +600,17 @@ async def tool_node(
         calls, refused_calls = await asyncio.to_thread(
             _screen_calls, state.traces, calls, scope=state.execution_scope, identities=identities,
         )
-        shared_runtime = getattr(state, "shared_runtime", None)
-        shared_exec = getattr(shared_runtime, "execute_call", None) if shared_runtime is not None else None
-        if callable(shared_exec):
-            shared_caps = set(getattr(shared_runtime, "allowed_capabilities", ()) or ())
-            exclusive = bool(getattr(shared_runtime, "exclusive_definitions", False))
-            ordered_results: Dict[str, Any] = {}
-            builtin_calls = []
-            for call in calls:
-                if exclusive or call.function.name in shared_caps:
-                    ordered_results[call.id] = await shared_exec(call, state.step_count)
-                    if getattr(shared_runtime, "pending_approval", None) is not None:
-                        break
-                else:
-                    builtin_calls.append(call)
-            if builtin_calls:
-                builtin_res = await dispatcher.execute_batch(
-                    calls=builtin_calls,
-                    step=state.step_count,
-                    service=state.service_id,
-                    timeout=timeout_override,
-                    allowed_document_ids=document_ids,
-                    input_budget_tokens=evidence_budget,
-                    remaining_input_tokens=remaining_input_tokens,
-                    constraints=constraints,
-                )
-                for res in builtin_res:
-                    ordered_results[res.tool_call_id] = res
-            results = [ordered_results[c.id] for c in calls if c.id in ordered_results]
-        else:
-            results = await dispatcher.execute_batch(
-                calls=calls,
-                step=state.step_count,
-                service=state.service_id,
-                timeout=timeout_override,
-                allowed_document_ids=document_ids,
-                input_budget_tokens=evidence_budget,
-                remaining_input_tokens=remaining_input_tokens,
-                constraints=constraints,
-            )
+        results = await dispatcher.execute_batch(
+            calls=calls,
+            step=state.step_count,
+            service=state.service_id,
+            timeout=timeout_override,
+            allowed_document_ids=document_ids,
+            input_budget_tokens=evidence_budget,
+            remaining_input_tokens=remaining_input_tokens,
+            constraints=constraints,
+            shared=getattr(state, "shared_runtime", None),
+        )
     finally:
         current_run_workspace_binding.reset(workspace_token)
         current_run_conversation_id.reset(conv_token)
