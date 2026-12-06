@@ -280,6 +280,32 @@ class TestScenarioAMultiStepDocumentWorkflow:
         # Two 0.2 s analyses would take >= 0.4 s sequentially.
         assert elapsed < 0.36, f"parallel fan-out missing: {elapsed:.3f}s"
 
+    async def test_graph_schedules_a_long_chain_of_conditionally_skipped_steps(self):
+        runtime = runtime_for(office_adapter())
+        steps = [
+            PlanStep(
+                step_id=f"step_{i}",
+                capability="workspace.rag.search",
+                condition="$context.run_search == true",
+                depends_on=(f"step_{i - 1}",) if i else (),
+            )
+            for i in range(55)
+        ]
+        request = WorkflowRunRequest(
+            query="conditional workflow",
+            execution_mode="workflow",
+            context={"run_search": False},
+            capabilities=["workspace.rag.search"],
+            plan_steps=steps,
+            max_steps=len(steps),
+        )
+
+        result = await runtime.start(request, ctx())
+
+        assert result.status == "completed", result.error
+        assert [step["status"] for step in result.steps] == ["skipped"] * len(steps)
+        assert not result.trajectory["tool_calls"]
+
     async def test_plan_is_validated_dag_with_step_budget(self):
         planner = Planner(max_steps=4)
         request = PlannerRequest(
@@ -392,6 +418,43 @@ class TestScenarioBCheckpointResume:
         assert again.status == "completed" and again.reason == "already_completed"
         assert len(office.calls) == 2
 
+    async def test_busy_resume_preserves_the_approval_for_a_later_attempt(self):
+        from app.workflow.runtime import WorkflowRuntimeError
+
+        office = office_adapter()
+        runtime = runtime_for(office)
+        first = await runtime.start(self.request(), ctx())
+        token = await runtime.approve(first.run_id, ctx())
+        lease = runtime._acquire_lease(first.run_id)
+        try:
+            with pytest.raises(WorkflowRuntimeError, match="run_in_progress"):
+                await runtime.resume(first.run_id, ctx(), approval=token)
+            assert not runtime.approvals.is_consumed(token.nonce)
+        finally:
+            runtime._release_lease(first.run_id, lease)
+
+        resumed = await runtime.resume(first.run_id, ctx(), approval=token)
+        assert resumed.status == "completed"
+        assert office.side_effects == ["write:ws-1:reports/summary.md"]
+
+    async def test_resume_rejects_changed_resolved_arguments(self):
+        office = office_adapter()
+        runtime = runtime_for(office)
+        first = await runtime.start(self.request(), ctx())
+        token = await runtime.approve(first.run_id, ctx())
+        checkpoint = runtime.store.load(first.run_id, context=ctx())
+        trajectory = runtime.store.load_trajectory(first.run_id)
+        outputs = dict(checkpoint.step_outputs)
+        outputs["research"] = {**outputs["research"], "hit_count": 2}
+        runtime.store.save(checkpoint.with_progress(step_outputs=outputs), trajectory=trajectory)
+
+        with pytest.raises(ApprovalError) as excinfo:
+            await runtime.resume(first.run_id, ctx(), approval=token)
+        assert excinfo.value.code == "approval_binding_mismatch"
+        assert runtime.store.load(first.run_id, context=ctx()).status == "awaiting_approval"
+        assert not runtime.approvals.is_consumed(token.nonce)
+        assert not office.side_effects
+
     async def test_checkpoint_survives_store_reload(self, tmp_path):
         path = tmp_path / "checkpoints.db"
         office = office_adapter()
@@ -405,6 +468,14 @@ class TestScenarioBCheckpointResume:
         assert checkpoint.status == "awaiting_approval"
         assert checkpoint.completed_steps == ["s1_search"]
         assert checkpoint.step_outputs["research"]["hit_count"] == 1
+        restored = runtime_for(office, store=reopened)
+        token = await restored.approve(first.run_id, ctx())
+        result = await restored.resume(first.run_id, ctx(), approval=token)
+        assert result.status == "completed" and result.artifacts
+        assert office.side_effects == ["write:ws-1:reports/summary.md"]
+        replay = await restored.resume(first.run_id, ctx())
+        assert replay.artifacts == result.artifacts
+        assert office.side_effects == ["write:ws-1:reports/summary.md"]
         reopened.close()
 
     async def test_idempotency_ledger_blocks_duplicate_external_effect(self):
@@ -1090,7 +1161,7 @@ class TestWorkflowAPI:
         assert "data: " in text and '"run_id": "wfrun_' in text
 
     def test_approval_resume_over_rest(self, api):
-        client, _runtime, office = api
+        client, runtime, office = api
         body = {
             "query": "요약본 저장",
             "execution_mode": "workflow",
@@ -1110,6 +1181,8 @@ class TestWorkflowAPI:
         run_id = payload["run_id"]
         assert payload["pending_approval"]["approval_id"].startswith("apreq_")
         assert "reports/gated.md" not in office.files
+        approval_event = next(entry for entry in runtime.events.events(run_id)
+                              if entry.event == "workflow.approval.required")
 
         # Resuming without an approval token is refused.
         refused = client.post(f"/api/v1/agent/workflows/runs/{run_id}/resume", json={})
@@ -1127,6 +1200,33 @@ class TestWorkflowAPI:
         assert resumed.status_code == 200
         assert resumed.json()["status"] == "completed"
         assert office.files["reports/gated.md"] == "approved"
+        replay = client.get(
+            f"/api/v1/agent/workflows/runs/{run_id}/events",
+            headers={"Last-Event-ID": approval_event.event_id},
+        )
+        assert replay.status_code == 200
+        assert replay.text.count("event: workflow.completed") == 1
+        assert "event: workflow.approval.required" not in replay.text
+        assert office.side_effects == ["write:ws-1:reports/gated.md"]
+
+    def test_empty_search_outcome_matches_rest_snapshot_sse_and_resume(self, api):
+        client, runtime, _office = api
+        response = client.post("/api/v1/agent/workflows/runs", json=_run_body(
+            query="Search workspace for a record",
+            capabilities=["workspace.rag.search"],
+            context={"workspace_id": "ws-1", "params": {"workspace.rag.search": {"query": "nonexistent-record"}}},
+            plan_steps=[{"step_id": "search", "capability": "workspace.rag.search",
+                         "input_bindings": {"workspace_id": "$scope.workspace_id", "query": "nonexistent-record"}}],
+        ))
+        assert response.status_code == 200
+        result = response.json()
+        assert result["partial"] and result["answer"]["outcome"] == "no_results"
+        run_id = result["run_id"]
+        assert runtime.events.last(run_id).data["terminal_status"] == "partial"
+        snapshot = client.get(f"/api/v1/agent/workflows/runs/{run_id}").json()
+        assert snapshot["partial_reasons"] == {"search": "no_results"}
+        replay = client.post(f"/api/v1/agent/workflows/runs/{run_id}/resume", json={}).json()
+        assert replay["partial"] and replay["answer"]["outcome"] == "no_results"
 
     def test_cancel_then_resume_is_refused(self, api):
         client, _runtime, _office = api
@@ -1217,3 +1317,107 @@ class TestWorkflowAPI:
                 name="writer", namespace="agtools", capability="agtools.doc.write",
                 permission="read", side_effect="write",
             )
+
+
+class TestR1WorkflowExecutionOwnership:
+    """WO-R34-ANTIGRAVITY-EXECUTION-CLOSURE: verify R1 owns step auth, dispatch, and observation."""
+
+    def test_workflow_run_context_has_no_independent_step_executor(self):
+        from app.runtime import langgraph_r1
+        from app.workflow import runtime as wf_runtime
+
+        ctx_cls = wf_runtime._RunContext
+        for legacy_method in ("run_step", "_run_parallel", "_authorize_step", "_invoke_capability"):
+            assert not hasattr(ctx_cls, legacy_method), f"RT-02 still owns {legacy_method}"
+        for r1_fn in (
+            "_workflow_authorize_step",
+            "_workflow_validate_dispatch",
+            "_workflow_dispatch_step",
+            "_workflow_run_step",
+            "_workflow_run_parallel",
+            "_workflow_execute_ready_wave",
+        ):
+            assert callable(getattr(langgraph_r1, r1_fn, None)), f"RT-01 missing {r1_fn}"
+
+    def test_r1_dispatch_freezes_validated_arguments_and_enforces_scope(self):
+        from types import MappingProxyType
+        from app.runtime.langgraph_r1 import _workflow_validate_dispatch
+        from app.workflow.planner import PlanStep
+        from app.workflow.runtime import _RunContext, WorkflowRunRequest
+        from app.workflow.safety import ScopeViolation
+
+        office = office_adapter()
+        rt = runtime_for(office)
+        req = WorkflowRunRequest(
+            query="search",
+            execution_mode="workflow",
+            capabilities=["workspace.rag.search"],
+            context={"workspace_id": "ws-1"},
+        )
+        run_ctx = _RunContext(rt, run_id="wfrun_freeze_1", request=req, context=ctx())
+        step = PlanStep(
+            step_id="s1",
+            name="search",
+            capability="workspace.rag.search",
+            input_bindings={"workspace_id": "ws-1", "query": "policy"},
+        )
+
+        validated = asyncio.run(
+            _workflow_validate_dispatch(run_ctx, step, {"workspace_id": "ws-1", "query": "policy"}, attempt=1)
+        )
+        assert isinstance(validated.tool_call.parsed_arguments, MappingProxyType)
+        assert validated.tool_call.tool_call_id == "wfrun_freeze_1:s1:a1"
+        assert validated.side_effect == "read"
+
+        with pytest.raises(ScopeViolation):
+            asyncio.run(
+                _workflow_validate_dispatch(run_ctx, step, {"workspace_id": "ws-other", "query": "policy"}, attempt=1)
+            )
+
+    def test_r1_blocks_rule_prohibited_tool_with_zero_dispatches(self):
+        office = office_adapter()
+        rt = runtime_for(office)
+        req = WorkflowRunRequest(
+            query="write blocked",
+            execution_mode="workflow",
+            capabilities=["workspace.file.write"],
+            context={
+                "workspace_id": "ws-1",
+                "rules": [
+                    {
+                        "rule_id": "deny-write",
+                        "layer": "product",
+                        "category": "security",
+                        "key": "tools.deny",
+                        "value": ["workspace.file.write"],
+                    }
+                ],
+            },
+            plan_steps=[
+                PlanStep(
+                    step_id="s_write",
+                    name="write",
+                    capability="workspace.file.write",
+                    input_bindings={"workspace_id": "$scope.workspace_id", "path": "reports/x.md", "content": "nope"},
+                )
+            ],
+        )
+        result = asyncio.run(rt.start(req, ctx()))
+        assert result.status == "failed"
+        assert "reports/x.md" not in office.files
+        assert office.side_effects == []
+
+    def test_sole_langgraph_owns_document_v1_and_v2_execution(self):
+        from app.runtime import document_analysis, langgraph_r1
+        from app.runtime.tasks import orchestrator as doc_v2
+
+        assert not hasattr(doc_v2.TaskOrchestrator, "_run"), "RT-04 still owns _run"
+        assert not hasattr(doc_v2.TaskOrchestrator, "_answer"), "RT-04 still owns recursive _answer"
+        assert not hasattr(document_analysis.DocumentAnalysisManager, "_run"), "RT-03 still owns _run"
+        for r1_fn in ("run_doc_v2_graph", "run_doc_v1_graph", "_doc_v2_plan", "_doc_v2_gather", "_doc_v2_answer", "_doc_v1_list", "_doc_v1_batch", "_doc_v1_reduce"):
+            assert callable(getattr(langgraph_r1, r1_fn, None)), f"RT-01 missing {r1_fn}"
+        compiled = langgraph_r1._get_compiled_graph()
+        assert compiled is not None
+        assert langgraph_r1.get_graph_compile_count() == 1
+
+

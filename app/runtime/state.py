@@ -34,6 +34,8 @@ class AgentState(BaseModel):
     references: Optional[ReferenceResolution] = None
     evidence: Optional[EvidenceCoverage] = None
     enrichment_attempts: int = 0
+    recovery_planned: bool = False
+    semantic_memory_checked: bool = False
     enrichment_attempted_keys: List[str] = Field(default_factory=list)
     synthesis_reserve_tokens: int = 0
     request_message: str = ""

@@ -139,6 +139,7 @@ class WorkspaceRetriever:
         file_ids: Optional[Sequence[str]] = None,
         mime_types: Optional[Sequence[str]] = None,
         min_score: float = 0.0,
+        embedding_query: Optional[str] = None,
     ) -> List[SearchResult]:
         if not self.embedder_available():
             return []
@@ -157,7 +158,7 @@ class WorkspaceRetriever:
             entry = self.vector_cache.get(self.store, workspace_id, index_key)
             if entry is None:
                 return []
-            q_vals = [float(v) for v in self.embedder.embed_query(query)]
+            q_vals = [float(v) for v in self.embedder.embed_query(embedding_query or query)]
             approx = vector_index.top_candidates(entry, q_vals, set(files), max(top_k * 4, 40))
             rows = self.store.vector_rows_by_ids(workspace_id, index_key, [chunk_id for chunk_id, _ in approx])
             candidates: List[Tuple[float, Dict[str, Any]]] = []
@@ -171,7 +172,7 @@ class WorkspaceRetriever:
                 row["_cosine"] = similarity
                 candidates.append((score, row))
         else:
-            candidates = self._scan_vectors(workspace_id, index_key, query, files, min_score)
+            candidates = self._scan_vectors(workspace_id, index_key, embedding_query or query, files, min_score)
         candidates.sort(key=lambda item: -item[0])
         ev_terms = evidence_terms(query)
         results: List[SearchResult] = []
@@ -297,6 +298,7 @@ class WorkspaceRetriever:
         mime_types: Optional[Sequence[str]] = None,
         min_score: Optional[float] = None,
         allow_degraded: bool = True,
+        embedding_query: Optional[str] = None,
     ) -> SearchResponse:
         from app.workspace.manager import WorkspaceFailure
         from app.workspace.contracts import WorkspaceErrorCode
@@ -351,6 +353,7 @@ class WorkspaceRetriever:
                     file_ids=file_ids,
                     mime_types=mime_types,
                     min_score=threshold,
+                    **({'embedding_query':embedding_query} if embedding_query else {}),
                 )
                 if effective is SearchMode.HYBRID and not vector_results:
                     index_key = getattr(
@@ -390,6 +393,8 @@ class WorkspaceRetriever:
         if embedding_ready and not getattr(self.embedder, "semantic", False):
             provider_status.embedding = "local_hash"  # lexical hashing, stated (not a semantic model)
         evidence = self._evidence(results, semantic)
+        if semantic and self.settings.adaptive_evidence_enabled and not evidence["found"] and not file_ids:
+            self._retain_plausible_evidence(results, evidence)
         # Open searches drop unrelated filler when nothing is evidence; a search scoped to files the
         # user explicitly referenced keeps its results (the reference itself is the relevance signal).
         evidence["gated"] = not file_ids
@@ -423,3 +428,34 @@ class WorkspaceRetriever:
                 "best_similarity": None if best_sim is None else round(best_sim, 4),
                 "min_term_coverage": min_cov, "min_similarity": min_sim if semantic else None,
                 "basis": "terms" if by_terms else ("meaning" if by_meaning else "none")}
+
+    @staticmethod
+    def _retain_plausible_evidence(results: Sequence[SearchResult], evidence: Dict[str, Any]) -> None:
+        """Keep a separated semantic leader as tentative context below the normal evidence floor.
+
+        Compare distinct files so a document with overlapping chunks cannot create apparent
+        corroboration. This is an admission decision. Sufficiency requires answering the question
+        from the text and is left to the grounded synthesis step.
+        """
+        best_by_file: Dict[str, SearchResult] = {}
+        for item in results:
+            if item.vector_score is None:
+                continue
+            existing = best_by_file.get(item.file_id)
+            if existing is None or item.vector_score > existing.vector_score:
+                best_by_file[item.file_id] = item
+        ranked = sorted(best_by_file.values(), key=lambda item: item.vector_score, reverse=True)
+        if len(ranked) < 5:
+            return
+        leader = ranked[0]
+        score = round(2 * leader.vector_score - 1, 6)
+        runner_gap = round(2 * (leader.vector_score - ranked[1].vector_score), 6)
+        background_gap = round(2 * (leader.vector_score - ranked[4].vector_score), 6)
+        floor = evidence["min_similarity"]
+        separated = score >= floor - 0.08 and background_gap >= 0.018
+        outlier = score >= floor - 0.15 and runner_gap >= 0.08
+        agreement = score >= floor - 0.12 and background_gap >= 0.025 and len(leader.matched_by) > 1
+        if separated or outlier or agreement:
+            evidence.update(found=True, basis="adaptive_semantic", tentative=True)
+        evidence.update(adaptive_runner_gap=runner_gap, adaptive_background_gap=background_gap,
+                        adaptive_decision="retained" if evidence.get("tentative") else "weak_or_ambiguous")

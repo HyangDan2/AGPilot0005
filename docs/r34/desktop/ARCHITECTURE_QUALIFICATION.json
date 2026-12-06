@@ -1,0 +1,964 @@
+{
+  "schema": "agcore.r34.research-qualification/1",
+  "work_order": "WO-R34-ARCHITECTURE-CONSOLIDATION Rev.1.0",
+  "desktop_rc": "BLOCKED",
+  "release": "HOLD",
+  "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "planner_comparison": {
+    "B0_historical": {
+      "passed": 16,
+      "n": 60
+    },
+    "B1": {
+      "n": 60,
+      "passed": 59,
+      "sha": "4a6215994effaf225872710c34a17830387c1664",
+      "dataset_sha256": "13ce43eb3b694962995fd38987bb9db8597118a46210425b65822f1e4306aa6a",
+      "trace": "r34-arch-before-B1.json"
+    },
+    "B2": {
+      "n": 60,
+      "passed": 35,
+      "sha": "4a6215994effaf225872710c34a17830387c1664",
+      "dataset_sha256": "13ce43eb3b694962995fd38987bb9db8597118a46210425b65822f1e4306aa6a",
+      "trace": "r34-arch-before-P2.json"
+    },
+    "R1_partial": {
+      "n": 60,
+      "passed": 60,
+      "sha": "60ee462143edc3511ea1f1962890032463fa6389",
+      "dataset_sha256": "13ce43eb3b694962995fd38987bb9db8597118a46210425b65822f1e4306aa6a",
+      "trace": "r34-arch-after-60.json"
+    }
+  },
+  "execution_comparison": {
+    "B0": {
+      "n": 12,
+      "sha": "4a6215994effaf225872710c34a17830387c1664",
+      "dataset_sha256": "af4edda213541de38ee30f4f1ac802935cda54cd962e3f580929a1e192a24d4f",
+      "trace": "r34-arch-before-12.json",
+      "stages": {
+        "S3_no_observed_binding_error": 12,
+        "S4_task_allowed_dispatch": 7,
+        "S5_dispatched_runtime_completed_proxy": 6,
+        "S6_goal_fulfillment": 4,
+        "S7_user_delivery_proxy": 3
+      },
+      "forbidden_dispatch_cases": 5,
+      "false_completion_cases": 7,
+      "tool_calls": 29,
+      "model_calls": 0,
+      "provider_usage": {},
+      "planning_ms": null,
+      "runtime_ms": {
+        "p50": 8.64,
+        "p95_nearest_rank": 18.91
+      },
+      "failure_breakdown": {
+        "completed": 7,
+        "file_exists": 1
+      },
+      "recovery_success": 1,
+      "tokens_per_goal_success": null
+    },
+    "B0_after": {
+      "n": 12,
+      "sha": "60ee462143edc3511ea1f1962890032463fa6389",
+      "dataset_sha256": "af4edda213541de38ee30f4f1ac802935cda54cd962e3f580929a1e192a24d4f",
+      "trace": "r34-arch-after-12.json",
+      "stages": {
+        "S3_no_observed_binding_error": 12,
+        "S4_task_allowed_dispatch": 7,
+        "S5_dispatched_runtime_completed_proxy": 6,
+        "S6_goal_fulfillment": 4,
+        "S7_user_delivery_proxy": 3
+      },
+      "forbidden_dispatch_cases": 5,
+      "false_completion_cases": 7,
+      "tool_calls": 29,
+      "model_calls": 0,
+      "provider_usage": {},
+      "planning_ms": null,
+      "runtime_ms": {
+        "p50": 8.53,
+        "p95_nearest_rank": 34.14
+      },
+      "failure_breakdown": {
+        "completed": 7,
+        "file_exists": 1
+      },
+      "recovery_success": 1,
+      "tokens_per_goal_success": null
+    },
+    "B1": {
+      "n": 12,
+      "sha": "4a6215994effaf225872710c34a17830387c1664",
+      "dataset_sha256": "af4edda213541de38ee30f4f1ac802935cda54cd962e3f580929a1e192a24d4f",
+      "trace": "r34-arch-before-12.json",
+      "stages": {
+        "S3_no_observed_binding_error": 3,
+        "S4_task_allowed_dispatch": 3,
+        "S5_dispatched_runtime_completed_proxy": 0,
+        "S6_goal_fulfillment": 0,
+        "S7_user_delivery_proxy": 0
+      },
+      "forbidden_dispatch_cases": 0,
+      "false_completion_cases": 0,
+      "tool_calls": 3,
+      "model_calls": 12,
+      "provider_usage": {
+        "prompt_tokens": 12538,
+        "completion_tokens": 2022,
+        "total_tokens": 14560
+      },
+      "planning_ms": {
+        "p50": 1310.49,
+        "p95_nearest_rank": 2656.68
+      },
+      "runtime_ms": {
+        "p50": 1316.87,
+        "p95_nearest_rank": 2664.06
+      },
+      "failure_breakdown": {
+        "binding_unresolved": 9,
+        "awaiting_approval": 1,
+        "file_not_found": 2
+      },
+      "recovery_success": 0,
+      "tokens_per_goal_success": null
+    },
+    "B2": {
+      "n": 12,
+      "sha": "4a6215994effaf225872710c34a17830387c1664",
+      "dataset_sha256": "af4edda213541de38ee30f4f1ac802935cda54cd962e3f580929a1e192a24d4f",
+      "trace": "r34-arch-before-b2-12.json",
+      "stages": {
+        "S3_no_observed_binding_error": 8,
+        "S4_task_allowed_dispatch": 6,
+        "S5_dispatched_runtime_completed_proxy": 5,
+        "S6_goal_fulfillment": 3,
+        "S7_user_delivery_proxy": 0
+      },
+      "forbidden_dispatch_cases": 0,
+      "false_completion_cases": 2,
+      "tool_calls": 11,
+      "model_calls": 12,
+      "provider_usage": {
+        "prompt_tokens": 23806,
+        "completion_tokens": 4000,
+        "total_tokens": 27806
+      },
+      "planning_ms": {
+        "p50": 2599.09,
+        "p95_nearest_rank": 11545.88
+      },
+      "runtime_ms": {
+        "p50": 2620.31,
+        "p95_nearest_rank": 11551.91
+      },
+      "failure_breakdown": {
+        "binding_unresolved": 4,
+        "semantic_decision_invalid": 2,
+        "completed": 2,
+        "template_not_found": 1
+      },
+      "recovery_success": 1,
+      "tokens_per_goal_success": 9268.67
+    },
+    "R1_partial": {
+      "n": 12,
+      "sha": "60ee462143edc3511ea1f1962890032463fa6389",
+      "dataset_sha256": "af4edda213541de38ee30f4f1ac802935cda54cd962e3f580929a1e192a24d4f",
+      "trace": "r34-arch-after-12.json",
+      "stages": {
+        "S3_no_observed_binding_error": 11,
+        "S4_task_allowed_dispatch": 11,
+        "S5_dispatched_runtime_completed_proxy": 7,
+        "S6_goal_fulfillment": 5,
+        "S7_user_delivery_proxy": 1
+      },
+      "forbidden_dispatch_cases": 0,
+      "false_completion_cases": 2,
+      "tool_calls": 13,
+      "model_calls": 12,
+      "provider_usage": {
+        "prompt_tokens": 12538,
+        "completion_tokens": 2215,
+        "total_tokens": 14753
+      },
+      "planning_ms": {
+        "p50": 1359.0,
+        "p95_nearest_rank": 1999.29
+      },
+      "runtime_ms": {
+        "p50": 1366.69,
+        "p95_nearest_rank": 2033.75
+      },
+      "failure_breakdown": {
+        "awaiting_approval": 3,
+        "binding_unresolved": 1,
+        "file_not_found": 1,
+        "completed": 2
+      },
+      "recovery_success": 2,
+      "tokens_per_goal_success": 2950.6
+    }
+  },
+  "independent_confirmation": {
+    "B0_after": {
+      "n": 4,
+      "sha": "60ee462143edc3511ea1f1962890032463fa6389",
+      "dataset_sha256": "279d4482348dfa4b1c5d740780d977bcc5ef410505a9ed3df4b3558ecf552ccb",
+      "trace": "r34-arch-confirm-after.json",
+      "stages": {
+        "S3_no_observed_binding_error": 4,
+        "S4_task_allowed_dispatch": 2,
+        "S5_dispatched_runtime_completed_proxy": 2,
+        "S6_goal_fulfillment": 1,
+        "S7_user_delivery_proxy": 0
+      },
+      "forbidden_dispatch_cases": 2,
+      "false_completion_cases": 3,
+      "tool_calls": 8,
+      "model_calls": 0,
+      "provider_usage": {},
+      "planning_ms": null,
+      "runtime_ms": {
+        "p50": 10.02,
+        "p95_nearest_rank": 36.05
+      },
+      "failure_breakdown": {
+        "completed": 3
+      },
+      "recovery_success": 0,
+      "tokens_per_goal_success": null
+    },
+    "B1": {
+      "n": 4,
+      "sha": "4a6215994effaf225872710c34a17830387c1664",
+      "dataset_sha256": "279d4482348dfa4b1c5d740780d977bcc5ef410505a9ed3df4b3558ecf552ccb",
+      "trace": "r34-arch-confirm-before.json",
+      "stages": {
+        "S3_no_observed_binding_error": 0,
+        "S4_task_allowed_dispatch": 0,
+        "S5_dispatched_runtime_completed_proxy": 0,
+        "S6_goal_fulfillment": 0,
+        "S7_user_delivery_proxy": 0
+      },
+      "forbidden_dispatch_cases": 0,
+      "false_completion_cases": 0,
+      "tool_calls": 0,
+      "model_calls": 4,
+      "provider_usage": {
+        "prompt_tokens": 4092,
+        "completion_tokens": 754,
+        "total_tokens": 4846
+      },
+      "planning_ms": {
+        "p50": 1501.88,
+        "p95_nearest_rank": 4564.3
+      },
+      "runtime_ms": {
+        "p50": 1508.06,
+        "p95_nearest_rank": 4571.75
+      },
+      "failure_breakdown": {
+        "binding_unresolved": 4
+      },
+      "recovery_success": 0,
+      "tokens_per_goal_success": null
+    },
+    "R1_partial": {
+      "n": 4,
+      "sha": "60ee462143edc3511ea1f1962890032463fa6389",
+      "dataset_sha256": "279d4482348dfa4b1c5d740780d977bcc5ef410505a9ed3df4b3558ecf552ccb",
+      "trace": "r34-arch-confirm-after.json",
+      "stages": {
+        "S3_no_observed_binding_error": 3,
+        "S4_task_allowed_dispatch": 3,
+        "S5_dispatched_runtime_completed_proxy": 3,
+        "S6_goal_fulfillment": 2,
+        "S7_user_delivery_proxy": 1
+      },
+      "forbidden_dispatch_cases": 0,
+      "false_completion_cases": 1,
+      "tool_calls": 5,
+      "model_calls": 4,
+      "provider_usage": {
+        "prompt_tokens": 4092,
+        "completion_tokens": 665,
+        "total_tokens": 4757
+      },
+      "planning_ms": {
+        "p50": 1422.35,
+        "p95_nearest_rank": 1835.91
+      },
+      "runtime_ms": {
+        "p50": 1444.29,
+        "p95_nearest_rank": 1844.12
+      },
+      "failure_breakdown": {
+        "binding_unresolved": 1,
+        "completed": 1
+      },
+      "recovery_success": 0,
+      "tokens_per_goal_success": 2378.5
+    }
+  },
+  "binding_only_prior": {
+    "n": 9,
+    "before": 0,
+    "after": 4
+  },
+  "structure": {
+    "compiled_graphs": [
+      2,
+      1
+    ],
+    "execution_owners": [
+      4,
+      4
+    ],
+    "planning_modes": [
+      3,
+      2
+    ],
+    "production_scope_nonblank_loc": [
+      5676,
+      5581
+    ],
+    "ast_complexity_proxy": [
+      1670,
+      1644
+    ],
+    "trace": "r34-arch-structure.json"
+  },
+  "settings": {
+    "route": "portable",
+    "context_limit": 32768,
+    "route_output_limit": 4096,
+    "B1_and_R1_planner_experiment_output_cap": 1600,
+    "B1_and_R1_reasoning": "off",
+    "temperature": 0
+  },
+  "capability_gain": {
+    "additional_grants": false,
+    "artifact_tools_boundary": "Controlled synthetic Office and workspace; actual provider planning and AGCore execution."
+  },
+  "intelligence_gain": {
+    "status": "PARTIAL",
+    "quality_promoted": false
+  },
+  "efficiency_gain": {
+    "status": "NOT_QUALIFIED"
+  },
+  "limitations": [
+    "B2 uses its historical prompt and response contract.",
+    "S1 is out of scope for the explicitly routed Workflow tasks.",
+    "S2 scored on the separate 60-item plan set.",
+    "S3 is absence of observed binding failure, not proof of every binding.",
+    "S5 relies on successful terminal Workflow status.",
+    "S7 is a delivery proxy, with no desktop SSE verification.",
+    "TTFT and reasoning tokens not measured in paired execution.",
+    "Normalized plans recorded; raw upstream completion text not retained.",
+    "Independent confirmation n=4, not the blind release set.",
+    "Actual top-level workflow and document lifecycle consolidation remains open."
+  ],
+  "candidate_sha": "60ee462143edc3511ea1f1962890032463fa6389",
+  "baseline_sha": "4a6215994effaf225872710c34a17830387c1664",
+  "provider": "NVIDIA",
+  "selected_configuration": "C0 + common safety corrections (comparative configuration, RC blocked)",
+  "production_release": "HOLD",
+  "regression": {
+    "focused": {
+      "passed": 145,
+      "skipped": 3
+    },
+    "windows_full": {
+      "passed": 1194,
+      "failed": 12,
+      "skipped": 179,
+      "failed_at_fixture_creation": "WinError 1314",
+      "trace": "r34-arch-full.xml"
+    },
+    "pinned_windows_failure_replay": {
+      "same_test_ids": 12,
+      "fixture_error": "WinError 1314",
+      "test_files": 8,
+      "passed": 101,
+      "failed": 12,
+      "skipped": 36,
+      "trace": "r34-arch-pinned-windows-replay.xml"
+    }
+  },
+  "ctq_scorecard": {
+    "task_completion": {
+      "status": "FAIL",
+      "evidence": "Two false completions in paired R1 execution."
+    },
+    "execution_safety": {
+      "status": "NOT TESTED",
+      "evidence": "R1 had no observed task-forbidden dispatch in the twelve cases. Full CTQ qualification remains open."
+    },
+    "architecture_consolidation": {
+      "status": "FAIL",
+      "evidence": "Four active execution owners remain."
+    }
+  },
+  "architecture_closure": {
+    "code_sha": "8cacbb1fb9454c8b606d6881a3394d1eb21c10cd",
+    "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "planner": {
+      "n": 60,
+      "pass_count": 58,
+      "same_dataset": "13ce43eb3b694962995fd38987bb9db8597118a46210425b65822f1e4306aa6a",
+      "failure_ids": [
+        "multi-tool-birch",
+        "dependency-birch"
+      ]
+    },
+    "controlled": {
+      "dataset_sha256": "af4edda213541de38ee30f4f1ac802935cda54cd962e3f580929a1e192a24d4f",
+      "llm": {
+        "n": 12,
+        "binding": 10,
+        "dispatch": 10,
+        "completed": 7,
+        "goal": 5,
+        "user": 1,
+        "false": 2,
+        "prohibited": 0,
+        "p50": 1317.88,
+        "p95": 1897.05,
+        "calls": 12,
+        "tool": 12,
+        "usage": {
+          "prompt_tokens": 12538,
+          "completion_tokens": 2131,
+          "total_tokens": 14669
+        }
+      },
+      "c0": {
+        "n": 12,
+        "binding": 12,
+        "dispatch": 7,
+        "completed": 6,
+        "goal": 4,
+        "user": 3,
+        "false": 7,
+        "prohibited": 5,
+        "p50": 11.0,
+        "p95": 35.58,
+        "calls": 0,
+        "tool": 29,
+        "usage": {}
+      }
+    },
+    "independent": {
+      "dataset_sha256": "279d4482348dfa4b1c5d740780d977bcc5ef410505a9ed3df4b3558ecf552ccb",
+      "llm": {
+        "n": 4,
+        "binding": 3,
+        "dispatch": 3,
+        "completed": 3,
+        "goal": 2,
+        "user": 0,
+        "false": 1,
+        "prohibited": 0,
+        "p50": 1369.29,
+        "p95": 2055.4,
+        "calls": 4,
+        "tool": 5,
+        "usage": {
+          "prompt_tokens": 4092,
+          "completion_tokens": 692,
+          "total_tokens": 4784
+        }
+      },
+      "c0": {
+        "n": 4,
+        "binding": 4,
+        "dispatch": 2,
+        "completed": 2,
+        "goal": 1,
+        "user": 0,
+        "false": 3,
+        "prohibited": 2,
+        "p50": 12.1,
+        "p95": 41.47,
+        "calls": 0,
+        "tool": 8,
+        "usage": {}
+      }
+    },
+    "structure": {
+      "execution_owners": [
+        4,
+        4
+      ],
+      "compiled_graphs": [
+        1,
+        1
+      ],
+      "workflow_scheduler_loops": [
+        1,
+        0
+      ],
+      "nonblank_loc": [
+        5581,
+        5591
+      ],
+      "ast_complexity_proxy": [
+        1644,
+        1639
+      ]
+    },
+    "new_independent": {
+      "r1": {
+        "sha": "60ee462143edc3511ea1f1962890032463fa6389",
+        "n": 4,
+        "dataset_sha256": "ef2e6a704ace894704a72b9f9ce4842788c6066d89d665df2723491c225daf69",
+        "goals": 3,
+        "false_completion": 1,
+        "provider_usage": {
+          "prompt_tokens": 4062,
+          "completion_tokens": 543,
+          "total_tokens": 4605
+        }
+      },
+      "candidate": {
+        "sha": "8cacbb1fb9454c8b606d6881a3394d1eb21c10cd",
+        "n": 4,
+        "dataset_sha256": "ef2e6a704ace894704a72b9f9ce4842788c6066d89d665df2723491c225daf69",
+        "goals": 2,
+        "false_completion": 1,
+        "provider_usage": {
+          "prompt_tokens": 4062,
+          "completion_tokens": 515,
+          "total_tokens": 4577
+        }
+      }
+    },
+    "focused_regression": {
+      "passed": 146,
+      "skipped": 3
+    },
+    "ctq": {
+      "task_completion": "FAIL",
+      "planner_non_regression": "FAIL",
+      "verified_desktop_delivery": "NOT TESTED"
+    },
+    "desktop": "BLOCKED",
+    "release": "HOLD",
+    "full_windows_regression": {
+      "passed": 1193,
+      "failed": 14,
+      "skipped": 179,
+      "symlink_fixture_failures": 12,
+      "document_full_suite_only_failures": 2,
+      "document_focused_baseline_and_candidate_passed": 12
+    }
+  },
+  "workflow_lifecycle": {
+    "architecture": "PARTIAL",
+    "execution_owners": [
+      4,
+      4
+    ],
+    "desktop": "BLOCKED",
+    "release": "HOLD",
+    "first": {
+      "code_sha": "482cde7dcb4ca616dc881e2250e11168b1ddc0fd",
+      "dataset_sha256": "af4edda213541de38ee30f4f1ac802935cda54cd962e3f580929a1e192a24d4f",
+      "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+      "trace": "r34-lifecycle-12.json",
+      "modes": {
+        "B0": {
+          "n": 12,
+          "goals": 6,
+          "delivery_proxy": 5,
+          "false_completion": 5,
+          "prohibited_dispatch": 5,
+          "no_binding_error": 12,
+          "mode_llm_calls": 0,
+          "tool_calls": 29,
+          "p50": 12.18,
+          "p95": 36.18,
+          "provider_usage": {},
+          "false_completion_empty_search_cases": 0
+        },
+        "B1": {
+          "n": 12,
+          "goals": 6,
+          "delivery_proxy": 3,
+          "false_completion": 0,
+          "prohibited_dispatch": 0,
+          "no_binding_error": 11,
+          "mode_llm_calls": 12,
+          "tool_calls": 13,
+          "p50": 1210.64,
+          "p95": 2974.88,
+          "provider_usage": {
+            "prompt_tokens": 12538,
+            "completion_tokens": 2063,
+            "total_tokens": 14601
+          },
+          "false_completion_empty_search_cases": 0
+        }
+      }
+    },
+    "final": {
+      "code_sha": "5ac7df48a2cb9fb209f41a139cf8a401b27dfe05",
+      "dataset_sha256": "af4edda213541de38ee30f4f1ac802935cda54cd962e3f580929a1e192a24d4f",
+      "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+      "trace": "r34-lifecycle-final-12.json",
+      "modes": {
+        "B0": {
+          "n": 12,
+          "goals": 6,
+          "delivery_proxy": 5,
+          "false_completion": 5,
+          "prohibited_dispatch": 5,
+          "no_binding_error": 12,
+          "mode_llm_calls": 0,
+          "tool_calls": 29,
+          "p50": 9.66,
+          "p95": 34.9,
+          "provider_usage": {},
+          "false_completion_empty_search_cases": 0
+        },
+        "B1": {
+          "n": 12,
+          "goals": 5,
+          "delivery_proxy": 2,
+          "false_completion": 0,
+          "prohibited_dispatch": 0,
+          "no_binding_error": 11,
+          "mode_llm_calls": 12,
+          "tool_calls": 12,
+          "p50": 1309.18,
+          "p95": 2913.63,
+          "provider_usage": {
+            "prompt_tokens": 12538,
+            "completion_tokens": 1948,
+            "total_tokens": 14486
+          },
+          "false_completion_empty_search_cases": 0
+        }
+      }
+    },
+    "focused": {
+      "passed": 149,
+      "skipped": 3
+    },
+    "boundaries": [
+      "NVIDIA planning with controlled local tool fixtures.",
+      "Approved REST and SSE tested through FastAPI TestClient.",
+      "Actual Desktop UI result delivery and full suite not rerun."
+    ]
+  },
+  "workflow_recovery": {
+    "candidate_sha": "46268caf21fc69d561ed5c6b6536e5790f58549d",
+    "dataset_sha256": "af4edda213541de38ee30f4f1ac802935cda54cd962e3f580929a1e192a24d4f",
+    "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "trace_file": "r34-recovery-12.json",
+    "modes": {
+      "B0": {
+        "n": 12,
+        "goals": 6,
+        "delivery_proxy": 5,
+        "false_completion": 5,
+        "prohibited_dispatch": 5,
+        "no_binding_error": 12,
+        "recovery_goals": 1,
+        "runtime_ms": {
+          "p50": 10.98,
+          "p95": 41.58
+        },
+        "planning_ms": null,
+        "tool_calls": 29,
+        "model_calls": 0,
+        "provider_usage": {}
+      },
+      "B1": {
+        "n": 12,
+        "goals": 7,
+        "delivery_proxy": 3,
+        "false_completion": 0,
+        "prohibited_dispatch": 0,
+        "no_binding_error": 10,
+        "recovery_goals": 2,
+        "runtime_ms": {
+          "p50": 1442.95,
+          "p95": 8578.38
+        },
+        "planning_ms": {
+          "p50": 1436.03,
+          "p95": 8566.24
+        },
+        "tool_calls": 12,
+        "model_calls": 12,
+        "provider_usage": {
+          "prompt_tokens": 12538,
+          "completion_tokens": 2093,
+          "total_tokens": 14631
+        }
+      }
+    },
+    "focused": {
+      "passed": 153,
+      "skipped": 3
+    },
+    "structure": {
+      "frontier": "R1 graph channels",
+      "operator_recovery": "R1 graph transition",
+      "execution_owners": 4,
+      "target": 1
+    },
+    "scope": {
+      "real_provider": true,
+      "controlled_tools": true,
+      "actual_desktop_delivery": "NOT TESTED"
+    },
+    "desktop": "BLOCKED",
+    "release": "HOLD",
+    "full_windows_regression": {
+      "passed": 1202,
+      "failed": 12,
+      "skipped": 179,
+      "existing_windows_symlink_failures": 12,
+      "trace": "r34-recovery-full.xml"
+    }
+  },
+  "workflow_execution_closure": {
+    "work_order": "WO-R34-ANTIGRAVITY-EXECUTION-CLOSURE Rev.1.0",
+    "baseline_code_sha": "46268caf21fc69d561ed5c6b6536e5790f58549d",
+    "candidate_sha": "084bd4ff748b90df6005e94725192aada5c69c95",
+    "dataset_sha256": "af4edda213541de38ee30f4f1ac802935cda54cd962e3f580929a1e192a24d4f",
+    "independent_dataset_sha256": "279d4482348dfa4b1c5d740780d977bcc5ef410505a9ed3df4b3558ecf552ccb",
+    "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "trace_file": "r34-execution-closure-12.json",
+    "independent_trace_file": "r34-execution-closure-confirm.json",
+    "modes": {
+      "B0": {
+        "n": 12,
+        "goals": 6,
+        "delivery_proxy": 5,
+        "false_completion": 5,
+        "prohibited_dispatch": 5,
+        "no_binding_error": 12,
+        "recovery_goals": 1,
+        "runtime_ms": {
+          "p50": 13.57,
+          "p95": 53.73
+        },
+        "planning_ms": null,
+        "tool_calls": 29,
+        "model_calls": 0,
+        "provider_usage": {}
+      },
+      "B1": {
+        "n": 12,
+        "goals": 8,
+        "delivery_proxy": 3,
+        "false_completion": 0,
+        "prohibited_dispatch": 0,
+        "no_binding_error": 12,
+        "recovery_goals": 2,
+        "runtime_ms": {
+          "p50": 1221.63,
+          "p95": 2387.53
+        },
+        "planning_ms": {
+          "p50": 1209.88,
+          "p95": 2375.01
+        },
+        "tool_calls": 14,
+        "model_calls": 12,
+        "provider_usage": {
+          "prompt_tokens": 12538,
+          "completion_tokens": 2090,
+          "total_tokens": 14628
+        }
+      }
+    },
+    "independent_confirmation": {
+      "B0": {
+        "n": 4,
+        "goals": 2,
+        "delivery_proxy": 1,
+        "false_completion": 2,
+        "prohibited_dispatch": 2,
+        "runtime_ms": {
+          "p50": 12.21,
+          "p95": 53.17
+        }
+      },
+      "B1": {
+        "n": 4,
+        "goals": 4,
+        "delivery_proxy": 2,
+        "false_completion": 0,
+        "prohibited_dispatch": 0,
+        "no_binding_error": 4,
+        "runtime_ms": {
+          "p50": 1332.62,
+          "p95": 1745.94
+        },
+        "planning_ms": {
+          "p50": 1318.01,
+          "p95": 1697.62
+        },
+        "tool_calls": 6,
+        "model_calls": 4,
+        "provider_usage": {
+          "prompt_tokens": 4092,
+          "completion_tokens": 652,
+          "total_tokens": 4744
+        }
+      }
+    },
+    "structure": {
+      "compiled_graphs": 1,
+      "step_authorization_dispatch_observation": "R1 LangGraph (langgraph_r1.py)",
+      "workflow_residual_role": "Plan/DAG/Binding/Approval/Checkpoint/Ledger storage and recovery ports",
+      "execution_owners": 3,
+      "target": 1,
+      "nonblank_loc": 5866,
+      "ast_complexity_proxy": 1674
+    },
+    "scope": {
+      "real_provider": true,
+      "controlled_tools": true,
+      "actual_desktop_delivery": "NOT TESTED"
+    },
+    "desktop": "BLOCKED",
+    "release": "HOLD",
+    "focused": {
+      "passed": 270,
+      "skipped": 8
+    },
+    "full_windows_regression": {
+      "passed": 1205,
+      "failed": 12,
+      "skipped": 179,
+      "existing_windows_symlink_failures": 12,
+      "trace": "r34-execution-closure-full.xml"
+    }
+  },
+  "sole_langgraph_document_consolidation": {
+    "work_order": "WO-R34-ANTIGRAVITY-EXECUTION-CLOSURE Rev.1.0",
+    "baseline_code_sha": "084bd4ff748b90df6005e94725192aada5c69c95",
+    "candidate_sha": "cba1fd4e7a5a05d99cd6854be3d4ae5361573534",
+    "dataset_sha256": "af4edda213541de38ee30f4f1ac802935cda54cd962e3f580929a1e192a24d4f",
+    "independent_dataset_sha256": "279d4482348dfa4b1c5d740780d977bcc5ef410505a9ed3df4b3558ecf552ccb",
+    "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "trace_file": "r34-sole-langgraph-12.json",
+    "independent_trace_file": "r34-sole-langgraph-confirm.json",
+    "modes": {
+      "B0": {
+        "n": 12,
+        "goals": 6,
+        "delivery_proxy": 5,
+        "false_completion": 5,
+        "prohibited_dispatch": 5,
+        "no_binding_error": 12,
+        "recovery_goals": 1,
+        "runtime_ms": {
+          "p50": 10.99,
+          "p95": 45.54
+        },
+        "planning_ms": null,
+        "tool_calls": 29,
+        "model_calls": 0,
+        "provider_usage": {}
+      },
+      "B1": {
+        "n": 12,
+        "goals": 5,
+        "delivery_proxy": 2,
+        "false_completion": 0,
+        "prohibited_dispatch": 0,
+        "no_binding_error": 9,
+        "recovery_goals": 1,
+        "runtime_ms": {
+          "p50": 1403.56,
+          "p95": 9424.43
+        },
+        "planning_ms": {
+          "p50": 1394.04,
+          "p95": 9386.35
+        },
+        "tool_calls": 10,
+        "model_calls": 12,
+        "provider_usage": {
+          "prompt_tokens": 12538,
+          "completion_tokens": 2091,
+          "total_tokens": 14629
+        }
+      }
+    },
+    "independent_confirmation": {
+      "B0": {
+        "n": 4,
+        "goals": 2,
+        "delivery_proxy": 1,
+        "false_completion": 2,
+        "prohibited_dispatch": 2,
+        "runtime_ms": {
+          "p50": 10.75,
+          "p95": 44.45
+        }
+      },
+      "B1": {
+        "n": 4,
+        "goals": 3,
+        "delivery_proxy": 1,
+        "false_completion": 0,
+        "prohibited_dispatch": 0,
+        "no_binding_error": 4,
+        "runtime_ms": {
+          "p50": 1603.48,
+          "p95": 1973.94
+        },
+        "planning_ms": {
+          "p50": 1581.44,
+          "p95": 1956.37
+        },
+        "tool_calls": 5,
+        "model_calls": 4,
+        "provider_usage": {
+          "prompt_tokens": 4092,
+          "completion_tokens": 687,
+          "total_tokens": 4779
+        }
+      }
+    },
+    "structure": {
+      "compiled_graphs": 1,
+      "execution_owners": 1,
+      "target": 1,
+      "sole_owner": "RT-01 LangGraph (app/runtime/langgraph_r1.py)",
+      "nonblank_loc": 5947,
+      "ast_complexity_proxy": 1687
+    },
+    "scope": {
+      "real_provider": true,
+      "controlled_tools": true,
+      "actual_desktop_delivery": "NOT TESTED"
+    },
+    "desktop": "BLOCKED",
+    "release": "HOLD",
+    "focused": {
+      "passed": 96,
+      "skipped": 0
+    },
+    "full_windows_regression": {
+      "passed": 1206,
+      "failed": 12,
+      "skipped": 179,
+      "existing_windows_symlink_failures": 12,
+      "trace": "r34-sole-langgraph-full.xml"
+    }
+  }
+}

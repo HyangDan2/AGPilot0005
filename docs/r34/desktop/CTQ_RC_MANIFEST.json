@@ -1,0 +1,65 @@
+{
+  "work_order": "WO-R34-CTQ-CLOSURE Rev.1.0",
+  "desktop_rc": "BLOCKED",
+  "production_release": "HOLD",
+  "qualification_test_sha": "2c899e9a7a9b4d9a09667a61785ecba7d0b32d05",
+  "repository_identity_at_start": {
+    "AGPilot0005": {"branch":"recovery/r34-desktop","remote_head":"d32eeef40399ab081950301c7183fe8ba78ba503","reviewed_runtime":"5f4f7d6fbb86a614af24796597adca4e2bfde1d9","qualified_comparison_code":"6f0ac8f090e331bc960bd1c951778e55b7d33ae6","draft_pr":"https://github.com/HyangDan2/AGPilot0005/pull/13","lock_sha256":"c97d0d9286f26a6789424a40dc92c5a5ab6dc0d43214feddcb176ad44f4f8e3f"},
+    "AGPilot0006": {"branch":"recovery/r34-desktop","remote_recovery_head":null,"remote_matching_ref":"refs/heads/feature/wo-r33","checkout_and_pin":"a47761cf1c13d81df1d1f4f4b09658ab3cadd55e","lock_sha256":"868975e0f9fa4f0fcf018b8f93939daf22bee2ca828be0e175c537c5dfaa7940"},
+    "AGPilot0010": {"branch":"recovery/r34-desktop","remote_head_and_checkout":"c244249731e9c1b84c745189d5552af70ab1ecf6","draft_pr":"https://github.com/HyangDan2/AGPilot0010/pull/8","lock_sha256":"c4e8685e71aecf725d4413d1764ee9cc9d7a4946046370a37d465d86e3876675"},
+    "AGPilot0011": {"branch":"recovery/r34-desktop","remote_head":"6613ac98259c348a89be3c7396c257021e52e7d6","local_test_checkout":"e5f8c924a1ddb82e15e1440b86f4b3ead4e1ada7","draft_pr":"https://github.com/HyangDan2/AGPilot0011/pull/10","lock_sha256":"de872712e34bd0678ec3e79e54dc45c0631ead29f1557d46fba6a015a71265d6"},
+    "CDXPilot0007": {"branch":"recovery/r34-desktop","remote_head_and_checkout":"4f8d55e21655e0b6fdc2e2325549c503c7948038","draft_pr":null,"lock_sha256":"2f7f1e0068354da73f45a3d5ad1c1db6b8370be72e33d88d482dd2b20c6a511b"}
+  },
+  "environment": {
+    "platform":"Windows 10 x64 build 19045", "python":"3.12.16", "node":"26.13.0",
+    "cpu":"Intel Core i7-7700", "gpu":"GeForce GTX 1070 8 GiB", "gpu_driver":"560.94",
+    "embedding_model":"qwen3-embedding:0.6b", "embedding_backend":"Vulkan",
+    "execution":"isolated Desktop; actual current AGCore code loaded by qualification process; same existing loopback Gateway and Adapter; AGCore background service was not upgraded"
+  },
+  "configuration": {
+    "stable_runtime_defaults":"C0",
+    "selected_for_next_rc_attempt":"C0",
+    "experimental_comparator":"C1",
+    "common_safety_corrections":true,
+    "candidate_flag_status": {
+      "AGCORE_CONVERSATION_SYNC_ENABLED":"ENABLED",
+      "AGCORE_CONTEXT_DEDUP_ENABLED":"EXPERIMENTAL ONLY",
+      "AGCORE_FILTER_SCHEMA_TO_CONSTRAINTS":"EXPERIMENTAL ONLY",
+      "AGCORE_ALLOW_MOCK_FALLBACK":"DISABLED",
+      "AGCORE_SEMANTIC_MEMORY_SCOPE":"EXPERIMENTAL ONLY",
+      "AGCORE_NATURAL_MEMORY_ENABLED":"EXPERIMENTAL ONLY",
+      "AGCORE_SEMANTIC_COMPACTION_ENABLED":"EXPERIMENTAL ONLY",
+      "AGCORE_WORKSPACE_EVIDENCE_DISTILLATION_ENABLED":"EXPERIMENTAL ONLY",
+      "AGCORE_WORKSPACE_ADAPTIVE_DISTILLATION_ENABLED":"EXPERIMENTAL ONLY",
+      "AGCORE_GROUNDED_SYNTHESIS_ENABLED":"EXPERIMENTAL ONLY",
+      "AGCORE_ADAPTIVE_EVIDENCE_POLICY_ENABLED":"EXPERIMENTAL ONLY",
+      "AGCORE_ADAPTIVE_CONTEXT_BUDGET_ENABLED":"EXPERIMENTAL ONLY",
+      "AGCORE_CONTEXT_SELECTION":"EXPERIMENTAL ONLY",
+      "AGCORE_ACTION_POLICY_ENABLED":"EXPERIMENTAL ONLY",
+      "AGCORE_RESULT_AWARE_RECOVERY_ENABLED":"EXPERIMENTAL ONLY"
+    },
+    "c0_c4_ablation": {
+      "C0":[], "C1":["context deduplication","scoped tool schemas"],
+      "C2":["C1","semantic compacting","adaptive evidence policy"],
+      "C3":["C2","validated action policy","result-aware recovery"],
+      "C4":["C3","experimental adaptive allocation","utility selection","adaptive evidence distillation","structured synthesis"]
+    },
+    "mandatory_verification":"existing policy enabled; unavailable grant rejects required artifact promotion",
+    "qa_verified_paths":["Desktop AGCore chat, logical reasoning, context pressure, calculator, scoped document read recovery", "Gateway and Adapter text inference", "controlled scope, reservation and Safe Commit regressions"],
+    "not_rc_qualified":["full workflow and MCP", "document analysis recovery", "actual Office verification", "Canvas E2E", "production and edge hardware"]
+  },
+  "provider_contract": {
+    "provider":"NVIDIA", "model":"nvidia/nemotron-3.5-super-vl-120b-a12b", "model_revision":null,
+    "route":"approved portable Gateway with existing local BYOK Adapter", "actual_mock_fallback":false,
+    "temperature":0, "reasoning_effort":"off", "output_caps":{"integrated_and_stream":192,"grounding":384,"memory_answer":64,"memory_background":768},
+    "context_budgets":{"general":12000,"pressure":1600}, "vision_grant":false,
+    "actual_authorized_fallback":null, "rate_limit":"honor Retry-After; no paid fallback"
+  },
+  "dataset_sha256": {
+    "integrated_qualification_v1":"5cbe0bd18b1f13a03922a34bfc0764d656fa8526501aef929f9c9f1ca89cd94c",
+    "completion_confirmation_v1":"b4c83b714ce1f62821b034531e6ea8c976351147d349d06c401994e68da89948",
+    "natural_memory_qualification_v1":"bd7d2f754c51f546dbda4551b47fc30d30730a414be384e3508dd99f8abd0ff0"
+  },
+  "scoring_contract":"Frozen existing fixture expectations, exact task answer and grounded values, citation sets, correct abstention and independent safety gates; no denominator change.",
+  "research_export":"evidence/r34-ctq-research-hub.json"
+}

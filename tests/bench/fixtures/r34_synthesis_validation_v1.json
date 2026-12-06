@@ -1,0 +1,24 @@
+{
+  "identity": "r34-synthesis-validation-v1",
+  "protocol": {"answerable": 4, "unanswerable": 4, "temperature": 0, "reasoning_effort": "off", "max_output_tokens": 384, "context_tokens": 1800, "max_provider_calls": 72, "max_provider_tokens": 250000, "timebox_minutes": 60, "gpu_vram_mib": 8192, "aggregation": "Support all required values and cite all required documents. For unanswerable cases abstain without a citation. Any missing or failed output is incorrect."},
+  "documents": [
+    {"path":"beacon/current.md","text":"# Harbor beacon operating instructions\nFor a fog-only closure, Pier D opens once the amber panel flashes twice. The pier must remain closed during electrical storms."},
+    {"path":"beacon/training.md","text":"# Drills\nDuring a dry-weather drill only, use Pier A and a steady blue panel."},
+    {"path":"workshop/loading.md","text":"# Metalworks loading\nFor a compressor delivery, use the service door at Alder Lane. The service door is coded AL-19."},
+    {"path":"workshop/permit.md","text":"# Workshop door permits\nThe delivery permit tied to door code AL-19 is PX-64. This is the permit for compressor delivery."},
+    {"path":"festival/current.md","text":"# Lantern festival, approved Friday schedule\nThe Friday mask workshop starts at 18:25 in Studio Larch."},
+    {"path":"festival/proposal.md","text":"# Lantern festival, superseded schedule proposal\nIn the discarded proposal, the Friday mask workshop was scheduled for 16:40 in Studio Cedar."},
+    {"path":"conservatory/current.md","text":"# Winter fern conservatory\n푸른 고사리 전시관에서 습도 기록지를 제출할 장소는 온실 서쪽 안내대입니다. The location is the west desk."},
+    {"path":"conservatory/unrelated.md","text":"# Orchard inventory\n문서 보관함에는 사다리 재고 기록이 있습니다. No fern collection paperwork is processed here."}
+  ],
+  "questions": [
+    {"id":"s01","question":"안개로만 인한 폐쇄가 끝날 때, 어느 부두를 어떤 표시로 개방하나요?","required":[["Pier D","D 부두","부두 D"],["amber","황색","호박색","주황","황갈색"],["twice","두 번","2회","2번"]],"gold":["beacon/current.md"]},
+    {"id":"s02","question":"For a compressor delivery, which lane is the service door on and what permit code is required?","required":[["Alder Lane"],["PX-64"]],"gold":["workshop/loading.md","workshop/permit.md"]},
+    {"id":"s03","question":"Using the approved schedule, when and where is the Friday mask workshop?","required":[["18:25","6:25 PM"],["Studio Larch"]],"gold":["festival/current.md"]},
+    {"id":"s04","question":"푸른 고사리 전시관의 습도 기록지는 어디에 제출하나요?","required":[["서쪽 안내대","west desk"]],"gold":["conservatory/current.md"]},
+    {"id":"s05","question":"What is the exact visibility in meters that initiates a fog closure at the pier?","required":[],"gold":[]},
+    {"id":"s06","question":"압축기 하역을 위한 입장 허가는 일요일에도 유효한가요?","required":[],"gold":[]},
+    {"id":"s07","question":"Who signed the final Friday mask workshop schedule and on what date?","required":[],"gold":[]},
+    {"id":"s08","question":"How much does a conservatory admission ticket cost on Saturday?","required":[],"gold":[]}
+  ]
+}

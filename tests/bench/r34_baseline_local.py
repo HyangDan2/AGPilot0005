@@ -19,9 +19,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import platform
 import random
-import resource
+try:
+    import resource
+except ImportError:  # Windows has no POSIX resource module.
+    resource = None
 import statistics
 import sys
 import tempfile
@@ -73,6 +77,22 @@ def pct(values, q):
 
 
 def rss_mb() -> float:
+    if resource is None:
+        import ctypes
+        from ctypes import wintypes
+        class Counters(ctypes.Structure):
+            _fields_ = [('cb',wintypes.DWORD),('PageFaultCount',wintypes.DWORD)] + [
+                (name,ctypes.c_size_t) for name in ('PeakWorkingSetSize','WorkingSetSize',
+                'QuotaPeakPagedPoolUsage','QuotaPagedPoolUsage','QuotaPeakNonPagedPoolUsage',
+                'QuotaNonPagedPoolUsage','PagefileUsage','PeakPagefileUsage')]
+        counters=Counters();counters.cb=ctypes.sizeof(counters)
+        kernel=ctypes.WinDLL('kernel32',use_last_error=True)
+        kernel.GetCurrentProcess.restype=wintypes.HANDLE
+        psapi=ctypes.WinDLL('psapi',use_last_error=True)
+        psapi.GetProcessMemoryInfo.argtypes=[wintypes.HANDLE,ctypes.POINTER(Counters),wintypes.DWORD]
+        if not psapi.GetProcessMemoryInfo(kernel.GetCurrentProcess(),ctypes.byref(counters),counters.cb):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return round(counters.PeakWorkingSetSize / (1024*1024),1)
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return round(peak / (1024 * 1024) if sys.platform == "darwin" else peak / 1024, 1)
 
@@ -240,6 +260,8 @@ def bench_rag(sizes, out, via_indexer_max=10_000, corpus="uniform"):
                     hits.append(len(response.results))
                 # result counts make a "fast because empty" number visible (e.g. a gated or empty FTS)
                 row[mode.value] = {"cold_ms": cold_ms, "p50_ms": pct(timings, 0.5), "p95_ms": pct(timings, 0.95),
+                                   "max_ms": round(max(timings), 2), "warm_sample_count": len(timings),
+                                   "warm_ms": [round(timing, 2) for timing in timings],
                                    "mean_results": round(sum(hits) / len(hits), 2)}
             row["rss_peak_mb"] = rss_mb()
             results.append(row)
@@ -272,7 +294,142 @@ def bench_context(turns_list, out):
     out["context_assembly"] = results
 
 
+def bench_longhorizon(out):
+    import hashlib
+    from collections import Counter
+    from r34_longhorizon_build import build
+    from app.runtime.context import ContextManager
+    from app.schemas.gateway import GatewayMessage
+
+    budget = 12000
+    seed = 3404
+    manager = ContextManager()
+    results = []
+    for turns in (50, 100, 200, 500):
+        fixture = build(turns, random.Random(seed * 1000 + turns), include_witnesses=True)
+        messages = [GatewayMessage(**message) for message in fixture["messages"]]
+        input_tokens = manager.estimate_messages_tokens(messages)
+        started = time.perf_counter()
+        compacted, report = manager.compact_with_report(messages, budget_tokens=budget)
+        compaction_ms = round((time.perf_counter() - started) * 1000, 2)
+        # Keep complete consecutive turns for the recent-only baseline.
+        recent = []
+        for offset in range(len(messages) - 2, -1, -2):
+            candidate = messages[offset:offset + 2] + recent
+            if manager.estimate_messages_tokens(candidate) > budget:
+                break
+            recent = candidate
+        modes = {}
+        for name, retained in (("recent_history", recent), ("product_compactor", compacted)):
+            content = "\n".join(message.content or "" for message in retained)
+            total = Counter(probe["kind"] for probe in fixture["probes"])
+            hit = Counter(probe["kind"] for probe in fixture["probes"] if probe["current_witness"] in content)
+            revised = [probe for probe in fixture["probes"] if "historical_witness" in probe]
+            modes[name] = {"estimated_tokens": manager.estimate_messages_tokens(retained),
+                           "current_witness_hits": {kind: hit[kind] for kind in total}, "probes": dict(total),
+                           "historical_witness_hits": sum(probe["historical_witness"] in content for probe in revised),
+                           "stale_only_hits": sum(probe["historical_witness"] in content and probe["current_witness"] not in content
+                                                  for probe in revised)}
+        modes.update(bench_memory_projection(manager, fixture, messages, compacted, budget))
+        results.append({"turns": turns, "dataset_sha256": hashlib.sha256(json.dumps(fixture, ensure_ascii=False).encode()).hexdigest(),
+                        "before_tokens": input_tokens, "compaction_stage": report.stage_reached,
+                        "compaction_ms": compaction_ms, "modes": modes})
+    out["longhorizon_projection"] = {"dataset": "r34-longhorizon-witness-v1", "seed": seed,
+                                    "estimated_budget_tokens": budget, "memory_fixture": "seeded current facts and historical versions",
+                                    "results": results}
+
+
+def bench_memory_projection(manager, fixture, messages, compacted, budget):
+    from collections import Counter
+    from app.library.project import ProductMemory, ProjectCustomizations
+    from app.schemas.gateway import GatewayMessage
+    from app.workspace.contracts import WorkspaceWriteRequest
+
+    names = ("summary_only", "memory_only", "summary_and_memory", "history_summary_and_memory")
+    metrics = {name: Counter() for name in names}
+    summary = [message for message in compacted if message.role == "system"]
+    latencies = []
+    probes = fixture["probes"]
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        env = workspace_env(root)
+        workspace = env.manager.create_workspace(env.scope, "longhorizon-memory").workspace_id
+        entries = []
+        for index, probe in enumerate(probes):
+            for key in ("current_witness", "historical_witness"):
+                if witness := probe.get(key):
+                    version = "Current" if key == "current_witness" else "Historical"
+                    entries.append(f"## {version} record {index}\n{witness}\n")
+        env.manager.write_file(workspace, env.scope, WorkspaceWriteRequest(
+            path=".agcore/memory/decisions.md", content="# Decision and fact records\n\n" + "\n".join(entries)))
+        project = ProjectCustomizations(lambda: env.manager, product_memory=ProductMemory(str(root / "product.json")))
+        for probe in probes:
+            started = time.perf_counter()
+            selected = project.memory_context(workspace, env.scope, probe["question"], budget_tokens=1500)
+            latencies.append((time.perf_counter() - started) * 1000)
+            memory = [GatewayMessage(role="system", content=selected["text"])] if selected["text"] else []
+            # Keep the same cap while giving the combined condition room for retrieved memory.
+            combined, _ = manager.compact_with_report(memory + messages, budget_tokens=budget)
+            candidates = (summary, memory, summary + memory, combined)
+            for name, retained in zip(names, candidates):
+                content = "\n".join(message.content or "" for message in retained)
+                current = probe["current_witness"] in content
+                historical = bool(probe.get("historical_witness") and probe["historical_witness"] in content)
+                metric = metrics[name]
+                metric[f"current_{probe['kind']}"] += current
+                metric["historical_witness_hits"] += historical
+                metric["stale_only_hits"] += historical and not current
+                metric["max_estimated_tokens"] = max(metric["max_estimated_tokens"], manager.estimate_messages_tokens(retained))
+    total = Counter(probe["kind"] for probe in probes)
+    return {name: {"probes": dict(total),
+                   "current_witness_hits": {kind: metric[f"current_{kind}"] for kind in total},
+                   "historical_witness_hits": metric["historical_witness_hits"], "stale_only_hits": metric["stale_only_hits"],
+                   "max_estimated_tokens": metric["max_estimated_tokens"],
+                   **({"memory_retrieval_p95_ms": pct(latencies, 0.95)} if name != "summary_only" else {})}
+            for name, metric in metrics.items()}
+
+
+def bench_natural_memory(out):
+    from app.runtime.conversation_archive import update_intelligence_state
+
+    specimens = [
+        ('en', 'The shift entrance is Birch Door.', 'The shift entrance moved from Birch Door to Ash Door.', 'Ash Door'),
+        ('ko', '배송 장소는 동쪽 창고입니다.', '배송 장소는 동쪽 창고에서 서쪽 창고로 변경했습니다.', '서쪽 창고'),
+    ]
+    configurations = []
+    env_key = 'AGCORE_NATURAL_MEMORY_ENABLED'
+    original = os.environ.get(env_key)
+    try:
+        for flag in ('false', 'true'):
+            os.environ[env_key] = flag
+            projection = []
+            for language, initial, revision, expected in specimens:
+                first = {'role':'user','message_id':'first','server_seq':1,'content':initial}
+                changed = {'role':'user','message_id':'changed','server_seq':2,'content':revision}
+                previous = update_intelligence_state([], [first])
+                timings = []
+                for _ in range(40):
+                    started = time.perf_counter()
+                    records = update_intelligence_state(previous, [changed])
+                    timings.append((time.perf_counter() - started) * 1000)
+                current = [item for item in records if item['status'] == 'active']
+                projection.append({'language':language,'correct_revision':len(current) == 1 and expected in current[0]['value'],
+                                   'superseded':sum(item['status'] == 'superseded' for item in records),
+                                   'p50_ms':pct(timings, .5),'p95_ms':pct(timings, .95),'samples':len(timings)})
+            configurations.append({'natural_memory_enabled':flag == 'true','projection':projection})
+    finally:
+        if original is None:
+            os.environ.pop(env_key, None)
+        else:
+            os.environ[env_key] = original
+    out['natural_memory'] = {'dataset':'r34-explicit-transitions-en-ko-v1','rows':configurations,'extra_model_calls':0}
+
+
 def main():
+    # Never let a standalone desktop benchmark initialize server-default state paths.
+    runtime_state = tempfile.TemporaryDirectory(prefix='r34-benchmark-runtime-')
+    os.environ.setdefault('AGCORE_STATE_DIR', runtime_state.name)
+    os.environ.setdefault('AGCORE_RUNTIME_CONFIG_PATH', str(Path(runtime_state.name) / 'runtime_config.json'))
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", required=True)
     parser.add_argument("--max-chunks", type=int, default=100_000)
@@ -283,10 +440,14 @@ def main():
     out = {"platform": {"system": platform.system(), "machine": platform.machine(), "python": platform.python_version()},
            "started_at": time.time()}
     only = set(args.only.split(","))
+    if "natural-memory" in only:
+        bench_natural_memory(out)
     if "context" in only:
         bench_context([50, 100, 200, 500], out)
     if "memory" in only:
         bench_memory([s for s in (100, 1_000, 10_000) if s <= args.max_memory], out)
+    if "longhorizon" in only:
+        bench_longhorizon(out)
     if "rag" in only:
         out["rag"] = []
         for corpus in args.corpus.split(","):

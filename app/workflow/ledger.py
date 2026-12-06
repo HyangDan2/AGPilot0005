@@ -326,6 +326,26 @@ class ExecutionLedger:
             self._write_row(key, record)
             return record
 
+    def confirm_uncertain_retry(
+        self, run_id: str, step_id: str, *, scope_key: str, expected_attempt: Optional[int],
+    ) -> bool:
+        """Record a human-confirmed retry without overwriting a newer or completed attempt."""
+        key = self._key(run_id, step_id, f"{run_id}:{step_id}", scope_key)
+        confirmed = "retry_confirmed_by_operator"
+        with self._transaction():
+            record = self._read_row(key)
+            if record is None or (expected_attempt is not None and record.attempt != expected_attempt):
+                return False
+            if record.status == "failed" and record.error == confirmed:
+                # The first process may have stopped before the checkpoint advanced.
+                return True
+            if record.status != "uncertain":
+                return False
+            self._write_row(key, record.model_copy(update={
+                "status": "failed", "error": confirmed, "updated_at": _utcnow(),
+            }))
+            return True
+
     def mark_uncertain(self, run_id: str, step_id: str, error: str, *,
                        idempotency_key: Optional[str] = None, scope_key: str = "-") -> Optional[StepLedgerRecord]:
         key = self._key(run_id, step_id, idempotency_key or f"{run_id}:{step_id}", scope_key)

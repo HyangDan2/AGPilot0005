@@ -1270,8 +1270,15 @@ class WorkspaceManager:
         overwrite: bool,
         expected_revision: Optional[int],
         mime_type: Optional[str],
+        expected_file_id: Optional[str] = None,
+        expected_content_hash: Optional[str] = None,
     ) -> FileIdentity:
         existing = self.store.find_file_by_name(workspace_id, parent_id, clean)
+        if expected_file_id is not None and (
+            existing is None or existing['file_id'] != expected_file_id
+            or existing.get('content_hash') != expected_content_hash
+        ):
+            raise WorkspaceFailure(WorkspaceErrorCode.CONTENT_CONFLICT, reason='canonical_identity_changed')
         if existing is not None and existing["kind"] == FileKind.FOLDER.value:
             raise WorkspaceFailure(WorkspaceErrorCode.FILE_EXISTS, name=clean)
         if existing is not None and not overwrite:
@@ -1311,7 +1318,7 @@ class WorkspaceManager:
         limit = min(self.settings.max_file_bytes, allowance)
         try:
             size, content_hash = self.storage.write_stream(
-                tenant, workspace_id, file_id, revision, chunks, max_bytes=limit
+                tenant, workspace_id, file_id, revision, chunks, max_bytes=limit, create_only=True,
             )
         except StorageError as exc:
             if exc.code == "file_too_large":
@@ -1380,16 +1387,8 @@ class WorkspaceManager:
                 raise
             self._emit(workspace_id, file_id, "file.created", revision)
         else:
-            self._add_revision_or_conflict(
-                workspace_id, file_id, revision_record, expected_revision=expected_revision
-            )
-            # A new revision invalidates the running index job before any worker can write.
-            self.store.cancel_jobs_for_file(file_id, stamp, reason="file_changed")
-            self.store.delete_chunks(file_id)
-            self.store.update_file(
-                workspace_id,
-                file_id,
-                {
+            try:
+                self.store.add_revision(revision_record, replaces=existing, file_fields={
                     "name": clean,
                     "mime_type": resolved_mime,
                     "size_bytes": size,
@@ -1399,8 +1398,13 @@ class WorkspaceManager:
                     "index_error": None,
                     "index_updated_at": stamp,
                     "updated_at": stamp,
-                },
-            )
+                })
+            except sqlite3.IntegrityError as exc:
+                self.storage.delete_blob(tenant, workspace_id, file_id, revision)
+                raise WorkspaceFailure(WorkspaceErrorCode.REVISION_CONFLICT, expected_revision=expected_revision,
+                                       reason='concurrent_write') from exc
+            self.store.cancel_jobs_for_file(file_id, stamp, reason="file_changed")
+            self.store.delete_chunks(file_id)
             self._emit(workspace_id, file_id, "file.updated", revision)
         self._prune_revisions(tenant, workspace_id, file_id)
         self._notify_file(workspace_id, file_id)
@@ -1445,6 +1449,23 @@ class WorkspaceManager:
             if origin != ContentOrigin.EXTERNAL.value:
                 self.storage.delete_blob(tenant_id, workspace_id, file_id, int(row["revision"]))
             self.store.delete_revision(file_id, int(row["revision"]))
+
+    def commit_verified_bytes(self, workspace_id: str, file_id: str, scope: ScopeView, data: bytes,
+                              *, expected_revision: int, expected_hash: str, expected_path: str) -> FileIdentity:
+        workspace = self._workspace_record(workspace_id, scope)
+        self._require_writable(workspace)
+        if self._is_folder_backed(workspace) or workspace.get('storage_provider') == 'local_browser':
+            raise WorkspaceFailure(WorkspaceErrorCode.CONTENT_CONFLICT, reason='atomic_verified_commit_unavailable')
+        with self.sync_service.workspace_lock(workspace_id):
+            record = self._file_record(workspace_id, file_id, scope)
+            identity = self.get_file_metadata(workspace_id, file_id, scope)
+            if (identity.relative_path or identity.path or '').lstrip('/') != expected_path:
+                raise WorkspaceFailure(WorkspaceErrorCode.CONTENT_CONFLICT, reason='canonical_path_changed')
+            return self._upload_file_locked(
+                workspace_id, workspace, scope, record['name'], [data], parent_id=record['parent_id'],
+                overwrite=True, expected_revision=expected_revision, mime_type=record['mime_type'],
+                expected_file_id=file_id, expected_content_hash=expected_hash,
+            )
 
     # Alias used by the provider interface.
     def create_file(
@@ -1583,6 +1604,10 @@ class WorkspaceManager:
         return self.storage.iter_content(tenant, workspace_id, file_id, target)
 
     def rename_file(self, workspace_id: str, file_id: str, scope: ScopeView, new_name: str, expected_revision: Optional[int] = None) -> FileIdentity:
+        with self.sync_service.workspace_lock(workspace_id):
+            return self._rename_file_locked(workspace_id, file_id, scope, new_name, expected_revision)
+
+    def _rename_file_locked(self, workspace_id, file_id, scope, new_name, expected_revision) -> FileIdentity:
         workspace = self._workspace_record(workspace_id, scope)
         self._require_writable(workspace)
         record = self._file_record(workspace_id, file_id, scope)
@@ -1608,6 +1633,10 @@ class WorkspaceManager:
         return self.get_file_metadata(workspace_id, file_id, scope)
 
     def move_file(self, workspace_id: str, file_id: str, scope: ScopeView, parent_id: Optional[str], expected_revision: Optional[int] = None) -> FileIdentity:
+        with self.sync_service.workspace_lock(workspace_id):
+            return self._move_file_locked(workspace_id, file_id, scope, parent_id, expected_revision)
+
+    def _move_file_locked(self, workspace_id, file_id, scope, parent_id, expected_revision) -> FileIdentity:
         workspace = self._workspace_record(workspace_id, scope)
         self._require_writable(workspace)
         record = self._file_record(workspace_id, file_id, scope)
@@ -1739,8 +1768,11 @@ class WorkspaceManager:
     def write_file(
         self, workspace_id: str, scope: ScopeView, request: WorkspaceWriteRequest
     ) -> WorkspaceWriteResult:
-        """Canvas / Coding Agent common write: one call, every provider (§A1.5).""" 
+        """Canvas / Coding Agent common write: one call, every provider (§A1.5)."""
+        with self.sync_service.workspace_lock(workspace_id):
+            return self._write_file_locked(workspace_id, scope, request)
 
+    def _write_file_locked(self, workspace_id: str, scope: ScopeView, request: WorkspaceWriteRequest) -> WorkspaceWriteResult:
         workspace = self._workspace_record(workspace_id, scope)
         self._require_writable(workspace)
         try:

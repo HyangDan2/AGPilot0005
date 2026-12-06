@@ -362,7 +362,19 @@ class GatewayEmbeddingProvider:
         vectors = _vectors_from_payload(payload)
         if len(vectors) != len(texts):
             raise EmbeddingUnavailable("gateway_count_mismatch")
-        dimensions = payload.get("dimensions")
+        identity = payload.get("embedding_identity")
+        if isinstance(identity, dict):
+            fp = identity.get("fingerprint")
+            prev = getattr(self, "embedding_identity", None)
+            if isinstance(prev, dict) and prev.get("fingerprint") and fp and prev.get("fingerprint") != fp:
+                raise EmbeddingUnavailable("embedding_identity_mismatch")
+            self.embedding_identity = dict(identity)
+            if isinstance(identity.get("dimensions"), int) and identity["dimensions"] > 0:
+                dimensions = identity["dimensions"]
+            else:
+                dimensions = payload.get("dimensions")
+        else:
+            dimensions = payload.get("dimensions")
         return vectors, dimensions if isinstance(dimensions, int) and dimensions > 0 else (
             len(vectors[0]) if vectors else None
         )

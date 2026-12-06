@@ -1,6 +1,6 @@
 """AI Gateway message schemas and Tool Calling representations."""
 from typing import Any, Dict, List, Literal, Optional, Union
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 class FunctionCall(BaseModel):
     name: str
@@ -13,6 +13,7 @@ class ToolCall(BaseModel):
     extra_content: Optional[Dict[str, Any]] = None
 
 class GatewayMessage(BaseModel):
+    _conversation_state_records: Optional[List[Dict[str, Any]]] = PrivateAttr(default=None)
     role: Literal["system", "user", "assistant", "tool"]
     content: Optional[str] = None
     name: Optional[str] = None

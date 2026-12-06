@@ -1,0 +1,12 @@
+flowchart LR
+  FE["HDAI-FE-01 · HD2AI"] -->|Request / SSE| CORE["HDAI-CORE-01 · AGCore"]
+  CORE -->|Scoped call / result| TOOLS["HDAI-TOOLS-01 · AGTools"]
+  CORE -->|Gateway inference| GW["HDAI-MODEL-01 · AI Gateway"]
+  CORE -->|Authorized desktop BYOK| ADP["HDAI-MODEL-02 · Provider Adapter"]
+  GW -->|Desktop configured route| ADP
+  GW -->|Configured provider route| REMOTE["Remote Model Provider"]
+  ADP -->|Configured endpoint| REMOTE
+  CORE -->|Embedding / configured local endpoints| LOCAL["Local Model Provider"]
+  CORE -->|Granted capability| MCP["External MCP"]
+  CORE -. sanitized offline evidence .-> HUB["HDAI-RESEARCH-01 · Research-Hub"]
+  HUB -. architecture and qualification review .-> PO["PO Review"]

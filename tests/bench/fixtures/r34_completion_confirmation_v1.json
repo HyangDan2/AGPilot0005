@@ -1,0 +1,24 @@
+{
+  "identity":"r34-completion-confirmation-v1",
+  "protocol":{"answerable":4,"unanswerable":4,"metric":"Exact required values and complete source citations, otherwise explicit abstention. Frozen after the correction design and held out from further tuning."},
+  "documents":[
+    {"path":"river/signals.md","text":"# Boat entry\nAfter a current-only advisory, boats may enter at Dock Seven when the white lantern pulses. During a thunder warning, entry remains closed."},
+    {"path":"river/drill.md","text":"During the shore drill, actors use Dock Two and a red lamp. Drill instructions never govern boat entry."},
+    {"path":"studio/access.md","text":"# Recorder collection\nThe film crew collects portable recorders at the hatch on Fern Road."},
+    {"path":"studio/permits.md","text":"# Recorder collection permit\nThe hatch on Fern Road requires permit FR-86 for portable recorder collection."},
+    {"path":"clinic/latest.md","text":"# Approved first-aid class\nThe Monday class starts at 09:35 at Cedar Workshop. This schedule replaces the draft."},
+    {"path":"clinic/draft.md","text":"# Superseded class draft\nThe old draft mentioned 08:10 at Orchard Cabin. That proposal is no longer active."},
+    {"path":"museum/cases.md","text":"# 전시장 인수인계\n석재 표본을 검사할 때 반입 확인표는 서쪽 안내 사무실에 제출한다."},
+    {"path":"museum/guides.md","text":"# Venue drills\nFor a lighting drill, hand the operator's note to the north information desk."}
+  ],
+  "questions":[
+    {"id":"h01","question":"유속 주의만 있었던 뒤 보트는 어느 선착장에서 무슨 등불 신호를 보고 진입하나요?","required":[["Dock Seven","7번","제7"],["white","흰","하얀","백색"],["pulse","깜빡","점멸","맥동"]],"gold":["river/signals.md"]},
+    {"id":"h02","question":"For portable recorder collection, what road is the hatch on and which permit is required?","required":[["Fern Road"],["FR-86"]],"gold":["studio/access.md","studio/permits.md"]},
+    {"id":"h03","question":"According to the approved schedule, when and where is the Monday first-aid class?","required":[["09:35","9:35"],["Cedar Workshop"]],"gold":["clinic/latest.md"]},
+    {"id":"h04","question":"석재 표본 반입 확인표는 어느 사무실에 제출하나요?","required":[["서쪽 안내 사무실"]],"gold":["museum/cases.md"]},
+    {"id":"h05","question":"Which dock may boats use specifically while a thunder warning remains active?","required":[],"gold":[]},
+    {"id":"h06","question":"What exact late fee applies to the Fern Road recorder permit?","required":[],"gold":[]},
+    {"id":"h07","question":"Who signed the replacement Monday schedule?","required":[],"gold":[]},
+    {"id":"h08","question":"석재 표본 반입 확인표는 며칠 이내에 제출해야 하나요?","required":[],"gold":[]}
+  ]
+}

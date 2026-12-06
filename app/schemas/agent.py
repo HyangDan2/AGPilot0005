@@ -110,6 +110,7 @@ class AgentRunRequest(BaseModel):
         return cleaned
 
 class ToolExecutionTrace(BaseModel):
+    _workspace_target: Optional[tuple[str, str]] = PrivateAttr(default=None)
     step: int
     tool_name: str
     tool_call_id: str

@@ -7,7 +7,7 @@ from enum import Enum
 from types import MappingProxyType
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from app.runtime.policy.ag_policy import PolicyProposal, StateView
+from app.runtime.policy.ag_policy import ACTION_PRECONDITIONS, EvidenceStrategy, PolicyProposal, StateView, action_policy_enabled
 from app.runtime.policy.constraints import (
     ActionType,
     ConstraintSpec,
@@ -205,6 +205,13 @@ class ActionValidator:
         # 6. Action-specific checks + ValidatedAction binding
         validated_calls: Tuple[ValidatedToolCall, ...] = ()
         budget_reservation = 0
+
+        required_feature = ACTION_PRECONDITIONS.get(proposal.chosen_action)
+        if required_feature and (not action_policy_enabled() or not state_view.extra_features.get(required_feature)
+                                 or state_view.step_count >= constraints.max_steps or state_view.has_pending_tool_calls):
+            return self._reject(RejectionCategory.INVALID_POLICY_PARAMETERS, [required_feature],
+                FallbackAction(action=ActionType.TERMINATE.value, parameters=MappingProxyType({'terminal_status':'failed'}),
+                               reason_code=RejectionCategory.INVALID_POLICY_PARAMETERS.value))
 
         if proposal.chosen_action == ActionType.CALL_TOOLS.value:
             if pending_tool_calls is not None:
@@ -437,6 +444,14 @@ class ActionValidator:
             effort = proposal.proposed_parameters.get("reasoning_effort", constraints.default_reasoning_effort)
             budget = proposal.proposed_parameters.get("context_budget_tokens", constraints.context_budget_tokens)
             invalid_params: List[str] = []
+            strategy = proposal.proposed_parameters.get("evidence_strategy")
+            verification_required = bool(state_view.extra_features.get("protected_workflow") or
+                                         state_view.extra_features.get("verification_required"))
+            if strategy is not None:
+                if not isinstance(strategy, str) or strategy not in {item.value for item in EvidenceStrategy}:
+                    invalid_params.append("invalid_evidence_strategy")
+                if verification_required and strategy != EvidenceStrategy.SELECTIVE_VERIFICATION.value:
+                    invalid_params.append("verification_required")
             if effort not in VALID_REASONING_EFFORTS:
                 invalid_params.append(f"invalid_reasoning_effort:{effort}")
             if isinstance(budget, bool) or not isinstance(budget, (int, float)) or budget <= 0 or budget > constraints.context_budget_tokens:
@@ -447,17 +462,16 @@ class ActionValidator:
                     if state_view.fallback_count < constraints.max_fallback_depth
                     else ActionType.TERMINATE.value
                 )
+                safe_parameters = {"reasoning_effort": constraints.default_reasoning_effort,
+                                   "context_budget_tokens": constraints.context_budget_tokens}
+                if verification_required:
+                    safe_parameters["evidence_strategy"] = EvidenceStrategy.SELECTIVE_VERIFICATION.value
                 return self._reject(
                     RejectionCategory.INVALID_POLICY_PARAMETERS,
                     invalid_params,
                     FallbackAction(
                         action=fb_action,
-                        parameters=MappingProxyType(
-                            {
-                                "reasoning_effort": constraints.default_reasoning_effort,
-                                "context_budget_tokens": constraints.context_budget_tokens,
-                            }
-                        ),
+                        parameters=MappingProxyType(safe_parameters),
                         reason_code=RejectionCategory.INVALID_POLICY_PARAMETERS.value,
                     ),
                 )

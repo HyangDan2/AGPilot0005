@@ -39,10 +39,9 @@ from typing import (
     Optional,
     Sequence,
     Tuple,
-    TypedDict,
 )
 
-from langgraph.graph import END, START, StateGraph
+from app.runtime.langgraph_r1 import R1GraphState
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.workflow.authorization import (
@@ -88,6 +87,7 @@ from app.workflow.planner import (
     PlannerError,
     PlannerRequest,
     resolve_bindings,
+    validate_plan_bindings,
 )
 from app.workflow.safety import (
     ApprovalAuthority,
@@ -290,104 +290,11 @@ class WorkflowRunResult(BaseModel):
 # --------------------------------------------------------------------------------------
 # Graph state
 # --------------------------------------------------------------------------------------
-class WorkflowGraphState(TypedDict, total=False):
-    run_id: str
-    entry: str
-    stage: str
-    status: str
-    route: str
-    reason: str
-    plan_id: Optional[str]
-
-
-async def _node_context_resolve(state, config):  # noqa: ANN001 - langgraph node signature
-    return await config["configurable"]["run_ctx"].context_resolve(state)
-
-
-async def _node_rules_resolve(state, config):  # noqa: ANN001
-    return await config["configurable"]["run_ctx"].rules_resolve(state)
-
-
-async def _node_capability_discover(state, config):  # noqa: ANN001
-    return await config["configurable"]["run_ctx"].capability_discover(state)
-
-
-async def _node_plan(state, config):  # noqa: ANN001
-    return await config["configurable"]["run_ctx"].plan_node(state)
-
-
-async def _node_execute_dag(state, config):  # noqa: ANN001
-    return await config["configurable"]["run_ctx"].execute_dag(state)
-
-
-async def _node_validate_hooks(state, config):  # noqa: ANN001
-    return await config["configurable"]["run_ctx"].validate_hooks(state)
-
-
-async def _node_store_artifacts(state, config):  # noqa: ANN001
-    return await config["configurable"]["run_ctx"].store_artifacts(state)
-
-
-async def _node_report(state, config):  # noqa: ANN001
-    return await config["configurable"]["run_ctx"].report(state)
-
-
-def _route_entry(state: WorkflowGraphState) -> str:
-    entry = state.get("entry") or "context_resolve"
-    return entry if entry in ("context_resolve", "execute_dag", "report") else "context_resolve"
-
-
-def _route_after_rules(state: WorkflowGraphState) -> str:
-    return "report" if state.get("status") == "failed" else "capability_discover"
-
-
-def _route_after_plan(state: WorkflowGraphState) -> str:
-    return "report" if state.get("status") == "failed" else "execute_dag"
-
-
-def _route_after_execute(state: WorkflowGraphState) -> str:
-    return "validate_hooks" if state.get("status") == "completed" else "report"
-
-
-_COMPILED_GRAPH: Optional[Any] = None
-
-
 def get_compiled_workflow_graph() -> Any:
-    """Compile the R3 workflow graph once per process (R1 convention: compile once)."""
-    global _COMPILED_GRAPH
-    if _COMPILED_GRAPH is not None:
-        return _COMPILED_GRAPH
-    builder = StateGraph(WorkflowGraphState)
-    builder.add_node("context_resolve", _node_context_resolve)
-    builder.add_node("rules_resolve", _node_rules_resolve)
-    builder.add_node("capability_discover", _node_capability_discover)
-    builder.add_node("plan", _node_plan)
-    builder.add_node("execute_dag", _node_execute_dag)
-    builder.add_node("validate_hooks", _node_validate_hooks)
-    builder.add_node("store_artifacts", _node_store_artifacts)
-    builder.add_node("report", _node_report)
-    builder.add_conditional_edges(
-        START, _route_entry,
-        {"context_resolve": "context_resolve", "execute_dag": "execute_dag", "report": "report"},
-    )
-    builder.add_edge("context_resolve", "rules_resolve")
-    builder.add_conditional_edges(
-        "rules_resolve", _route_after_rules,
-        {"capability_discover": "capability_discover", "report": "report"},
-    )
-    builder.add_edge("capability_discover", "plan")
-    builder.add_conditional_edges(
-        "plan", _route_after_plan, {"execute_dag": "execute_dag", "report": "report"},
-    )
-    builder.add_conditional_edges(
-        "execute_dag", _route_after_execute,
-        {"validate_hooks": "validate_hooks", "report": "report"},
-    )
-    builder.add_edge("validate_hooks", "store_artifacts")
-    builder.add_edge("store_artifacts", "report")
-    builder.add_edge("report", END)
-    _COMPILED_GRAPH = builder.compile()
-    return _COMPILED_GRAPH
+    """Compatibility accessor for the common compiled R1 graph."""
+    from app.runtime.langgraph_r1 import _get_compiled_graph
+
+    return _get_compiled_graph()
 
 
 def _coerce(raw: str) -> Any:
@@ -426,7 +333,6 @@ class _RunContext:
         completed_steps: Optional[Sequence[str]] = None,
         outputs: Optional[Mapping[str, Any]] = None,
         replans: int = 0,
-        granted_approvals: Optional[Mapping[str, bool]] = None,
         trajectory: Optional[WorkflowTrajectory] = None,
         emit: Optional[Callable[[Dict[str, Any]], Any]] = None,
         entry: str = "context_resolve",
@@ -437,11 +343,13 @@ class _RunContext:
         self.context = context
         self.plan = plan
         self.entry = entry
+        self.resume_checkpoint: Optional[WorkflowCheckpoint] = None
+        self.resume_approval: Optional[ApprovalToken | Mapping[str, Any]] = None
         self.completed_steps: List[str] = list(completed_steps or ())
         self.skipped_steps: List[str] = []
         self.outputs: Dict[str, Any] = dict(outputs or {})
         self.replans = int(replans)
-        self.granted_approvals: Dict[str, bool] = dict(granted_approvals or {})
+        self.granted_approvals: Dict[str, str] = {}
         self.trajectory = trajectory or WorkflowTrajectory(run_id=run_id)
         self.emit = emit
         self.status = "running"
@@ -504,10 +412,8 @@ class _RunContext:
     def partial_state(self) -> Dict[str, Any]:
         """The one partial/evidence projection every surface serialises (FIX-05).
 
-        ``partial`` is true exactly when a run that declared sources finished without
-        covering all of them; the report, the SSE terminal frame, the REST snapshot and the
-        checkpoint all read this method, so they cannot drift apart.  Nothing is invented:
-        with no declaration the coverage is empty and ``partial`` is false.
+        This projects source coverage and an explicitly empty retrieval into the
+        existing partial-result contract without changing checkpoint status values.
         """
         coverage = dict(self.trajectory.metadata.get("evidence_coverage") or {})
         declared = [dict(item) for item in (self.trajectory.metadata.get("declared_sources") or [])
@@ -521,9 +427,13 @@ class _RunContext:
             # complete nor partial, and must not be reported as one.
             and str(self.status) in ("completed", "partial")
         )
+        no_results = self.status == "completed" and self.trajectory.metadata.get("result_outcome") == "no_results"
+        reasons = dict(coverage.get("reasons") or {}) if incomplete else {}
+        if no_results:
+            reasons["search"] = "no_results"
         return {
-            "partial": incomplete,
-            "partial_reasons": dict(coverage.get("reasons") or {}) if incomplete else {},
+            "partial": incomplete or no_results,
+            "partial_reasons": reasons,
             "missing_references": list(coverage.get("missing_references") or []) if incomplete else [],
             "evidence_coverage": coverage,
             "sources": declared,
@@ -574,7 +484,9 @@ class _RunContext:
                 "route": self.route,
                 "reason": self.reason,
                 "capabilities": list(self.request.capabilities),
+                "skipped_steps": list(self.skipped_steps),
                 "pending_approval": self.trajectory.metadata.get("pending_approval"),
+                "result_outcome": self.trajectory.metadata.get("result_outcome"),
                 "recovery": self.recovery or self.trajectory.metadata.get("recovery"),
                 # FIX-05: the evidence/partial projection is durable with the checkpoint,
                 # so a restore (or another process reading the row) sees the same state as
@@ -641,7 +553,7 @@ class _RunContext:
         return result
 
     # -- phase 1: context -------------------------------------------------------------
-    async def context_resolve(self, state: WorkflowGraphState) -> WorkflowGraphState:
+    async def context_resolve(self, state: R1GraphState) -> R1GraphState:
         await self.emit_event(
             "workflow.started",
             {"query": self.request.query, "execution_mode": self.request.execution_mode, "entry": self.entry},
@@ -675,7 +587,7 @@ class _RunContext:
         return {"stage": "context_resolve", "status": self.status, "run_id": self.run_id}
 
     # -- phase 2: rules ---------------------------------------------------------------
-    async def rules_resolve(self, state: WorkflowGraphState) -> WorkflowGraphState:
+    async def rules_resolve(self, state: R1GraphState) -> R1GraphState:
         try:
             engine = self.runtime.build_rules_engine(self.request)
             resolution = engine.resolve()
@@ -691,7 +603,7 @@ class _RunContext:
         return {"stage": "rules_resolve"}
 
     # -- phase 3: capabilities & skills -----------------------------------------------
-    async def capability_discover(self, state: WorkflowGraphState) -> WorkflowGraphState:
+    async def capability_discover(self, state: R1GraphState) -> R1GraphState:
         available = [str(item) for item in self.request.capabilities]
         discovered: List[str] = list(available)
         if self.office is not None:
@@ -708,7 +620,7 @@ class _RunContext:
         return {"stage": "capability_discover"}
 
     # -- phase 4: plan ----------------------------------------------------------------
-    async def plan_node(self, state: WorkflowGraphState) -> WorkflowGraphState:
+    async def plan_node(self, state: R1GraphState) -> R1GraphState:
         await self.dispatch_hook(
             HookEvent.BEFORE_PLANNING, {"run_id": self.run_id, "query": self.request.query},
             fail_open_on_error=True,
@@ -743,6 +655,10 @@ class _RunContext:
         # to an explicit plan_steps body, before any step can run.
         try:
             await self._authorize_plan(self.plan)
+        except BindingResolutionError as exc:
+            return await self._fail_phase('binding_preflight', exc.code, str(exc))
+        except PlannerError as exc:
+            return await self._fail_phase('binding_preflight', exc.code, str(exc))
         except AuthorizationError as exc:
             return await self._fail_phase("authorization", exc.code, str(exc))
         except RuleViolation as exc:
@@ -784,9 +700,10 @@ class _RunContext:
         if self.skills is None:
             return
         held = [str(item) for item in self.request.capabilities]
+        resolved = set(self.completed_steps) | set(self.skipped_steps)
         for step in plan.steps:
             name = step.skill_name
-            if not name:
+            if not name or name in self.skill_grants or step.step_id in resolved:
                 continue
             try:
                 grant = self.skills.authorize_execution(name, held)
@@ -804,73 +721,58 @@ class _RunContext:
                 )
             )
 
+    async def admit_resume(self, state: R1GraphState) -> R1GraphState:
+        checkpoint = self.resume_checkpoint
+        approval = self.resume_approval
+        self.resume_checkpoint = None
+        self.resume_approval = None
+        assert checkpoint is not None and self.plan is not None
+
+        rules = await self.rules_resolve(state)
+        if rules.get("status") == "failed":
+            return rules
+        try:
+            await self._bind_skills(self.plan)
+        except PlannerError as exc:
+            return await self._fail_phase("authorization", exc.code, str(exc))
+        if checkpoint.pending_approval_id:
+            pending = (checkpoint.metadata or {}).get("pending_approval") or {}
+            step_id = pending.get("step_id") or self.runtime._pending_step_id(checkpoint, self.plan)
+            step = self.plan.step_map().get(step_id)
+            if step is None:
+                raise ApprovalError("approval_binding_mismatch", "missing_pending_step")
+            expected = ApprovalBinding(
+                run_id=self.run_id, step_id=step_id, capability=step.capability,
+                target=pending.get("target"), args_hash=pending.get("args_hash"),
+            )
+            record = self.approvals.verify_user_approval(self.context, approval, expected=expected, consume=False)
+            if record.approval_id != checkpoint.pending_approval_id:
+                raise ApprovalError("approval_mismatch", "token_does_not_match_pending_approval")
+            try:
+                params = self._resolve_params(step)
+            except BindingResolutionError as exc:
+                raise ApprovalError("approval_binding_mismatch", exc.code) from exc
+            args_hash = approval_args_hash(params)
+            if expected.args_hash != args_hash:
+                raise ApprovalError("approval_binding_mismatch", "resolved_arguments_changed")
+            self.approvals.verify_user_approval(self.context, approval, expected=expected)
+            self.granted_approvals[step_id] = args_hash
+
+        self.pending_approval_id = None
+        self.trajectory.metadata.pop("pending_approval", None)
+        await self.save_checkpoint(status="running")
+        return self.dag_result(self.status)
+
     # -- phase 5: DAG execution -------------------------------------------------------
-    async def execute_dag(self, state: WorkflowGraphState) -> WorkflowGraphState:
-        if self.status == "direct_chat":
-            return {"stage": "execute_dag", "status": "direct_chat"}
-        if self.plan is None:
-            return await self._fail_phase("planner", "missing_plan", "no plan to execute")
-        self.status = await self._run_dag()
-        if self.status == "failed" and self.error is None:
-            self.error = {"code": "workflow_failed", "message": "workflow failed"}
+    def dag_result(self, status: str) -> R1GraphState:
+        self.status = status
         return {
             "stage": "execute_dag",
-            "status": self.status,
+            "status": status,
             "plan_id": self.plan.plan_id if self.plan else None,
+            "workflow_completed_steps": list(self.completed_steps),
+            "workflow_skipped_steps": list(self.skipped_steps),
         }
-
-    async def _run_dag(self) -> str:
-        while True:
-            if self.runtime.is_cancelled(self.run_id):
-                return await self._cancel_run()
-            assert self.plan is not None
-            pending = [
-                step for step in self.plan.steps
-                if step.step_id not in self.completed_steps and step.step_id not in self.skipped_steps
-            ]
-            if not pending:
-                return "completed"
-            ready = [
-                step for step in pending
-                if all(dep in self.completed_steps or dep in self.skipped_steps for dep in step.depends_on)
-            ]
-            if not ready:
-                for step in pending:
-                    self._mark_skipped(step, "dependency_unavailable")
-                await self.save_checkpoint()
-                return "completed"
-
-            parallel = [step for step in ready if step.parallel_group]
-            sequential = [step for step in ready if not step.parallel_group]
-            if parallel:
-                outcome = await self._run_parallel(parallel)
-                if outcome in ("awaiting_approval", "failed", "cancelled", "recovery_required"):
-                    return outcome
-                if outcome == "replanned":
-                    continue
-            for step in sequential:
-                outcome = await self.run_step(step)
-                if outcome in ("awaiting_approval", "failed", "cancelled", "recovery_required"):
-                    return outcome
-                if outcome == "replanned":
-                    break
-
-    async def _run_parallel(self, steps: Sequence[PlanStep]) -> str:
-        groups: Dict[str, List[PlanStep]] = {}
-        for step in steps:
-            groups.setdefault(str(step.parallel_group), []).append(step)
-        for members in groups.values():
-            results = await asyncio.gather(*(self.run_step(step) for step in members), return_exceptions=True)
-            for step, result in zip(members, results):
-                if isinstance(result, BaseException):
-                    failure = await self._register_failure(
-                        step, code="parallel_step_crashed", message=f"{type(result).__name__}: {result}",
-                        cause_type=type(result).__name__, attempts=1, source="runtime",
-                    )
-                    return await self._finalize_failure(step, failure)
-                if result in ("awaiting_approval", "failed", "cancelled", "replanned", "recovery_required"):
-                    return str(result)
-        return "completed"
 
     def _mark_skipped(self, step: PlanStep, reason: str) -> None:
         if step.step_id in self.skipped_steps:
@@ -883,264 +785,7 @@ class _RunContext:
             )
         )
 
-    async def run_step(self, step: PlanStep) -> str:
-        if self.runtime.is_cancelled(self.run_id):
-            return await self._cancel_run()
-        if step.step_id in self.completed_steps:
-            self.trajectory.add_step(
-                StepRecord(step_id=step.step_id, name=step.name, capability=step.capability,
-                           status="replayed", output_key=step.key)
-            )
-            return "replayed"
-
-        if step.condition and not self._condition_holds(step.condition):
-            self._mark_skipped(step, "condition_false")
-            return "skipped"
-
-        idempotency_key = f"{self.run_id}:{step.step_id}"
-        try:
-            ledger_record = self.ledger.lookup(step.step_id, idempotency_key, context=self.context)
-        except IdempotencyConflict:
-            ledger_record = None
-        if ledger_record is not None and ledger_record.status == "completed":
-            self.outputs[step.key] = ledger_record.result
-            if step.step_id not in self.completed_steps:
-                self.completed_steps.append(step.step_id)
-            self.trajectory.add_step(
-                StepRecord(step_id=step.step_id, name=step.name, capability=step.capability,
-                           status="replayed", output_key=step.key)
-            )
-            return "replayed"
-
-        try:
-            params = self._resolve_params(step)
-        except BindingResolutionError as exc:
-            failure = await self._register_failure(
-                step, code=exc.code, message=str(exc), cause_type=type(exc).__name__,
-                attempts=1, source="planner",
-            )
-            return await self._finalize_failure(step, failure)
-
-        # FIX-01: settle what actually runs (capability -> tool) before the approval gate,
-        # the ledger claim or the budget check, so every one of them uses the real tool.
-        try:
-            authorization = await self._authorize_step(step)
-        except (AuthorizationError, RuleViolation) as exc:
-            failure = await self._register_failure(
-                step, code=exc.code, message=str(exc), cause_type=type(exc).__name__,
-                attempts=0, source="authorization",
-            )
-            return await self._finalize_failure(step, failure)
-
-        # The approval gate binds the token to the exact step *and* its resolved arguments
-        # (FIX-06), so the parameters must be settled before the pause.
-        if authorization.approval_required and not self.granted_approvals.get(step.step_id):
-            return await self._pause_for_approval(step, params)
-
-        try:
-            self.budget.guard_step()
-        except BudgetExceeded as exc:
-            failure = await self._register_failure(
-                step, code=exc.code, message=str(exc), cause_type=type(exc).__name__,
-                attempts=0, source="budget",
-            )
-            return await self._finalize_failure(step, failure)
-
-        # FIX-02: side effects are claimed in the durable ledger *before* they run, so a
-        # retry, a resume or a second worker can never repeat them.
-        side_effect = authorization.side_effect
-        ledger_claimed = False
-        if side_effect in SIDE_EFFECT_STEPS:
-            claim = self.runtime.execution_ledger.claim(
-                self.run_id, step.step_id,
-                idempotency_key=idempotency_key, scope_key=self.context.scope_hash(),
-                side_effect=side_effect, attempt=1,
-            )
-            if not claim.granted:
-                if claim.status == "replay":
-                    self.outputs[step.key] = claim.replay_result
-                    if step.step_id not in self.completed_steps:
-                        self.completed_steps.append(step.step_id)
-                    self.trajectory.add_step(
-                        StepRecord(step_id=step.step_id, name=step.name, capability=step.capability,
-                                   status="replayed", output_key=step.key)
-                    )
-                    await self.save_checkpoint(step_id=step.step_id)
-                    return "replayed"
-                if claim.status == "recovery_required":
-                    return await self._enter_recovery(step, claim.record, reason=claim.detail)
-                failure = await self._register_failure(
-                    step, code="step_in_flight", message=claim.detail or "another attempt is running",
-                    cause_type="LedgerClaim", attempts=0, source="runtime",
-                )
-                return await self._finalize_failure(step, failure)
-            ledger_claimed = True
-            await self.emit_event(
-                "workflow.step.started",
-                {"step_id": step.step_id, "capability": step.capability, "name": step.name,
-                 "ledger": claim.status, "side_effect": side_effect},
-            )
-
-        self.trajectory.add_step(
-            StepRecord(step_id=step.step_id, name=step.name, capability=step.capability,
-                       status="pending", output_key=step.key, started_at=_utcnow())
-        )
-        if not ledger_claimed:
-            await self.emit_event(
-                "workflow.step.started",
-                {"step_id": step.step_id, "capability": step.capability, "name": step.name},
-            )
-
-        attempts = max(0, int(step.max_retries)) + 1
-        last_code, last_message, last_cause = "step_failed", "", ""
-        last_ambiguous = False
-        transport = "unknown"
-        for attempt in range(1, attempts + 1):
-            started = time.perf_counter()
-            try:
-                await self.dispatch_hook(
-                    HookEvent.BEFORE_TOOL_CALL,
-                    {"run_id": self.run_id, "step_id": step.step_id, "capability": step.capability,
-                     "tool_name": step.tool_name or step.capability, "arguments": params},
-                )
-                if step.capability == "workspace.file.write":
-                    await self.dispatch_hook(
-                        HookEvent.BEFORE_FILE_WRITE,
-                        {"run_id": self.run_id, "step_id": step.step_id,
-                         "workspace_id": params.get("workspace_id"), "path": params.get("path"),
-                         "overwrite": bool(params.get("overwrite"))},
-                    )
-                value, transport, meta = await asyncio.wait_for(
-                    self._invoke_capability(step, params), timeout=float(step.timeout_seconds)
-                )
-            except HookValidationError as exc:
-                duration = (time.perf_counter() - started) * 1000
-                failure = await self._register_failure(
-                    step, code=exc.code, message=str(exc), cause_type=type(exc).__name__,
-                    attempts=attempt, source="hook", duration_ms=duration,
-                )
-                return await self._finalize_failure(step, failure)
-            except asyncio.TimeoutError:
-                duration = (time.perf_counter() - started) * 1000
-                last_code, last_message, last_cause = "tool_timeout", f"timeout after {step.timeout_seconds}s", "TimeoutError"
-                last_ambiguous = True
-                self.trajectory.add_tool_call(
-                    ToolCallRecord(
-                        step_id=step.step_id, capability=step.capability, transport=transport,
-                        tool_name=step.tool_name or step.capability, attempt=attempt, arguments=params,
-                        status="timeout", duration_ms=duration, error_code=last_code, error=last_message,
-                    )
-                )
-                retryable = True
-            except Exception as exc:  # noqa: BLE001 - classified into the failure contract
-                duration = (time.perf_counter() - started) * 1000
-                last_code, last_message, retryable, last_cause = self.runtime.classify_error(exc)
-                # FIX-02 P0/P1: a timeout / broken connection / OSError after dispatch leaves
-                # the outcome unknown regardless of the error vocabulary a transport used.
-                last_ambiguous = _is_ambiguous_failure(exc, last_code)
-                self.trajectory.add_tool_call(
-                    ToolCallRecord(
-                        step_id=step.step_id, capability=step.capability, transport=transport,
-                        tool_name=step.tool_name or step.capability, attempt=attempt, arguments=params,
-                        status="error", duration_ms=duration, error_code=last_code, error=last_message,
-                    )
-                )
-                if isinstance(exc, (ScopeViolation, ApprovalError, IdempotencyConflict)):
-                    retryable = False
-            else:
-                duration = (time.perf_counter() - started) * 1000
-                self.trajectory.add_tool_call(
-                    ToolCallRecord(
-                        step_id=step.step_id, capability=step.capability, transport=transport,
-                        tool_name=step.tool_name or step.capability, attempt=attempt, arguments=params,
-                        result_summary=value, status="ok", duration_ms=duration,
-                    )
-                )
-                if transport == "mcp":
-                    self.trajectory.add_mcp(
-                        MCPExecutionRecord(
-                            server_id=str(meta.get("server_id", "")),
-                            tool=str(meta.get("tool", step.capability)),
-                            status="ok", duration_ms=duration,
-                            suspicious_output=bool(meta.get("suspicious")),
-                        )
-                    )
-                try:
-                    await self.dispatch_hook(
-                        HookEvent.AFTER_TOOL_CALL,
-                        {"run_id": self.run_id, "step_id": step.step_id,
-                         "capability": step.capability, "status": "ok"},
-                    )
-                    if step.capability == "workspace.file.write":
-                        await self.dispatch_hook(
-                            HookEvent.AFTER_FILE_WRITE,
-                            {"run_id": self.run_id, "step_id": step.step_id,
-                             "workspace_id": params.get("workspace_id"), "path": params.get("path")},
-                        )
-                except HookValidationError as exc:
-                    # The side effect already happened: the output is recorded as succeeded so
-                    # a later resume can never repeat it, and the run fails (FIX-02).
-                    self.outputs[step.key] = value
-                    if side_effect in SIDE_EFFECT_STEPS:
-                        self.runtime.execution_ledger.succeed(
-                            self.run_id, step.step_id, value,
-                            idempotency_key=idempotency_key, scope_key=self.context.scope_hash(),
-                        )
-                    failure = await self._register_failure(
-                        step, code=exc.code, message=str(exc), cause_type=type(exc).__name__,
-                        attempts=attempt, source="hook", duration_ms=duration,
-                    )
-                    return await self._finalize_failure(step, failure)
-
-                self._complete_step(step, value, duration=duration, attempt=attempt)
-                await self.save_checkpoint(step_id=step.step_id)
-                await self.emit_event(
-                    "workflow.step.completed",
-                    {"step_id": step.step_id, "capability": step.capability, "output_key": step.key,
-                     "duration_ms": round(duration, 3), "attempt": attempt},
-                )
-                return "completed"
-
-            if attempt < attempts and retryable:
-                if side_effect in SIDE_EFFECT_STEPS and (last_ambiguous or last_code in AMBIGUOUS_ERROR_CODES):
-                    # The call was dispatched and its outcome is unknown: a retry could
-                    # duplicate the side effect, so the run holds for recovery (FIX-02).
-                    self.runtime.execution_ledger.mark_uncertain(
-                        self.run_id, step.step_id, f"{last_code}: {last_message}",
-                        idempotency_key=idempotency_key, scope_key=self.context.scope_hash(),
-                    )
-                    failure = await self._register_failure(
-                        step, code=last_code, message=last_message, cause_type=last_cause,
-                        attempts=attempt, source="adapter", duration_ms=duration,
-                    )
-                    return await self._enter_recovery(step, None, reason=last_code, failure=failure)
-                self.trajectory.add_retry(
-                    RetryRecord(
-                        step_id=step.step_id, capability=step.capability, attempt=attempt,
-                        error_code=last_code, error=last_message, timeout=last_code == "tool_timeout",
-                    )
-                )
-                continue
-            failure = await self._register_failure(
-                step, code=last_code, message=last_message, cause_type=last_cause,
-                attempts=attempt, source="adapter", duration_ms=duration,
-            )
-            if side_effect in SIDE_EFFECT_STEPS:
-                if last_ambiguous or last_code in AMBIGUOUS_ERROR_CODES:
-                    self.runtime.execution_ledger.mark_uncertain(
-                        self.run_id, step.step_id, f"{last_code}: {last_message}",
-                        idempotency_key=idempotency_key, scope_key=self.context.scope_hash(),
-                    )
-                    return await self._enter_recovery(step, None, reason=last_code, failure=failure)
-                self.runtime.execution_ledger.fail(
-                    self.run_id, step.step_id, f"{last_code}: {last_message}",
-                    idempotency_key=idempotency_key, scope_key=self.context.scope_hash(),
-                )
-            return await self._finalize_failure(step, failure)
-
-        raise WorkflowRuntimeError("unreachable_step_loop", step.step_id)  # pragma: no cover
-
-    # -- step plumbing ----------------------------------------------------------------
+    # -- step plumbing (storage, binding, and policy ports used by R1 LangGraph) ------
     def _resolve_params(self, step: PlanStep) -> Dict[str, Any]:
         resolver = BindingResolver(
             request={"query": self.request.query},
@@ -1183,31 +828,6 @@ class _RunContext:
             self.trajectory.metadata.setdefault("condition_errors", []).append(condition)
             return False
 
-    async def _authorize_step(self, step: PlanStep) -> ToolAuthorization:
-        """Settle (and record) the actual tool a step will run (FIX-01).
-
-        An MCP capability is discovered first so its server policy - not an annotation and
-        not the plan body - decides side effect and the approval gate.
-        """
-        capability = step.capability
-        if capability.startswith("mcp.") and self.runtime.mcp is not None:
-            parts = capability.split(".")
-            if len(parts) >= 3:
-                try:
-                    await self.runtime.ensure_mcp_tool(parts[1])
-                except Exception:  # noqa: BLE001 - surfaced as a typed failure at invocation
-                    pass
-        decision = self.authorizer.authorize(step, self.request.capabilities)
-        if step.skill_name and step.skill_name in self.skill_grants and self.skills is not None:
-            self.skills.enforce_tool_call(self.skill_grants[step.skill_name], capability)
-        # FIX-05: the rules a run resolved are enforced here, not only described in a prompt.
-        self.rule_enforcer.check_tool(capability, decision.tool_name)
-        if self.rule_enforcer.needs_approval(capability, decision.tool_name) and not decision.approval_required:
-            decision = dataclasses.replace(decision, approval_required=True)
-        self.authorizations[step.step_id] = decision
-        self.trajectory.metadata.setdefault("tool_authorization", {})[step.step_id] = decision.as_dict()
-        return decision
-
     async def _authorize_plan(self, plan: ExecutionPlan) -> None:
         """Authorize every step of a plan before anything executes (FIX-01)."""
         for step in plan.steps:
@@ -1219,6 +839,11 @@ class _RunContext:
         self.trajectory.metadata["plan_authorization"] = {
             step_id: decision.as_dict() for step_id, decision in self.authorizations.items()
         }
+        if 'source=llm_planner' in plan.notes:
+            validate_plan_bindings(plan, BindingResolver(
+                request={'query': self.request.query}, context=self.request.context,
+                scope=self.context.scope_map(), rules=self.rules_effective,
+            ))
 
     def _needs_approval(self, step: PlanStep) -> bool:
         decision = self.authorizations.get(step.step_id)
@@ -1271,6 +896,7 @@ class _RunContext:
             "capability": step.capability,
             "reason": reason or "unknown_outcome",
             "ledger_status": getattr(record, "status", "uncertain") if record is not None else "uncertain",
+            "ledger_attempt": record.attempt if record is not None else None,
             "failure_code": (failure.code if failure is not None else reason),
             "attempts": (failure.attempts if failure is not None else 0),
         }
@@ -1308,81 +934,7 @@ class _RunContext:
                 return spec
         return None
 
-    async def _invoke_capability(self, step: PlanStep, params: Mapping[str, Any]) -> tuple:
-        capability = step.capability
-        if capability not in self.request.capabilities:
-            raise WorkflowRuntimeError("capability_not_granted", capability)
-        # FIX-01: re-authorize at execution time from the registry's current state (an MCP
-        # tool may have been discovered after planning) and never from the plan body.
-        authorization = await self._authorize_step(step)
-        spec = authorization.spec if authorization.spec is not None else self._spec_for(step)
-        if spec is not None and str(getattr(spec, "capability", capability)) != capability:
-            raise AuthorizationError("capability_tool_mismatch", f"{capability} -> {getattr(spec, 'qualified_name', '')}")
-        workspace_id = params.get("workspace_id")
-        if workspace_id is not None:
-            if self.context.workspace_id is None or str(workspace_id) != str(self.context.workspace_id):
-                raise ScopeViolation("scope_mismatch", fields=["workspace_id"])
-        if step.skill_name and step.skill_name in self.skill_grants and self.skills is not None:
-            self.skills.enforce_tool_call(self.skill_grants[step.skill_name], capability)
-        # FIX-02 P0: workspace/canvas capabilities are fail-closed.  Nothing runs on an
-        # opaque workspace id while the feature is disabled or the binding cannot be
-        # verified right now (see :class:`app.workflow.scope.WorkspaceToolPolicy`).
-        workspace_policy = getattr(self.runtime, "workspace_policy", None)
-        if workspace_policy is not None:
-            workspace_policy.authorize(
-                capability, self.context, transport=self._transport_for(step),
-                mutating=self._side_effect_of(step) in SIDE_EFFECT_STEPS,
-            )
-
-        office = self.office
-        if office is not None and capability in office.capabilities:
-            call_scope = AdapterCallScope.from_context(self.context)
-            self.budget.guard_tool_call()
-            result = await office.invoke(capability, dict(params), call_scope=call_scope)
-            if isinstance(result, OfficeResult) and not result.ok:
-                raise OfficeAdapterError("capability_failed", str(result.data)[:200])
-            return (result.data if isinstance(result, OfficeResult) else result), "office", {}
-
-        if capability.startswith("mcp."):
-            parts = capability.split(".")
-            if len(parts) < 3 or self.runtime.mcp is None:
-                raise WorkflowRuntimeError("mcp_unavailable", capability)
-            server_id, tool_name = parts[1], ".".join(parts[2:])
-            await self.runtime.ensure_mcp_tool(server_id)
-            self.budget.guard_tool_call()
-            result = await self.runtime.mcp.call_tool(
-                server_id, tool_name, dict(params),
-                user_approved=bool(self.granted_approvals.get(step.step_id)),
-                context=self.context,
-            )
-            return result.content, "mcp", {
-                "server_id": server_id, "tool": tool_name, "suspicious": result.suspicious,
-            }
-
-        if spec is None or self.registry is None:
-            raise WorkflowRuntimeError("unknown_capability", capability)
-        # FIX-01: the AGCore tool policy decides whether *this service* may run the tool.
-        if self.runtime.tool_policy is not None:
-            self.runtime.tool_policy.authorize(spec, self.context)
-        # The granted permission follows the *tool's* declared floor; the registry then
-        # refuses a tool whose floor is higher than what the run was granted.
-        granted = "admin" if str(getattr(spec, "permission", "read")) == "admin" else (
-            "read" if getattr(spec, "is_read_only", False) else "write"
-        )
-        self.budget.guard_tool_call()
-        # WO-R33: an AGCore-native capability (``artifact.verify``) reads the verified run scope here.
-        context_token = CURRENT_WORKFLOW_CONTEXT.set(self.context)
-        try:
-            value = await self.registry.execute(
-                spec.qualified_name, dict(params), context=self.context, granted_permission=granted,
-            )
-        finally:
-            CURRENT_WORKFLOW_CONTEXT.reset(context_token)
-        if isinstance(value, MCPToolResult):
-            return value.content, "mcp", {"server_id": "", "tool": spec.qualified_name}
-        return value, "registry", {}
-
-    def _complete_step(self, step: PlanStep, value: Any, *, duration: float, attempt: int) -> None:
+    def record_step_completion(self, step: PlanStep, value: Any, *, duration: float, attempt: int) -> None:
         self.outputs[step.key] = value
         if step.step_id not in self.completed_steps:
             self.completed_steps.append(step.step_id)
@@ -1479,6 +1031,8 @@ class _RunContext:
         )
         if replannable:
             try:
+                if self.plan.semantic is not None:
+                    raise PlannerError('historical_semantic_replan_unavailable')
                 new_plan = self.planner.replan(
                     self.plan,
                     failed_step_id=step.step_id,
@@ -1486,8 +1040,8 @@ class _RunContext:
                     completed_steps=self.completed_steps,
                     replans_used=self.replans,
                 )
-            except PlannerError as exc:
-                self.trajectory.metadata["replan_error"] = {"code": exc.code, "detail": exc.detail}
+            except (PlannerError, AuthorizationError, RuleViolation) as exc:
+                self.trajectory.metadata["replan_error"] = {"code": exc.code, "detail": str(exc)[:200]}
             else:
                 self.replans += 1
                 self.trajectory.add_replan(
@@ -1516,7 +1070,7 @@ class _RunContext:
         await self.save_checkpoint(status="failed", step_id=step.step_id)
         return "failed"
 
-    async def _fail_phase(self, phase: str, code: str, message: str) -> WorkflowGraphState:
+    async def _fail_phase(self, phase: str, code: str, message: str) -> R1GraphState:
         record = FailureRecord(code=code, message=message[:1_000], source=phase)
         self.trajectory.add_failure(record)
         self.failures.append(record.model_dump(mode="json"))
@@ -1532,7 +1086,15 @@ class _RunContext:
         return "cancelled"
 
     # -- phase 6..8 -------------------------------------------------------------------
-    async def validate_hooks(self, state: WorkflowGraphState) -> WorkflowGraphState:
+    async def validate_hooks(self, state: R1GraphState) -> R1GraphState:
+        if self.plan is not None and self.plan.semantic is not None:
+            semantic = self.plan.semantic
+            if semantic.verification_requirements:
+                return await self._fail_phase('goal', 'semantic_verification_pending', 'Required verification is pending.')
+            by_id = self.plan.step_map()
+            required = {step_id for criterion in semantic.criteria for step_id in criterion.step_ids}
+            if not required <= set(self.completed_steps) or any(by_id[key].key not in self.outputs for key in required):
+                return await self._fail_phase('goal', 'semantic_goal_incomplete', 'Required step results are missing.')
         try:
             await self.dispatch_hook(
                 HookEvent.WORKFLOW_COMPLETED,
@@ -1573,7 +1135,7 @@ class _RunContext:
                 tracker.fail_all(str(failure.get("code") or "read_failed"))
         self.trajectory.metadata["evidence_coverage"] = tracker.report()
 
-    async def store_artifacts(self, state: WorkflowGraphState) -> WorkflowGraphState:
+    async def store_artifacts(self, state: R1GraphState) -> R1GraphState:
         assert self.plan is not None
         for step in self.plan.steps:
             value = self.outputs.get(step.key)
@@ -1609,12 +1171,17 @@ class _RunContext:
             self.trajectory.add_artifact(artifact)
         return {"stage": "store_artifacts", "status": self.status}
 
-    async def report(self, state: WorkflowGraphState) -> WorkflowGraphState:
-        status = self.status
-        if status == "awaiting_approval":
-            self.trajectory.metadata["status_reason"] = "awaiting_human_approval"
-        elif status == "recovery_required":
-            self.trajectory.metadata["status_reason"] = "previous_attempt_outcome_unknown"
+    def record_empty_search_outcome(self) -> None:
+        steps = [step for step in (self.plan.steps if self.plan else ()) if step.step_id in self.completed_steps]
+        if steps and all(
+            step.capability == "workspace.rag.search"
+            and isinstance(self.outputs.get(step.key), Mapping)
+            and self.outputs[step.key].get("hit_count") == 0
+            for step in steps
+        ):
+            self.trajectory.metadata["result_outcome"] = "no_results"
+
+    async def persist_report(self, status: str) -> None:
         self._record_evidence_coverage()
         await self.dispatch_hook(
             HookEvent.SESSION_END,
@@ -1623,27 +1190,6 @@ class _RunContext:
         )
         self.trajectory.finish(status=status, latency_ms=self.elapsed_ms())
         await self.save_checkpoint(status="completed" if status == "direct_chat" else status)
-        if self.status == "cancelled" and status != "cancelled":
-            # A cancellation landed while this task was finishing; cancel wins (FIX-02).
-            status = "cancelled"
-            self.error = self.error or {"code": "workflow_cancelled", "message": "run cancelled by caller"}
-        if status == "completed":
-            evidence = self.partial_state()
-            await self.emit_event(
-                "workflow.completed",
-                {"steps": len(self.completed_steps), "artifacts": len(self.artifacts),
-                 "duration_ms": round(self.elapsed_ms(), 3),
-                 # FIX-05: the terminal frame carries the same partial/evidence projection
-                 # as the REST snapshot, so a streaming client learns the run was partial
-                 # without asking again.
-                 **evidence,
-                 "terminal_status": "partial" if evidence["partial"] else status},
-            )
-        elif status == "failed":
-            await self.emit_event("workflow.failed", {"error": self.error or {}})
-        elif status == "cancelled":
-            await self.emit_event("workflow.cancelled", {"reason": "cancelled_by_caller"})
-        return {"stage": "report", "status": status}
 
     # -- result -----------------------------------------------------------------------
     def build_result(self) -> WorkflowRunResult:
@@ -1685,6 +1231,8 @@ class _RunContext:
                 "route": self.route,
                 "goal": self.plan.goal if self.plan else None,
                 "artifacts": [artifact.model_dump(mode="json") for artifact in self.artifacts],
+                **({"outcome": "no_results", "message": "검색 결과가 없습니다."}
+                   if self.status == "completed" and self.trajectory.metadata.get("result_outcome") == "no_results" else {}),
             },
             artifacts=[artifact.model_dump(mode="json") for artifact in self.artifacts],
             failures=list(self.failures),
@@ -1806,9 +1354,12 @@ class WorkflowRuntime:
             )
         return engine
 
-    def is_cancelled(self, run_id: str) -> bool:
+    def is_cancelled(self, run_id: str, *, durable: bool = False) -> bool:
         event = self._cancel_events.get(run_id)
-        return bool(event and event.is_set())
+        if event is not None and event.is_set():
+            return True
+        checkpoint = self.store.load_raw(run_id) if durable else None
+        return checkpoint is not None and checkpoint.status == "cancelled"
 
     @staticmethod
     def classify_error(exc: BaseException) -> tuple:
@@ -1928,62 +1479,40 @@ class WorkflowRuntime:
         emit: Optional[Callable[[Dict[str, Any]], Any]] = None,
     ) -> WorkflowRunResult:
         self._validate_context(context)
-        checkpoint = self.store.load(run_id, context=context)
-        if checkpoint.status == "cancelled":
-            raise WorkflowRuntimeError("workflow_run_cancelled", run_id)
-        if checkpoint.status == "completed":
-            return self._stored_result(checkpoint)
-        if checkpoint.status == "recovery_required":
-            # FIX-02: an unknown-outcome side effect is never replayed automatically.
-            raise WorkflowRuntimeError(
-                "recovery_required",
-                f"{run_id}: resolve the uncertain step before resuming",
-            )
-
-        if not (checkpoint.plan or {}).get("plan_id"):
-            raise WorkflowRuntimeError("workflow_not_planned", run_id)
-        plan = ExecutionPlan.model_validate(checkpoint.plan or {})
-        granted: Dict[str, bool] = {}
-        if checkpoint.pending_approval_id:
-            pending_step = self._pending_step_id(checkpoint, plan)
-            pending = (checkpoint.metadata or {}).get("pending_approval") or {}
-            # FIX-06: the token must match the run, the step, the capability *and* the
-            # exact arguments the pause recorded - not just "some valid approval".
-            expected = ApprovalBinding(
-                run_id=run_id,
-                step_id=pending.get("step_id") or pending_step,
-                capability=pending.get("capability"),
-                target=pending.get("target"),
-                args_hash=pending.get("args_hash"),
-            )
-            self.approvals.verify_user_approval(context, approval, expected=expected)
-            token_approval_id = str(
-                getattr(approval, "approval_id", None)
-                or (approval.get("approval_id") if isinstance(approval, Mapping) else "")
-            )
-            if token_approval_id and token_approval_id != checkpoint.pending_approval_id:
-                raise ApprovalError(
-                    "approval_mismatch", f"{token_approval_id} != {checkpoint.pending_approval_id}"
-                )
-            if pending_step:
-                granted[pending_step] = True
-
+        # Authenticate scope before taking a lease. Reload under that lease so a second
+        # request cannot act on a stale approval or consume a token for a busy run.
+        self.store.load(run_id, context=context)
         lease = self._acquire_lease(run_id)
-        self._cancel_events[run_id] = asyncio.Event()
-        self._register_sink(run_id, emit)
-        trajectory = WorkflowTrajectory.restore(self.store.load_trajectory(run_id), run_id=run_id)
-        rc = _RunContext(
-            self, run_id=run_id, request=self._request_from_checkpoint(checkpoint), context=context,
-            plan=plan, completed_steps=checkpoint.completed_steps, outputs=checkpoint.step_outputs,
-            replans=checkpoint.replans, granted_approvals=granted, trajectory=trajectory, emit=emit,
-            entry="execute_dag",
-        )
-        rc.pending_approval_id = None
-        rc.status = "running"
-        rc.route = str((checkpoint.metadata or {}).get("route") or "workflow")
         try:
-            await rc.save_checkpoint(status="running")
-            return await self._execute(rc, entry="execute_dag")
+            checkpoint = self.store.load(run_id, context=context)
+            if checkpoint.status == "cancelled":
+                raise WorkflowRuntimeError("workflow_run_cancelled", run_id)
+            if checkpoint.status == "completed":
+                return self._stored_result(checkpoint)
+            if checkpoint.status == "recovery_required":
+                raise WorkflowRuntimeError("recovery_required", f"{run_id}: resolve the uncertain step before resuming")
+            if (checkpoint.metadata or {}).get("recovery_action") == "abandon":
+                raise WorkflowRuntimeError("workflow_recovery_abandoned", run_id)
+            if not (checkpoint.plan or {}).get("plan_id"):
+                raise WorkflowRuntimeError("workflow_not_planned", run_id)
+
+            self._cancel_events[run_id] = asyncio.Event()
+            self._register_sink(run_id, emit)
+            trajectory = WorkflowTrajectory.restore(self.store.load_trajectory(run_id), run_id=run_id)
+            rc = _RunContext(
+                self, run_id=run_id, request=self._request_from_checkpoint(checkpoint), context=context,
+                plan=ExecutionPlan.model_validate(checkpoint.plan), completed_steps=checkpoint.completed_steps,
+                outputs=checkpoint.step_outputs, replans=checkpoint.replans, trajectory=trajectory, emit=emit,
+            )
+            rc.resume_checkpoint = checkpoint
+            rc.resume_approval = approval
+            rc.route = str((checkpoint.metadata or {}).get("route") or "workflow")
+            saved_skips = (checkpoint.metadata or {}).get("skipped_steps")
+            rc.skipped_steps = list(dict.fromkeys(
+                saved_skips if saved_skips is not None else
+                (record.step_id for record in trajectory.step_records if record.status == "skipped")
+            ))
+            return await self._execute(rc, entry="resume")
         finally:
             self._sinks.pop(run_id, None)
             self._release_lease(run_id, lease)
@@ -1998,8 +1527,9 @@ class WorkflowRuntime:
         if claim is not None:
             try:
                 claimed = bool(claim(run_id, holder=token))
-            except Exception:  # noqa: BLE001 - a store without leases must not block the run
-                claimed = True
+            except Exception as exc:  # noqa: BLE001 - storage failure must not grant execution authority
+                self.run_guard.release(run_id, token)
+                raise WorkflowRuntimeError("run_lease_unavailable", run_id, http_status=503) from exc
             if not claimed:
                 self.run_guard.release(run_id, token)
                 raise WorkflowRuntimeError("run_in_progress", f"{run_id}: lease held by another executor")
@@ -2070,53 +1600,21 @@ class WorkflowRuntime:
         action: str,
         resolved_by: Optional[str] = None,
     ) -> WorkflowCheckpoint:
-        """Explicitly leave a ``recovery_required`` hold (FIX-02).
-
-        ``retry``     — the operator confirmed the side effect did not happen; the ledger
-                        record is released so the next resume may claim it again.
-        ``abandon``   — the operator accepts the ambiguity; the run is failed and stays
-                        failed (no side effect is repeated).
-        """
-        checkpoint = self.store.load(run_id, context=context)
-        if checkpoint.status != "recovery_required":
-            raise WorkflowRuntimeError("workflow_not_in_recovery", f"{run_id}:{checkpoint.status}")
-        recovery = (checkpoint.metadata or {}).get("recovery") or {}
-        step_id = recovery.get("step_id")
-        if action not in ("retry", "abandon"):
-            raise WorkflowRuntimeError("invalid_recovery_action", action, http_status=400)
-
-        if action == "retry":
-            if step_id:
-                record = self.execution_ledger.lookup(
-                    run_id, step_id, idempotency_key=f"{run_id}:{step_id}",
-                    scope_key=context.scope_hash(),
-                )
-                if record is not None and record.status == "uncertain":
-                    # Turn the ambiguous record into a recorded failure: the *operator*
-                    # decided nothing happened, so a retry may claim it again.
-                    self.execution_ledger.fail(
-                        run_id, step_id, "retry_confirmed_by_operator",
-                        idempotency_key=f"{run_id}:{step_id}", scope_key=context.scope_hash(),
-                    )
-            updated = self.store.compare_and_set_status(
-                run_id, expected=("recovery_required",), status="awaiting_approval" if checkpoint.pending_approval_id else "running",
-                metadata={"recovery": None, "recovery_resolved_by": resolved_by or context.owner_id,
-                          "recovery_action": action},
-                context=context,
+        """Route a scoped operator decision through R1 under the same lease as resume."""
+        self.store.load(run_id, context=context)
+        lease = self._acquire_lease(run_id)
+        try:
+            checkpoint = self.store.load(run_id, context=context)
+            graph = get_compiled_workflow_graph()
+            await graph.ainvoke(
+                {"run_id": run_id, "entry": "recovery", "status": checkpoint.status},
+                config={"configurable": {
+                    "workflow_recovery": (self, checkpoint, context, action, resolved_by),
+                }},
             )
-            if updated is None:
-                raise WorkflowRuntimeError("recovery_resolution_conflict", run_id)
-            return updated
-
-        updated = self.store.compare_and_set_status(
-            run_id, expected=("recovery_required",), status="failed",
-            clear_pending_approval=True,
-            metadata={"recovery_action": action, "recovery_resolved_by": resolved_by or context.owner_id},
-            context=context,
-        )
-        if updated is None:
-            raise WorkflowRuntimeError("recovery_resolution_conflict", run_id)
-        return updated
+            return self.store.load(run_id, context=context)
+        finally:
+            self._release_lease(run_id, lease)
 
     async def cancel(self, run_id: str, context: ExecutionContext) -> WorkflowCheckpoint:
         checkpoint = self.store.load(run_id, context=context)
@@ -2271,10 +1769,9 @@ class WorkflowRuntime:
         coverage = dict(metadata.get("evidence_coverage") or trajectory_metadata.get("evidence_coverage") or {})
         declared = list(metadata.get("sources") or trajectory_metadata.get("declared_sources") or [])
         requested = int(coverage.get("declared") or coverage.get("requested") or len(declared) or 0)
-        partial = bool(
-            coverage and coverage.get("complete") is False and requested > 0
-            and str(checkpoint.status) in ("completed", "partial")
-        )
+        completed = checkpoint.status == "completed"
+        no_results = metadata.get("result_outcome") == "no_results"
+        partial = completed and bool(no_results or (coverage and coverage.get("complete") is False and requested > 0))
         return {
             "partial": partial,
             "partial_reasons": dict(metadata.get("partial_reasons") or coverage.get("reasons") or {}) if partial else {},
@@ -2289,12 +1786,27 @@ class WorkflowRuntime:
     async def _execute(self, rc: _RunContext, *, entry: str) -> WorkflowRunResult:
         self.graph_runs += 1
         compiled = get_compiled_workflow_graph()
-        init: WorkflowGraphState = {
+        init: R1GraphState = {
             "run_id": rc.run_id, "entry": entry, "stage": "init",
             "status": rc.status, "route": rc.route,
+            "workflow_completed_steps": list(rc.completed_steps),
+            "workflow_skipped_steps": list(rc.skipped_steps),
         }
+        # A graph transition now schedules each ready wave. Preserve the existing
+        # execution allowance, including plans with conditional skips and bounded replans.
+        max_steps = max(
+            rc.budget.max_step_budget,
+            rc.plan.max_steps if rc.plan else len(rc.request.plan_steps or ()),
+        )
+        recursion_limit = max(50, 10 + (max_steps + 1) * (self.max_replans + 1))
         try:
-            await compiled.ainvoke(init, config={"configurable": {"run_ctx": rc}, "recursion_limit": 50})
+            await compiled.ainvoke(
+                init,
+                config={"configurable": {"run_ctx": rc}, "recursion_limit": recursion_limit},
+            )
+        except ApprovalError:
+            # Resume admission failures retain the pending checkpoint for a later approval.
+            raise
         except asyncio.CancelledError:
             rc.status = "cancelled"
             await rc.save_checkpoint(status="cancelled")
@@ -2337,6 +1849,9 @@ class WorkflowRuntime:
         plan_payload = checkpoint.plan or {}
         plan = ExecutionPlan.model_validate(plan_payload) if plan_payload.get("plan_id") else None
         state = self._checkpoint_state(checkpoint)
+        artifacts = [artifact.model_dump(mode="json") for artifact in trajectory.artifacts]
+        completed_steps = set(checkpoint.completed_steps)
+        skipped_steps = {record.step_id for record in trajectory.step_records if record.status == "skipped"}
         return WorkflowRunResult(
             run_id=checkpoint.run_id,
             status=checkpoint.status,
@@ -2344,8 +1859,18 @@ class WorkflowRuntime:
             reason="already_completed",
             plan_id=plan.plan_id if plan else None,
             plan_version=plan.version if plan else 1,
-            steps=[{"step_id": s.step_id, "capability": s.capability, "status": "completed"} for s in (plan.steps if plan else ())],
-            answer={"status": checkpoint.status, "goal": plan.goal if plan else None},
+            steps=[
+                {"step_id": step.step_id, "capability": step.capability,
+                 "status": "completed" if step.step_id in completed_steps
+                 else ("skipped" if step.step_id in skipped_steps else "pending")}
+                for step in (plan.steps if plan else ())
+            ],
+            answer={
+                "status": checkpoint.status, "goal": plan.goal if plan else None, "artifacts": artifacts,
+                **({"outcome": "no_results", "message": "검색 결과가 없습니다."}
+                   if (checkpoint.metadata or {}).get("result_outcome") == "no_results" else {}),
+            },
+            artifacts=artifacts,
             failures=list(checkpoint.failures),
             token_usage=trajectory.token_usage.model_dump(),
             trajectory=trajectory.to_dict(),

@@ -313,6 +313,8 @@ class OmniRuntimeBridge:
             budget.setdefault("max_steps", int(options.max_steps))
         if options is not None and getattr(options, "max_tool_calls", None):
             budget.setdefault("max_tool_calls", int(options.max_tool_calls))
+        if options is not None and getattr(options, 'reasoning_effort', None):
+            budget['reasoning_effort'] = options.reasoning_effort
         plan_steps = workflow_context.pop("plan_steps", None)
         # HOTFIX-08B (4e12f7a) contract: explicit Omni sources travel with the run so the
         # workflow can report their (currently uncovered) evidence coverage.

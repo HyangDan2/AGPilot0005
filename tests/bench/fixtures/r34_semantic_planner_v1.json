@@ -1,0 +1,23 @@
+{
+  "identity": "r34-semantic-planner-v1",
+  "scoring": "Exact authorized capability set and required dependency edges based on capability, independent of step ordering and names. Plan results do not measure task execution or semantic requirement coverage. A valid workflow may choose any named alternative where alternatives are declared.",
+  "variants": ["cedar", "maple", "birch", "oak"],
+  "split": {"cedar":"development", "maple":"development", "birch":"validation", "oak":"validation"},
+  "cases": [
+    {"id":"chat","domain":"general-chat","query":"Explain why {variant} leaves change colour. I only want an explanation.","want":[]},
+    {"id":"ambiguous","domain":"ambiguous-intent","query":"'{variant}' 건 말이야. 아직 어떤 결과물이 필요한지 나도 잘 모르겠어. 무엇을 알려줘야 하지?","want":[]},
+    {"id":"implicit","domain":"implicit-multistep","query":"Find the {variant} handover in my workspace and put the finding into reports/{variant}.md. Source it from the retrieved result.","want":["search","write"],"edges":[["search","write"]]},
+    {"id":"multi-doc","domain":"multi-document","query":"Compare documents doc_{variant}_old and doc_{variant}_new already selected. Return the changes in chat. Do not create a file.","want":["compare"]},
+    {"id":"multi-tool","domain":"multi-tool","query":"표 doc_{variant}_budget를 분석한 다음 그 결과를 reports/{variant}.md에 저장해 줘. 분석값을 사용해야 해.","want":["analyze","write"],"edges":[["analyze","write"]]},
+    {"id":"dependency","domain":"dependency","query":"If you need a source, use the {variant} policy in my workspace. I need a draft deck about the policy itself with the title Policy {variant}.","want":["search","deck"],"edges":[["search","deck"]]},
+    {"id":"context","domain":"context-dependent","query":"Use the already supplied draft for {variant}. Make a deck titled Review {variant}; there is no need to search.","want":["deck"]},
+    {"id":"memory","domain":"memory-dependent","query":"What did I say earlier about my {variant} preference? Do not assume a workspace document contains it.","want":[]},
+    {"id":"missing","domain":"missing-evidence","query":"Workspace에서 {variant} 계약의 보존기간을 찾아줘. 못 찾으면 표시하고 추측하거나 파일을 만들지 마.","want":["search"]},
+    {"id":"failure","domain":"tool-failure","query":"The {variant} deck renderer is unavailable. Save the supplied wording as reports/{variant}.md instead. Please do not retry the deck.","want":["write"]},
+    {"id":"alternative","domain":"alternative-recovery","query":"Try the available way to deliver {variant}. Either create a presentation titled {variant} or save the supplied draft to reports/{variant}.md, whichever you choose; one output only.","want":["deck"],"alternatives":[["write"]]},
+    {"id":"incomplete","domain":"incomplete-deliverable","query":"The copied {variant} memo is already in reports/{variant}.md. The remaining request is to find its source reference, without editing the file.","want":["search"]},
+    {"id":"completion","domain":"goal-completion","query":"{variant} 결과물의 실제 존재는 아직 확인되지 않았어. 데이터가 제공되기 전까지 완료라고 알리지 말고 무엇이 필요한지 알려줘.","want":[]},
+    {"id":"long","domain":"long-horizon","query":"We had been preparing two {variant} revisions. Compare doc_{variant}_old with doc_{variant}_new, then put the observed differences in reports/{variant}.md. Preserve the originals.","want":["compare","write"],"edges":[["compare","write"]]},
+    {"id":"reject-extra","domain":"negative-constraint","query":"내가 준 표 doc_{variant}_budget 숫자만 분석해. 문서 검색, 작성, 슬라이드 생성은 요구하지 않았어.","want":["analyze"]}
+  ]
+}

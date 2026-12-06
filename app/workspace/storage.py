@@ -119,6 +119,7 @@ class WorkspaceStorage:
         chunks: Iterable[bytes],
         *,
         max_bytes: Optional[int] = None,
+        create_only: bool = False,
     ) -> Tuple[int, str]:
         """Stream `chunks` to a temp file, fsync, then atomically publish the blob.
 
@@ -152,7 +153,14 @@ class WorkspaceStorage:
                 os.fsync(handle.fileno())
             if size == 0:
                 raise StorageError("invalid_request", "empty file")
-            os.replace(tmp_path, target)
+            if create_only:
+                try:
+                    os.link(tmp_path, target)
+                except FileExistsError as exc:
+                    raise StorageError('revision_conflict', 'revision blob already exists') from exc
+                tmp_path.unlink()
+            else:
+                os.replace(tmp_path, target)
             self._fsync_dir(directory)
         except BaseException:
             try:

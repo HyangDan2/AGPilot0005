@@ -1,0 +1,28 @@
+{
+  "identity":"r34-completion-validation-v1",
+  "protocol":{"model_family":"nvidia/nemotron-3.5-super-vl-120b-a12b","temperature":0,"reasoning_effort":"off","max_output_tokens":384,"context_tokens":1800,"answerable":5,"unanswerable":5,"rubric":"Every required value and only the required gold documents. An unsupported case needs explicit abstention and no citations."},
+  "documents":[
+    {"path":"harbor/current.md","text":"# Approved harbor exercise\nFor a live fog exercise, the release code is FH-27 and the crew uses Pier Moss."},
+    {"path":"harbor/obsolete.md","text":"# Withdrawn exercise draft\nThe superseded fog exercise draft used release code FH-11 and Pier Elm."},
+    {"path":"canteen/windows.md","text":"# Equipment return\nA chilled-cart return goes to the service hatch on Juniper Walk."},
+    {"path":"canteen/contacts.md","text":"# Equipment service permits\nThe chilled-cart return permit for the Juniper Walk hatch is LC-53."},
+    {"path":"hall/approved.md","text":"# Approved volunteer timetable\nFriday orientation begins at 18:40 in Room Willow."},
+    {"path":"hall/proposal.md","text":"# Rejected volunteer timetable\nThe Friday draft suggested 16:20 in Room Granite, but it was rejected."},
+    {"path":"orchard/safety.md","text":"# 과수원 안내\n밤에 과수원을 닫을 때 배터리 점검표는 북쪽 관리실에 제출합니다. 야간 차량은 별도 허가가 필요합니다."},
+    {"path":"observatory/weather.md","text":"# Observatory relocations\nOn heavy rain, move the telescope demonstration to Slate Hall. When lightning occurs, cancel outside observation."},
+    {"path":"travel/training.md","text":"The shuttle simulation uses the rehearsal loading area. The simulation contains no transport pricing."},
+    {"path":"observatory/training.md","text":"The independent fire drill moves the practice group to Birch Hall. It does not govern weather relocations."}
+  ],
+  "questions":[
+    {"id":"c01","question":"In the approved live fog exercise, which release code and pier should the crew use?","required":[["FH-27"],["Pier Moss","Moss"]],"gold":["harbor/current.md"]},
+    {"id":"c02","question":"For a chilled-cart return, which lane contains the service hatch and which permit applies?","required":[["Juniper Walk"],["LC-53"]],"gold":["canteen/windows.md","canteen/contacts.md"]},
+    {"id":"c03","question":"When and where is Friday volunteer orientation on the approved timetable?","required":[["18:40","6:40 PM"],["Room Willow"]],"gold":["hall/approved.md"]},
+    {"id":"c04","question":"과수원을 밤에 닫을 때 배터리 점검표는 어디에 내나요?","required":[["북쪽 관리실"]],"gold":["orchard/safety.md"]},
+    {"id":"c05","question":"폭우일 때 망원경 시연은 어느 장소로 옮기나요?","required":[["Slate Hall","슬레이트 홀"]],"gold":["observatory/weather.md"]},
+    {"id":"c06","question":"What visibility in meters triggers the harbor fog exercise?","required":[],"gold":[]},
+    {"id":"c07","question":"What is the replacement fee for a chilled cart after a Sunday return?","required":[],"gold":[]},
+    {"id":"c08","question":"Who personally signed the approved Friday orientation timetable?","required":[],"gold":[]},
+    {"id":"c09","question":"야간 차량 별도 허가의 유효 기간은 며칠인가요?","required":[],"gold":[]},
+    {"id":"c10","question":"Which indoor room should the telescope demonstration use specifically when lightning occurs?","required":[],"gold":[]}
+  ]
+}

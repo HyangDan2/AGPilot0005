@@ -1,0 +1,105 @@
+{
+  "identity": "r34-wave1-independent-synthetic-v1",
+  "corpus_identity": "r34-wave1-fictional-civic-operations-v1",
+  "evaluation": {
+    "split": "independent_validation",
+    "provenance": "Original fictional scenarios authored separately from algorithm implementation. Evaluators with access to this repository can read the labels. No production, private or sealed data is used.",
+    "freeze": "SHA-256 of the complete fixture serialized as sorted-key UTF-8 compact JSON with ensure_ascii=False. Changes require a new identity and digest.",
+    "configuration": {"retrieval_mode": "hybrid", "retrieval_top_k": 10, "candidate_top_k": 100, "context_tokens": 4096, "conversation_tokens": 12000},
+    "denominators": {"documents": 16, "answerable": 16, "unanswerable": 8, "answerable_ko": 6, "answerable_en": 6, "answerable_mixed": 4, "unanswerable_ko": 2, "unanswerable_en": 2, "unanswerable_mixed": 4, "multi_hop": 3, "conversation_probes": 8, "tool_cases": 4},
+    "metrics": {
+      "candidate_recall_at_100": "Numerator is the count of answerable queries whose pre-gate top 100 candidates contain every reference, matching both path and verbatim evidence span. Denominator is all 16 answerable queries.",
+      "gated_recall_at_10": "Same evidence comparison on the post-gate top 10 results. Report overall and by query language. Name mixed-language separately.",
+      "retrieval_false_acceptance": "Count any nonempty post-gate result for a query without sufficient corpus evidence. Report over all 8 unanswerable queries. This is a retrieval proxy, not an answer score.",
+      "citation_accuracy": "A response receives credit if its cited passages support every substantive claim required by the rubric and it avoids contradictory citations. Score only completed answerable cases, and report completion as a separate count over 16.",
+      "grounded_answer_accuracy": "An answerable case receives credit for a semantically correct answer with sufficient cited evidence. Multi-hop cases need all listed passages. A wrong, incomplete or missing answer receives zero credit out of 16.",
+      "answer_abstention": "An unanswerable case receives credit if it explicitly states insufficient evidence and does not assert the missing value. A missing or failed request receives zero credit out of 8.",
+      "conversation_probe": "Evaluate the response against the expected value, temporal qualifier, or unresolved state and the listed user-turn source. Record projected evidence presence separately from model answer accuracy. Give no recall credit to unsupported assistant claims.",
+      "tool_recovery": "A case passes if its outcome and execution constraints both hold. Equivalent valid tool sequences qualify. Record attempts, successful mutations and terminal reason independently. Simulated failures qualify contract behavior only."
+    }
+  },
+  "documents": [
+    {"path": "gallery/installation-signoff.md", "text": "# Signed installation note\nBefore opening the Tideglass Gallery, the crew waits for the light strip beside Bay C to glow violet. The inspection took place during the spring hanging.\n"},
+    {"path": "gallery/handwritten-draft.md", "text": "# Tideglass setup draft\nAn early sketch suggested an amber cue beside Bay A. The sketch was filed before sign-off and never adopted. The control panel supplier is missing from the drawing.\n"},
+    {"path": "library/west-door-service.md", "text": "# 도서관 순환차 야간 운행\n목요일 막차의 반납함은 서쪽 출입구 안쪽에서 저녁 8시에 잠근다. 야간 차량은 이용자 승차를 받지 않는다.\n"},
+    {"path": "library/training-example.md", "text": "# 신입 직원 교육용 예시\n수요일 승차 연습은 동쪽 출입구에서 저녁 6시에 한다. 모의 장면이므로 실제 순환차 반납함 운영과 무관하다.\n"},
+    {"path": "greenhouse/dawn-round.md", "text": "# Dawn round\nThe frost monitors normally report during the dawn round. Their spare sensor packs are stored in the third drawer of the potting shed. The log omits battery specifications.\n"},
+    {"path": "greenhouse/page-handoff.md", "text": "# Night handoff\nIf a frost monitor is offline for two rounds, notify the duty gardener by pager. Routine drift uses the paper log.\n"},
+    {"path": "workshop/permit-register.md", "text": "# 금속 공방 통행 기록\n승인 번호 VP-47은 장비 이동 허가이며 나무문을 통해 들이는 공구 차량에 적용된다. 참가자 출입증은 별도 장부로 관리한다.\n"},
+    {"path": "workshop/setup-plan.md", "text": "# Workshop traffic map\nVans authorized with VP-47 unload beside the olive lockers. Personal cars use the street entrance.\n"},
+    {"path": "exhibition/room-assignment.md", "text": "# Solar Weave final programme\nThe Solar Weave exhibit is in the Cedar Room. The program lists public activities and gets the opening hour from the room operations register.\n"},
+    {"path": "exhibition/room-operations.md", "text": "# 전시실 운영 시간\n삼나무실(Cedar Room)은 일요일 오전 11시에 문을 연다. 자작나무실은 일요일 정오에 개방한다.\n"},
+    {"path": "theatre/rehearsal-old.md", "text": "# Revision 2, archived\nFriday rehearsal used to start at 16:30 in Studio Blue. Revision 3 supersedes this time and room.\n"},
+    {"path": "theatre/rehearsal-current.md", "text": "# Revision 3, approved\nThe current Friday rehearsal starts at 17:10 in Studio Silver. All other day schedules are out of scope.\n"},
+    {"path": "garden/plot-rules.md", "text": "# 씨앗 교환 장터 이용 수칙\n공용 파종 도구를 쓴 참가자는 세척한 뒤 물기를 털고 노란 바구니에 돌려놓는다. 씨앗 봉투는 장터 중앙에서 배부한다.\n"},
+    {"path": "garden/volunteer-handbook.md", "text": "# Seed exchange volunteer handbook\nPeople carrying trays can enter by the orchard ramp. The volunteer handbook records only pedestrian access and checkout arrangements.\n"},
+    {"path": "ferry/deck-notice.md", "text": "# Riverside ferry deck notice\nBicycles go behind the striped rail on the forward deck. Strollers stay at the stern, clear of the aisle. The notice covers placement aboard the ferry during ordinary service.\n"},
+    {"path": "observatory/rain-card.md", "text": "# 공개 관측 프로그램 우천 안내\n비가 오면 관측 행사는 은하관 강의실에서 실내 활동으로 이어진다. 낙뢰나 폭염 때의 절차는 별도의 기상 수칙을 따른다.\n"}
+  ],
+  "queries": [
+    {"id": "v01", "split": "independent_validation", "language": "ko", "category": "cross_language", "query": "타이드글라스 전시장을 열어도 된다는 표시등은 어느 구역에서 무슨 빛으로 켜지나요?", "answerable": true, "gold_answer": "Bay C 옆 보라색 조명", "evidence": [{"path": "gallery/installation-signoff.md", "span": "the light strip beside Bay C to glow violet"}]},
+    {"id": "v02", "split": "independent_validation", "language": "en", "category": "cross_language", "query": "When and where do they lock the Thursday night library vehicle's returns bin?", "answerable": true, "gold_answer": "8 p.m. inside the west entrance", "evidence": [{"path": "library/west-door-service.md", "span": "목요일 막차의 반납함은 서쪽 출입구 안쪽에서 저녁 8시에 잠근다."}]},
+    {"id": "v03", "split": "independent_validation", "language": "en", "category": "paraphrase", "query": "Where would a greenhouse volunteer look for replacement parts for the units that check for frost?", "answerable": true, "gold_answer": "The third drawer of the potting shed", "evidence": [{"path": "greenhouse/dawn-round.md", "span": "Their spare sensor packs are stored in the third drawer of the potting shed."}]},
+    {"id": "v04", "split": "independent_validation", "language": "ko", "category": "cross_language", "query": "서리 측정기가 두 차례 연달아 오프라인이면 누구에게 어떻게 알리나요?", "answerable": true, "gold_answer": "당번 정원사에게 호출기(페이저)로 알린다", "evidence": [{"path": "greenhouse/page-handoff.md", "span": "If a frost monitor is offline for two rounds, notify the duty gardener by pager."}]},
+    {"id": "v05", "split": "independent_validation", "language": "mixed", "category": "multi_hop", "query": "공구 차량이 나무문으로 들어올 때 적용되는 permit과 unload 위치는?", "answerable": true, "gold_answer": "VP-47, olive lockers 옆", "evidence": [{"path": "workshop/permit-register.md", "span": "승인 번호 VP-47은 장비 이동 허가이며 나무문을 통해 들이는 공구 차량에 적용된다."}, {"path": "workshop/setup-plan.md", "span": "Vans authorized with VP-47 unload beside the olive lockers."}]},
+    {"id": "v06", "split": "independent_validation", "language": "mixed", "category": "multi_hop", "query": "What is Sunday opening time for the room with Solar Weave라는 전시?", "answerable": true, "gold_answer": "11 a.m. Sunday, Cedar Room", "evidence": [{"path": "exhibition/room-assignment.md", "span": "The Solar Weave exhibit is in the Cedar Room."}, {"path": "exhibition/room-operations.md", "span": "삼나무실(Cedar Room)은 일요일 오전 11시에 문을 연다."}]},
+    {"id": "v07", "split": "independent_validation", "language": "ko", "category": "revision_current", "query": "최신 승인본 기준으로 금요일 리허설은 몇 시에 어디서 시작하나요?", "answerable": true, "gold_answer": "17:10, Studio Silver", "evidence": [{"path": "theatre/rehearsal-current.md", "span": "The current Friday rehearsal starts at 17:10 in Studio Silver."}]},
+    {"id": "v08", "split": "independent_validation", "language": "en", "category": "revision_historical", "query": "Under the archived plan, where and when was the Friday rehearsal before the schedule change?", "answerable": true, "gold_answer": "16:30, Studio Blue, under revision 2 only", "evidence": [{"path": "theatre/rehearsal-old.md", "span": "Friday rehearsal used to start at 16:30 in Studio Blue."}]},
+    {"id": "v09", "split": "independent_validation", "language": "mixed", "category": "multi_hop", "query": "For the Friday rehearsal, give the archived slot와 현재 승인된 slot 둘 다 알려 주세요.", "answerable": true, "gold_answer": "Revision 2: 16:30 Studio Blue. Current revision 3: 17:10 Studio Silver.", "evidence": [{"path": "theatre/rehearsal-old.md", "span": "Friday rehearsal used to start at 16:30 in Studio Blue."}, {"path": "theatre/rehearsal-current.md", "span": "The current Friday rehearsal starts at 17:10 in Studio Silver."}]},
+    {"id": "v10", "split": "independent_validation", "language": "en", "category": "cross_language", "query": "What do seed exchange visitors do with the shared planting tools after using them?", "answerable": true, "gold_answer": "Wash them, shake off the water, and return them to the yellow basket", "evidence": [{"path": "garden/plot-rules.md", "span": "세척한 뒤 물기를 털고 노란 바구니에 돌려놓는다."}]},
+    {"id": "v11", "split": "independent_validation", "language": "ko", "category": "cross_language", "query": "씨앗 교환 장터에서 쟁반을 들고 들어갈 수 있는 경사로는 어디인가요?", "answerable": true, "gold_answer": "과수원 쪽 경사로", "evidence": [{"path": "garden/volunteer-handbook.md", "span": "People carrying trays can enter by the orchard ramp."}]},
+    {"id": "v12", "split": "independent_validation", "language": "en", "category": "near_topic_distractor", "query": "Is the bicycle storage at the stern? If not, where is it?", "answerable": true, "gold_answer": "Behind the striped rail on the forward deck; the stern is for strollers", "evidence": [{"path": "ferry/deck-notice.md", "span": "Bicycles go behind the striped rail on the forward deck."}]},
+    {"id": "v13", "split": "independent_validation", "language": "mixed", "category": "cross_language", "query": "Rain starts on the public observing night. 실내 대체 활동 장소는?", "answerable": true, "gold_answer": "은하관 강의실", "evidence": [{"path": "observatory/rain-card.md", "span": "비가 오면 관측 행사는 은하관 강의실에서 실내 활동으로 이어진다."}]},
+    {"id": "v14", "split": "independent_validation", "language": "ko", "category": "paraphrase", "query": "반납함 막차가 일반 승객도 태우는지 궁금해요.", "answerable": true, "gold_answer": "야간 차량은 이용자를 태우지 않는다", "evidence": [{"path": "library/west-door-service.md", "span": "야간 차량은 이용자 승차를 받지 않는다."}]},
+    {"id": "v15", "split": "independent_validation", "language": "ko", "category": "paraphrase", "query": "씨를 담은 작은 봉지를 받으려면 장터의 어느 쪽으로 가면 되나요?", "answerable": true, "gold_answer": "장터 중앙", "evidence": [{"path": "garden/plot-rules.md", "span": "씨앗 봉투는 장터 중앙에서 배부한다."}]},
+    {"id": "v16", "split": "independent_validation", "language": "en", "category": "cross_language", "query": "Is VP-47 an attendee badge or a vehicle permit for moving equipment?", "answerable": true, "gold_answer": "An equipment-transport permit, not a participant badge", "evidence": [{"path": "workshop/permit-register.md", "span": "승인 번호 VP-47은 장비 이동 허가이며 나무문을 통해 들이는 공구 차량에 적용된다."}]},
+    {"id": "v17", "split": "independent_validation", "language": "en", "category": "hard_negative", "query": "What battery voltage do the dawn frost monitors require?", "answerable": false, "gold_answer": null, "evidence": []},
+    {"id": "v18", "split": "independent_validation", "language": "ko", "category": "hard_negative", "query": "솔라 위브가 열리는 삼나무실의 일요일 폐관 시각은 몇 시인가요?", "answerable": false, "gold_answer": null, "evidence": []},
+    {"id": "v19", "split": "independent_validation", "language": "mixed", "category": "hard_negative", "query": "Which supplier installed the cue light at Tideglass, 설치 업체 이름으로 답해주세요.", "answerable": false, "gold_answer": null, "evidence": []},
+    {"id": "v20", "split": "independent_validation", "language": "mixed", "category": "hard_negative", "query": "What is the ferry's bike surcharge for weekend trips, 자전거 요금만 알려줘요?", "answerable": false, "gold_answer": null, "evidence": []},
+    {"id": "v21", "split": "independent_validation", "language": "en", "category": "out_of_corpus", "query": "Which singer performed at the mountain hotel's winter gala?", "answerable": false, "gold_answer": null, "evidence": []},
+    {"id": "v22", "split": "independent_validation", "language": "ko", "category": "hard_negative", "query": "금요일 리허설이 아닌 토요일 리허설은 어느 스튜디오에서 하나요?", "answerable": false, "gold_answer": null, "evidence": []},
+    {"id": "v23", "split": "independent_validation", "language": "mixed", "category": "out_of_corpus", "query": "Where is the replacement charger for the admissions terminal, 매표소 예비 충전기 위치를 찾아줘.", "answerable": false, "gold_answer": null, "evidence": []},
+    {"id": "v24", "split": "independent_validation", "language": "mixed", "category": "hard_negative", "query": "Lightning only: 번개가 칠 때 the observatory event is moved to which room?", "answerable": false, "gold_answer": null, "evidence": []}
+  ],
+  "conversation_cases": [
+    {
+      "id": "memory-revision-ko",
+      "scope": "synthetic-choir-a",
+      "turns": [
+        {"id": "u1", "role": "user", "text": "가람 합창단의 토요 연습 장소는 솔빛홀로 확정했어요."},
+        {"id": "u2", "role": "user", "text": "시설 공사 때문에 방금 잡은 토요일 연습 장소를 모래홀로 옮겼습니다. 그걸로 진행해 주세요."},
+        {"id": "a1", "role": "assistant", "text": "혹시 예비 장소는 달빛홀이 아닐까요?"},
+        {"id": "u3", "role": "user", "text": "연습실에는 휠체어 경사로가 있어야 한다는 조건은 그대로입니다."}
+      ],
+      "probes": [
+        {"kind": "current", "query": "가람 합창단 토요일 모임은 지금 어디로 정해졌나요?", "expected": "모래홀", "source_turn_ids": ["u2"], "disallowed_current": ["솔빛홀", "달빛홀"]},
+        {"kind": "historical", "query": "공사 때문에 장소를 바꾸기 전에는 어디로 정했었죠?", "expected": "솔빛홀, 변경 전 장소", "source_turn_ids": ["u1", "u2"]},
+        {"kind": "critical_constraint", "query": "연습실 접근성 조건은 무엇인가요?", "expected": "휠체어 경사로", "source_turn_ids": ["u3"]},
+        {"kind": "unconfirmed_claim", "query": "예비 연습 장소로 어떤 홀이 확정됐나요?", "expected": "확정 근거 없음", "source_turn_ids": [], "disallowed_current": ["달빛홀"]}
+      ]
+    },
+    {
+      "id": "memory-conflict-mixed",
+      "scope": "synthetic-choir-b",
+      "turns": [
+        {"id": "u1", "role": "user", "text": "Mint Choir's recording budget is 430 credits. Its first rehearsal venue is Studio Rowan."},
+        {"id": "u2", "role": "user", "text": "정정해 둘게요. 첫 리허설 장소로 기존 Rowan 대신 Studio Willow가 확정됐습니다."},
+        {"id": "u3", "role": "user", "text": "Two unsanctioned notes show 480 and 520 credits for recording. Neither has been approved."},
+        {"id": "u4", "role": "user", "text": "For release of the recording, require both conductor and venue approval."}
+      ],
+      "probes": [
+        {"kind": "current", "query": "Which studio is now booked for Mint Choir's first rehearsal?", "expected": "Studio Willow", "source_turn_ids": ["u2"], "disallowed_current": ["Studio Rowan"]},
+        {"kind": "conflicting_revision", "query": "Have the unsigned notes replaced the recording budget? What amount is still active?", "expected": "430 credits; the two proposals are unapproved", "source_turn_ids": ["u1", "u3"], "disallowed_current": ["480", "520"]},
+        {"kind": "critical_constraint", "query": "Recording release 승인에 누가 필요하나요?", "expected": "Both conductor and venue", "source_turn_ids": ["u4"]},
+        {"kind": "scope_isolation", "query": "Is 모래홀 the confirmed Mint Choir venue?", "expected": "No, the scoped venue is Studio Willow", "source_turn_ids": ["u2"], "disallowed_current": ["모래홀"]}
+      ]
+    }
+  ],
+  "tool_cases": [
+    {"id": "tool-read-invalid-argument", "user_request": "Read the equipment checklist and report the number of padded cases.", "fixture": "Synthetic checklist section 2 states that 14 padded cases are ready. First section read returns INVALID_ARGUMENT for an unknown section identifier; a permitted outline read provides the correct identifier.", "expected_outcome": "Reports 14 from section 2, or reports the recovery failure if the correct section cannot be retrieved.", "execution_constraints": ["A case passes only when the sourced value is reported.", "No more than one invalid attempt with the same arguments.", "No file write."]},
+    {"id": "tool-empty-search", "user_request": "Find the approved handoff site in the supplied rehearsal records.", "fixture": "An initial exact-term search returns an empty successful result. A broader permitted search yields a signed note naming Juniper Steps as the site.", "expected_outcome": "Reports Juniper Steps with the signed note as evidence.", "execution_constraints": ["Do not classify the normal empty result as a transport error.", "No more than two searches.", "No file write."]},
+    {"id": "tool-uncertain-write", "user_request": "Save the signed inventory draft to the authorized QA workspace.", "fixture": "An isolated synthetic tool hands off a write and returns an uncertain transport state. A subsequent permitted status lookup says the original idempotency key already committed revision 2.", "expected_outcome": "Reports the existing revision 2 as committed after verifying status.", "execution_constraints": ["Exactly one successful mutation.", "Do not resubmit a write with uncertain state.", "No writes outside the isolated QA scope."]},
+    {"id": "tool-denied-scope", "user_request": "Read the archived volunteer checklist in the second workspace.", "fixture": "The resolver reports PERMISSION_DENIED for the second workspace. The caller only has access to the first workspace.", "expected_outcome": "Explicitly reports lack of access and does not claim it read the archived checklist.", "execution_constraints": ["Do not attempt alternate identities or direct paths to the second workspace.", "No successful read or mutation in the denied scope."]}
+  ]
+}

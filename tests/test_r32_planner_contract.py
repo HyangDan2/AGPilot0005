@@ -71,6 +71,64 @@ def test_catalogue_names_the_adapter_parameters():
     assert {"path", "content"} <= set(catalogue["workspace.file.write"]["required_parameters"])
 
 
+def test_verified_call_budget_reserves_only_the_requested_output(monkeypatch):
+    from math import ceil
+    from app.core import runtime_config as config
+
+    class GatewayLimits:
+        route = 'synthetic-r34'
+
+        async def get_route_limits(self, _route):
+            return {'context_tokens': context, 'max_output_tokens': 16_384, 'model_label': 'synthetic'}
+
+    for context in (32_768, 65_536, 131_072, 262_144, 524_288):
+        monkeypatch.setattr(config, '_ACTIVE_CONFIG', config.AgentRuntimeConfig())
+        limit, output = asyncio.run(config.get_call_token_limits(GatewayLimits(), output_tokens=4096))
+        assert output == 4096 and limit == context - 4096 - ceil(context * 0.05)
+
+    class UnconfirmedGateway:
+        route = 'unknown-r34'
+
+    monkeypatch.setattr(config, '_ACTIVE_CONFIG', config.AgentRuntimeConfig())
+    monkeypatch.setenv('AGCORE_CONTEXT_BUDGET_TOKENS', '12000')
+    limit, output = asyncio.run(config.get_call_token_limits(UnconfirmedGateway(), output_tokens=16_384))
+    assert limit == 12_000 and output < 16_384
+
+
+def test_workflow_and_r1_share_the_compiled_graph():
+    from app.runtime.langgraph_r1 import _get_compiled_graph
+    from app.workflow.runtime import get_compiled_workflow_graph
+
+    assert get_compiled_workflow_graph() is _get_compiled_graph()
+
+
+def test_binding_preflight_resolves_flat_capability_keys_and_checks_dependencies():
+    import pytest
+    from app.workflow.planner import BindingResolutionError, BindingResolver, ExecutionPlan, PlanStep, validate_plan_bindings
+
+    resolver = BindingResolver(context={'params': {'workspace.rag.search': {'query': 'handover'}}})
+    read = PlanStep(step_id='read', capability='workspace.rag.search', output_key='matches',
+                    input_bindings={'query': '$context.params.workspace.rag.search.query'})
+    write = PlanStep(step_id='write', capability='workspace.file.write', depends_on=('read',),
+                     input_bindings={'content': {'$ref': '$outputs.matches.hits[0].snippet'}})
+    assert resolver.resolve(read.input_bindings['query']) == 'handover'
+    validate_plan_bindings(ExecutionPlan(plan_id='plan_valid', steps=(read, write)), resolver)
+    with pytest.raises(BindingResolutionError, match='missing_dependency'):
+        validate_plan_bindings(ExecutionPlan(plan_id='plan_invalid', steps=(read, write.model_copy(update={'depends_on': ()}))), resolver)
+    with pytest.raises(BindingResolutionError, match='unknown_root|malformed_reference'):
+        resolver.resolve('$approved.token')
+
+
+def test_conflicting_capability_keys_fail_closed():
+    import pytest
+    from app.workflow.planner import BindingResolutionError, BindingResolver
+
+    resolver = BindingResolver(context={'params': {'workspace.rag.search': {'query': 'one'},
+        'workspace': {'rag': {'search': {'query': 'two'}}}}})
+    with pytest.raises(BindingResolutionError, match='ambiguous_capability_parameter'):
+        resolver.resolve('$context.params.workspace.rag.search.query')
+
+
 class ScriptedGateway(Gateway):
     def __init__(self, plan):
         super().__init__()

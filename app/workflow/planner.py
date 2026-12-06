@@ -155,6 +155,27 @@ class PlanStep(BaseModel):
         return self.output_key or self.step_id
 
 
+class GoalCriterion(BaseModel):
+    model_config = ConfigDict(extra='forbid', frozen=True)
+
+    requirement: str = Field(min_length=1, max_length=400)
+    step_ids: Tuple[str, ...] = Field(min_length=1, max_length=10)
+
+
+class SemanticDecision(BaseModel):
+    """Historical checkpoint payload. It no longer selects a planner."""
+
+    model_config = ConfigDict(extra='forbid', frozen=True)
+
+    intent: Literal['answer', 'clarify', 'workflow']
+    objective: str = Field(min_length=1, max_length=400)
+    constraints: Tuple[str, ...] = Field(default=(), max_length=16)
+    memory_queries: Tuple[str, ...] = Field(default=(), max_length=8)
+    evidence_queries: Tuple[str, ...] = Field(default=(), max_length=8)
+    criteria: Tuple[GoalCriterion, ...] = Field(default=(), max_length=16)
+    verification_requirements: Tuple[str, ...] = Field(default=(), max_length=8)
+
+
 class ExecutionPlan(BaseModel):
     """A validated, bounded DAG of :class:`PlanStep` objects."""
 
@@ -170,6 +191,7 @@ class ExecutionPlan(BaseModel):
     version: int = 1
     parent_plan_id: Optional[str] = None
     notes: Tuple[str, ...] = ()
+    semantic: Optional[SemanticDecision] = None
 
     @field_validator("plan_id")
     @classmethod
@@ -193,6 +215,12 @@ class ExecutionPlan(BaseModel):
     @model_validator(mode="after")
     def _validate_shape(self) -> "ExecutionPlan":
         validate_plan_dag(self.steps, max_steps=self.max_steps)
+        if self.semantic is not None:
+            step_ids = {step.step_id for step in self.steps}
+            if self.semantic.intent != 'workflow' or not self.semantic.criteria or any(
+                not set(criterion.step_ids) <= step_ids for criterion in self.semantic.criteria
+            ):
+                raise ValueError('invalid_semantic_completion_contract')
         return self
 
     # -- helpers ----------------------------------------------------------------------
@@ -345,6 +373,28 @@ def _lookup(root: str, parts: Sequence[str], resolver: "BindingResolver") -> Any
     if root == "request":
         return _dig(resolver.request, parts)
     if root == "context":
+        if parts[:1] == ['params'] and len(parts) > 2:
+            # Capability names are literal keys in the caller's existing params map.
+            # Only this namespace supports dotted keys. Scope and output paths keep
+            # their existing semantics.
+            values = resolver.context.get('params')
+            if isinstance(values, Mapping):
+                matches = []
+                for end in range(3, len(parts)):
+                    capability = '.'.join(parts[1:end])
+                    if capability in values:
+                        try:
+                            matches.append(_dig(values[capability], parts[end:]))
+                        except KeyError:
+                            continue
+                if matches:
+                    try:
+                        matches.append(_dig(resolver.context, parts))
+                    except KeyError:
+                        pass
+                    if len(matches) > 1 and any(item != matches[0] for item in matches[1:]):
+                        raise ValueError('ambiguous_capability_parameter')
+                    return matches[0]
         return _dig(resolver.context, parts)
     if root == "scope":
         return _dig(resolver.scope, parts)
@@ -421,6 +471,45 @@ def resolve_bindings(bindings: Optional[Mapping[str, Any]], resolver: BindingRes
         return value
 
     return {str(key): walk(value) for key, value in (bindings or {}).items()}
+
+
+def validate_plan_bindings(plan: ExecutionPlan, resolver: BindingResolver) -> None:
+    """Validate static references and defer only values produced by a dependency."""
+    def references(value):
+        if isinstance(value, str) and value.startswith('$'):
+            yield value
+        elif isinstance(value, Mapping):
+            if '$ref' in value:
+                if set(value) != {'$ref'} or not isinstance(value['$ref'], str):
+                    raise BindingResolutionError('$ref', 'invalid_reference_operator')
+                yield value['$ref']
+            elif '$template' in value:
+                if set(value) - {'$template', 'vars'} or not isinstance(value.get('vars', {}), Mapping):
+                    raise BindingResolutionError('$template', 'invalid_template_operator')
+                yield from references(value.get('vars', {}))
+            else:
+                for item in value.values():
+                    yield from references(item)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                yield from references(item)
+
+    ancestors: Dict[str, set[str]] = {}
+    by_id = plan.step_map()
+    output_keys = [step.key for step in plan.steps]
+    if len(output_keys) != len(set(output_keys)):
+        raise PlannerError('duplicate_output_key')
+    for step in plan.topological_order():
+        depends_on = set(step.depends_on).union(*(ancestors[key] for key in step.depends_on))
+        ancestors[step.step_id] = depends_on
+        for reference in references(step.input_bindings):
+            root, path = _split_reference(reference)
+            if root in ('steps', 'outputs'):
+                allowed = depends_on if root == 'steps' else {by_id[key].key for key in depends_on}
+                if not path or path[0] not in allowed:
+                    raise BindingResolutionError(reference, 'missing_dependency')
+            else:
+                resolver.resolve(reference)
 
 
 # --------------------------------------------------------------------------------------
@@ -1086,14 +1175,14 @@ class LLMPlannerAdapter:
         self,
         gateway: Any,
         *,
-        max_tokens: int = 1_600,
+        max_tokens: Optional[int] = None,
         temperature: float = 0.0,
         timeout_seconds: float = 30.0,
         route: Optional[str] = None,
         registry: Optional[Any] = None,
     ) -> None:
         self.gateway = gateway
-        self.max_tokens = int(max_tokens)
+        self.max_tokens = int(max_tokens) if max_tokens is not None else None
         self.temperature = float(temperature)
         self.timeout_seconds = float(timeout_seconds)
         self.route = route
@@ -1166,10 +1255,16 @@ class LLMPlannerAdapter:
         messages = self.build_messages(
             request, available_capabilities=available_capabilities, max_steps=max_steps,
         )
+        from app.core.runtime_config import get_call_token_limits
+        from app.library.project import estimate_tokens
+
+        input_limit, output_limit = await get_call_token_limits(self.gateway, self.route, output_tokens=self.max_tokens)
+        if sum(estimate_tokens(message.content) for message in messages) > input_limit:
+            raise LLMPlannerError('llm_plan_context_exceeded')
         kwargs: Dict[str, Any] = {
             "messages": messages,
             "temperature": self.temperature,
-            "max_tokens": self.max_tokens,
+            "max_tokens": output_limit,
             "timeout_seconds": self.timeout_seconds,
             "response_format": {"type": "json_object"},
             # WO-R3.2: a route in system_prompt_mode=override (HD2AI Beta) drops caller system
