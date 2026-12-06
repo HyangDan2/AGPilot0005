@@ -333,7 +333,6 @@ class _RunContext:
         completed_steps: Optional[Sequence[str]] = None,
         outputs: Optional[Mapping[str, Any]] = None,
         replans: int = 0,
-        granted_approvals: Optional[Mapping[str, bool]] = None,
         trajectory: Optional[WorkflowTrajectory] = None,
         emit: Optional[Callable[[Dict[str, Any]], Any]] = None,
         entry: str = "context_resolve",
@@ -344,11 +343,13 @@ class _RunContext:
         self.context = context
         self.plan = plan
         self.entry = entry
+        self.resume_checkpoint: Optional[WorkflowCheckpoint] = None
+        self.resume_approval: Optional[ApprovalToken | Mapping[str, Any]] = None
         self.completed_steps: List[str] = list(completed_steps or ())
         self.skipped_steps: List[str] = []
         self.outputs: Dict[str, Any] = dict(outputs or {})
         self.replans = int(replans)
-        self.granted_approvals: Dict[str, bool] = dict(granted_approvals or {})
+        self.granted_approvals: Dict[str, str] = {}
         self.trajectory = trajectory or WorkflowTrajectory(run_id=run_id)
         self.emit = emit
         self.status = "running"
@@ -411,10 +412,8 @@ class _RunContext:
     def partial_state(self) -> Dict[str, Any]:
         """The one partial/evidence projection every surface serialises (FIX-05).
 
-        ``partial`` is true exactly when a run that declared sources finished without
-        covering all of them; the report, the SSE terminal frame, the REST snapshot and the
-        checkpoint all read this method, so they cannot drift apart.  Nothing is invented:
-        with no declaration the coverage is empty and ``partial`` is false.
+        This projects source coverage and an explicitly empty retrieval into the
+        existing partial-result contract without changing checkpoint status values.
         """
         coverage = dict(self.trajectory.metadata.get("evidence_coverage") or {})
         declared = [dict(item) for item in (self.trajectory.metadata.get("declared_sources") or [])
@@ -428,9 +427,13 @@ class _RunContext:
             # complete nor partial, and must not be reported as one.
             and str(self.status) in ("completed", "partial")
         )
+        no_results = self.status == "completed" and self.trajectory.metadata.get("result_outcome") == "no_results"
+        reasons = dict(coverage.get("reasons") or {}) if incomplete else {}
+        if no_results:
+            reasons["search"] = "no_results"
         return {
-            "partial": incomplete,
-            "partial_reasons": dict(coverage.get("reasons") or {}) if incomplete else {},
+            "partial": incomplete or no_results,
+            "partial_reasons": reasons,
             "missing_references": list(coverage.get("missing_references") or []) if incomplete else [],
             "evidence_coverage": coverage,
             "sources": declared,
@@ -482,6 +485,7 @@ class _RunContext:
                 "reason": self.reason,
                 "capabilities": list(self.request.capabilities),
                 "pending_approval": self.trajectory.metadata.get("pending_approval"),
+                "result_outcome": self.trajectory.metadata.get("result_outcome"),
                 "recovery": self.recovery or self.trajectory.metadata.get("recovery"),
                 # FIX-05: the evidence/partial projection is durable with the checkpoint,
                 # so a restore (or another process reading the row) sees the same state as
@@ -715,6 +719,44 @@ class _RunContext:
                 )
             )
 
+    async def admit_resume(self, state: R1GraphState) -> R1GraphState:
+        checkpoint = self.resume_checkpoint
+        approval = self.resume_approval
+        self.resume_checkpoint = None
+        self.resume_approval = None
+        assert checkpoint is not None and self.plan is not None
+
+        rules = await self.rules_resolve(state)
+        if rules.get("status") == "failed":
+            return rules
+        if checkpoint.pending_approval_id:
+            pending = (checkpoint.metadata or {}).get("pending_approval") or {}
+            step_id = pending.get("step_id") or self.runtime._pending_step_id(checkpoint, self.plan)
+            step = self.plan.step_map().get(step_id)
+            if step is None:
+                raise ApprovalError("approval_binding_mismatch", "missing_pending_step")
+            expected = ApprovalBinding(
+                run_id=self.run_id, step_id=step_id, capability=step.capability,
+                target=pending.get("target"), args_hash=pending.get("args_hash"),
+            )
+            record = self.approvals.verify_user_approval(self.context, approval, expected=expected, consume=False)
+            if record.approval_id != checkpoint.pending_approval_id:
+                raise ApprovalError("approval_mismatch", "token_does_not_match_pending_approval")
+            try:
+                params = self._resolve_params(step)
+            except BindingResolutionError as exc:
+                raise ApprovalError("approval_binding_mismatch", exc.code) from exc
+            args_hash = approval_args_hash(params)
+            if expected.args_hash != args_hash:
+                raise ApprovalError("approval_binding_mismatch", "resolved_arguments_changed")
+            self.approvals.verify_user_approval(self.context, approval, expected=expected)
+            self.granted_approvals[step_id] = args_hash
+
+        self.pending_approval_id = None
+        self.trajectory.metadata.pop("pending_approval", None)
+        await self.save_checkpoint(status="running")
+        return self.dag_result(self.status)
+
     # -- phase 5: DAG execution -------------------------------------------------------
     def dag_result(self, status: str) -> R1GraphState:
         self.status = status
@@ -803,7 +845,7 @@ class _RunContext:
 
         # The approval gate binds the token to the exact step *and* its resolved arguments
         # (FIX-06), so the parameters must be settled before the pause.
-        if authorization.approval_required and not self.granted_approvals.get(step.step_id):
+        if authorization.approval_required and self.granted_approvals.get(step.step_id) != approval_args_hash(params):
             return await self._pause_for_approval(step, params)
 
         try:
@@ -1493,12 +1535,17 @@ class _RunContext:
             self.trajectory.add_artifact(artifact)
         return {"stage": "store_artifacts", "status": self.status}
 
-    async def report(self, state: R1GraphState) -> R1GraphState:
-        status = self.status
-        if status == "awaiting_approval":
-            self.trajectory.metadata["status_reason"] = "awaiting_human_approval"
-        elif status == "recovery_required":
-            self.trajectory.metadata["status_reason"] = "previous_attempt_outcome_unknown"
+    def record_empty_search_outcome(self) -> None:
+        steps = [step for step in (self.plan.steps if self.plan else ()) if step.step_id in self.completed_steps]
+        if steps and all(
+            step.capability == "workspace.rag.search"
+            and isinstance(self.outputs.get(step.key), Mapping)
+            and self.outputs[step.key].get("hit_count") == 0
+            for step in steps
+        ):
+            self.trajectory.metadata["result_outcome"] = "no_results"
+
+    async def persist_report(self, status: str) -> None:
         self._record_evidence_coverage()
         await self.dispatch_hook(
             HookEvent.SESSION_END,
@@ -1507,27 +1554,6 @@ class _RunContext:
         )
         self.trajectory.finish(status=status, latency_ms=self.elapsed_ms())
         await self.save_checkpoint(status="completed" if status == "direct_chat" else status)
-        if self.status == "cancelled" and status != "cancelled":
-            # A cancellation landed while this task was finishing; cancel wins (FIX-02).
-            status = "cancelled"
-            self.error = self.error or {"code": "workflow_cancelled", "message": "run cancelled by caller"}
-        if status == "completed":
-            evidence = self.partial_state()
-            await self.emit_event(
-                "workflow.completed",
-                {"steps": len(self.completed_steps), "artifacts": len(self.artifacts),
-                 "duration_ms": round(self.elapsed_ms(), 3),
-                 # FIX-05: the terminal frame carries the same partial/evidence projection
-                 # as the REST snapshot, so a streaming client learns the run was partial
-                 # without asking again.
-                 **evidence,
-                 "terminal_status": "partial" if evidence["partial"] else status},
-            )
-        elif status == "failed":
-            await self.emit_event("workflow.failed", {"error": self.error or {}})
-        elif status == "cancelled":
-            await self.emit_event("workflow.cancelled", {"reason": "cancelled_by_caller"})
-        return {"stage": "report", "status": status}
 
     # -- result -----------------------------------------------------------------------
     def build_result(self) -> WorkflowRunResult:
@@ -1569,6 +1595,8 @@ class _RunContext:
                 "route": self.route,
                 "goal": self.plan.goal if self.plan else None,
                 "artifacts": [artifact.model_dump(mode="json") for artifact in self.artifacts],
+                **({"outcome": "no_results", "message": "검색 결과가 없습니다."}
+                   if self.status == "completed" and self.trajectory.metadata.get("result_outcome") == "no_results" else {}),
             },
             artifacts=[artifact.model_dump(mode="json") for artifact in self.artifacts],
             failures=list(self.failures),
@@ -1812,62 +1840,36 @@ class WorkflowRuntime:
         emit: Optional[Callable[[Dict[str, Any]], Any]] = None,
     ) -> WorkflowRunResult:
         self._validate_context(context)
-        checkpoint = self.store.load(run_id, context=context)
-        if checkpoint.status == "cancelled":
-            raise WorkflowRuntimeError("workflow_run_cancelled", run_id)
-        if checkpoint.status == "completed":
-            return self._stored_result(checkpoint)
-        if checkpoint.status == "recovery_required":
-            # FIX-02: an unknown-outcome side effect is never replayed automatically.
-            raise WorkflowRuntimeError(
-                "recovery_required",
-                f"{run_id}: resolve the uncertain step before resuming",
-            )
-
-        if not (checkpoint.plan or {}).get("plan_id"):
-            raise WorkflowRuntimeError("workflow_not_planned", run_id)
-        plan = ExecutionPlan.model_validate(checkpoint.plan or {})
-        granted: Dict[str, bool] = {}
-        if checkpoint.pending_approval_id:
-            pending_step = self._pending_step_id(checkpoint, plan)
-            pending = (checkpoint.metadata or {}).get("pending_approval") or {}
-            # FIX-06: the token must match the run, the step, the capability *and* the
-            # exact arguments the pause recorded - not just "some valid approval".
-            expected = ApprovalBinding(
-                run_id=run_id,
-                step_id=pending.get("step_id") or pending_step,
-                capability=pending.get("capability"),
-                target=pending.get("target"),
-                args_hash=pending.get("args_hash"),
-            )
-            self.approvals.verify_user_approval(context, approval, expected=expected)
-            token_approval_id = str(
-                getattr(approval, "approval_id", None)
-                or (approval.get("approval_id") if isinstance(approval, Mapping) else "")
-            )
-            if token_approval_id and token_approval_id != checkpoint.pending_approval_id:
-                raise ApprovalError(
-                    "approval_mismatch", f"{token_approval_id} != {checkpoint.pending_approval_id}"
-                )
-            if pending_step:
-                granted[pending_step] = True
-
+        # Authenticate scope before taking a lease. Reload under that lease so a second
+        # request cannot act on a stale approval or consume a token for a busy run.
+        self.store.load(run_id, context=context)
         lease = self._acquire_lease(run_id)
-        self._cancel_events[run_id] = asyncio.Event()
-        self._register_sink(run_id, emit)
-        trajectory = WorkflowTrajectory.restore(self.store.load_trajectory(run_id), run_id=run_id)
-        rc = _RunContext(
-            self, run_id=run_id, request=self._request_from_checkpoint(checkpoint), context=context,
-            plan=plan, completed_steps=checkpoint.completed_steps, outputs=checkpoint.step_outputs,
-            replans=checkpoint.replans, granted_approvals=granted, trajectory=trajectory, emit=emit,
-            entry="execute_dag",
-        )
-        rc.pending_approval_id = None
-        rc.status = "running"
-        rc.route = str((checkpoint.metadata or {}).get("route") or "workflow")
         try:
-            await rc.save_checkpoint(status="running")
-            return await self._execute(rc, entry="execute_dag")
+            checkpoint = self.store.load(run_id, context=context)
+            if checkpoint.status == "cancelled":
+                raise WorkflowRuntimeError("workflow_run_cancelled", run_id)
+            if checkpoint.status == "completed":
+                return self._stored_result(checkpoint)
+            if checkpoint.status == "recovery_required":
+                raise WorkflowRuntimeError("recovery_required", f"{run_id}: resolve the uncertain step before resuming")
+            if not (checkpoint.plan or {}).get("plan_id"):
+                raise WorkflowRuntimeError("workflow_not_planned", run_id)
+
+            self._cancel_events[run_id] = asyncio.Event()
+            self._register_sink(run_id, emit)
+            trajectory = WorkflowTrajectory.restore(self.store.load_trajectory(run_id), run_id=run_id)
+            rc = _RunContext(
+                self, run_id=run_id, request=self._request_from_checkpoint(checkpoint), context=context,
+                plan=ExecutionPlan.model_validate(checkpoint.plan), completed_steps=checkpoint.completed_steps,
+                outputs=checkpoint.step_outputs, replans=checkpoint.replans, trajectory=trajectory, emit=emit,
+            )
+            rc.resume_checkpoint = checkpoint
+            rc.resume_approval = approval
+            rc.route = str((checkpoint.metadata or {}).get("route") or "workflow")
+            rc.skipped_steps = list(dict.fromkeys(
+                record.step_id for record in trajectory.step_records if record.status == "skipped"
+            ))
+            return await self._execute(rc, entry="resume")
         finally:
             self._sinks.pop(run_id, None)
             self._release_lease(run_id, lease)
@@ -2155,10 +2157,9 @@ class WorkflowRuntime:
         coverage = dict(metadata.get("evidence_coverage") or trajectory_metadata.get("evidence_coverage") or {})
         declared = list(metadata.get("sources") or trajectory_metadata.get("declared_sources") or [])
         requested = int(coverage.get("declared") or coverage.get("requested") or len(declared) or 0)
-        partial = bool(
-            coverage and coverage.get("complete") is False and requested > 0
-            and str(checkpoint.status) in ("completed", "partial")
-        )
+        completed = checkpoint.status == "completed"
+        no_results = metadata.get("result_outcome") == "no_results"
+        partial = completed and bool(no_results or (coverage and coverage.get("complete") is False and requested > 0))
         return {
             "partial": partial,
             "partial_reasons": dict(metadata.get("partial_reasons") or coverage.get("reasons") or {}) if partial else {},
@@ -2189,6 +2190,9 @@ class WorkflowRuntime:
                 init,
                 config={"configurable": {"run_ctx": rc}, "recursion_limit": recursion_limit},
             )
+        except ApprovalError:
+            # Resume admission failures retain the pending checkpoint for a later approval.
+            raise
         except asyncio.CancelledError:
             rc.status = "cancelled"
             await rc.save_checkpoint(status="cancelled")
@@ -2231,6 +2235,9 @@ class WorkflowRuntime:
         plan_payload = checkpoint.plan or {}
         plan = ExecutionPlan.model_validate(plan_payload) if plan_payload.get("plan_id") else None
         state = self._checkpoint_state(checkpoint)
+        artifacts = [artifact.model_dump(mode="json") for artifact in trajectory.artifacts]
+        completed_steps = set(checkpoint.completed_steps)
+        skipped_steps = {record.step_id for record in trajectory.step_records if record.status == "skipped"}
         return WorkflowRunResult(
             run_id=checkpoint.run_id,
             status=checkpoint.status,
@@ -2238,8 +2245,18 @@ class WorkflowRuntime:
             reason="already_completed",
             plan_id=plan.plan_id if plan else None,
             plan_version=plan.version if plan else 1,
-            steps=[{"step_id": s.step_id, "capability": s.capability, "status": "completed"} for s in (plan.steps if plan else ())],
-            answer={"status": checkpoint.status, "goal": plan.goal if plan else None},
+            steps=[
+                {"step_id": step.step_id, "capability": step.capability,
+                 "status": "completed" if step.step_id in completed_steps
+                 else ("skipped" if step.step_id in skipped_steps else "pending")}
+                for step in (plan.steps if plan else ())
+            ],
+            answer={
+                "status": checkpoint.status, "goal": plan.goal if plan else None, "artifacts": artifacts,
+                **({"outcome": "no_results", "message": "검색 결과가 없습니다."}
+                   if (checkpoint.metadata or {}).get("result_outcome") == "no_results" else {}),
+            },
+            artifacts=artifacts,
             failures=list(checkpoint.failures),
             token_usage=trajectory.token_usage.model_dump(),
             trajectory=trajectory.to_dict(),

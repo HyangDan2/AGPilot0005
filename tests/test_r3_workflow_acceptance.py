@@ -418,6 +418,43 @@ class TestScenarioBCheckpointResume:
         assert again.status == "completed" and again.reason == "already_completed"
         assert len(office.calls) == 2
 
+    async def test_busy_resume_preserves_the_approval_for_a_later_attempt(self):
+        from app.workflow.runtime import WorkflowRuntimeError
+
+        office = office_adapter()
+        runtime = runtime_for(office)
+        first = await runtime.start(self.request(), ctx())
+        token = await runtime.approve(first.run_id, ctx())
+        lease = runtime._acquire_lease(first.run_id)
+        try:
+            with pytest.raises(WorkflowRuntimeError, match="run_in_progress"):
+                await runtime.resume(first.run_id, ctx(), approval=token)
+            assert not runtime.approvals.is_consumed(token.nonce)
+        finally:
+            runtime._release_lease(first.run_id, lease)
+
+        resumed = await runtime.resume(first.run_id, ctx(), approval=token)
+        assert resumed.status == "completed"
+        assert office.side_effects == ["write:ws-1:reports/summary.md"]
+
+    async def test_resume_rejects_changed_resolved_arguments(self):
+        office = office_adapter()
+        runtime = runtime_for(office)
+        first = await runtime.start(self.request(), ctx())
+        token = await runtime.approve(first.run_id, ctx())
+        checkpoint = runtime.store.load(first.run_id, context=ctx())
+        trajectory = runtime.store.load_trajectory(first.run_id)
+        outputs = dict(checkpoint.step_outputs)
+        outputs["research"] = {**outputs["research"], "hit_count": 2}
+        runtime.store.save(checkpoint.with_progress(step_outputs=outputs), trajectory=trajectory)
+
+        with pytest.raises(ApprovalError) as excinfo:
+            await runtime.resume(first.run_id, ctx(), approval=token)
+        assert excinfo.value.code == "approval_binding_mismatch"
+        assert runtime.store.load(first.run_id, context=ctx()).status == "awaiting_approval"
+        assert not runtime.approvals.is_consumed(token.nonce)
+        assert not office.side_effects
+
     async def test_checkpoint_survives_store_reload(self, tmp_path):
         path = tmp_path / "checkpoints.db"
         office = office_adapter()
@@ -1116,7 +1153,7 @@ class TestWorkflowAPI:
         assert "data: " in text and '"run_id": "wfrun_' in text
 
     def test_approval_resume_over_rest(self, api):
-        client, _runtime, office = api
+        client, runtime, office = api
         body = {
             "query": "요약본 저장",
             "execution_mode": "workflow",
@@ -1136,6 +1173,8 @@ class TestWorkflowAPI:
         run_id = payload["run_id"]
         assert payload["pending_approval"]["approval_id"].startswith("apreq_")
         assert "reports/gated.md" not in office.files
+        approval_event = next(entry for entry in runtime.events.events(run_id)
+                              if entry.event == "workflow.approval.required")
 
         # Resuming without an approval token is refused.
         refused = client.post(f"/api/v1/agent/workflows/runs/{run_id}/resume", json={})
@@ -1153,6 +1192,33 @@ class TestWorkflowAPI:
         assert resumed.status_code == 200
         assert resumed.json()["status"] == "completed"
         assert office.files["reports/gated.md"] == "approved"
+        replay = client.get(
+            f"/api/v1/agent/workflows/runs/{run_id}/events",
+            headers={"Last-Event-ID": approval_event.event_id},
+        )
+        assert replay.status_code == 200
+        assert replay.text.count("event: workflow.completed") == 1
+        assert "event: workflow.approval.required" not in replay.text
+        assert office.side_effects == ["write:ws-1:reports/gated.md"]
+
+    def test_empty_search_outcome_matches_rest_snapshot_sse_and_resume(self, api):
+        client, runtime, _office = api
+        response = client.post("/api/v1/agent/workflows/runs", json=_run_body(
+            query="Search workspace for a record",
+            capabilities=["workspace.rag.search"],
+            context={"workspace_id": "ws-1", "params": {"workspace.rag.search": {"query": "nonexistent-record"}}},
+            plan_steps=[{"step_id": "search", "capability": "workspace.rag.search",
+                         "input_bindings": {"workspace_id": "$scope.workspace_id", "query": "nonexistent-record"}}],
+        ))
+        assert response.status_code == 200
+        result = response.json()
+        assert result["partial"] and result["answer"]["outcome"] == "no_results"
+        run_id = result["run_id"]
+        assert runtime.events.last(run_id).data["terminal_status"] == "partial"
+        snapshot = client.get(f"/api/v1/agent/workflows/runs/{run_id}").json()
+        assert snapshot["partial_reasons"] == {"search": "no_results"}
+        replay = client.post(f"/api/v1/agent/workflows/runs/{run_id}/resume", json={}).json()
+        assert replay["partial"] and replay["answer"]["outcome"] == "no_results"
 
     def test_cancel_then_resume_is_refused(self, api):
         client, _runtime, _office = api

@@ -1064,7 +1064,7 @@ def get_graph_compile_count() -> int:
 _WORKFLOW_NODES = {
     'context_resolve': 'context_resolve', 'rules_resolve': 'rules_resolve',
     'capability_discover': 'capability_discover', 'plan': 'plan_node',
-    'validate_hooks': 'validate_hooks', 'store_artifacts': 'store_artifacts', 'report': 'report',
+    'resume': 'admit_resume', 'validate_hooks': 'validate_hooks', 'store_artifacts': 'store_artifacts',
 }
 
 
@@ -1111,11 +1111,37 @@ async def _workflow_execute_ready_wave(_state: R1GraphState, config: RunnableCon
     return ctx.dag_result('running')
 
 
+async def _workflow_report(_state: R1GraphState, config: RunnableConfig) -> R1GraphState:
+    ctx = config['configurable']['run_ctx']
+    status = ctx.status
+    if status == 'awaiting_approval':
+        ctx.trajectory.metadata['status_reason'] = 'awaiting_human_approval'
+    elif status == 'recovery_required':
+        ctx.trajectory.metadata['status_reason'] = 'previous_attempt_outcome_unknown'
+    elif status == 'completed':
+        ctx.record_empty_search_outcome()
+
+    await ctx.persist_report(status)
+    status = ctx.status
+    if status == 'completed':
+        evidence = ctx.partial_state()
+        await ctx.emit_event('workflow.completed', {
+            'steps': len(ctx.completed_steps), 'artifacts': len(ctx.artifacts),
+            'duration_ms': round(ctx.elapsed_ms(), 3), **evidence,
+            'terminal_status': 'partial' if evidence['partial'] else status,
+        })
+    elif status == 'failed':
+        await ctx.emit_event('workflow.failed', {'error': ctx.error or {}})
+    elif status == 'cancelled':
+        await ctx.emit_event('workflow.cancelled', {'reason': 'cancelled_by_caller'})
+    return {'stage': 'report', 'status': status}
+
+
 def _entry(state: R1GraphState) -> str:
     entry = state.get('entry')
     if entry is None:
         return 'propose'
-    return 'workflow_' + (entry if entry in {'context_resolve', 'execute_dag', 'report'} else 'context_resolve')
+    return 'workflow_' + (entry if entry in {'context_resolve', 'execute_dag', 'report', 'resume'} else 'context_resolve')
 
 
 def _get_compiled_graph() -> Any:
@@ -1129,11 +1155,16 @@ def _get_compiled_graph() -> Any:
             workflow.add_node("validate", _validate_node)
             workflow.add_node("execute", _execute_node)
             workflow.add_node("workflow_execute_dag", _workflow_execute_ready_wave)
+            workflow.add_node("workflow_report", _workflow_report)
             for stage, method in _WORKFLOW_NODES.items():
                 workflow.add_node('workflow_' + stage, _workflow_node(method))
             workflow.add_conditional_edges(START, _entry, {
                 'propose': 'propose', 'workflow_context_resolve': 'workflow_context_resolve',
                 'workflow_execute_dag': 'workflow_execute_dag', 'workflow_report': 'workflow_report',
+                'workflow_resume': 'workflow_resume',
+            })
+            workflow.add_conditional_edges('workflow_resume', lambda s: s.get('status') == 'running', {
+                True: 'workflow_execute_dag', False: 'workflow_report',
             })
             workflow.add_edge('workflow_context_resolve', 'workflow_rules_resolve')
             workflow.add_conditional_edges('workflow_rules_resolve', lambda s: s.get('status') == 'failed', {
