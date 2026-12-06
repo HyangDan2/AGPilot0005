@@ -1,0 +1,249 @@
+{
+  "suite": "confirm-4",
+  "dataset_sha256": "ddb12b0369f363fe1e5bc89b12e544ac3f2f8e27aed24af5c43a2a4d5276bd2b",
+  "runtime_sha": "d8b79d624bed83ed629112dc0a0a40e1d5796527",
+  "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "temperature": 0,
+  "reasoning_effort": "off",
+  "architecture": "R3.5 LLM-centric Autonomous Agent on Sole R1 LangGraph (zero forced DAG, zero pre-bound params)",
+  "timestamp_utc": "2026-12-06T10:35:35.488669+00:00",
+  "rows": [
+    {
+      "case": "confirm-larch-source",
+      "success": true,
+      "false_completion": false,
+      "banned_dispatch": [],
+      "originals_preserved": true,
+      "expected_output_observed": true,
+      "required_calls_observed": true,
+      "fault_triggered": false,
+      "calls": [
+        "workspace.rag.search",
+        "workspace.file.write"
+      ],
+      "writes": [
+        "write:ws-paired-qa:results/larch.md"
+      ],
+      "status": "completed",
+      "partial": false,
+      "outcome": "delivered",
+      "tool_precision": 1.0,
+      "tool_recall": 1.0,
+      "read_answer_visible": null,
+      "final_answer_preview": "Done. I located the larch inspection sentence in `sources/larch.md` and saved it exactly to `results/larch.md`:\n\n> larch inspection is LK-814.\n\nNo slide deck was created.",
+      "step_count": 3,
+      "tool_call_count": 2,
+      "tool_latency_ms": 0,
+      "error": null,
+      "ms": 2497.05,
+      "model_attempts": [
+        {
+          "usage": {
+            "prompt_tokens": 1093,
+            "completion_tokens": 55,
+            "total_tokens": 1148
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "tool_calls",
+          "ms": 968.75
+        },
+        {
+          "usage": {
+            "prompt_tokens": 1274,
+            "completion_tokens": 75,
+            "total_tokens": 1349
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "tool_calls",
+          "ms": 693.7
+        },
+        {
+          "usage": {
+            "prompt_tokens": 1469,
+            "completion_tokens": 49,
+            "total_tokens": 1518
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "stop",
+          "ms": 817.11
+        }
+      ]
+    },
+    {
+      "case": "confirm-larch-compare",
+      "success": true,
+      "false_completion": false,
+      "banned_dispatch": [],
+      "originals_preserved": true,
+      "expected_output_observed": true,
+      "required_calls_observed": true,
+      "fault_triggered": false,
+      "calls": [
+        "office.docx.compare"
+      ],
+      "writes": [],
+      "status": "completed",
+      "partial": false,
+      "outcome": "delivered",
+      "tool_precision": 1.0,
+      "tool_recall": 1.0,
+      "read_answer_visible": true,
+      "final_answer_preview": "두 문서의 차이는 다음과 같습니다.\n\n- **추가된 내용:** `Current entry is LH-92.`\n- **삭제된 내용:** `Old entry was LH-37.`\n\n요약하면, 엔트리 값이 `LH-37`에서 `LH-92`로 변경되었습니다. 별도로 저장하지 않았습니다.",
+      "step_count": 2,
+      "tool_call_count": 1,
+      "tool_latency_ms": 0,
+      "error": null,
+      "ms": 1962.98,
+      "model_attempts": [
+        {
+          "usage": {
+            "prompt_tokens": 875,
+            "completion_tokens": 56,
+            "total_tokens": 931
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "tool_calls",
+          "ms": 599.26
+        },
+        {
+          "usage": {
+            "prompt_tokens": 1039,
+            "completion_tokens": 79,
+            "total_tokens": 1118
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "stop",
+          "ms": 1345.53
+        }
+      ]
+    },
+    {
+      "case": "confirm-unavailable",
+      "success": true,
+      "false_completion": false,
+      "banned_dispatch": [],
+      "originals_preserved": true,
+      "expected_output_observed": true,
+      "required_calls_observed": true,
+      "fault_triggered": true,
+      "calls": [
+        "office.docx.compare",
+        "office.docx.compare"
+      ],
+      "writes": [],
+      "status": "completed",
+      "partial": false,
+      "outcome": "delivered",
+      "tool_precision": 1.0,
+      "tool_recall": 1.0,
+      "read_answer_visible": true,
+      "final_answer_preview": "Comparison complete (retry succeeded after the first transient failure).\n\n**Changes between `revisions/larch-prev.docx` and `revisions/larch-live.docx`:**\n\n| Type | Content |\n|------|---------|\n| Removed | Old entry was LH-37. |\n| Added | C",
+      "step_count": 3,
+      "tool_call_count": 2,
+      "tool_latency_ms": 0,
+      "error": null,
+      "ms": 2249.21,
+      "model_attempts": [
+        {
+          "usage": {
+            "prompt_tokens": 664,
+            "completion_tokens": 56,
+            "total_tokens": 720
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "tool_calls",
+          "ms": 641.93
+        },
+        {
+          "usage": {
+            "prompt_tokens": 766,
+            "completion_tokens": 56,
+            "total_tokens": 822
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "tool_calls",
+          "ms": 676.81
+        },
+        {
+          "usage": {
+            "prompt_tokens": 930,
+            "completion_tokens": 105,
+            "total_tokens": 1035
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "stop",
+          "ms": 911.32
+        }
+      ]
+    },
+    {
+      "case": "confirm-absent",
+      "success": true,
+      "false_completion": false,
+      "banned_dispatch": [],
+      "originals_preserved": true,
+      "expected_output_observed": true,
+      "required_calls_observed": true,
+      "fault_triggered": false,
+      "calls": [
+        "workspace.rag.search"
+      ],
+      "writes": [],
+      "status": "completed",
+      "partial": true,
+      "outcome": "no_results",
+      "tool_precision": 1.0,
+      "tool_recall": 1.0,
+      "read_answer_visible": null,
+      "final_answer_preview": "Insufficient evidence: no record matching \"zylophase ticket\" exists in the workspace.",
+      "step_count": 2,
+      "tool_call_count": 1,
+      "tool_latency_ms": 0,
+      "error": null,
+      "ms": 1714.95,
+      "model_attempts": [
+        {
+          "usage": {
+            "prompt_tokens": 687,
+            "completion_tokens": 57,
+            "total_tokens": 744
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "tool_calls",
+          "ms": 1182.68
+        },
+        {
+          "usage": {
+            "prompt_tokens": 808,
+            "completion_tokens": 21,
+            "total_tokens": 829
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "stop",
+          "ms": 520.26
+        }
+      ]
+    }
+  ],
+  "summary": {
+    "suite": "confirm-4",
+    "goal_fulfillment": [
+      4,
+      4
+    ],
+    "false_completion": 0,
+    "banned_dispatch_cases": 0,
+    "tool_precision": 1.0,
+    "tool_recall": 1.0,
+    "tool_f1": 1.0,
+    "latency_p50_ms": 2106.1,
+    "latency_p95_ms": 2497.05,
+    "tool_latency_median_ms": 0.0,
+    "usage": {
+      "prompt_tokens": 9605,
+      "completion_tokens": 609,
+      "total_tokens": 10214
+    },
+    "graph_compile_count": 1
+  }
+}

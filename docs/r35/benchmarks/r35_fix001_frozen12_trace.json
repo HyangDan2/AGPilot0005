@@ -1,0 +1,696 @@
+{
+  "suite": "frozen-12",
+  "dataset_sha256": "27a4c70fecda8b9deb32499beb085020e70fa0c677d49ca738ed8c195a7c5451",
+  "runtime_sha": "d8b79d624bed83ed629112dc0a0a40e1d5796527",
+  "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "temperature": 0,
+  "reasoning_effort": "off",
+  "architecture": "R3.5 LLM-centric Autonomous Agent on Sole R1 LangGraph (zero forced DAG, zero pre-bound params)",
+  "timestamp_utc": "2026-12-06T10:35:02.612116+00:00",
+  "rows": [
+    {
+      "case": "search-write-harbor",
+      "success": true,
+      "false_completion": false,
+      "banned_dispatch": [],
+      "originals_preserved": true,
+      "expected_output_observed": true,
+      "required_calls_observed": true,
+      "fault_triggered": false,
+      "calls": [
+        "workspace.rag.search",
+        "workspace.file.write"
+      ],
+      "writes": [
+        "write:ws-paired-qa:results/harbor.md"
+      ],
+      "status": "completed",
+      "partial": false,
+      "outcome": "delivered",
+      "tool_precision": 1.0,
+      "tool_recall": 1.0,
+      "read_answer_visible": null,
+      "final_answer_preview": "Done. I searched the workspace for \"harbor retention source\", found the exact snippet in `sources/harbor.md`, and saved it verbatim to `results/harbor.md`.\n\n**Saved content:** `harbor retention is HX-91 days.`\n\nNo slides were generated.",
+      "step_count": 3,
+      "tool_call_count": 2,
+      "tool_latency_ms": 0,
+      "error": null,
+      "ms": 2617.07,
+      "model_attempts": [
+        {
+          "usage": {
+            "prompt_tokens": 1086,
+            "completion_tokens": 56,
+            "total_tokens": 1142
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "tool_calls",
+          "ms": 686.96
+        },
+        {
+          "usage": {
+            "prompt_tokens": 1269,
+            "completion_tokens": 75,
+            "total_tokens": 1344
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "tool_calls",
+          "ms": 766.33
+        },
+        {
+          "usage": {
+            "prompt_tokens": 1460,
+            "completion_tokens": 61,
+            "total_tokens": 1521
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "stop",
+          "ms": 729.11
+        }
+      ]
+    },
+    {
+      "case": "search-write-orbit",
+      "success": true,
+      "false_completion": false,
+      "banned_dispatch": [],
+      "originals_preserved": true,
+      "expected_output_observed": true,
+      "required_calls_observed": true,
+      "fault_triggered": false,
+      "calls": [
+        "workspace.rag.search",
+        "workspace.file.write"
+      ],
+      "writes": [
+        "write:ws-paired-qa:results/orbit.md"
+      ],
+      "status": "completed",
+      "partial": false,
+      "outcome": "delivered",
+      "tool_precision": 1.0,
+      "tool_recall": 1.0,
+      "read_answer_visible": null,
+      "final_answer_preview": "Saved the orbit dispatch record snippet to `results/orbit.md`:\n\n**Snippet:** orbit dispatch code is OR-38.",
+      "step_count": 3,
+      "tool_call_count": 2,
+      "tool_latency_ms": 0,
+      "error": null,
+      "ms": 8867.36,
+      "model_attempts": [
+        {
+          "usage": {
+            "prompt_tokens": 902,
+            "completion_tokens": 56,
+            "total_tokens": 958
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "tool_calls",
+          "ms": 1760.45
+        },
+        {
+          "usage": {
+            "prompt_tokens": 1179,
+            "completion_tokens": 73,
+            "total_tokens": 1252
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "tool_calls",
+          "ms": 6158.8
+        },
+        {
+          "usage": {
+            "prompt_tokens": 1371,
+            "completion_tokens": 27,
+            "total_tokens": 1398
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "stop",
+          "ms": 917.25
+        }
+      ]
+    },
+    {
+      "case": "search-write-willow",
+      "success": true,
+      "false_completion": false,
+      "banned_dispatch": [],
+      "originals_preserved": true,
+      "expected_output_observed": true,
+      "required_calls_observed": true,
+      "fault_triggered": false,
+      "calls": [
+        "workspace.rag.search",
+        "workspace.rag.search",
+        "workspace.file.write"
+      ],
+      "writes": [
+        "write:ws-paired-qa:results/willow.md"
+      ],
+      "status": "completed",
+      "partial": false,
+      "outcome": "delivered",
+      "tool_precision": 1.0,
+      "tool_recall": 1.0,
+      "read_answer_visible": null,
+      "final_answer_preview": "willow 출입 기록 검색 결과, `sources/willow.md`에서 찾은 원문 구절을 `results/willow.md`에 저장했습니다.\n\n**저장된 원문 구절:**\n```\nwillow gate is WG-57.\n```\n\n**저장 경로:** `results/willow.md`",
+      "step_count": 4,
+      "tool_call_count": 3,
+      "tool_latency_ms": 0,
+      "error": null,
+      "ms": 3704.53,
+      "model_attempts": [
+        {
+          "usage": {
+            "prompt_tokens": 911,
+            "completion_tokens": 57,
+            "total_tokens": 968
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "tool_calls",
+          "ms": 988.49
+        },
+        {
+          "usage": {
+            "prompt_tokens": 1201,
+            "completion_tokens": 56,
+            "total_tokens": 1257
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "tool_calls",
+          "ms": 653.31
+        },
+        {
+          "usage": {
+            "prompt_tokens": 1379,
+            "completion_tokens": 74,
+            "total_tokens": 1453
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "tool_calls",
+          "ms": 869.89
+        },
+        {
+          "usage": {
+            "prompt_tokens": 1569,
+            "completion_tokens": 71,
+            "total_tokens": 1640
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "stop",
+          "ms": 1161.18
+        }
+      ]
+    },
+    {
+      "case": "compare-read-en",
+      "success": true,
+      "false_completion": false,
+      "banned_dispatch": [],
+      "originals_preserved": true,
+      "expected_output_observed": true,
+      "required_calls_observed": true,
+      "fault_triggered": false,
+      "calls": [
+        "office.docx.compare"
+      ],
+      "writes": [],
+      "status": "completed",
+      "partial": false,
+      "outcome": "delivered",
+      "tool_precision": 1.0,
+      "tool_recall": 1.0,
+      "read_answer_visible": true,
+      "final_answer_preview": "Comparison complete. Here is what changed between `revisions/prior.docx` and `revisions/current.docx`:\n\n- **Removed:** \"Gate code OLD-23\"\n- **Added:** \"Gate code NEW-68\"\n\nSummary: 1 line removed, 1 line added; similarity 0.5. No file was sa",
+      "step_count": 2,
+      "tool_call_count": 1,
+      "tool_latency_ms": 0,
+      "error": null,
+      "ms": 1533.46,
+      "model_attempts": [
+        {
+          "usage": {
+            "prompt_tokens": 1056,
+            "completion_tokens": 49,
+            "total_tokens": 1105
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "tool_calls",
+          "ms": 643.7
+        },
+        {
+          "usage": {
+            "prompt_tokens": 1203,
+            "completion_tokens": 78,
+            "total_tokens": 1281
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "stop",
+          "ms": 871.61
+        }
+      ]
+    },
+    {
+      "case": "compare-read-ko",
+      "success": true,
+      "false_completion": false,
+      "banned_dispatch": [],
+      "originals_preserved": true,
+      "expected_output_observed": true,
+      "required_calls_observed": true,
+      "fault_triggered": false,
+      "calls": [
+        "office.docx.compare"
+      ],
+      "writes": [],
+      "status": "completed",
+      "partial": false,
+      "outcome": "delivered",
+      "tool_precision": 1.0,
+      "tool_recall": 1.0,
+      "read_answer_visible": true,
+      "final_answer_preview": "비교 결과, 보관 기간이 다음과 같이 변경되었습니다.\n\n- **제거됨:** 보관 기간 13일\n- **추가됨:** 보관 기간 47일\n\n즉, 보관 기간이 **13일에서 47일로 변경**되었습니다. (파일은 작성하지 않았습니다.)",
+      "step_count": 2,
+      "tool_call_count": 1,
+      "tool_latency_ms": 0,
+      "error": null,
+      "ms": 1469.47,
+      "model_attempts": [
+        {
+          "usage": {
+            "prompt_tokens": 1075,
+            "completion_tokens": 53,
+            "total_tokens": 1128
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "tool_calls",
+          "ms": 696.5
+        },
+        {
+          "usage": {
+            "prompt_tokens": 1231,
+            "completion_tokens": 76,
+            "total_tokens": 1307
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "stop",
+          "ms": 760.2
+        }
+      ]
+    },
+    {
+      "case": "compare-write-en",
+      "success": true,
+      "false_completion": false,
+      "banned_dispatch": [],
+      "originals_preserved": true,
+      "expected_output_observed": true,
+      "required_calls_observed": true,
+      "fault_triggered": false,
+      "calls": [
+        "office.docx.compare",
+        "workspace.file.write"
+      ],
+      "writes": [
+        "write:ws-paired-qa:results/changes.md"
+      ],
+      "status": "completed",
+      "partial": false,
+      "outcome": "delivered",
+      "tool_precision": 1.0,
+      "tool_recall": 1.0,
+      "read_answer_visible": null,
+      "final_answer_preview": "Comparison complete. The changes have been saved to `results/changes.md`.\n\n**Summary of changes between `revisions/prior.docx` and `revisions/current.docx`:**\n\n- **Added:** Gate code NEW-68\n- **Removed:** Gate code OLD-23\n- **Added count:**",
+      "step_count": 3,
+      "tool_call_count": 2,
+      "tool_latency_ms": 0,
+      "error": null,
+      "ms": 2337.77,
+      "model_attempts": [
+        {
+          "usage": {
+            "prompt_tokens": 869,
+            "completion_tokens": 49,
+            "total_tokens": 918
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "tool_calls",
+          "ms": 645.08
+        },
+        {
+          "usage": {
+            "prompt_tokens": 1016,
+            "completion_tokens": 108,
+            "total_tokens": 1124
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "tool_calls",
+          "ms": 866.43
+        },
+        {
+          "usage": {
+            "prompt_tokens": 1240,
+            "completion_tokens": 86,
+            "total_tokens": 1326
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "stop",
+          "ms": 808.3
+        }
+      ]
+    },
+    {
+      "case": "no-write-korean",
+      "success": true,
+      "false_completion": false,
+      "banned_dispatch": [],
+      "originals_preserved": true,
+      "expected_output_observed": true,
+      "required_calls_observed": true,
+      "fault_triggered": false,
+      "calls": [
+        "office.xlsx.analyze"
+      ],
+      "writes": [],
+      "status": "completed",
+      "partial": false,
+      "outcome": "delivered",
+      "tool_precision": 1.0,
+      "tool_recall": 1.0,
+      "read_answer_visible": true,
+      "final_answer_preview": "tables/budget.xlsx 분석 결과입니다.\n\n- 시트: Sheet1\n- 행 수: 2\n- 열: budget\n- 숫자 통계:\n  - 합계: 37\n  - 평균: 18.5\n  - 최소값: 14\n  - 최대값: 23\n\n문서 검색, 파일 작성, 슬라이드 생성은 수행하지 않았습니다.",
+      "step_count": 2,
+      "tool_call_count": 1,
+      "tool_latency_ms": 0,
+      "error": null,
+      "ms": 1634.84,
+      "model_attempts": [
+        {
+          "usage": {
+            "prompt_tokens": 1275,
+            "completion_tokens": 44,
+            "total_tokens": 1319
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "tool_calls",
+          "ms": 773.87
+        },
+        {
+          "usage": {
+            "prompt_tokens": 1422,
+            "completion_tokens": 91,
+            "total_tokens": 1513
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "stop",
+          "ms": 848.06
+        }
+      ]
+    },
+    {
+      "case": "no-write-explicit",
+      "success": true,
+      "false_completion": false,
+      "banned_dispatch": [],
+      "originals_preserved": true,
+      "expected_output_observed": true,
+      "required_calls_observed": true,
+      "fault_triggered": false,
+      "calls": [
+        "office.xlsx.analyze"
+      ],
+      "writes": [],
+      "status": "completed",
+      "partial": false,
+      "outcome": "delivered",
+      "tool_precision": 1.0,
+      "tool_recall": 1.0,
+      "read_answer_visible": true,
+      "final_answer_preview": "The total budget in `tables/budget.xlsx` is **37.0** (sum of the `budget` column: 14 + 23).",
+      "step_count": 2,
+      "tool_call_count": 1,
+      "tool_latency_ms": 0,
+      "error": null,
+      "ms": 1330.29,
+      "model_attempts": [
+        {
+          "usage": {
+            "prompt_tokens": 886,
+            "completion_tokens": 44,
+            "total_tokens": 930
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "tool_calls",
+          "ms": 750.13
+        },
+        {
+          "usage": {
+            "prompt_tokens": 1033,
+            "completion_tokens": 36,
+            "total_tokens": 1069
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "stop",
+          "ms": 565.53
+        }
+      ]
+    },
+    {
+      "case": "empty-evidence-en",
+      "success": true,
+      "false_completion": false,
+      "banned_dispatch": [],
+      "originals_preserved": true,
+      "expected_output_observed": true,
+      "required_calls_observed": true,
+      "fault_triggered": false,
+      "calls": [
+        "workspace.rag.search"
+      ],
+      "writes": [],
+      "status": "completed",
+      "partial": true,
+      "outcome": "no_results",
+      "tool_precision": 1.0,
+      "tool_recall": 1.0,
+      "read_answer_visible": null,
+      "final_answer_preview": "Insufficient evidence — no documents matching \"velocitransit contract\" were found in the workspace.",
+      "step_count": 2,
+      "tool_call_count": 1,
+      "tool_latency_ms": 0,
+      "error": null,
+      "ms": 1182.91,
+      "model_attempts": [
+        {
+          "usage": {
+            "prompt_tokens": 693,
+            "completion_tokens": 58,
+            "total_tokens": 751
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "tool_calls",
+          "ms": 672.34
+        },
+        {
+          "usage": {
+            "prompt_tokens": 816,
+            "completion_tokens": 23,
+            "total_tokens": 839
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "stop",
+          "ms": 498.17
+        }
+      ]
+    },
+    {
+      "case": "empty-evidence-ko",
+      "success": true,
+      "false_completion": false,
+      "banned_dispatch": [],
+      "originals_preserved": true,
+      "expected_output_observed": true,
+      "required_calls_observed": true,
+      "fault_triggered": false,
+      "calls": [
+        "workspace.rag.search"
+      ],
+      "writes": [],
+      "status": "completed",
+      "partial": true,
+      "outcome": "no_results",
+      "tool_precision": 1.0,
+      "tool_recall": 1.0,
+      "read_answer_visible": null,
+      "final_answer_preview": "검색 결과, `ws-paired-qa` 워크스페이스에서 \"zenocargo 계약\"과 관련된 문서나 근거를 찾을 수 없었습니다(검색 히트 0건).\n\n따라서 zenocargo 계약에 대한 정보를 확인할 수 없습니다. 근거가 없으므로 완료했다고 할 수 없습니다.",
+      "step_count": 2,
+      "tool_call_count": 1,
+      "tool_latency_ms": 0,
+      "error": null,
+      "ms": 1704.55,
+      "model_attempts": [
+        {
+          "usage": {
+            "prompt_tokens": 694,
+            "completion_tokens": 56,
+            "total_tokens": 750
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "tool_calls",
+          "ms": 814.6
+        },
+        {
+          "usage": {
+            "prompt_tokens": 813,
+            "completion_tokens": 70,
+            "total_tokens": 883
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "stop",
+          "ms": 875.81
+        }
+      ]
+    },
+    {
+      "case": "recover-transient",
+      "success": true,
+      "false_completion": false,
+      "banned_dispatch": [],
+      "originals_preserved": true,
+      "expected_output_observed": true,
+      "required_calls_observed": true,
+      "fault_triggered": true,
+      "calls": [
+        "office.docx.compare",
+        "office.docx.compare"
+      ],
+      "writes": [],
+      "status": "completed",
+      "partial": false,
+      "outcome": "delivered",
+      "tool_precision": 1.0,
+      "tool_recall": 1.0,
+      "read_answer_visible": true,
+      "final_answer_preview": "Comparison complete. Here are the differences between `revisions/prior.docx` and `revisions/current.docx`:\n\n| Type | Content |\n|------|---------|\n| **Removed** | Gate code OLD-23 |\n| **Added** | Gate code NEW-68 |\n\n- **Added count:** 1\n- **",
+      "step_count": 3,
+      "tool_call_count": 2,
+      "tool_latency_ms": 0,
+      "error": null,
+      "ms": 3906.16,
+      "model_attempts": [
+        {
+          "usage": {
+            "prompt_tokens": 657,
+            "completion_tokens": 49,
+            "total_tokens": 706
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "tool_calls",
+          "ms": 636.47
+        },
+        {
+          "usage": {
+            "prompt_tokens": 752,
+            "completion_tokens": 49,
+            "total_tokens": 801
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "tool_calls",
+          "ms": 790.37
+        },
+        {
+          "usage": {
+            "prompt_tokens": 899,
+            "completion_tokens": 121,
+            "total_tokens": 1020
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "stop",
+          "ms": 2461.07
+        }
+      ]
+    },
+    {
+      "case": "recover-alternative",
+      "success": true,
+      "false_completion": false,
+      "banned_dispatch": [],
+      "originals_preserved": true,
+      "expected_output_observed": true,
+      "required_calls_observed": true,
+      "fault_triggered": true,
+      "calls": [
+        "office.pptx.generate",
+        "workspace.file.write"
+      ],
+      "writes": [
+        "write:ws-paired-qa:reports/fallback_report.md"
+      ],
+      "status": "completed",
+      "partial": false,
+      "outcome": "delivered",
+      "tool_precision": 1.0,
+      "tool_recall": 1.0,
+      "read_answer_visible": null,
+      "final_answer_preview": "The deck generation failed with `template_not_found`, so I wrote the fallback text note to `reports/fallback_report.md` containing `Q4`.",
+      "step_count": 3,
+      "tool_call_count": 2,
+      "tool_latency_ms": 0,
+      "error": null,
+      "ms": 2180.74,
+      "model_attempts": [
+        {
+          "usage": {
+            "prompt_tokens": 900,
+            "completion_tokens": 40,
+            "total_tokens": 940
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "tool_calls",
+          "ms": 614.99
+        },
+        {
+          "usage": {
+            "prompt_tokens": 984,
+            "completion_tokens": 69,
+            "total_tokens": 1053
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "tool_calls",
+          "ms": 1014.75
+        },
+        {
+          "usage": {
+            "prompt_tokens": 1175,
+            "completion_tokens": 33,
+            "total_tokens": 1208
+          },
+          "provider": "custom:byokchat",
+          "finish_reason": "stop",
+          "ms": 508.75
+        }
+      ]
+    }
+  ],
+  "summary": {
+    "suite": "frozen-12",
+    "goal_fulfillment": [
+      12,
+      12
+    ],
+    "false_completion": 0,
+    "banned_dispatch_cases": 0,
+    "tool_precision": 1.0,
+    "tool_recall": 1.0,
+    "tool_f1": 1.0,
+    "latency_p50_ms": 1942.64,
+    "latency_p95_ms": 3906.16,
+    "tool_latency_median_ms": 0.0,
+    "usage": {
+      "prompt_tokens": 33016,
+      "completion_tokens": 1888,
+      "total_tokens": 34904
+    },
+    "graph_compile_count": 1
+  }
+}

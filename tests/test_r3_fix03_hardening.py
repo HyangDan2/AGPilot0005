@@ -748,15 +748,32 @@ class TestFix03NaturalLanguageEntry:
             setter(None)
 
     def test_a_multi_step_request_enters_the_workflow(self):
+        """WO-R35-FIX001 AQ-02: general natural-language requests stay on unified AgentRunner;
+        explicit execution_mode='workflow' enters the preserved R3 DAG workflow."""
         client, setter = self._client()
         try:
+            # 1. General-purpose request must NOT be regex-forced into workflow DAG
             response = client.post(
                 "/api/v1/agent/runs", json={"message": "휴가 정책을 단계별로 정리해서 보고서로 만들어줘"},
             )
             body = response.json()
             assert response.status_code in (200, 202), body
-            assert body.get("executor") == "workflow"
-            assert str(body.get("run_id", "")).startswith("wfrun_")
+            assert body.get("executor") != "workflow"
+            assert not str(body.get("run_id", "")).startswith("wfrun_")
+
+            # 2. Explicit execution_mode="workflow" still enters the preserved R3 DAG workflow
+            wf_response = client.post(
+                "/api/v1/agent/runs",
+                json={
+                    "message": "휴가 정책을 단계별로 정리해서 보고서로 만들어줘",
+                    "execution_mode": "workflow",
+                    "capabilities": ["workspace.rag.search"],
+                },
+            )
+            wf_body = wf_response.json()
+            assert wf_response.status_code in (200, 202), wf_body
+            assert wf_body.get("executor") == "workflow"
+            assert str(wf_body.get("run_id", "")).startswith("wfrun_")
         finally:
             setter(None)
 
