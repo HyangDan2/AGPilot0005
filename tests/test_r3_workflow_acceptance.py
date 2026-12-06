@@ -1317,3 +1317,93 @@ class TestWorkflowAPI:
                 name="writer", namespace="agtools", capability="agtools.doc.write",
                 permission="read", side_effect="write",
             )
+
+
+class TestR1WorkflowExecutionOwnership:
+    """WO-R34-ANTIGRAVITY-EXECUTION-CLOSURE: verify R1 owns step auth, dispatch, and observation."""
+
+    def test_workflow_run_context_has_no_independent_step_executor(self):
+        from app.runtime import langgraph_r1
+        from app.workflow import runtime as wf_runtime
+
+        ctx_cls = wf_runtime._RunContext
+        for legacy_method in ("run_step", "_run_parallel", "_authorize_step", "_invoke_capability"):
+            assert not hasattr(ctx_cls, legacy_method), f"RT-02 still owns {legacy_method}"
+        for r1_fn in (
+            "_workflow_authorize_step",
+            "_workflow_validate_dispatch",
+            "_workflow_dispatch_step",
+            "_workflow_run_step",
+            "_workflow_run_parallel",
+            "_workflow_execute_ready_wave",
+        ):
+            assert callable(getattr(langgraph_r1, r1_fn, None)), f"RT-01 missing {r1_fn}"
+
+    def test_r1_dispatch_freezes_validated_arguments_and_enforces_scope(self):
+        from types import MappingProxyType
+        from app.runtime.langgraph_r1 import _workflow_validate_dispatch
+        from app.workflow.planner import PlanStep
+        from app.workflow.runtime import _RunContext, WorkflowRunRequest
+        from app.workflow.safety import ScopeViolation
+
+        office = office_adapter()
+        rt = runtime_for(office)
+        req = WorkflowRunRequest(
+            query="search",
+            execution_mode="workflow",
+            capabilities=["workspace.rag.search"],
+            context={"workspace_id": "ws-1"},
+        )
+        run_ctx = _RunContext(rt, run_id="wfrun_freeze_1", request=req, context=ctx())
+        step = PlanStep(
+            step_id="s1",
+            name="search",
+            capability="workspace.rag.search",
+            input_bindings={"workspace_id": "ws-1", "query": "policy"},
+        )
+
+        validated = asyncio.run(
+            _workflow_validate_dispatch(run_ctx, step, {"workspace_id": "ws-1", "query": "policy"}, attempt=1)
+        )
+        assert isinstance(validated.tool_call.parsed_arguments, MappingProxyType)
+        assert validated.tool_call.tool_call_id == "wfrun_freeze_1:s1:a1"
+        assert validated.side_effect == "read"
+
+        with pytest.raises(ScopeViolation):
+            asyncio.run(
+                _workflow_validate_dispatch(run_ctx, step, {"workspace_id": "ws-other", "query": "policy"}, attempt=1)
+            )
+
+    def test_r1_blocks_rule_prohibited_tool_with_zero_dispatches(self):
+        office = office_adapter()
+        rt = runtime_for(office)
+        req = WorkflowRunRequest(
+            query="write blocked",
+            execution_mode="workflow",
+            capabilities=["workspace.file.write"],
+            context={
+                "workspace_id": "ws-1",
+                "rules": [
+                    {
+                        "rule_id": "deny-write",
+                        "layer": "product",
+                        "category": "security",
+                        "key": "tools.deny",
+                        "value": ["workspace.file.write"],
+                    }
+                ],
+            },
+            plan_steps=[
+                PlanStep(
+                    step_id="s_write",
+                    name="write",
+                    capability="workspace.file.write",
+                    input_bindings={"workspace_id": "$scope.workspace_id", "path": "reports/x.md", "content": "nope"},
+                )
+            ],
+        )
+        result = asyncio.run(rt.start(req, ctx()))
+        assert result.status == "failed"
+        assert "reports/x.md" not in office.files
+        assert office.side_effects == []
+

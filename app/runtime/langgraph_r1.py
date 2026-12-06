@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import os
 import re
 import threading
+import time
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Callable, Dict, List, Literal, Optional, TypedDict
+from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Sequence, TypedDict
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
@@ -23,7 +25,13 @@ from app.runtime.graph import _enrichment_tool_calls, model_node, tool_node
 from app.runtime.policy.ag_policy import (AGPolicy, DefaultAGPolicy, EvidenceStrategy, PolicyProposal, StateView,
                                           action_policy_enabled, adaptive_evidence_policy_enabled)
 from app.runtime.policy.constraints import ActionType, ConstraintSpec
-from app.runtime.policy.validator import ActionValidator, FallbackAction, ValidatedAction, ValidationResult
+from app.runtime.policy.validator import (
+    ActionValidator,
+    FallbackAction,
+    ValidatedAction,
+    ValidatedToolCall,
+    ValidationResult,
+)
 from app.runtime.state import AgentState
 from app.schemas.gateway import FunctionCall, GatewayMessage, ToolCall
 from app.tools.adapters import EscalationGate, PostCallAdapter
@@ -1076,8 +1084,588 @@ def _workflow_node(method: str):
     return run
 
 
+@dataclass(frozen=True)
+class _ValidatedWorkflowDispatch:
+    """Immutable R1 execution contract for a single authorized Workflow tool dispatch."""
+
+    step_id: str
+    capability: str
+    tool_call: ValidatedToolCall
+    authorization: Any
+    side_effect: str
+    transport: str
+    args_hash: str
+    spec: Any
+
+
+async def _workflow_authorize_step(ctx: Any, step: Any) -> Any:
+    """R1-owned Workflow step authorization: settle tool, skill grant, rules, and approval gate (FIX-01/FIX-05)."""
+    capability = step.capability
+    if capability.startswith("mcp.") and ctx.runtime.mcp is not None:
+        parts = capability.split(".")
+        if len(parts) >= 3:
+            try:
+                await ctx.runtime.ensure_mcp_tool(parts[1])
+            except Exception:  # noqa: BLE001 - surfaced as a typed failure at invocation
+                pass
+    decision = ctx.authorizer.authorize(step, ctx.request.capabilities)
+    if step.skill_name and step.skill_name in ctx.skill_grants and ctx.skills is not None:
+        ctx.skills.enforce_tool_call(ctx.skill_grants[step.skill_name], capability)
+    ctx.rule_enforcer.check_tool(capability, decision.tool_name)
+    if ctx.rule_enforcer.needs_approval(capability, decision.tool_name) and not decision.approval_required:
+        decision = dataclasses.replace(decision, approval_required=True)
+    ctx.authorizations[step.step_id] = decision
+    ctx.trajectory.metadata.setdefault("tool_authorization", {})[step.step_id] = decision.as_dict()
+    return decision
+
+
+async def _workflow_validate_dispatch(
+    ctx: Any,
+    step: Any,
+    params: Mapping[str, Any],
+    *,
+    attempt: int,
+) -> _ValidatedWorkflowDispatch:
+    """Re-verify capability grant, scope, rules, skill/MCP/workspace/tool policies and freeze arguments."""
+    from app.workflow.authorization import AuthorizationError
+    from app.workflow.ledger import SIDE_EFFECT_STEPS
+    from app.workflow.runtime import WorkflowRuntimeError
+    from app.workflow.safety import ScopeViolation, approval_args_hash
+
+    capability = step.capability
+    if capability not in ctx.request.capabilities:
+        raise WorkflowRuntimeError("capability_not_granted", capability)
+    authorization = await _workflow_authorize_step(ctx, step)
+    spec = authorization.spec if authorization.spec is not None else ctx._spec_for(step)
+    if spec is not None and str(getattr(spec, "capability", capability)) != capability:
+        raise AuthorizationError("capability_tool_mismatch", f"{capability} -> {getattr(spec, 'qualified_name', '')}")
+    workspace_id = params.get("workspace_id")
+    if workspace_id is not None:
+        if ctx.context.workspace_id is None or str(workspace_id) != str(ctx.context.workspace_id):
+            raise ScopeViolation("scope_mismatch", fields=["workspace_id"])
+    if step.skill_name and step.skill_name in ctx.skill_grants and ctx.skills is not None:
+        ctx.skills.enforce_tool_call(ctx.skill_grants[step.skill_name], capability)
+    transport = ctx._transport_for(step)
+    side_effect = authorization.side_effect
+    workspace_policy = getattr(ctx.runtime, "workspace_policy", None)
+    if workspace_policy is not None:
+        workspace_policy.authorize(
+            capability,
+            ctx.context,
+            transport=transport,
+            mutating=side_effect in SIDE_EFFECT_STEPS,
+        )
+    frozen_params = MappingProxyType(dict(params))
+    args_json = json.dumps(dict(frozen_params), ensure_ascii=False, sort_keys=True, default=str)
+    tool_call = ValidatedToolCall(
+        tool_call_id=f"{ctx.run_id}:{step.step_id}:a{attempt}",
+        tool_name=str(authorization.tool_name or step.tool_name or capability),
+        arguments_json=args_json,
+        parsed_arguments=frozen_params,
+    )
+    return _ValidatedWorkflowDispatch(
+        step_id=step.step_id,
+        capability=capability,
+        tool_call=tool_call,
+        authorization=authorization,
+        side_effect=side_effect,
+        transport=transport,
+        args_hash=approval_args_hash(frozen_params),
+        spec=spec,
+    )
+
+
+async def _workflow_dispatch_step(
+    ctx: Any,
+    step: Any,
+    params: Mapping[str, Any],
+    *,
+    attempt: int,
+) -> tuple:
+    """R1-owned Workflow capability dispatch over Office, MCP, or ToolRegistry using frozen arguments."""
+    from app.workflow.mcp import MCPToolResult
+    from app.workflow.office_adapter import AdapterCallScope, OfficeAdapterError, OfficeResult
+    from app.workflow.runtime import CURRENT_WORKFLOW_CONTEXT, WorkflowRuntimeError
+
+    validated = await _workflow_validate_dispatch(ctx, step, params, attempt=attempt)
+    capability = validated.capability
+    call_args = dict(validated.tool_call.parsed_arguments)
+
+    office = ctx.office
+    if office is not None and capability in office.capabilities:
+        call_scope = AdapterCallScope.from_context(ctx.context)
+        ctx.budget.guard_tool_call()
+        result = await office.invoke(capability, call_args, call_scope=call_scope)
+        if isinstance(result, OfficeResult) and not result.ok:
+            raise OfficeAdapterError("capability_failed", str(result.data)[:200])
+        return (result.data if isinstance(result, OfficeResult) else result), "office", {}
+
+    if capability.startswith("mcp."):
+        parts = capability.split(".")
+        if len(parts) < 3 or ctx.runtime.mcp is None:
+            raise WorkflowRuntimeError("mcp_unavailable", capability)
+        server_id, tool_name = parts[1], ".".join(parts[2:])
+        await ctx.runtime.ensure_mcp_tool(server_id)
+        ctx.budget.guard_tool_call()
+        result = await ctx.runtime.mcp.call_tool(
+            server_id,
+            tool_name,
+            call_args,
+            user_approved=bool(ctx.granted_approvals.get(step.step_id)),
+            context=ctx.context,
+        )
+        return result.content, "mcp", {
+            "server_id": server_id,
+            "tool": tool_name,
+            "suspicious": result.suspicious,
+        }
+
+    spec = validated.spec
+    if spec is None or ctx.registry is None:
+        raise WorkflowRuntimeError("unknown_capability", capability)
+    if ctx.runtime.tool_policy is not None:
+        ctx.runtime.tool_policy.authorize(spec, ctx.context)
+    granted = (
+        "admin"
+        if str(getattr(spec, "permission", "read")) == "admin"
+        else ("read" if getattr(spec, "is_read_only", False) else "write")
+    )
+    ctx.budget.guard_tool_call()
+    context_token = CURRENT_WORKFLOW_CONTEXT.set(ctx.context)
+    try:
+        value = await ctx.registry.execute(
+            spec.qualified_name,
+            call_args,
+            context=ctx.context,
+            granted_permission=granted,
+        )
+    finally:
+        CURRENT_WORKFLOW_CONTEXT.reset(context_token)
+    if isinstance(value, MCPToolResult):
+        return value.content, "mcp", {"server_id": "", "tool": spec.qualified_name}
+    return value, "registry", {}
+
+
+async def _workflow_run_step(ctx: Any, step: Any) -> str:
+    """R1-owned Workflow step authorization, ledger claim, dispatch, observation, and transition."""
+    from app.workflow.authorization import AuthorizationError, RuleViolation
+    from app.workflow.budget import BudgetExceeded
+    from app.workflow.hooks import HookEvent, HookValidationError
+    from app.workflow.ledger import SIDE_EFFECT_STEPS
+    from app.workflow.planner import BindingResolutionError
+    from app.workflow.runtime import (
+        AMBIGUOUS_ERROR_CODES,
+        WorkflowRuntimeError,
+        _is_ambiguous_failure,
+        _utcnow,
+    )
+    from app.workflow.safety import ApprovalError, IdempotencyConflict, ScopeViolation, approval_args_hash
+    from app.workflow.trajectory import MCPExecutionRecord, RetryRecord, StepRecord, ToolCallRecord
+
+    if ctx.runtime.is_cancelled(ctx.run_id):
+        return await ctx._cancel_run()
+    if step.step_id in ctx.completed_steps:
+        ctx.trajectory.add_step(
+            StepRecord(
+                step_id=step.step_id,
+                name=step.name,
+                capability=step.capability,
+                status="replayed",
+                output_key=step.key,
+            )
+        )
+        return "replayed"
+
+    if step.condition and not ctx._condition_holds(step.condition):
+        ctx._mark_skipped(step, "condition_false")
+        return "skipped"
+
+    idempotency_key = f"{ctx.run_id}:{step.step_id}"
+    try:
+        ledger_record = ctx.ledger.lookup(step.step_id, idempotency_key, context=ctx.context)
+    except IdempotencyConflict:
+        ledger_record = None
+    if ledger_record is not None and ledger_record.status == "completed":
+        ctx.outputs[step.key] = ledger_record.result
+        if step.step_id not in ctx.completed_steps:
+            ctx.completed_steps.append(step.step_id)
+        ctx.trajectory.add_step(
+            StepRecord(
+                step_id=step.step_id,
+                name=step.name,
+                capability=step.capability,
+                status="replayed",
+                output_key=step.key,
+            )
+        )
+        return "replayed"
+
+    try:
+        params = ctx._resolve_params(step)
+    except BindingResolutionError as exc:
+        failure = await ctx._register_failure(
+            step,
+            code=exc.code,
+            message=str(exc),
+            cause_type=type(exc).__name__,
+            attempts=1,
+            source="planner",
+        )
+        return await ctx._finalize_failure(step, failure)
+
+    # FIX-01: settle the authorized tool before the approval gate, ledger claim, or budget check.
+    try:
+        authorization = await _workflow_authorize_step(ctx, step)
+    except (AuthorizationError, RuleViolation) as exc:
+        failure = await ctx._register_failure(
+            step,
+            code=exc.code,
+            message=str(exc),
+            cause_type=type(exc).__name__,
+            attempts=0,
+            source="authorization",
+        )
+        return await ctx._finalize_failure(step, failure)
+
+    # FIX-06: approval token binds to the exact step and its resolved arguments hash.
+    if authorization.approval_required and ctx.granted_approvals.get(step.step_id) != approval_args_hash(params):
+        return await ctx._pause_for_approval(step, params)
+
+    try:
+        ctx.budget.guard_step()
+    except BudgetExceeded as exc:
+        failure = await ctx._register_failure(
+            step,
+            code=exc.code,
+            message=str(exc),
+            cause_type=type(exc).__name__,
+            attempts=0,
+            source="budget",
+        )
+        return await ctx._finalize_failure(step, failure)
+
+    # FIX-02: claim side effects in the durable ledger before first dispatch.
+    side_effect = authorization.side_effect
+    ledger_claimed = False
+    if side_effect in SIDE_EFFECT_STEPS:
+        claim = ctx.runtime.execution_ledger.claim(
+            ctx.run_id,
+            step.step_id,
+            idempotency_key=idempotency_key,
+            scope_key=ctx.context.scope_hash(),
+            side_effect=side_effect,
+            attempt=1,
+        )
+        if not claim.granted:
+            if claim.status == "replay":
+                ctx.outputs[step.key] = claim.replay_result
+                if step.step_id not in ctx.completed_steps:
+                    ctx.completed_steps.append(step.step_id)
+                ctx.trajectory.add_step(
+                    StepRecord(
+                        step_id=step.step_id,
+                        name=step.name,
+                        capability=step.capability,
+                        status="replayed",
+                        output_key=step.key,
+                    )
+                )
+                await ctx.save_checkpoint(step_id=step.step_id)
+                return "replayed"
+            if claim.status == "recovery_required":
+                return await ctx._enter_recovery(step, claim.record, reason=claim.detail)
+            failure = await ctx._register_failure(
+                step,
+                code="step_in_flight",
+                message=claim.detail or "another attempt is running",
+                cause_type="LedgerClaim",
+                attempts=0,
+                source="runtime",
+            )
+            return await ctx._finalize_failure(step, failure)
+        ledger_claimed = True
+        await ctx.emit_event(
+            "workflow.step.started",
+            {
+                "step_id": step.step_id,
+                "capability": step.capability,
+                "name": step.name,
+                "ledger": claim.status,
+                "side_effect": side_effect,
+            },
+        )
+
+    ctx.trajectory.add_step(
+        StepRecord(
+            step_id=step.step_id,
+            name=step.name,
+            capability=step.capability,
+            status="pending",
+            output_key=step.key,
+            started_at=_utcnow(),
+        )
+    )
+    if not ledger_claimed:
+        await ctx.emit_event(
+            "workflow.step.started",
+            {"step_id": step.step_id, "capability": step.capability, "name": step.name},
+        )
+
+    attempts = max(0, int(step.max_retries)) + 1
+    last_code, last_message, last_cause = "step_failed", "", ""
+    last_ambiguous = False
+    transport = "unknown"
+    for attempt in range(1, attempts + 1):
+        started = time.perf_counter()
+        try:
+            await ctx.dispatch_hook(
+                HookEvent.BEFORE_TOOL_CALL,
+                {
+                    "run_id": ctx.run_id,
+                    "step_id": step.step_id,
+                    "capability": step.capability,
+                    "tool_name": step.tool_name or step.capability,
+                    "arguments": params,
+                },
+            )
+            if step.capability == "workspace.file.write":
+                await ctx.dispatch_hook(
+                    HookEvent.BEFORE_FILE_WRITE,
+                    {
+                        "run_id": ctx.run_id,
+                        "step_id": step.step_id,
+                        "workspace_id": params.get("workspace_id"),
+                        "path": params.get("path"),
+                        "overwrite": bool(params.get("overwrite")),
+                    },
+                )
+            if ctx.runtime.is_cancelled(ctx.run_id, durable=True):
+                return await ctx._cancel_run()
+            value, transport, meta = await asyncio.wait_for(
+                _workflow_dispatch_step(ctx, step, params, attempt=attempt),
+                timeout=float(step.timeout_seconds),
+            )
+        except HookValidationError as exc:
+            duration = (time.perf_counter() - started) * 1000
+            failure = await ctx._register_failure(
+                step,
+                code=exc.code,
+                message=str(exc),
+                cause_type=type(exc).__name__,
+                attempts=attempt,
+                source="hook",
+                duration_ms=duration,
+            )
+            return await ctx._finalize_failure(step, failure)
+        except asyncio.TimeoutError:
+            duration = (time.perf_counter() - started) * 1000
+            last_code, last_message, last_cause = (
+                "tool_timeout",
+                f"timeout after {step.timeout_seconds}s",
+                "TimeoutError",
+            )
+            last_ambiguous = True
+            ctx.trajectory.add_tool_call(
+                ToolCallRecord(
+                    step_id=step.step_id,
+                    capability=step.capability,
+                    transport=transport,
+                    tool_name=step.tool_name or step.capability,
+                    attempt=attempt,
+                    arguments=params,
+                    status="timeout",
+                    duration_ms=duration,
+                    error_code=last_code,
+                    error=last_message,
+                )
+            )
+            retryable = True
+        except Exception as exc:  # noqa: BLE001 - classified into the failure contract
+            duration = (time.perf_counter() - started) * 1000
+            last_code, last_message, retryable, last_cause = ctx.runtime.classify_error(exc)
+            last_ambiguous = _is_ambiguous_failure(exc, last_code)
+            ctx.trajectory.add_tool_call(
+                ToolCallRecord(
+                    step_id=step.step_id,
+                    capability=step.capability,
+                    transport=transport,
+                    tool_name=step.tool_name or step.capability,
+                    attempt=attempt,
+                    arguments=params,
+                    status="error",
+                    duration_ms=duration,
+                    error_code=last_code,
+                    error=last_message,
+                )
+            )
+            if isinstance(exc, (ScopeViolation, ApprovalError, IdempotencyConflict)):
+                retryable = False
+        else:
+            duration = (time.perf_counter() - started) * 1000
+            ctx.trajectory.add_tool_call(
+                ToolCallRecord(
+                    step_id=step.step_id,
+                    capability=step.capability,
+                    transport=transport,
+                    tool_name=step.tool_name or step.capability,
+                    attempt=attempt,
+                    arguments=params,
+                    result_summary=value,
+                    status="ok",
+                    duration_ms=duration,
+                )
+            )
+            if transport == "mcp":
+                ctx.trajectory.add_mcp(
+                    MCPExecutionRecord(
+                        server_id=str(meta.get("server_id", "")),
+                        tool=str(meta.get("tool", step.capability)),
+                        status="ok",
+                        duration_ms=duration,
+                        suspicious_output=bool(meta.get("suspicious")),
+                    )
+                )
+            try:
+                await ctx.dispatch_hook(
+                    HookEvent.AFTER_TOOL_CALL,
+                    {
+                        "run_id": ctx.run_id,
+                        "step_id": step.step_id,
+                        "capability": step.capability,
+                        "status": "ok",
+                    },
+                )
+                if step.capability == "workspace.file.write":
+                    await ctx.dispatch_hook(
+                        HookEvent.AFTER_FILE_WRITE,
+                        {
+                            "run_id": ctx.run_id,
+                            "step_id": step.step_id,
+                            "workspace_id": params.get("workspace_id"),
+                            "path": params.get("path"),
+                        },
+                    )
+            except HookValidationError as exc:
+                ctx.outputs[step.key] = value
+                if side_effect in SIDE_EFFECT_STEPS:
+                    ctx.runtime.execution_ledger.succeed(
+                        ctx.run_id,
+                        step.step_id,
+                        value,
+                        idempotency_key=idempotency_key,
+                        scope_key=ctx.context.scope_hash(),
+                    )
+                failure = await ctx._register_failure(
+                    step,
+                    code=exc.code,
+                    message=str(exc),
+                    cause_type=type(exc).__name__,
+                    attempts=attempt,
+                    source="hook",
+                    duration_ms=duration,
+                )
+                return await ctx._finalize_failure(step, failure)
+
+            ctx.record_step_completion(step, value, duration=duration, attempt=attempt)
+            await ctx.save_checkpoint(step_id=step.step_id)
+            await ctx.emit_event(
+                "workflow.step.completed",
+                {
+                    "step_id": step.step_id,
+                    "capability": step.capability,
+                    "output_key": step.key,
+                    "duration_ms": round(duration, 3),
+                    "attempt": attempt,
+                },
+            )
+            return "completed"
+
+        if attempt < attempts and retryable:
+            if side_effect in SIDE_EFFECT_STEPS and (last_ambiguous or last_code in AMBIGUOUS_ERROR_CODES):
+                uncertain = ctx.runtime.execution_ledger.mark_uncertain(
+                    ctx.run_id,
+                    step.step_id,
+                    f"{last_code}: {last_message}",
+                    idempotency_key=idempotency_key,
+                    scope_key=ctx.context.scope_hash(),
+                )
+                failure = await ctx._register_failure(
+                    step,
+                    code=last_code,
+                    message=last_message,
+                    cause_type=last_cause,
+                    attempts=attempt,
+                    source="adapter",
+                    duration_ms=duration,
+                )
+                return await ctx._enter_recovery(step, uncertain, reason=last_code, failure=failure)
+            ctx.trajectory.add_retry(
+                RetryRecord(
+                    step_id=step.step_id,
+                    capability=step.capability,
+                    attempt=attempt,
+                    error_code=last_code,
+                    error=last_message,
+                    timeout=last_code == "tool_timeout",
+                )
+            )
+            continue
+        failure = await ctx._register_failure(
+            step,
+            code=last_code,
+            message=last_message,
+            cause_type=last_cause,
+            attempts=attempt,
+            source="adapter",
+            duration_ms=duration,
+        )
+        if side_effect in SIDE_EFFECT_STEPS:
+            if last_ambiguous or last_code in AMBIGUOUS_ERROR_CODES:
+                uncertain = ctx.runtime.execution_ledger.mark_uncertain(
+                    ctx.run_id,
+                    step.step_id,
+                    f"{last_code}: {last_message}",
+                    idempotency_key=idempotency_key,
+                    scope_key=ctx.context.scope_hash(),
+                )
+                return await ctx._enter_recovery(step, uncertain, reason=last_code, failure=failure)
+            ctx.runtime.execution_ledger.fail(
+                ctx.run_id,
+                step.step_id,
+                f"{last_code}: {last_message}",
+                idempotency_key=idempotency_key,
+                scope_key=ctx.context.scope_hash(),
+            )
+        return await ctx._finalize_failure(step, failure)
+
+    raise WorkflowRuntimeError("unreachable_step_loop", step.step_id)  # pragma: no cover
+
+
+async def _workflow_run_parallel(ctx: Any, steps: Sequence[Any]) -> str:
+    """R1-owned parallel wave execution grouped by step.parallel_group."""
+    groups: Dict[str, List[Any]] = {}
+    for step in steps:
+        groups.setdefault(str(step.parallel_group), []).append(step)
+    for members in groups.values():
+        results = await asyncio.gather(*(_workflow_run_step(ctx, step) for step in members), return_exceptions=True)
+        for step, result in zip(members, results):
+            if isinstance(result, BaseException):
+                failure = await ctx._register_failure(
+                    step,
+                    code="parallel_step_crashed",
+                    message=f"{type(result).__name__}: {result}",
+                    cause_type=type(result).__name__,
+                    attempts=1,
+                    source="runtime",
+                )
+                return await ctx._finalize_failure(step, failure)
+            if result in ("awaiting_approval", "failed", "cancelled", "replanned", "recovery_required"):
+                return str(result)
+    return "completed"
+
+
 async def _workflow_execute_ready_wave(state: R1GraphState, config: RunnableConfig) -> R1GraphState:
-    """Advance one Workflow dependency frontier. LangGraph schedules the next frontier."""
+    """Advance one Workflow dependency frontier. LangGraph owns step auth, dispatch, observation, and transitions."""
     ctx = config['configurable']['run_ctx']
     if ctx.status == 'direct_chat':
         return ctx.dag_result('direct_chat')
@@ -1097,7 +1685,7 @@ async def _workflow_execute_ready_wave(state: R1GraphState, config: RunnableConf
     terminal = {'awaiting_approval', 'failed', 'cancelled', 'recovery_required'}
     parallel = [step for step in ready if step.parallel_group]
     if parallel:
-        outcome = await ctx._run_parallel(parallel)
+        outcome = await _workflow_run_parallel(ctx, parallel)
         if outcome in terminal:
             return ctx.dag_result(outcome)
         if outcome == 'replanned':
@@ -1105,7 +1693,7 @@ async def _workflow_execute_ready_wave(state: R1GraphState, config: RunnableConf
     for step in ready:
         if step.parallel_group:
             continue
-        outcome = await ctx.run_step(step)
+        outcome = await _workflow_run_step(ctx, step)
         if outcome in terminal:
             return ctx.dag_result(outcome)
         if outcome == 'replanned':
