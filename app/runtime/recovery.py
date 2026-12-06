@@ -20,7 +20,7 @@ import os
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 DENIAL_CODES = {"forbidden", "permission_denied", "access_denied", "capability_denied"}
-RETRYABLE_CODES = {"tool_timeout", "upstream_timeout", "temporarily_unavailable", "index_not_ready", "stale_reference"}
+RETRYABLE_CODES = {"tool_timeout", "upstream_timeout", "temporarily_unavailable", "index_not_ready", "stale_reference", "transient_backend", "rate_limited"}
 _IDENTICAL_READ_RETRY = {"tool_timeout", "upstream_timeout", "temporarily_unavailable"}
 _REPLAY_SAFE_READS = {"workspace_retrieve", "workspace_read_file", "document.get_outline", "document.read_section", "document.read_chunk", "document.search"}
 _AMBIGUOUS = {"tool_timeout", "upstream_timeout", "execution_error"}
@@ -196,7 +196,10 @@ def screen(traces: Sequence[Any], calls: Sequence[Any], *, scope=None, identitie
             continue
         if key in failed:
             previous = failed[key]
-            if retry_enabled and name in _REPLAY_SAFE_READS and previous in _IDENTICAL_READ_RETRY and attempts[key] == 1:
+            if (
+                (retry_enabled and name in _REPLAY_SAFE_READS and previous in _IDENTICAL_READ_RETRY)
+                or (not write and previous in {"transient_backend", "rate_limited"})
+            ) and attempts[key] == 1:
                 attempts[key] += 1
                 execute.append(call)
                 continue

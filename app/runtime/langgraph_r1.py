@@ -542,6 +542,7 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
                     v = raw_usage.get(k)
                     if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
                         collected_token_usage[k] = v
+                        st.usage[k] = int(st.usage.get(k, 0)) + v
 
             if run_fence.is_terminal:
                 run_fence.record_late_result()
@@ -845,7 +846,12 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
                             "tool_call_id": tmsg.tool_call_id,
                         },
                     )
-            if any_tool_err:
+            if getattr(st.shared_runtime, "pending_approval", None) is not None:
+                if run_fence.try_finalize("partial"):
+                    st.status = "partial"
+                terminal_status = "awaiting_approval"
+                outcome = "awaiting_approval"
+            elif any_tool_err:
                 outcome = "failed"
             elif any_tool_unknown:
                 outcome = "UNKNOWN"
