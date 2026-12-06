@@ -75,6 +75,8 @@ class R1GraphState(TypedDict, total=False):
     route: str
     reason: str
     plan_id: Optional[str]
+    workflow_completed_steps: List[str]
+    workflow_skipped_steps: List[str]
 
 
 def _estimate_tokens(messages: List[GatewayMessage]) -> int:
@@ -1074,7 +1076,7 @@ def _workflow_node(method: str):
     return run
 
 
-async def _workflow_execute_ready_wave(_state: R1GraphState, config: RunnableConfig) -> R1GraphState:
+async def _workflow_execute_ready_wave(state: R1GraphState, config: RunnableConfig) -> R1GraphState:
     """Advance one Workflow dependency frontier. LangGraph schedules the next frontier."""
     ctx = config['configurable']['run_ctx']
     if ctx.status == 'direct_chat':
@@ -1084,7 +1086,7 @@ async def _workflow_execute_ready_wave(_state: R1GraphState, config: RunnableCon
     if ctx.plan is None:
         return await ctx._fail_phase('planner', 'missing_plan', 'no plan to execute')
 
-    resolved = set(ctx.completed_steps) | set(ctx.skipped_steps)
+    resolved = set(state.get("workflow_completed_steps", ())) | set(state.get("workflow_skipped_steps", ()))
     pending = [step for step in ctx.plan.steps if step.step_id not in resolved]
     if not pending:
         return ctx.dag_result('completed')
@@ -1137,11 +1139,51 @@ async def _workflow_report(_state: R1GraphState, config: RunnableConfig) -> R1Gr
     return {'stage': 'report', 'status': status}
 
 
+async def _workflow_resolve_recovery(_state: R1GraphState, config: RunnableConfig) -> R1GraphState:
+    from app.workflow.runtime import WorkflowRuntimeError
+    from app.workflow.trajectory import WorkflowTrajectory
+
+    runtime, checkpoint, scope, action, resolved_by = config["configurable"]["workflow_recovery"]
+    run_id = checkpoint.run_id
+    if checkpoint.status != "recovery_required":
+        raise WorkflowRuntimeError("workflow_not_in_recovery", f"{run_id}:{checkpoint.status}")
+    if action not in ("retry", "abandon"):
+        raise WorkflowRuntimeError("invalid_recovery_action", action, http_status=400)
+
+    metadata = {"recovery_action": action, "recovery_resolved_by": resolved_by or scope.owner_id}
+    if action == "retry":
+        recovery = (checkpoint.metadata or {}).get("recovery") or {}
+        step_id = recovery.get("step_id")
+        if not step_id or not runtime.execution_ledger.confirm_uncertain_retry(
+            run_id, step_id, scope_key=scope.scope_hash(), expected_attempt=recovery.get("ledger_attempt"),
+        ):
+            raise WorkflowRuntimeError("recovery_resolution_conflict", run_id)
+        status = "awaiting_approval" if checkpoint.pending_approval_id else "running"
+        metadata["recovery"] = None
+    else:
+        status = "failed"
+
+    updated = runtime.store.compare_and_set_status(
+        run_id, expected=("recovery_required",), status=status,
+        clear_pending_approval=action == "abandon", metadata=metadata, context=scope,
+    )
+    if updated is None:
+        raise WorkflowRuntimeError("recovery_resolution_conflict", run_id)
+    if action == "abandon":
+        trajectory = WorkflowTrajectory.restore(runtime.store.load_trajectory(run_id), run_id=run_id)
+        trajectory.finish(status="failed", latency_ms=trajectory.execution_latency_ms)
+        runtime.store.save(updated, trajectory=trajectory.to_dict())
+        await runtime._notify(run_id, "workflow.failed", {
+            "error": {"code": "workflow_recovery_abandoned", "message": "Recovery abandoned by operator."},
+        }, status="failed")
+    return {"stage": "recovery", "status": updated.status}
+
+
 def _entry(state: R1GraphState) -> str:
     entry = state.get('entry')
     if entry is None:
         return 'propose'
-    return 'workflow_' + (entry if entry in {'context_resolve', 'execute_dag', 'report', 'resume'} else 'context_resolve')
+    return 'workflow_' + (entry if entry in {'context_resolve', 'execute_dag', 'report', 'resume', 'recovery'} else 'context_resolve')
 
 
 def _get_compiled_graph() -> Any:
@@ -1156,13 +1198,15 @@ def _get_compiled_graph() -> Any:
             workflow.add_node("execute", _execute_node)
             workflow.add_node("workflow_execute_dag", _workflow_execute_ready_wave)
             workflow.add_node("workflow_report", _workflow_report)
+            workflow.add_node("workflow_recovery", _workflow_resolve_recovery)
             for stage, method in _WORKFLOW_NODES.items():
                 workflow.add_node('workflow_' + stage, _workflow_node(method))
             workflow.add_conditional_edges(START, _entry, {
                 'propose': 'propose', 'workflow_context_resolve': 'workflow_context_resolve',
                 'workflow_execute_dag': 'workflow_execute_dag', 'workflow_report': 'workflow_report',
-                'workflow_resume': 'workflow_resume',
+                'workflow_resume': 'workflow_resume', 'workflow_recovery': 'workflow_recovery',
             })
+            workflow.add_edge('workflow_recovery', END)
             workflow.add_conditional_edges('workflow_resume', lambda s: s.get('status') == 'running', {
                 True: 'workflow_execute_dag', False: 'workflow_report',
             })

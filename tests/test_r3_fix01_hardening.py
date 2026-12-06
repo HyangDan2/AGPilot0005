@@ -492,6 +492,81 @@ class TestFix02IdempotencyAndConcurrency:
         assert resumed.status == "completed", resumed.error
         assert adapter.side_effects == ["write:ws-1:reports/uncertain.md"]
 
+    async def test_confirmed_retry_survives_reopen_before_checkpoint_transition(self, tmp_path, monkeypatch):
+        adapter = GatedAdapter()
+        adapter.gate.set()
+        adapter.fail_codes["workspace.file.write"] = ["timeout"]
+        checkpoint_path = str(tmp_path / "checkpoints.db")
+        ledger_path = str(tmp_path / "ledger.db")
+        store = WorkflowCheckpointStore(checkpoint_path, backend="sqlite")
+        ledger = ExecutionLedger(path=ledger_path, backend="sqlite")
+        runtime = runtime_for(adapter, store=store, execution_ledger=ledger)
+        request = WorkflowRunRequest(
+            query="저장", capabilities=["workspace.file.write"], execution_mode="workflow",
+            plan_steps=[write_step("w1", "reports/reopened.md")],
+            context={"workspace_id": "ws-1"},
+        )
+        held = await runtime.start(request, ctx())
+        assert held.recovery["ledger_attempt"] == 1
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "compare_and_set_status", lambda *args, **kwargs: None)
+            with pytest.raises(WorkflowRuntimeError, match="recovery_resolution_conflict"):
+                await runtime.resolve_recovery(held.run_id, ctx(), action="retry")
+        assert store.load(held.run_id, context=ctx()).status == "recovery_required"
+        assert ledger.lookup(held.run_id, "w1", scope_key=ctx().scope_hash()).status == "failed"
+        store.close()
+        ledger.close()
+
+        store = WorkflowCheckpointStore(checkpoint_path, backend="sqlite")
+        ledger = ExecutionLedger(path=ledger_path, backend="sqlite")
+        try:
+            restored = runtime_for(adapter, store=store, execution_ledger=ledger)
+            with pytest.raises(WorkflowRuntimeError, match="recovery_required"):
+                await restored.resume(held.run_id, ctx())
+            assert not adapter.side_effects
+            assert (await restored.resolve_recovery(held.run_id, ctx(), action="retry")).status == "running"
+            assert (await restored.resume(held.run_id, ctx())).status == "completed"
+            assert adapter.side_effects == ["write:ws-1:reports/reopened.md"]
+        finally:
+            store.close()
+            ledger.close()
+
+    def test_operator_retry_does_not_rearm_a_completed_or_newer_ledger_attempt(self):
+        ledger = ExecutionLedger()
+        ledger.claim("run-1", "s1", scope_key="scope")
+        ledger.mark_uncertain("run-1", "s1", "timeout", scope_key="scope")
+        assert not ledger.confirm_uncertain_retry("run-1", "s1", scope_key="scope", expected_attempt=2)
+        ledger.succeed("run-1", "s1", {"written": True}, scope_key="scope")
+        assert not ledger.confirm_uncertain_retry("run-1", "s1", scope_key="scope", expected_attempt=1)
+        assert ledger.claim("run-1", "s1", scope_key="scope").replay_result == {"written": True}
+
+    async def test_durable_cancel_from_another_runtime_stops_a_pending_dispatch(self, tmp_path):
+        adapter = GatedAdapter()
+        adapter.gate.set()
+        path = str(tmp_path / "checkpoints.db")
+        store = WorkflowCheckpointStore(path, backend="sqlite")
+        other_store = WorkflowCheckpointStore(path, backend="sqlite")
+        runtime = runtime_for(adapter, store=store)
+        other = runtime_for(adapter, store=other_store)
+
+        async def cancel_after_claim(event):
+            if event["event"] == "workflow.step.started":
+                await other.cancel(event["run_id"], ctx())
+
+        request = WorkflowRunRequest(
+            query="저장", capabilities=["workspace.file.write"], execution_mode="workflow",
+            plan_steps=[write_step("w1", "reports/cross-runtime.md")],
+            context={"workspace_id": "ws-1"},
+        )
+        try:
+            result = await runtime.start(request, ctx(), emit=cancel_after_claim)
+            assert result.status == "cancelled"
+            assert store.load(result.run_id, context=ctx()).status == "cancelled"
+            assert not adapter.side_effects
+        finally:
+            other_store.close()
+            store.close()
+
     async def test_cancellation_wins_the_race_against_a_finishing_step(self):
         adapter = GatedAdapter()
         runtime = runtime_for(adapter)
@@ -577,6 +652,29 @@ class TestFix02IdempotencyAndConcurrency:
         again = client.post(f"/api/v1/agent/workflows/runs/{run_id}/recovery", json={"action": "retry"})
         assert again.status_code == 409
         assert again.json()["detail"]["code"] == "workflow_not_in_recovery"
+
+    def test_abandoned_recovery_is_terminal_and_cannot_resume(self, api):
+        client, runtime, _service = api
+        adapter = GatedAdapter()
+        adapter.gate.set()
+        adapter.fail_codes["workspace.file.write"] = ["timeout"]
+        runtime.office = adapter
+        created = client.post("/api/v1/agent/workflows/runs", json=_write_body("reports/abandoned.md"))
+        run_id = created.json()["run_id"]
+        endpoint = f"/api/v1/agent/workflows/runs/{run_id}"
+        before = runtime.events.last(run_id)
+        abandoned = client.post(f"{endpoint}/recovery", json={"action": "abandon"})
+        assert abandoned.status_code == 200
+        assert abandoned.json()["checkpoint"]["status"] == "failed"
+        assert client.get(endpoint).json()["trajectory"]["status"] == "failed"
+
+        replay = client.get(f"{endpoint}/events", headers={"Last-Event-ID": before.event_id})
+        assert replay.text.count("event: workflow.failed") == 1
+        refused = client.post(f"{endpoint}/resume", json={})
+        assert refused.status_code == 409
+        assert refused.json()["detail"]["code"] == "workflow_recovery_abandoned"
+        assert not adapter.side_effects
+
 
 
 # ======================================================================================

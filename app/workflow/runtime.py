@@ -484,6 +484,7 @@ class _RunContext:
                 "route": self.route,
                 "reason": self.reason,
                 "capabilities": list(self.request.capabilities),
+                "skipped_steps": list(self.skipped_steps),
                 "pending_approval": self.trajectory.metadata.get("pending_approval"),
                 "result_outcome": self.trajectory.metadata.get("result_outcome"),
                 "recovery": self.recovery or self.trajectory.metadata.get("recovery"),
@@ -769,6 +770,8 @@ class _RunContext:
             "stage": "execute_dag",
             "status": status,
             "plan_id": self.plan.plan_id if self.plan else None,
+            "workflow_completed_steps": list(self.completed_steps),
+            "workflow_skipped_steps": list(self.skipped_steps),
         }
 
     async def _run_parallel(self, steps: Sequence[PlanStep]) -> str:
@@ -926,6 +929,8 @@ class _RunContext:
                          "workspace_id": params.get("workspace_id"), "path": params.get("path"),
                          "overwrite": bool(params.get("overwrite"))},
                     )
+                if self.runtime.is_cancelled(self.run_id, durable=True):
+                    return await self._cancel_run()
                 value, transport, meta = await asyncio.wait_for(
                     self._invoke_capability(step, params), timeout=float(step.timeout_seconds)
                 )
@@ -1021,7 +1026,7 @@ class _RunContext:
                 if side_effect in SIDE_EFFECT_STEPS and (last_ambiguous or last_code in AMBIGUOUS_ERROR_CODES):
                     # The call was dispatched and its outcome is unknown: a retry could
                     # duplicate the side effect, so the run holds for recovery (FIX-02).
-                    self.runtime.execution_ledger.mark_uncertain(
+                    uncertain = self.runtime.execution_ledger.mark_uncertain(
                         self.run_id, step.step_id, f"{last_code}: {last_message}",
                         idempotency_key=idempotency_key, scope_key=self.context.scope_hash(),
                     )
@@ -1029,7 +1034,7 @@ class _RunContext:
                         step, code=last_code, message=last_message, cause_type=last_cause,
                         attempts=attempt, source="adapter", duration_ms=duration,
                     )
-                    return await self._enter_recovery(step, None, reason=last_code, failure=failure)
+                    return await self._enter_recovery(step, uncertain, reason=last_code, failure=failure)
                 self.trajectory.add_retry(
                     RetryRecord(
                         step_id=step.step_id, capability=step.capability, attempt=attempt,
@@ -1043,11 +1048,11 @@ class _RunContext:
             )
             if side_effect in SIDE_EFFECT_STEPS:
                 if last_ambiguous or last_code in AMBIGUOUS_ERROR_CODES:
-                    self.runtime.execution_ledger.mark_uncertain(
+                    uncertain = self.runtime.execution_ledger.mark_uncertain(
                         self.run_id, step.step_id, f"{last_code}: {last_message}",
                         idempotency_key=idempotency_key, scope_key=self.context.scope_hash(),
                     )
-                    return await self._enter_recovery(step, None, reason=last_code, failure=failure)
+                    return await self._enter_recovery(step, uncertain, reason=last_code, failure=failure)
                 self.runtime.execution_ledger.fail(
                     self.run_id, step.step_id, f"{last_code}: {last_message}",
                     idempotency_key=idempotency_key, scope_key=self.context.scope_hash(),
@@ -1192,6 +1197,7 @@ class _RunContext:
             "capability": step.capability,
             "reason": reason or "unknown_outcome",
             "ledger_status": getattr(record, "status", "uncertain") if record is not None else "uncertain",
+            "ledger_attempt": record.attempt if record is not None else None,
             "failure_code": (failure.code if failure is not None else reason),
             "attempts": (failure.attempts if failure is not None else 0),
         }
@@ -1723,9 +1729,12 @@ class WorkflowRuntime:
             )
         return engine
 
-    def is_cancelled(self, run_id: str) -> bool:
+    def is_cancelled(self, run_id: str, *, durable: bool = False) -> bool:
         event = self._cancel_events.get(run_id)
-        return bool(event and event.is_set())
+        if event is not None and event.is_set():
+            return True
+        checkpoint = self.store.load_raw(run_id) if durable else None
+        return checkpoint is not None and checkpoint.status == "cancelled"
 
     @staticmethod
     def classify_error(exc: BaseException) -> tuple:
@@ -1857,6 +1866,8 @@ class WorkflowRuntime:
                 return self._stored_result(checkpoint)
             if checkpoint.status == "recovery_required":
                 raise WorkflowRuntimeError("recovery_required", f"{run_id}: resolve the uncertain step before resuming")
+            if (checkpoint.metadata or {}).get("recovery_action") == "abandon":
+                raise WorkflowRuntimeError("workflow_recovery_abandoned", run_id)
             if not (checkpoint.plan or {}).get("plan_id"):
                 raise WorkflowRuntimeError("workflow_not_planned", run_id)
 
@@ -1871,8 +1882,10 @@ class WorkflowRuntime:
             rc.resume_checkpoint = checkpoint
             rc.resume_approval = approval
             rc.route = str((checkpoint.metadata or {}).get("route") or "workflow")
+            saved_skips = (checkpoint.metadata or {}).get("skipped_steps")
             rc.skipped_steps = list(dict.fromkeys(
-                record.step_id for record in trajectory.step_records if record.status == "skipped"
+                saved_skips if saved_skips is not None else
+                (record.step_id for record in trajectory.step_records if record.status == "skipped")
             ))
             return await self._execute(rc, entry="resume")
         finally:
@@ -1889,8 +1902,9 @@ class WorkflowRuntime:
         if claim is not None:
             try:
                 claimed = bool(claim(run_id, holder=token))
-            except Exception:  # noqa: BLE001 - a store without leases must not block the run
-                claimed = True
+            except Exception as exc:  # noqa: BLE001 - storage failure must not grant execution authority
+                self.run_guard.release(run_id, token)
+                raise WorkflowRuntimeError("run_lease_unavailable", run_id, http_status=503) from exc
             if not claimed:
                 self.run_guard.release(run_id, token)
                 raise WorkflowRuntimeError("run_in_progress", f"{run_id}: lease held by another executor")
@@ -1961,53 +1975,21 @@ class WorkflowRuntime:
         action: str,
         resolved_by: Optional[str] = None,
     ) -> WorkflowCheckpoint:
-        """Explicitly leave a ``recovery_required`` hold (FIX-02).
-
-        ``retry``     — the operator confirmed the side effect did not happen; the ledger
-                        record is released so the next resume may claim it again.
-        ``abandon``   — the operator accepts the ambiguity; the run is failed and stays
-                        failed (no side effect is repeated).
-        """
-        checkpoint = self.store.load(run_id, context=context)
-        if checkpoint.status != "recovery_required":
-            raise WorkflowRuntimeError("workflow_not_in_recovery", f"{run_id}:{checkpoint.status}")
-        recovery = (checkpoint.metadata or {}).get("recovery") or {}
-        step_id = recovery.get("step_id")
-        if action not in ("retry", "abandon"):
-            raise WorkflowRuntimeError("invalid_recovery_action", action, http_status=400)
-
-        if action == "retry":
-            if step_id:
-                record = self.execution_ledger.lookup(
-                    run_id, step_id, idempotency_key=f"{run_id}:{step_id}",
-                    scope_key=context.scope_hash(),
-                )
-                if record is not None and record.status == "uncertain":
-                    # Turn the ambiguous record into a recorded failure: the *operator*
-                    # decided nothing happened, so a retry may claim it again.
-                    self.execution_ledger.fail(
-                        run_id, step_id, "retry_confirmed_by_operator",
-                        idempotency_key=f"{run_id}:{step_id}", scope_key=context.scope_hash(),
-                    )
-            updated = self.store.compare_and_set_status(
-                run_id, expected=("recovery_required",), status="awaiting_approval" if checkpoint.pending_approval_id else "running",
-                metadata={"recovery": None, "recovery_resolved_by": resolved_by or context.owner_id,
-                          "recovery_action": action},
-                context=context,
+        """Route a scoped operator decision through R1 under the same lease as resume."""
+        self.store.load(run_id, context=context)
+        lease = self._acquire_lease(run_id)
+        try:
+            checkpoint = self.store.load(run_id, context=context)
+            graph = get_compiled_workflow_graph()
+            await graph.ainvoke(
+                {"run_id": run_id, "entry": "recovery", "status": checkpoint.status},
+                config={"configurable": {
+                    "workflow_recovery": (self, checkpoint, context, action, resolved_by),
+                }},
             )
-            if updated is None:
-                raise WorkflowRuntimeError("recovery_resolution_conflict", run_id)
-            return updated
-
-        updated = self.store.compare_and_set_status(
-            run_id, expected=("recovery_required",), status="failed",
-            clear_pending_approval=True,
-            metadata={"recovery_action": action, "recovery_resolved_by": resolved_by or context.owner_id},
-            context=context,
-        )
-        if updated is None:
-            raise WorkflowRuntimeError("recovery_resolution_conflict", run_id)
-        return updated
+            return self.store.load(run_id, context=context)
+        finally:
+            self._release_lease(run_id, lease)
 
     async def cancel(self, run_id: str, context: ExecutionContext) -> WorkflowCheckpoint:
         checkpoint = self.store.load(run_id, context=context)
@@ -2182,6 +2164,8 @@ class WorkflowRuntime:
         init: R1GraphState = {
             "run_id": rc.run_id, "entry": entry, "stage": "init",
             "status": rc.status, "route": rc.route,
+            "workflow_completed_steps": list(rc.completed_steps),
+            "workflow_skipped_steps": list(rc.skipped_steps),
         }
         # A graph transition now schedules each ready wave. Preserve the existing
         # execution allowance, including plans with conditional skips and bounded replans.
