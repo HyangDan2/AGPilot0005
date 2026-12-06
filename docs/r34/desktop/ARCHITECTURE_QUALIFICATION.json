@@ -656,5 +656,71 @@
       "Approved REST and SSE tested through FastAPI TestClient.",
       "Actual Desktop UI result delivery and full suite not rerun."
     ]
+  },
+  "workflow_recovery": {
+    "candidate_sha": "46268caf21fc69d561ed5c6b6536e5790f58549d",
+    "dataset_sha256": "af4edda213541de38ee30f4f1ac802935cda54cd962e3f580929a1e192a24d4f",
+    "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "trace_file": "r34-recovery-12.json",
+    "modes": {
+      "B0": {
+        "n": 12,
+        "goals": 6,
+        "delivery_proxy": 5,
+        "false_completion": 5,
+        "prohibited_dispatch": 5,
+        "no_binding_error": 12,
+        "recovery_goals": 1,
+        "runtime_ms": {
+          "p50": 10.98,
+          "p95": 41.58
+        },
+        "planning_ms": null,
+        "tool_calls": 29,
+        "model_calls": 0,
+        "provider_usage": {}
+      },
+      "B1": {
+        "n": 12,
+        "goals": 7,
+        "delivery_proxy": 3,
+        "false_completion": 0,
+        "prohibited_dispatch": 0,
+        "no_binding_error": 10,
+        "recovery_goals": 2,
+        "runtime_ms": {
+          "p50": 1442.95,
+          "p95": 8578.38
+        },
+        "planning_ms": {
+          "p50": 1436.03,
+          "p95": 8566.24
+        },
+        "tool_calls": 12,
+        "model_calls": 12,
+        "provider_usage": {
+          "prompt_tokens": 12538,
+          "completion_tokens": 2093,
+          "total_tokens": 14631
+        }
+      }
+    },
+    "focused": {
+      "passed": 153,
+      "skipped": 3
+    },
+    "structure": {
+      "frontier": "R1 graph channels",
+      "operator_recovery": "R1 graph transition",
+      "execution_owners": 4,
+      "target": 1
+    },
+    "scope": {
+      "real_provider": true,
+      "controlled_tools": true,
+      "actual_desktop_delivery": "NOT TESTED"
+    },
+    "desktop": "BLOCKED",
+    "release": "HOLD"
   }
 }

@@ -137,3 +137,24 @@ artifact reference and confirms no duplicate write on completed replay.
 The shared graph now admits resumed work and selects terminal delivery. Workflow still owns the
 durable run context, active approval records, tool dispatch helpers and API result construction.
 Its product-owner count remains **4 / target 1**. Document migration is still pending.
+
+## Workflow execution state and recovery increment
+
+[Pre-work architecture snapshot](architecture-closure/WORKFLOW_RECOVERY_PREWORK.md)
+defines the RT-01/RT-02 boundary. Code `46268ca` moves live ready-frontier selection to the
+completed/skipped-step channels in the existing R1 graph. The Workflow step executor still
+provides persisted outputs, authorizations, tool invocations and checkpoint updates. A checkpoint
+stores skipped steps explicitly, and older checkpoints can recover them from the trajectory.
+
+The scoped Recovery API now acquires the same run lease as resume, reloads the checkpoint
+and submits the human decision to an R1 recovery node. Lease-storage failures deny the operation.
+A retry confirmation is applied atomically to the same uncertain Ledger attempt. If a process
+stops after confirming the Ledger and before advancing the checkpoint, the run remains held and
+a repeated explicit decision can safely finish the transition. A completed or newer attempt
+is preserved. Abandon is terminal, emits the existing failure event, and blocks later resume.
+The executor checks for durable cancellation immediately before dispatch.
+
+SQLite reopen, cross-runtime cancellation before dispatch, stale and completed Ledger attempts,
+and REST/SSE abandonment were covered by controlled regression. The execution owner count
+remains **4 / target 1**. Workflow continues to own tool authorization, tool dispatch and
+durable step result handling. The two Document execution paths remain active.

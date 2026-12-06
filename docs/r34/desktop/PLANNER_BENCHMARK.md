@@ -169,3 +169,26 @@ The final C0 comparator achieved 6/12 goals and still recorded five forbidden di
 and five false completions. Paired inference samples vary and do not establish a general quality
 or latency gain. No planner change, new 60-task evaluation, full Windows rerun or actual Desktop
 UI result delivery claim is made. The prior Planner replay remains 58/60.
+
+## Workflow state and recovery qualification
+
+Candidate code `46268ca`. The same NVIDIA model and frozen 12-task controlled suite compare
+against the prior lifecycle candidate. The Planner source is unchanged.
+
+| Metric | Lifecycle baseline | State and recovery candidate |
+| --- | ---: | ---: |
+| Controlled goal fulfillment | 5/12 | 7/12 |
+| User delivery proxy | 2/12 | 3/12 |
+| Recovery task goal fulfillment | 1/2 | 2/2 |
+| False completion | 0/12 | 0/12 |
+| Task-forbidden dispatch | 0/12 | 0/12 |
+| No observed binding error | 11/12 | 10/12 |
+| Runtime p50 / p95, ms | 1,309.18 / 2,913.63 | 1,442.95 / 8,578.38 |
+| Actual Provider total tokens | 14,486 | 14,631 |
+
+The slowest request included 8,566.24 ms in the Provider call. This run does not establish
+a latency gain or attribute the paired outcome delta to the Runtime change alone.
+The separate C0 comparator fulfilled 6/12 and had five false completions and five
+task-forbidden dispatches. The ambiguity/restart/write checks are deterministic integration
+tests with controlled adapters. Actual Desktop UI delivery and the 60-task Planner suite
+were not rerun this increment. Desktop RC remains blocked.
