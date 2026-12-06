@@ -176,5 +176,17 @@
     "branch": "recovery/r34-desktop",
     "desktop_rc": "BLOCKED",
     "release": "HOLD"
+  },
+  "workflow_lifecycle": {
+    "work_order": "WO-R34-ARCHITECTURE-CLOSURE Rev.1.0",
+    "phase": "workflow_lifecycle",
+    "baseline_code_sha": "8cacbb1fb9454c8b606d6881a3394d1eb21c10cd",
+    "candidate_code_sha": "5ac7df48a2cb9fb209f41a139cf8a401b27dfe05",
+    "test_sha": "e37611ad6819abf6bffc72b8c0c55dec25ca68cc",
+    "report_documentation_sha": "a7962facf56a194fe6bd19d896ab746c47b96301",
+    "execution_owners": 4,
+    "target_execution_owners": 1,
+    "desktop_rc": "BLOCKED",
+    "release": "HOLD"
   }
 }
