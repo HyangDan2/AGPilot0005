@@ -162,14 +162,19 @@ async def _bind_conversation_execution(req: AgentRunRequest, run_id: str) -> Non
         await run_in_threadpool(ca.archive().bind_execution, ref['key'], ref['branch_id'], ref['message_id'], run_id)
 
 
+MAX_HISTORY_TRANSPORT_BYTES = 512 * 1024  # DoS transport ceiling; semantic windowing uses provider context budget
+
+
 @router.post("/runs")
 async def create_agent_run(req: AgentRunRequest, request: Request):
     """Initiates an agent run session with verified Caller ExecutionScope (FIX-201 / FIX-202)."""
     scope = require_authenticated_caller(request)
     service_id = scope.service_id
     owner = scope.owner_id
-    if any(m.get('role') not in ('user', 'assistant') or set(m) - {'role', 'content'} for m in req.history) or len(json.dumps(req.history, ensure_ascii=False).encode()) > 24000:
+    if any(m.get('role') not in ('user', 'assistant') or set(m) - {'role', 'content'} for m in req.history):
         raise HTTPException(422, 'invalid_task_history')
+    if len(json.dumps(req.history, ensure_ascii=False).encode()) > MAX_HISTORY_TRANSPORT_BYTES:
+        raise HTTPException(413, 'history_transport_limit_exceeded')
 
     if req.conversation_id or req.bind_workspace:
         req = await run_in_threadpool(resolve_run_binding, req, scope)
@@ -211,22 +216,10 @@ async def create_agent_run(req: AgentRunRequest, request: Request):
     if workspace_active and mode not in (None, "workspace", "workflow"):
         raise HTTPException(422, "workspace_execution_mode_required")
     if mode == "workflow":
-        # FIX-04: the R3 graph is a capability of this same runtime, not a second one.
+        # FIX-04 / WO-R35-FIX001 FIX-001: explicit workflow mode uses the preserved R3 DAG
+        # capability on the same Sole R1 LangGraph; general-purpose requests (mode is None)
+        # are NEVER auto-switched via regex and always enter the unified AgentRunner path.
         return await _create_workflow_run(req, scope)
-    if mode is None and not workspace_active:
-        # FIX-05: a natural-language request that clearly asks for a multi-step run enters
-        # the workflow graph.  Text-only detection, so a direct chat keeps its single model
-        # call; without a wired workflow stack the request stays an ordinary chat.
-        from app.workflow.omni import get_omni_bridge
-
-        intent_bridge = get_omni_bridge()
-        if intent_bridge is not None and intent_bridge.detect_workflow_intent(req):
-            capabilities = list(req.capabilities or ()) or intent_bridge.available_capabilities(scope)
-            if capabilities:
-                req = req.model_copy(update={
-                    "execution_mode": "workflow", "capabilities": list(capabilities),
-                })
-                return await _create_workflow_run(req, scope)
     if mode == "document_analysis":
         if not has_document_refs:
             raise HTTPException(422, "document_references_required")

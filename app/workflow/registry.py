@@ -108,6 +108,11 @@ class UnifiedToolSpec(BaseModel):
     source: ToolSource = "builtin"
     tags: Tuple[str, ...] = ()
 
+    @property
+    def parameters(self) -> Dict[str, Any]:
+        """Compatibility alias for callers expecting OpenAI-style ``parameters``."""
+        return dict(self.input_schema or {"type": "object", "properties": {}})
+
     @field_validator("name")
     @classmethod
     def _validate_name(cls, value: str) -> str:
@@ -216,6 +221,10 @@ class UnifiedToolRegistry:
         self._legacy = legacy_registry
         self._bridge_legacy_enabled = bridge_legacy
         self._bridged = False
+        self._agtools_manifest_hash: Optional[str] = None
+        self._agtools_manifest_version: Optional[str] = None
+        self._agtools_stale_reason: Optional[str] = None
+        self._agtools_endpoints: Dict[str, Dict[str, Any]] = {}
 
     # -- registration ------------------------------------------------------------------
     def register(
@@ -408,6 +417,146 @@ class UnifiedToolRegistry:
     def all_schemas(self) -> List[Dict[str, Any]]:
         return [spec.schema_payload() for spec in self.list_specs()]
 
+    def mark_agtools_stale(self, reason: str) -> None:
+        """Mark AGTools manifest stale on refresh failure so side-effecting calls fail closed."""
+        self._agtools_stale_reason = str(reason or "manifest_refresh_failed")
+
+    @property
+    def agtools_stale_reason(self) -> Optional[str]:
+        return self._agtools_stale_reason
+
+    def endpoint_for(self, qualified_name: str) -> Optional[Dict[str, Any]]:
+        return dict(self._agtools_endpoints[qualified_name]) if qualified_name in self._agtools_endpoints else None
+
+    def sync_agtools_manifest(
+        self,
+        manifest: Dict[str, Any],
+        *,
+        invoker: Optional[Callable[..., Any]] = None,
+        supersede: bool = True,
+    ) -> Dict[str, Any]:
+        """FIX-002: Dynamically synchronize AGTools capabilities into UnifiedToolRegistry.
+
+        Accepts both AGTools ``/api/v1/tools/manifest`` (``tools``) and ``/api/v1/r3/office/capabilities``
+        / ``r3_capabilities.capability_manifest()`` (``capabilities``). Newly added enabled tools
+        become immediately discoverable without AGCore code changes; disabled or removed tools are
+        unregistered immediately so neither LLM exposure nor execution can proceed.
+        """
+        import hashlib
+        import json as _json
+
+        if not isinstance(manifest, dict):
+            self.mark_agtools_stale("invalid_manifest_payload")
+            raise ToolSpecError("invalid_manifest_payload")
+
+        raw_entries = manifest.get("capabilities")
+        if raw_entries is None:
+            raw_entries = manifest.get("tools")
+        if not isinstance(raw_entries, list):
+            self.mark_agtools_stale("manifest_missing_entries")
+            raise ToolSpecError("manifest_missing_entries")
+
+        active_names: set[str] = set()
+        added: List[str] = []
+        updated: List[str] = []
+        removed: List[str] = []
+
+        for entry in raw_entries:
+            if not isinstance(entry, dict):
+                continue
+            enabled = entry.get("enabled", True)
+            available = entry.get("available", True)
+            raw_name = str(entry.get("name") or "").strip()
+            raw_ns = str(entry.get("namespace") or "").strip()
+            if not raw_name:
+                continue
+            if raw_ns:
+                qualified = f"{raw_ns}.{raw_name}" if not raw_name.startswith(f"{raw_ns}.") else raw_name
+                ns, short_name = (qualified.split(".", 1)[0], qualified.split(".", 1)[1])
+            elif "." in raw_name:
+                ns, short_name = raw_name.split(".", 1)
+                qualified = raw_name
+            else:
+                ns, short_name = "agtools", raw_name
+                qualified = f"agtools.{raw_name}"
+
+            if not enabled or not available:
+                if qualified in self._specs and self._specs[qualified].source == "agtools":
+                    self.unregister(qualified)
+                    self._agtools_endpoints.pop(qualified, None)
+                    removed.append(qualified)
+                continue
+
+            read_only = bool(entry.get("is_read_only", entry.get("side_effect", "read") in ("none", "read")))
+            side_effect: SideEffect = entry.get("side_effect") or ("read" if read_only else "write")
+            permission: Permission = entry.get("permission") or ("read" if side_effect in ("none", "read") else "write")
+            input_schema = entry.get("input_schema") or entry.get("parameters") or {"type": "object", "properties": {}}
+            output_schema = entry.get("output_schema") or {"type": "object"}
+            endpoint = entry.get("endpoint") if isinstance(entry.get("endpoint"), dict) else {}
+            timeout = float(entry.get("timeout_seconds") or endpoint.get("timeout_seconds") or 30.0)
+            error_contract = entry.get("error_contract") or {
+                "type": "object",
+                "error_codes": ["agtools_error", "tool_timeout", "invalid_arguments"],
+            }
+            approval_req = bool(entry.get("approval_required", side_effect in ("write", "external", "destructive")))
+
+            spec = UnifiedToolSpec(
+                name=short_name,
+                namespace=ns,
+                version=str(entry.get("version") or manifest.get("version") or "1.0.0"),
+                description=str(entry.get("description") or ""),
+                input_schema=dict(input_schema),
+                output_schema=dict(output_schema),
+                capability=str(entry.get("capability") or qualified),
+                permission=permission,
+                side_effect=side_effect,
+                timeout_seconds=timeout,
+                error_contract=dict(error_contract),
+                approval_required=approval_req,
+                source="agtools",
+            )
+            handler = None
+            if callable(invoker):
+                _qname = qualified
+                _ep = dict(endpoint)
+
+                async def _bound_invoker(_name=_qname, _endpoint=_ep, **kwargs):
+                    res = invoker(_name, kwargs, _endpoint)
+                    if inspect.isawaitable(res):
+                        return await res
+                    return res
+
+                handler = _bound_invoker
+
+            existed = qualified in self._specs
+            self.register(spec, handler=handler, supersede=supersede)
+            if endpoint:
+                self._agtools_endpoints[qualified] = dict(endpoint)
+            active_names.add(qualified)
+            (updated if existed else added).append(qualified)
+
+        # Unregister any previously synced AGTools tools no longer present in the manifest
+        for existing_name, existing_spec in list(self._specs.items()):
+            if existing_spec.source == "agtools" and existing_name not in active_names:
+                self.unregister(existing_name)
+                self._agtools_endpoints.pop(existing_name, None)
+                removed.append(existing_name)
+
+        digest = hashlib.sha256(
+            _json.dumps(manifest, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+        ).hexdigest()[:16]
+        self._agtools_manifest_hash = digest
+        self._agtools_manifest_version = str(manifest.get("version") or "1.0.0")
+        self._agtools_stale_reason = None
+        return {
+            "version": self._agtools_manifest_version,
+            "hash": digest,
+            "active": sorted(active_names),
+            "added": added,
+            "updated": updated,
+            "removed": removed,
+        }
+
     # -- execution ---------------------------------------------------------------------
     def get_handler(self, qualified_name: str) -> Optional[Callable[..., Any]]:
         self._ensure()
@@ -427,6 +576,8 @@ class UnifiedToolRegistry:
         permission it was granted (a read-only workflow cannot call a write tool).
         """
         spec = self.require(qualified_name)
+        if spec.source == "agtools" and self._agtools_stale_reason:
+            raise RuntimeError(f"agtools_contract_stale: {self._agtools_stale_reason}")
         if _PERMISSIONS.index(spec.permission) > _PERMISSIONS.index(granted_permission):
             raise PermissionError(f"permission_denied: {qualified_name} requires {spec.permission}")
         handler = self._legacy_handlers.get(qualified_name)

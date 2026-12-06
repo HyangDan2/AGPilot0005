@@ -88,6 +88,164 @@ SERVICE_PROVIDED_CAPABILITIES: Dict[str, frozenset] = {
     }),
 }
 
+
+def default_office_capability_specs() -> List[Dict[str, Any]]:
+    """Owner-declared UnifiedToolSpec payloads for the 5 shared R3 office/workspace capabilities.
+
+    AGCore owns ``workspace.rag.search`` and ``workspace.file.write`` (``source="builtin"``);
+    AGTools owns ``office.docx.compare``, ``office.xlsx.analyze``, and ``office.pptx.generate``
+    (``source="agtools"``). Callers consume these specs through ``UnifiedToolRegistry`` rather
+    than duplicating schemas in harness modules (WO-R35-FIX001 FIX-002).
+    """
+    return [
+        {
+            "name": "rag.search",
+            "namespace": "workspace",
+            "version": "1.0.0",
+            "capability": "workspace.rag.search",
+            "source": "builtin",
+            "permission": "read",
+            "side_effect": "read",
+            "approval_required": False,
+            "timeout_seconds": 30.0,
+            "description": "Search workspace documents for matching text snippets and hit count.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "workspace_id": {"type": "string", "description": "Active workspace ID"},
+                    "query": {"type": "string", "description": "Search query term or phrase"},
+                    "limit": {"type": "integer", "description": "Maximum hits to return", "minimum": 1, "maximum": 20},
+                },
+                "required": ["query"],
+            },
+            "output_schema": {
+                "type": "object",
+                "properties": {"hit_count": {"type": "integer"}, "hits": {"type": "array"}},
+            },
+            "error_contract": {
+                "retryable_codes": ["transient_backend", "timeout", "temporarily_unavailable"],
+                "terminal_codes": ["scope_mismatch", "invalid_arguments"],
+            },
+        },
+        {
+            "name": "file.write",
+            "namespace": "workspace",
+            "version": "1.0.0",
+            "capability": "workspace.file.write",
+            "source": "builtin",
+            "permission": "write",
+            "side_effect": "write",
+            "approval_required": False,
+            "timeout_seconds": 30.0,
+            "description": "Write or update a text/markdown file in the active workspace.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "workspace_id": {"type": "string", "description": "Active workspace ID"},
+                    "path": {"type": "string", "description": "Relative target file path (e.g. results/out.md)"},
+                    "content": {"type": "string", "description": "Exact text content to write"},
+                    "overwrite": {"type": "boolean", "description": "Allow overwriting an existing file"},
+                },
+                "required": ["path", "content"],
+            },
+            "output_schema": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}, "bytes": {"type": "integer"}},
+            },
+            "error_contract": {
+                "retryable_codes": [],
+                "terminal_codes": ["scope_mismatch", "invalid_arguments", "approval_required"],
+            },
+        },
+        {
+            "name": "docx.compare",
+            "namespace": "office",
+            "version": "1.0.0",
+            "capability": "office.docx.compare",
+            "source": "agtools",
+            "permission": "read",
+            "side_effect": "read",
+            "approval_required": False,
+            "timeout_seconds": 30.0,
+            "description": "Compare two DOCX/text revisions and return added/removed lines.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "base_ref": {"type": "string", "description": "Path to older/base revision file"},
+                    "target_ref": {"type": "string", "description": "Path to newer/target revision file"},
+                },
+                "required": ["base_ref", "target_ref"],
+            },
+            "output_schema": {
+                "type": "object",
+                "properties": {"added": {"type": "array"}, "removed": {"type": "array"}},
+            },
+            "error_contract": {
+                "retryable_codes": ["transient_backend", "timeout", "temporarily_unavailable"],
+                "terminal_codes": ["file_not_found", "invalid_arguments"],
+            },
+        },
+        {
+            "name": "xlsx.analyze",
+            "namespace": "office",
+            "version": "1.0.0",
+            "capability": "office.xlsx.analyze",
+            "source": "agtools",
+            "permission": "read",
+            "side_effect": "read",
+            "approval_required": False,
+            "timeout_seconds": 30.0,
+            "description": "Analyze a spreadsheet/table file and return summary statistics (count, sum, mean, min, max).",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "file_ref": {"type": "string", "description": "Path to spreadsheet file (e.g. tables/budget.xlsx)"},
+                    "operations": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Operations to run (default: ['summary'])",
+                    },
+                },
+                "required": ["file_ref"],
+            },
+            "output_schema": {"type": "object"},
+            "error_contract": {
+                "retryable_codes": ["transient_backend", "timeout"],
+                "terminal_codes": ["file_not_found", "invalid_arguments"],
+            },
+        },
+        {
+            "name": "pptx.generate",
+            "namespace": "office",
+            "version": "1.0.0",
+            "capability": "office.pptx.generate",
+            "source": "agtools",
+            "permission": "write",
+            "side_effect": "write",
+            "approval_required": False,
+            "timeout_seconds": 30.0,
+            "description": "Generate a slide deck (.pptx) from a title and slide definitions.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "Deck title"},
+                    "slides": {
+                        "type": "array",
+                        "items": {"type": "object"},
+                        "description": "List of slide objects with title/bullets",
+                    },
+                    "template": {"type": "string", "description": "Optional template name"},
+                },
+                "required": ["title"],
+            },
+            "output_schema": {"type": "object"},
+            "error_contract": {
+                "retryable_codes": [],
+                "terminal_codes": ["template_not_found", "invalid_arguments"],
+            },
+        },
+    ]
+
 #: The manifest route both services publish (``r3-office/v1``).
 CAPABILITY_MANIFEST_PATH: str = "/api/v1/r3/office/capabilities"
 

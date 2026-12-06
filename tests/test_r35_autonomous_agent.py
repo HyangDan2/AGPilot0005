@@ -18,7 +18,7 @@ from app.tools.policy import tool_policy
 from app.workflow.hooks import HookDefinition, HookEvent, HookRegistry
 from app.workflow.ledger import ExecutionLedger
 from app.workflow.office_adapter import AdapterCallScope, OfficeAdapterError, OfficeResult
-from app.workflow.safety import ExecutionContext, approval_args_hash
+from app.workflow.safety import ApprovalAuthority, ExecutionContext, approval_args_hash
 
 
 @pytest.fixture(autouse=True)
@@ -261,8 +261,9 @@ async def test_r35_hooks_execute_and_fail_closed_block():
 
 @pytest.mark.asyncio
 async def test_r35_approval_pause_and_resume_with_args_hash():
-    """Write requiring approval pauses with 0 side effects, then resumes cleanly when exact args_hash is granted."""
+    """Write requiring approval pauses with 0 side effects, then resumes cleanly with ApprovalAuthority token."""
     office = _MockOffice()
+    authority = ApprovalAuthority(secret="test-r35-approval-secret")
     write_args = {"workspace_id": "ws-r35", "path": "approved/report.md", "content": "Approved content"}
 
     # Phase 1: Pause for approval (0 backend calls)
@@ -283,6 +284,7 @@ async def test_r35_approval_pause_and_resume_with_args_hash():
         allowed_capabilities=["workspace.file.write"],
         client=client1,
         office=office,
+        approval_authority=authority,
         approval_required_tools=["workspace.file.write"],
     )
 
@@ -293,7 +295,15 @@ async def test_r35_approval_pause_and_resume_with_args_hash():
     assert len(office.calls) == 0
     assert len(client1.seen_requests) == 1  # Stopped immediately without calling LLM again
 
-    # Phase 2: Resume with matching approval hash
+    # Phase 2: Resume with real ApprovalAuthority-signed user token bound to run_id + capability + args_hash
+    resume_run_id = "autrun_resume_approved_01"
+    signed_token = authority.issue_user_approval(
+        _ctx(),
+        approved_by="u-r35",
+        run_id=resume_run_id,
+        capability="workspace.file.write",
+        args_hash=res1.pending_approval.args_hash,
+    )
     client2 = _ScriptedClient(
         [
             GatewayMessage(
@@ -311,13 +321,17 @@ async def test_r35_approval_pause_and_resume_with_args_hash():
         allowed_capabilities=["workspace.file.write"],
         client=client2,
         office=office,
+        approval_authority=authority,
         approval_required_tools=["workspace.file.write"],
-        granted_approvals={"workspace.file.write": res1.pending_approval.args_hash},
+        approval_tokens={"workspace.file.write": signed_token},
+        run_id=resume_run_id,
     )
 
     assert res2.status == "completed"
     assert len(office.calls) == 1
     assert office.files["approved/report.md"] == "Approved content"
+    assert res2.verified_artifacts[0]["verified"] is True
+    assert len(res2.verified_artifacts[0]["sha256"]) == 64
 
 
 @pytest.mark.asyncio

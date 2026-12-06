@@ -898,6 +898,184 @@ class AgentRunner:
                 )
             self.evict_expired_sessions()
 
+    async def run_autonomous(
+        self,
+        *,
+        query: str,
+        context: Any,
+        allowed_capabilities: Any,
+        client: Any,
+        authenticated: bool = False,
+        check_live_tool_policy: bool = True,
+        require_provider_contract: bool = False,
+        caller_permission: str = "write",
+        office: Any = None,
+        mcp: Any = None,
+        unified_registry: Any = None,
+        skills: Any = None,
+        rules_effective: Any = None,
+        hooks: Any = None,
+        execution_ledger: Any = None,
+        approval_authority: Any = None,
+        approval_required_tools: Any = (),
+        approval_tokens: Any = None,
+        memory_snippets: Any = None,
+        max_steps: int = 8,
+        max_tool_calls: int = 8,
+        context_budget_tokens: Optional[int] = None,
+        reasoning_effort: str = "off",
+        run_id: Optional[str] = None,
+        is_cancelled: Any = None,
+    ) -> Any:
+        """FIX-001: Unified AgentRunner entrypoint for autonomous execution on Sole R1 LangGraph.
+
+        Both product API callers and benchmark suites run through this same AgentRunner method
+        so runtime state, session tracking, provider-driven dynamic context budget, ActionValidator,
+        ToolDispatcher._execute_shared, ApprovalAuthority, and Actual Delivery verification are
+        100% identical (AQ-01, AQ-17).
+        """
+        from app.core.runtime_config import resolve_provider_context_budget
+        from app.runtime.autonomous_harness import (
+            AutonomousRunResult,
+            AutonomousToolBridge,
+            build_harness_system_prompt,
+            verify_actual_delivery,
+        )
+        from app.runtime.langgraph_r1 import LangGraphR1Runtime
+        from app.runtime.policy.constraints import ConstraintSpec
+        from app.workflow.authorization import RuleEnforcer
+        from app.workflow.office_adapter import default_office_capability_specs
+        from app.workflow.registry import UnifiedToolRegistry, UnifiedToolSpec
+
+        started = time.perf_counter()
+        rid = run_id or f"autrun_{uuid.uuid4().hex[:16]}"
+
+        # FIX-002: Populate UnifiedToolRegistry dynamically from owning adapters (zero shadow catalogue)
+        reg = unified_registry if unified_registry is not None else UnifiedToolRegistry(bridge_legacy=False)
+        if office is not None:
+            specs_getter = getattr(office, "capability_specs", None)
+            raw_specs = specs_getter() if callable(specs_getter) else default_office_capability_specs()
+            office_caps = set(getattr(office, "capabilities", ()) or ())
+            for raw in raw_specs:
+                cap_name = str(raw.get("capability") or f"{raw.get('namespace')}.{raw.get('name')}")
+                if office_caps and cap_name not in office_caps:
+                    continue
+                if reg.get(cap_name) is None:
+                    reg.register(UnifiedToolSpec(**raw), supersede=True)
+
+        # FIX-004: Resolve dynamic context budget from active Provider / Gateway / Adapter contract
+        provider_budget = await resolve_provider_context_budget(
+            client,
+            route=getattr(client, "route", None) or context.service_id,
+            require_contract=require_provider_contract,
+        )
+        effective_budget = (
+            int(context_budget_tokens)
+            if context_budget_tokens is not None
+            else int(provider_budget["input_budget_tokens"])
+        )
+
+        rule_enforcer = RuleEnforcer(dict(rules_effective or {}))
+        bridge = AutonomousToolBridge(
+            run_id=rid,
+            context=context,
+            allowed_capabilities=allowed_capabilities,
+            office=office,
+            mcp=mcp,
+            unified_registry=reg,
+            skills=skills,
+            rule_enforcer=rule_enforcer,
+            hooks=hooks,
+            execution_ledger=execution_ledger,
+            approval_authority=approval_authority,
+            approval_required_tools=approval_required_tools,
+            approval_tokens=approval_tokens,
+            caller_permission=caller_permission,
+            is_cancelled=is_cancelled,
+        )
+
+        system_prompt = build_harness_system_prompt(
+            workspace_id=context.workspace_id,
+            skills=skills,
+            rules_effective=rules_effective,
+            memory_snippets=memory_snippets,
+            tool_contracts=bridge.contract_hints(),
+        )
+
+        state = AgentState(
+            run_id=rid,
+            owner_id=context.owner_id,
+            tenant_id=context.tenant_id,
+            service_id=context.service_id,
+            authenticated=bool(authenticated),
+            workspace_id=context.workspace_id,
+            request_message=query,
+            messages=[
+                GatewayMessage(role="system", content=system_prompt),
+                GatewayMessage(role="user", content=query),
+            ],
+            max_steps=max_steps,
+            max_tool_calls=max_tool_calls,
+            status="running",
+            stream=False,
+            reasoning_effort=reasoning_effort,
+            custom_client=client,
+            shared_runtime=bridge,
+            context_report={
+                "provider_contract": provider_budget,
+                "effective_input_budget_tokens": effective_budget,
+                "entrypoint": "AgentRunner.run_autonomous",
+            },
+        )
+        session = AgentRunSession(state)
+        async with self._lock:
+            self.sessions[rid] = session
+
+        cap_set = frozenset(bridge.tool_names())
+        constraints = ConstraintSpec(
+            owner_id=context.owner_id,
+            service_id=context.service_id,
+            authenticated=bool(authenticated),
+            allowed_tools=cap_set,
+            shared_capabilities=cap_set,
+            max_steps=max_steps,
+            max_tool_calls=max_tool_calls,
+            context_budget_tokens=effective_budget,
+            time_budget_seconds=120.0,
+            default_reasoning_effort=reasoning_effort,
+            check_live_tool_policy=bool(check_live_tool_policy),
+        )
+
+        r1_runtime = LangGraphR1Runtime()
+        await r1_runtime.execute(
+            state,
+            constraints,
+            emit=session.emit,
+            deadline=HardDeadline(120.0),
+            fence=session.fence,
+        )
+        session.finished_at = time.time()
+
+        verdict = verify_actual_delivery(state, bridge)
+        elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
+        return AutonomousRunResult(
+            run_id=rid,
+            status=verdict.status,
+            partial=verdict.partial,
+            outcome=verdict.outcome,
+            final_answer=state.final_answer,
+            traces=list(state.traces),
+            verified_artifacts=verdict.verified_artifacts,
+            pending_approval=bridge.pending_approval,
+            hook_events=list(bridge.hook_events),
+            step_count=state.step_count,
+            tool_call_count=state.tool_call_count,
+            elapsed_ms=elapsed_ms,
+            usage=dict(state.usage or {}),
+            context_report=dict(state.context_report or {}),
+            error=state.error,
+        )
+
     def open_event_stream(self, run_id: str, *, last_event_id: Optional[str] = None) -> AsyncGenerator[str, None]:
         """HF-05: Atomically validates cursor & registers subscriber synchronously before StreamingResponse."""
         session = self.get_session(run_id)

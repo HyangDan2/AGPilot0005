@@ -1,0 +1,138 @@
+{
+  "work_order": "WO-R35-FIX001",
+  "schema_version": "1.0",
+  "capabilities": [
+    {
+      "capability_id": "workspace.rag.search",
+      "capability_owner": "AGCore (AGPilot0005)",
+      "contract_owner": "AGCore (app/workflow/office_adapter.py -> UnifiedToolRegistry)",
+      "implementation_owner": "AGCore (app/workspace/ / app/knowledge/r3_bridge.py)",
+      "registry_source": "builtin",
+      "execution_endpoint": "POST /api/v1/r3/office/workspace/rag/search (in-process or AGCore HTTP)",
+      "llm_exposure": true,
+      "authorization_authority": "ActionValidator + ConstraintSpec + RuleEnforcer + ExecutionScope",
+      "side_effect": "read"
+    },
+    {
+      "capability_id": "workspace.file.write",
+      "capability_owner": "AGCore (AGPilot0005)",
+      "contract_owner": "AGCore (app/workflow/office_adapter.py -> UnifiedToolRegistry)",
+      "implementation_owner": "AGCore (app/workspace/manager.py)",
+      "registry_source": "builtin",
+      "execution_endpoint": "POST /api/v1/r3/office/workspace/file/write (in-process or AGCore HTTP)",
+      "llm_exposure": true,
+      "authorization_authority": "ActionValidator + ConstraintSpec + RuleEnforcer + ApprovalAuthority + ExecutionLedger",
+      "side_effect": "write"
+    },
+    {
+      "capability_id": "office.docx.compare",
+      "capability_owner": "AGTools (AGPilot0006)",
+      "contract_owner": "AGTools (GET /api/v1/r3/office/capabilities, app/r3_capabilities.py)",
+      "implementation_owner": "AGTools (app/api/v1/r3_office.py)",
+      "registry_source": "agtools",
+      "execution_endpoint": "POST /api/v1/r3/office/docx/compare",
+      "llm_exposure": true,
+      "authorization_authority": "ActionValidator + ConstraintSpec + RuleEnforcer + AGTools Service Auth",
+      "side_effect": "read"
+    },
+    {
+      "capability_id": "office.xlsx.analyze",
+      "capability_owner": "AGTools (AGPilot0006)",
+      "contract_owner": "AGTools (GET /api/v1/r3/office/capabilities, app/r3_capabilities.py)",
+      "implementation_owner": "AGTools (app/api/v1/r3_office.py)",
+      "registry_source": "agtools",
+      "execution_endpoint": "POST /api/v1/r3/office/xlsx/analyze",
+      "llm_exposure": true,
+      "authorization_authority": "ActionValidator + ConstraintSpec + RuleEnforcer + AGTools Service Auth",
+      "side_effect": "read"
+    },
+    {
+      "capability_id": "office.pptx.generate",
+      "capability_owner": "AGTools (AGPilot0006)",
+      "contract_owner": "AGTools (GET /api/v1/r3/office/capabilities, app/r3_capabilities.py)",
+      "implementation_owner": "AGTools (app/api/v1/r3_office.py)",
+      "registry_source": "agtools",
+      "execution_endpoint": "POST /api/v1/r3/office/pptx/generate",
+      "llm_exposure": true,
+      "authorization_authority": "ActionValidator + ConstraintSpec + RuleEnforcer + ApprovalAuthority + ExecutionLedger",
+      "side_effect": "write"
+    },
+    {
+      "capability_id": "document.get_outline / document.search / document.read_chunk / docx.to_markdown / docx.from_markdown",
+      "capability_owner": "AGTools (AGPilot0006)",
+      "contract_owner": "AGTools (GET /api/v1/tools/manifest, app/api/v1/tool_manifest.py)",
+      "implementation_owner": "AGTools (app/api/v1/documents.py, app/api/v1/tools.py)",
+      "registry_source": "agtools",
+      "execution_endpoint": "/api/v1/documents/* and /api/v1/tools/*",
+      "llm_exposure": true,
+      "authorization_authority": "ToolPolicyStore + ActionValidator + ConstraintSpec + Document Scope",
+      "side_effect": "read (write for docx.from_markdown)"
+    },
+    {
+      "capability_id": "web.search / web.fetch",
+      "capability_owner": "AGTools (AGPilot0006)",
+      "contract_owner": "AGTools (GET /api/v1/tools/manifest, app/api/v1/tool_manifest.py)",
+      "implementation_owner": "AGTools (app/api/v1/web.py)",
+      "registry_source": "agtools",
+      "execution_endpoint": "POST /api/v1/web/search, POST /api/v1/web/fetch",
+      "llm_exposure": true,
+      "authorization_authority": "ToolPolicyStore + ActionValidator + ConstraintSpec",
+      "side_effect": "external"
+    },
+    {
+      "capability_id": "render.* / verification.* (Preview, Layout Render, PDF Conversion, OCR/Vision)",
+      "capability_owner": "AGTools (AGPilot0006) — Processing; AGCore (AGPilot0005) — Proxy, Auth & Criteria",
+      "contract_owner": "AGTools (app/api/v1/render.py, app/api/v1/verification.py) / AGCore (app/api/render.py, app/verification/service.py)",
+      "implementation_owner": "AGTools (rendering/PDF/vision); AGCore (workspace auth, Canvas state, verdict)",
+      "registry_source": "agtools / builtin",
+      "execution_endpoint": "AGCore /api/v1/render/* -> AGTools /api/v1/render/* & /api/v1/verification/*",
+      "llm_exposure": false,
+      "authorization_authority": "AGCore ExecutionScope + WorkspaceManager + VerificationService",
+      "side_effect": "read"
+    },
+    {
+      "capability_id": "canvas.* (create/read/list/propose_edit/apply_edit/revisions/restore/export)",
+      "capability_owner": "AGCore (AGPilot0005)",
+      "contract_owner": "AGCore (app/canvas/tools.py)",
+      "implementation_owner": "AGCore (app/canvas/store.py)",
+      "registry_source": "builtin",
+      "execution_endpoint": "In-process AGCore ToolRegistry + /api/v1/canvas/*",
+      "llm_exposure": true,
+      "authorization_authority": "ToolPolicyStore + ActionValidator + Workspace/Conversation Scope",
+      "side_effect": "read / write"
+    },
+    {
+      "capability_id": "skill.load",
+      "capability_owner": "AGCore (AGPilot0005)",
+      "contract_owner": "AGCore (app/workflow/omni_tools.py, app/runtime/autonomous_harness.py)",
+      "implementation_owner": "AGCore (app/workflow/skills.py)",
+      "registry_source": "skill",
+      "execution_endpoint": "In-process ToolDispatcher._execute_shared",
+      "llm_exposure": true,
+      "authorization_authority": "ActionValidator + ConstraintSpec + Scope-filtered Skill Catalog",
+      "side_effect": "read"
+    },
+    {
+      "capability_id": "mcp.<server>.<tool>",
+      "capability_owner": "External MCP Server",
+      "contract_owner": "External MCP Server (MCP tools/list discovery)",
+      "implementation_owner": "External MCP Server (invoked via AGCore MCPClientManager)",
+      "registry_source": "mcp",
+      "execution_endpoint": "MCP Client transport (stdio / SSE / HTTP)",
+      "llm_exposure": true,
+      "authorization_authority": "MCP Server ACL + ActionValidator + ConstraintSpec + ApprovalAuthority",
+      "side_effect": "external"
+    },
+    {
+      "capability_id": "workflow.run (Structured DAG / Batch Automation)",
+      "capability_owner": "AGCore (AGPilot0005)",
+      "contract_owner": "AGCore (app/workflow/omni.py, app/api/workflow.py)",
+      "implementation_owner": "AGCore (Sole R1 LangGraph workflow mode, app/workflow/)",
+      "registry_source": "builtin",
+      "execution_endpoint": "POST /api/v1/agent/workflows/runs or POST /api/v1/agent/runs (execution_mode=workflow)",
+      "llm_exposure": false,
+      "authorization_authority": "ActionValidator + ApprovalAuthority + ExecutionLedger + Scope",
+      "side_effect": "write"
+    }
+  ]
+}

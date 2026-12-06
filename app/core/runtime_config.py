@@ -304,6 +304,88 @@ async def get_call_token_limits(client: Any, route: Optional[str] = None, *, out
     return maximum_input, output
 
 
+class ProviderContractUnavailableError(RuntimeError):
+    """Raised when a real provider's context/output contract cannot be fetched (FIX-004)."""
+
+    def __init__(self, code: str = "provider_contract_unavailable", detail: str = "") -> None:
+        self.code = code
+        super().__init__(f"{code}: {detail}" if detail else code)
+
+
+async def resolve_provider_context_budget(
+    client: Any,
+    route: Optional[str] = None,
+    *,
+    force_refresh: bool = False,
+    require_contract: bool = False,
+) -> Dict[str, Any]:
+    """FIX-004: Resolve dynamic context budget from the active Provider / Gateway / Adapter contract.
+
+    Queries ``client.get_route_limits(route)`` (Server ``/internal/{route}/limits`` or Desktop
+    ``/internal/provider-adapter/limits``), refreshes whenever the provider/model/contract changes,
+    and fails explicitly when ``require_contract=True`` and the contract cannot be retrieved.
+    """
+    target = route or getattr(client, "route", None) or _configured_route()
+    cfg = get_runtime_config()
+    existing = cfg.token_budgets.get(target)
+    limits: Optional[Dict[str, Any]] = None
+    getter = getattr(client, "get_route_limits", None)
+    if callable(getter) and (
+        force_refresh
+        or existing is None
+        or (time.time() - existing.synced_at) >= CONTRACT_SYNC_TTL_SECONDS
+    ):
+        try:
+            fetched = await getter(target)
+            if isinstance(fetched, dict) and "context_tokens" in fetched and "max_output_tokens" in fetched:
+                limits = fetched
+                sync_route_contract(target, limits)
+        except Exception as exc:  # noqa: BLE001
+            if require_contract:
+                raise ProviderContractUnavailableError("provider_contract_unavailable", str(exc)) from exc
+
+    contract = gateway_contract_for(client, target)
+    if contract is None:
+        if require_contract:
+            raise ProviderContractUnavailableError(
+                "provider_contract_unavailable",
+                f"Active provider limits unavailable for route={target!r}",
+            )
+        fallback = resolve_route_budget(target, default_route=target)
+        return {
+            "route": target,
+            "confirmed": False,
+            "provider_id": None,
+            "model": None,
+            "context_tokens": fallback.input_budget_tokens,
+            "max_output_tokens": fallback.output_ceiling_tokens,
+            "input_budget_tokens": fallback.input_budget_tokens,
+            "reasoning_policy": None,
+            "contract_revision": "unconfirmed",
+        }
+
+    reserve = ceil(contract.context_tokens * cfg.compaction_policy.safety_margin_ratio)
+    output_cap = min(contract.max_output_tokens, resolve_route_budget(target).output_ceiling_tokens)
+    input_budget = max(256, int(contract.context_tokens) - int(output_cap) - int(reserve))
+    provider_id = (limits or {}).get("provider_id") or getattr(contract, "provider_id", None)
+    model_id = (limits or {}).get("model") or getattr(contract, "model", None)
+    reasoning_policy = (limits or {}).get("reasoning_policy")
+    contract_rev = f"{provider_id or 'default'}:{model_id or 'default'}:{contract.context_tokens}:{contract.max_output_tokens}"
+    return {
+        "route": target,
+        "confirmed": True,
+        "provider_id": provider_id,
+        "model": model_id,
+        "context_tokens": int(contract.context_tokens),
+        "max_output_tokens": int(contract.max_output_tokens),
+        "reserved_output_tokens": int(output_cap),
+        "safety_reserve_tokens": int(reserve),
+        "input_budget_tokens": input_budget,
+        "reasoning_policy": reasoning_policy,
+        "contract_revision": contract_rev,
+    }
+
+
 async def sync_contracts_from_gateway(client: Any, routes: Optional[list[str]] = None) -> None:
     targets = routes or [getattr(client, "route", None) or _configured_route()]
     getter = getattr(client, "get_route_limits", None)
