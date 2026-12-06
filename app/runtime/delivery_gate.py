@@ -254,12 +254,22 @@ def _extract_llm_delivery_contract(state: AgentState) -> Tuple[List[Dict[str, An
 _RECOVERY_TARGET_KEYS = ("path", "filename", "output_path", "file_id", "doc_id", "base_ref", "target_ref", "query")
 
 
-def _same_recovery_target(failed_args: Mapping[str, Any], succeeded_args: Mapping[str, Any]) -> bool:
-    """RC-03: Same tool name counts as retry recovery ONLY when the target/arguments match."""
+def _same_recovery_target(
+    failed_args: Mapping[str, Any],
+    succeeded_args: Mapping[str, Any],
+    *,
+    error_code: Optional[str] = None,
+) -> bool:
+    """RC-03: Same tool name counts as retry recovery ONLY when the target/arguments match
+    (or when an ``invalid_arguments`` call self-corrects by supplying missing fields without
+    changing any already-declared target key).
+    """
     f_args = dict(failed_args or {})
     s_args = dict(succeeded_args or {})
     f_targets = {k: f_args[k] for k in _RECOVERY_TARGET_KEYS if f_args.get(k) not in (None, "")}
     s_targets = {k: s_args[k] for k in _RECOVERY_TARGET_KEYS if s_args.get(k) not in (None, "")}
+    if error_code == "invalid_arguments":
+        return all(s_targets.get(k) == v for k, v in f_targets.items())
     if f_targets or s_targets:
         return f_targets == s_targets
     return f_args == s_args
@@ -411,7 +421,7 @@ def verify_actual_delivery(
         same_tool_recovered = any(
             s.status == "completed"
             and s.tool_name == tr.tool_name
-            and _same_recovery_target(tr.arguments, s.arguments)
+            and _same_recovery_target(tr.arguments, s.arguments, error_code=tr.error_code)
             for s in subsequent
         )
         failed_path = (tr.arguments or {}).get("path") or (tr.arguments or {}).get("filename") or (tr.arguments or {}).get("output_path")
