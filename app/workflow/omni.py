@@ -452,9 +452,11 @@ class OmniRuntimeBridge:
             tool_policy=getattr(self.service, "tool_policy", None),
             # FIX-01: the shared Approval Authority verifies any approval a caller holds.
             # A plain chat holds none, so a side-effecting tool fails closed with
-            # ``approval_required`` and is deferred to the workflow approval gate.
+            # ``approval_required`` and is deferred to the approval gate.
             approvals=getattr(runtime, "approvals", None),
             approval_grants={},
+            execution_ledger=getattr(runtime, "execution_ledger", None),
+            caller_permission=("admin" if getattr(scope, "is_admin", False) else "write"),
         )
 
     @staticmethod

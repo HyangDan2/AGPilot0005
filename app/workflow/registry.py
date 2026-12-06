@@ -564,31 +564,48 @@ class UnifiedToolRegistry:
             self.mark_agtools_stale(f"manifest_validation_failed:{exc}")
             raise
 
-        # --- Phase 2: Atomic Commit scoped to manifest_group (preserves sibling manifests!) ---
+        # --- Phase 2: Transactional Commit with Full Snapshot Rollback on Failure (A2-01) ---
+        snap_specs = dict(self._specs)
+        snap_handlers = dict(self._legacy_handlers)
+        snap_owners = dict(self._capability_owner)
+        snap_namespaces = dict(self._namespaces)
+        snap_endpoints = {k: dict(v) for k, v in self._agtools_endpoints.items()}
+        snap_groups = {k: set(v) for k, v in self._agtools_groups.items()}
+
         active_names: set[str] = set()
         added: List[str] = []
         updated: List[str] = []
         removed: List[str] = []
         prev_group = set(self._agtools_groups.get(manifest_group, set()))
 
-        for qualified, spec, handler, endpoint in staged_specs:
-            existed = qualified in self._specs
-            self.register(spec, handler=handler, supersede=supersede)
-            if endpoint:
-                self._agtools_endpoints[qualified] = dict(endpoint)
-            active_names.add(qualified)
-            (updated if existed else added).append(qualified)
+        try:
+            for qualified, spec, handler, endpoint in staged_specs:
+                existed = qualified in self._specs
+                self.register(spec, handler=handler, supersede=supersede)
+                if endpoint:
+                    self._agtools_endpoints[qualified] = dict(endpoint)
+                active_names.add(qualified)
+                (updated if existed else added).append(qualified)
 
-        # Unregister disabled or dropped tools belonging ONLY to this manifest_group
-        to_remove = (prev_group - active_names) | (disabled_names & set(self._specs.keys()))
-        for name_to_drop in sorted(to_remove):
-            existing_spec = self._specs.get(name_to_drop)
-            if existing_spec is not None and existing_spec.source == "agtools":
-                self.unregister(name_to_drop)
-                self._agtools_endpoints.pop(name_to_drop, None)
-                removed.append(name_to_drop)
+            # Unregister disabled or dropped tools belonging ONLY to this manifest_group
+            to_remove = (prev_group - active_names) | (disabled_names & set(self._specs.keys()))
+            for name_to_drop in sorted(to_remove):
+                existing_spec = self._specs.get(name_to_drop)
+                if existing_spec is not None and existing_spec.source == "agtools":
+                    self.unregister(name_to_drop)
+                    self._agtools_endpoints.pop(name_to_drop, None)
+                    removed.append(name_to_drop)
 
-        self._agtools_groups[manifest_group] = set(active_names)
+            self._agtools_groups[manifest_group] = set(active_names)
+        except Exception as exc:  # noqa: BLE001 - rollback to exact prior snapshot
+            self._specs = snap_specs
+            self._legacy_handlers = snap_handlers
+            self._capability_owner = snap_owners
+            self._namespaces = snap_namespaces
+            self._agtools_endpoints = snap_endpoints
+            self._agtools_groups = snap_groups
+            self.mark_agtools_stale(f"commit_rollback:{exc}")
+            raise
         digest = hashlib.sha256(
             _json.dumps(manifest, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
         ).hexdigest()[:16]

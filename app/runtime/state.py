@@ -84,6 +84,7 @@ class AgentState(BaseModel):
     check_live_tool_policy: bool = True
     backing_store: Optional[Any] = None
     required_artifacts: List[Dict[str, Any]] = Field(default_factory=list)
+    inferred_required_artifacts: List[Dict[str, Any]] = Field(default_factory=list)
     delivery_verdict: Optional[Dict[str, Any]] = None
 
     model_config = {"arbitrary_types_allowed": True}

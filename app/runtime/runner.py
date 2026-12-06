@@ -148,8 +148,16 @@ def _archive_assistant(state, status: str, content: str) -> Optional[Dict[str, A
     return stored
 
 
-def _context_report(messages, archived, summary_block: str, memory_block: str, req) -> Dict[str, Any]:
-    """WO-R34 WP-05: what the model is given this turn, per component (nothing uncounted)."""
+def _context_report(
+    messages,
+    archived,
+    summary_block: str,
+    memory_block: str,
+    req,
+    *,
+    budget_tokens: int,
+) -> Dict[str, Any]:
+    """WO-R34 WP-05 / A2-02: what the model is given this turn, per component (provider-contract budget)."""
 
     from app.library.project import estimate_tokens
 
@@ -157,7 +165,7 @@ def _context_report(messages, archived, summary_block: str, memory_block: str, r
     history = sum(estimate_tokens(m.content or "") for m in messages[:-1] if m.role in ("user", "assistant"))
     report: Dict[str, Any] = {
         "mode": "archive" if archived is not None else ("legacy_history" if req.history else "none"),
-        "budget_tokens": int(settings.CONTEXT_BUDGET_TOKENS),
+        "budget_tokens": int(budget_tokens),
         "tokens": {"system": system, "history_verbatim": history, "summary": estimate_tokens(summary_block),
                    "memory": estimate_tokens(memory_block), "current_turn": estimate_tokens(req.message or "")},
         "extra_llm_calls": 0,
@@ -391,11 +399,13 @@ class AgentRunner:
             from app.gateway.client import gateway_client as _default_gateway_client
 
             effective_client = custom_client if custom_client is not None else _default_gateway_client
+            _t_contract = time.perf_counter()
             provider_budget = await resolve_provider_context_budget(
                 effective_client,
                 route=getattr(effective_client, "route", None) or service_id,
                 require_contract=bool(require_provider_contract),
             )
+            provider_contract_ms = round((time.perf_counter() - _t_contract) * 1000, 2)
             confirmed_input_budget = int(provider_budget["input_budget_tokens"])
             if context_budget_override is not None:
                 if provider_budget.get("confirmed") and int(context_budget_override) > confirmed_input_budget:
@@ -558,8 +568,8 @@ class AgentRunner:
             evidence.set_budget(
                 SynthesisBudget(
                     reserved_tokens=synthesis_reserve,
-                    evidence_tokens=max(0, int(settings.CONTEXT_BUDGET_TOKENS) - synthesis_reserve),
-                    total_input_budget_tokens=int(settings.CONTEXT_BUDGET_TOKENS),
+                    evidence_tokens=max(0, int(effective_context_budget) - synthesis_reserve),
+                    total_input_budget_tokens=int(effective_context_budget),
                 )
             )
             # WO-UAT-01 WP-04: server-side reading position and pending continuation, re-validated.
@@ -579,7 +589,7 @@ class AgentRunner:
 
                     archived = ca.archive().assemble(
                         tuple(archive_ref["key"]), branch_id=archive_ref["branch_id"],
-                        turn_message_id=archive_ref["message_id"], budget_tokens=int(settings.CONTEXT_BUDGET_TOKENS),
+                        turn_message_id=archive_ref["message_id"], budget_tokens=int(effective_context_budget),
                         query=req.message)
                     if tuple(archive_ref['key'][:3]) == semantic_memory.approved_scope():
                         from app.runtime.policy.ag_policy import action_policy_enabled
@@ -666,6 +676,21 @@ class AgentRunner:
             if memory_used:
                 shared_context["memory"] = memory_used
 
+            effective_shared_runtime = (
+                shared_runtime_override
+                if shared_runtime_override is not None
+                else getattr(shared_services, "tool_runtime", None)
+            )
+            if effective_shared_runtime is not None and not getattr(effective_shared_runtime, "execution_id", ""):
+                effective_shared_runtime.execution_id = run_id
+
+            merged_required_artifacts = list(required_artifacts or ())
+            if not merged_required_artifacts and getattr(req, "required_artifacts", None):
+                merged_required_artifacts = [
+                    (item.model_dump() if hasattr(item, "model_dump") else dict(item))
+                    for item in req.required_artifacts
+                ]
+
             initial_state = AgentState(
                 run_id=run_id,
                 session_id=req.session_id,
@@ -679,12 +704,12 @@ class AgentRunner:
                 workspace_id=workspace_id,
                 workspace_bound=req.bind_workspace,
                 shared_context=shared_context,
-                shared_runtime=shared_runtime_override if shared_runtime_override is not None else getattr(shared_services, "tool_runtime", None),
+                shared_runtime=effective_shared_runtime,
                 require_provider_contract=bool(require_provider_contract),
                 context_budget_override=context_budget_override,
                 check_live_tool_policy=bool(check_live_tool_policy),
                 backing_store=backing_store,
-                required_artifacts=list(required_artifacts or ()),
+                required_artifacts=merged_required_artifacts,
                 approvals=list(req.approvals or ()),
                 document_titles=titles,
                 messages=messages,
@@ -703,8 +728,16 @@ class AgentRunner:
                 archive_ref=archive_ref,
                 content_first=content_first_state,
                 context_report={
-                    **_context_report(messages, archived, summary_block, memory_block, req),
+                    **_context_report(
+                        messages,
+                        archived,
+                        summary_block,
+                        memory_block,
+                        req,
+                        budget_tokens=effective_context_budget,
+                    ),
                     "provider_contract": provider_budget,
+                    "provider_contract_ms": provider_contract_ms,
                     "effective_input_budget_tokens": effective_context_budget,
                     "entrypoint": "AgentRunner._run_loop",
                 },
@@ -878,9 +911,13 @@ class AgentRunner:
                 )
                 return
 
-            # A-05: Actual Delivery Hard Gate executed inside _run_loop() before run.completed
+            # A-05 / A2-04: Actual Delivery Hard Gate executed inside _run_loop() before run.completed
             verdict = None
-            if shared_runtime is not None and state.status in ("completed", "partial"):
+            if (
+                shared_runtime is not None
+                or state.required_artifacts
+                or state.inferred_required_artifacts
+            ) and state.status in ("completed", "partial"):
                 verdict = verify_actual_delivery(
                     state,
                     shared_runtime=shared_runtime,
@@ -1042,24 +1079,82 @@ class AgentRunner:
                 )
             self.evict_expired_sessions()
 
+    async def deny_approval(
+        self,
+        run_id: str,
+        *,
+        caller_scope: Any,
+        reason: Optional[str] = None,
+    ) -> AgentRunSession:
+        """A2-03: Deny a pending human approval, cancelling the run with zero side effects."""
+        session = self.get_session(run_id)
+        if session is None:
+            raise KeyError(f"run_not_found:{run_id}")
+        state = session.state
+        if (
+            getattr(caller_scope, "tenant_id", None) != state.tenant_id
+            or getattr(caller_scope, "owner_id", None) != state.owner_id
+            or getattr(caller_scope, "service_id", None) != state.service_id
+            or not getattr(caller_scope, "authenticated", False)
+        ):
+            raise PermissionError("approval_scope_mismatch")
+        if state.status != "awaiting_approval":
+            raise ValueError(f"run_not_awaiting_approval:{state.status}")
+
+        shared = state.shared_runtime
+        if shared is not None:
+            shared.pending_approval = None
+        state.paused_tool_calls = []
+        state.pending_tool_calls = []
+        deny_reason = (reason or "").strip() or "approval_denied"
+        state.status = "cancelled"
+        state.error = {"code": "approval_denied", "message": deny_reason}
+        state.delivery_verdict = {
+            "status": "cancelled",
+            "partial": False,
+            "outcome": "approval_denied",
+            "reasons": ["approval_denied"],
+            "verified_artifacts": [],
+        }
+        session.fence.try_finalize("cancelled")
+        session.finished_at = time.time()
+        session.event_bus.publish_terminal(
+            "run.cancelled",
+            "cancelled",
+            {
+                "run_id": run_id,
+                "decision": "deny",
+                "reason": deny_reason,
+                "message": deny_reason,
+            },
+        )
+        return session
+
     async def resume_run(
         self,
         run_id: str,
         *,
         approval_tokens: Dict[str, Any],
         caller_scope: Any,
+        expected_args_hash: Optional[str] = None,
+        expected_contract_revision: Optional[str] = None,
+        expected_target_revision: Optional[int] = None,
     ) -> AgentRunSession:
-        """G-03: Minimal resumable entry for an ``awaiting_approval`` run on the exact same ``run_id``.
+        """A2-03 / G-03: Resumable entry for an ``awaiting_approval`` run on the exact same ``run_id``.
 
-        Reuses existing AgentRunSession, OmniToolRuntime, ApprovalAuthority, and ExecutionLedger
-        without creating a new generic checkpoint engine.
+        Performs full pre-execution revalidation (Amendment §2):
+        - caller scope (tenant/owner/service/authenticated)
+        - non-cancelled & awaiting_approval status (blocks duplicate approvals)
+        - active capability & non-stale registry + contract revision match
+        - ApprovalBinding, signature, expiry, and unconsumed nonce pre-check
+        - args_hash match and workspace target revision change detection
         """
+        from app.workflow.safety import ApprovalBinding, ApprovalError, ApprovalToken
+
         session = self.get_session(run_id)
         if session is None:
             raise KeyError(f"run_not_found:{run_id}")
         state = session.state
-        if state.status != "awaiting_approval":
-            raise ValueError(f"run_not_awaiting_approval:{state.status}")
         if (
             getattr(caller_scope, "tenant_id", None) != state.tenant_id
             or getattr(caller_scope, "owner_id", None) != state.owner_id
@@ -1067,13 +1162,78 @@ class AgentRunner:
             or not getattr(caller_scope, "authenticated", False)
         ):
             raise PermissionError("resume_scope_mismatch")
+        if session.fence.terminal_state == "cancelled" or state.status == "cancelled":
+            raise ValueError("run_cancelled")
+        if state.status != "awaiting_approval":
+            raise ValueError(f"run_not_awaiting_approval:{state.status}")
 
         shared = state.shared_runtime
-        if shared is None or getattr(shared, "pending_approval", None) is None:
+        pending = getattr(shared, "pending_approval", None) if shared is not None else None
+        if shared is None or pending is None:
             raise ValueError("missing_pending_approval")
+        if callable(getattr(shared, "is_cancelled", None)) and shared.is_cancelled():
+            raise ValueError("run_cancelled")
 
-        # Inject human-signed approval tokens for ApprovalAuthority verification in OmniToolRuntime
-        shared.approval_grants.update(dict(approval_tokens or {}))
+        # Revalidate args_hash if supplied by caller
+        if expected_args_hash is not None and str(expected_args_hash) != str(pending.args_hash):
+            raise ValueError("approval_args_hash_mismatch")
+
+        # Revalidate active capability & non-stale contract in registry
+        reg = getattr(shared, "registry", None)
+        if reg is not None:
+            stale_reason = getattr(reg, "agtools_stale_reason", None)
+            if stale_reason:
+                raise ValueError(f"capability_contract_stale:{stale_reason}")
+            if reg.get(pending.tool_name) is None:
+                raise ValueError(f"capability_unavailable:{pending.tool_name}")
+
+        # Revalidate provider contract revision if supplied
+        if expected_contract_revision is not None:
+            cur_rev = ((state.context_report or {}).get("provider_contract") or {}).get("contract_revision")
+            if str(cur_rev or "") != str(expected_contract_revision):
+                raise ValueError("contract_revision_changed")
+
+        # Revalidate workspace target file revision if supplied (detect concurrent edit while paused)
+        if expected_target_revision is not None and state.workspace_id and state.execution_scope is not None:
+            target_file_id = (pending.arguments or {}).get("file_id")
+            if target_file_id:
+                from app.workspace.runtime import get_runtime as get_workspace_runtime
+
+                ws_manager = get_workspace_runtime().manager
+                ident = ws_manager.get_file_metadata(state.workspace_id, str(target_file_id), state.execution_scope)
+                if int(ident.revision) != int(expected_target_revision):
+                    raise ValueError(f"target_revision_changed:{ident.revision}!={expected_target_revision}")
+
+        # Pre-validate approval token BEFORE mutating state or spawning execution (zero side effects on failure)
+        tokens_map = dict(approval_tokens or {})
+        supplied_token = tokens_map.get(pending.tool_name)
+        if getattr(shared, "approvals", None) is not None and getattr(shared, "context", None) is not None:
+            decision = shared.policy_for(pending.tool_name, arguments=pending.arguments)
+            expected_binding = ApprovalBinding(
+                run_id=shared.execution_id or state.run_id,
+                capability=decision.capability,
+                args_hash=pending.args_hash,
+            )
+            record = shared.approvals.verify_user_approval(
+                shared.context,
+                supplied_token,
+                expected=expected_binding,
+                consume=False,
+            )
+            # Check nonce hasn't already been consumed (replay protection) without consuming yet
+            tok_nonce = (
+                supplied_token.nonce
+                if isinstance(supplied_token, ApprovalToken)
+                else (supplied_token.get("nonce") if isinstance(supplied_token, dict) else None)
+            )
+            if tok_nonce and tok_nonce in getattr(shared.approvals, "_consumed_nonces", ()):
+                raise ApprovalError("approval_replayed", "nonce_already_consumed")
+            _ = record
+        elif supplied_token is None:
+            raise ApprovalError("approval_required")
+
+        # All pre-execution revalidations passed -> inject token and resume on the exact same run_id
+        shared.approval_grants.update(tokens_map)
         shared.pending_approval = None
 
         # Strip the temporary awaiting_approval tool error message & failed trace so the paused call executes cleanly

@@ -34,6 +34,16 @@ class SourceResult(SourceReference):
     reason: Optional[str] = None
 
 
+class RequiredArtifactSpec(BaseModel):
+    """A2-04: Explicit deliverable artifact contract declared by the caller."""
+
+    model_config = {"extra": "forbid"}
+
+    path: Optional[str] = Field(default=None, max_length=512)
+    format: Optional[str] = Field(default=None, max_length=32)
+    description: Optional[str] = Field(default=None, max_length=500)
+
+
 class SyncMessage(BaseModel):
     """One archived message sent by the client only when the server asked for it (backfill)."""
 
@@ -83,6 +93,8 @@ class AgentRunRequest(BaseModel):
     workflow: Dict[str, Any] = Field(default_factory=dict)
     # -- WO-PRERELEASE-01 WP-12: at most one example per format, only for generation requests
     document_examples: List[DocumentExample] = Field(default_factory=list, max_length=3)
+    # -- A2-04: explicit deliverable artifact contract (optional; general chat leaves empty)
+    required_artifacts: List[RequiredArtifactSpec] = Field(default_factory=list, max_length=16)
 
     @field_validator("document_examples")
     @classmethod
@@ -126,7 +138,7 @@ class AgentRunResponse(BaseModel):
     run_id: str
     agent_id: str
     session_id: Optional[str] = None
-    status: Literal["queued", "planning", "running", "verifying", "completed", "needs_input", "partial", "paused", "failed", "cancelled"]
+    status: Literal["queued", "planning", "running", "verifying", "awaiting_approval", "completed", "needs_input", "partial", "paused", "failed", "cancelled"]
     answer: Optional[str] = None
     sources: List[SourceResult] = Field(default_factory=list)
     traces: List[ToolExecutionTrace] = Field(default_factory=list)

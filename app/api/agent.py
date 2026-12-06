@@ -41,6 +41,19 @@ class RunFeedbackRequest(BaseModel):
     trajectory_id: Optional[str] = None
 
 
+class RunApprovalRequest(BaseModel):
+    """A2-03: Authenticated human approval / denial payload for paused agent runs."""
+
+    decision: Literal["approve", "deny"] = "approve"
+    approval_token: Optional[Any] = None
+    approval_tokens: Optional[dict[str, Any]] = None
+    tool_name: Optional[str] = None
+    expected_args_hash: Optional[str] = None
+    expected_contract_revision: Optional[str] = None
+    expected_target_revision: Optional[int] = None
+    reason: Optional[str] = None
+
+
 async def _create_workflow_run(req: AgentRunRequest, scope):
     """Execute the request on the shared R3 workflow runtime (FIX-04).
 
@@ -293,15 +306,20 @@ async def create_agent_run(req: AgentRunRequest, request: Request):
         # FIX-05: expose the MCP tools the caller may use (bounded, best-effort discovery).
         if shared_services is not None:
             await shared_services.prepare()
+    from app.core.runtime_config import ProviderContractUnavailableError
+
     try:
         session = await runner.create_run(
             req, service_id=service_id, owner_id=owner, caller_scope=scope,
             shared_services=shared_services,
+            required_artifacts=[item.model_dump() for item in req.required_artifacts],
         )
     except DocumentReferenceError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except PermissionError as exc:
         raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except ProviderContractUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=exc.code) from exc
     except RuntimeError as exc:
         if str(exc) == "active_run_limit_exceeded":
             raise HTTPException(status_code=429, detail="active_run_limit_exceeded") from exc
@@ -545,6 +563,98 @@ async def get_agent_events(run_id: str, request: Request):
             "X-Accel-Buffering": "no",
         },
     )
+
+@router.post("/runs/{run_id}/approve")
+async def approve_agent_run(run_id: str, body: RunApprovalRequest, request: Request):
+    """A2-03: Authenticated human approval / denial endpoint for paused agent runs.
+
+    Returns JSON with the updated run status and SSE ``stream_url`` so clients
+    can resubscribe/replay on the exact same ``run_id``.
+    """
+    from app.workflow.safety import ApprovalError, classify_principal
+
+    scope = require_authenticated_caller(request)
+    session = runner.get_session(run_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="SESSION_NOT_FOUND")
+    require_run_session(session, request)
+
+    if body.decision == "deny":
+        try:
+            updated = await runner.deny_approval(run_id, caller_scope=scope, reason=body.reason)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return JSONResponse(
+            status_code=200,
+            content={
+                "run_id": run_id,
+                "status": updated.state.status,
+                "decision": "deny",
+                "stream_url": f"/api/v1/agent/runs/{run_id}/events",
+            },
+        )
+
+    # Approve path: build tokens map (or mint server-signed human token when omitted by human principal)
+    tokens: dict[str, Any] = dict(body.approval_tokens or {})
+    shared = session.state.shared_runtime
+    pending = getattr(shared, "pending_approval", None) if shared is not None else None
+    if body.approval_token is not None:
+        target_tool = body.tool_name or (pending.tool_name if pending is not None else "")
+        if target_tool:
+            tokens[target_tool] = body.approval_token
+    elif not tokens and pending is not None and shared is not None and getattr(shared, "approvals", None) is not None:
+        principal_kind = classify_principal(scope)
+        if principal_kind != "user":
+            raise HTTPException(status_code=403, detail="approval_requires_user_principal")
+        # Scope check before minting a token so cross-tenant callers cannot mint tokens
+        if (
+            getattr(scope, "tenant_id", None) != session.state.tenant_id
+            or getattr(scope, "owner_id", None) != session.state.owner_id
+            or getattr(scope, "service_id", None) != session.state.service_id
+        ):
+            raise HTTPException(status_code=403, detail="resume_scope_mismatch")
+        decision = shared.policy_for(pending.tool_name, arguments=pending.arguments)
+        minted = shared.approvals.issue_user_approval(
+            shared.context,
+            approved_by=scope.owner_id,
+            run_id=shared.execution_id or session.state.run_id,
+            capability=decision.capability,
+            args_hash=pending.args_hash,
+            principal_kind="user",
+        )
+        tokens[pending.tool_name] = minted
+
+    try:
+        resumed = await runner.resume_run(
+            run_id,
+            approval_tokens=tokens,
+            caller_scope=scope,
+            expected_args_hash=body.expected_args_hash,
+            expected_contract_revision=body.expected_contract_revision,
+            expected_target_revision=body.expected_target_revision,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (PermissionError, ApprovalError) as exc:
+        code = getattr(exc, "code", None) or str(exc)
+        raise HTTPException(status_code=403, detail=code) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    return JSONResponse(
+        status_code=200,
+        content={
+            "run_id": run_id,
+            "status": resumed.state.status,
+            "decision": "approve",
+            "stream_url": f"/api/v1/agent/runs/{run_id}/events",
+        },
+    )
+
 
 @router.post("/runs/{run_id}/cancel")
 async def cancel_agent_run(run_id: str, request: Request):

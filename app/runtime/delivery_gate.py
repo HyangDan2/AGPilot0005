@@ -139,7 +139,7 @@ def _read_backing_artifact(
             "verified": True,
         }, None
 
-    # 2. Live WorkspaceManager backing store (permission-checked revision byte read-back)
+    # 2. Live WorkspaceManager backing store (official permission-checked iter_file byte read-back)
     file_id = art.get("file_id")
     if file_id and workspace_id and execution_scope is not None:
         try:
@@ -150,14 +150,15 @@ def _read_backing_artifact(
             expected_rev = art.get("revision")
             if expected_rev is not None and int(ident.revision) != int(expected_rev):
                 return None, f"artifact_revision_mismatch:{file_id}"
-            raw_bytes: Optional[bytes] = None
-            read_bytes_fn = getattr(manager, "read_file_bytes", None)
-            if callable(read_bytes_fn):
-                raw_bytes = read_bytes_fn(workspace_id, str(file_id), execution_scope)
-            elif hasattr(manager, "storage") and hasattr(manager.storage, "read_bytes"):
-                raw_bytes = manager.storage.read_bytes(workspace_id, str(file_id), ident.revision)
-            if raw_bytes is None:
-                return None, f"artifact_readback_unavailable:{file_id}"
+            chunks = list(
+                manager.iter_file(
+                    workspace_id,
+                    str(file_id),
+                    execution_scope,
+                    revision=ident.revision,
+                )
+            )
+            raw_bytes = b"".join(chunks)
             rel_path = ident.relative_path or ident.path.lstrip("/")
             fmt = str(art.get("format") or (rel_path.rsplit(".", 1)[-1].lower() if "." in rel_path else "txt"))
             fmt_err = validate_artifact_format(raw_bytes, fmt)
@@ -165,9 +166,9 @@ def _read_backing_artifact(
                 return None, f"{fmt_err}:{rel_path}"
             actual_hash = hashlib.sha256(raw_bytes).hexdigest()
             stored_hash = getattr(ident, "content_hash", None)
-            if stored_hash and str(stored_hash) != actual_hash:
+            if stored_hash and str(stored_hash).removeprefix("sha256:") != actual_hash:
                 return None, f"artifact_hash_mismatch:{file_id}"
-            if expected_hash and str(expected_hash) != actual_hash:
+            if expected_hash and str(expected_hash).removeprefix("sha256:") != actual_hash:
                 return None, f"artifact_hash_mismatch:{file_id}"
             return {
                 **dict(art),
@@ -187,6 +188,45 @@ def _read_backing_artifact(
     return None, f"artifact_unverified:{target}"
 
 
+def _extract_llm_delivery_contract(state: AgentState) -> List[Dict[str, Any]]:
+    """Amendment §1: Parse optional structured ``<delivery_contract>{...}</delivery_contract>`` JSON
+    emitted by the LLM harness for natural-language deliverable requests.
+
+    Zero regex/keyword heuristics on user prompt text; strictly structured JSON declared by the model.
+    """
+    extracted: List[Dict[str, Any]] = []
+    start_tag = "<delivery_contract>"
+    end_tag = "</delivery_contract>"
+    texts: List[str] = []
+    for msg in list(getattr(state, "messages", ()) or ()):
+        if getattr(msg, "role", None) == "assistant" and isinstance(getattr(msg, "content", None), str):
+            texts.append(msg.content)
+    if isinstance(getattr(state, "final_answer", None), str):
+        texts.append(state.final_answer)
+    for text in texts:
+        idx = 0
+        while True:
+            s = text.find(start_tag, idx)
+            if s < 0:
+                break
+            e = text.find(end_tag, s + len(start_tag))
+            if e < 0:
+                break
+            raw = text[s + len(start_tag):e].strip()
+            idx = e + len(end_tag)
+            try:
+                parsed = json.loads(raw)
+            except (ValueError, TypeError):
+                continue
+            if isinstance(parsed, Mapping):
+                items = parsed.get("required_artifacts")
+                if isinstance(items, list):
+                    for item in items:
+                        if isinstance(item, Mapping):
+                            extracted.append(dict(item))
+    return extracted
+
+
 def verify_actual_delivery(
     state: AgentState,
     *,
@@ -204,12 +244,17 @@ def verify_actual_delivery(
     if state.status == "cancelled":
         return DeliveryVerdict(status="cancelled", partial=False, outcome="cancelled")
 
-    # 1. Verify every written artifact via byte read-back, SHA-256, and format floor
+    # 1. Verify every written artifact via byte read-back, SHA-256, run_id binding, and format floor
     candidates = list(getattr(shared_runtime, "written_artifacts", ()) or ()) if shared_runtime is not None else []
     store = backing_store if backing_store is not None else getattr(shared_runtime, "office", None)
     verified_artifacts: List[Dict[str, Any]] = []
     artifact_errors: List[str] = []
     for art in candidates:
+        art_run_id = art.get("run_id")
+        if art_run_id is not None and str(art_run_id) != str(state.run_id):
+            target = art.get("path") or art.get("file_id") or art.get("artifact_id") or "unknown"
+            artifact_errors.append(f"artifact_run_id_mismatch:{target}")
+            continue
         ver, err = _read_backing_artifact(
             art,
             backing_store=store,
@@ -219,6 +264,7 @@ def verify_actual_delivery(
         if err:
             artifact_errors.append(err)
         elif ver is not None:
+            ver.setdefault("run_id", state.run_id)
             verified_artifacts.append(ver)
     if artifact_errors:
         return DeliveryVerdict(
@@ -229,13 +275,31 @@ def verify_actual_delivery(
             verified_artifacts=verified_artifacts,
         )
 
-    # 2. G-04: If the caller declared required_artifacts, every required target/format MUST exist in verified_artifacts
+    # 2. A2-04 / Amendment §1: Combine explicit caller required_artifacts (never droppable by LLM)
+    # with any structured LLM-declared inferred_required_artifacts (zero regex/keyword hardcoding).
+    effective_required: List[Dict[str, Any]] = []
+    for item in list(getattr(state, "required_artifacts", ()) or ()):
+        if isinstance(item, Mapping):
+            effective_required.append(dict(item))
+    for item in list(getattr(state, "inferred_required_artifacts", ()) or ()):
+        if isinstance(item, Mapping):
+            effective_required.append(dict(item))
+    # Also accept structured delivery_contract metadata if populated in shared_context or emitted by the LLM
+    sc_contract = (getattr(state, "shared_context", None) or {}).get("delivery_contract")
+    if isinstance(sc_contract, Mapping):
+        for item in sc_contract.get("required_artifacts") or ():
+            if isinstance(item, Mapping):
+                effective_required.append(dict(item))
+    for item in _extract_llm_delivery_contract(state):
+        effective_required.append(item)
+
     missing_required: List[str] = []
-    for req in list(getattr(state, "required_artifacts", ()) or ()):
+    for req in effective_required:
         req_path = req.get("path")
         req_fmt = (req.get("format") or "").strip().lower().lstrip(".")
         matched = any(
-            (not req_path or v.get("path") == req_path)
+            str(v.get("run_id") or state.run_id) == str(state.run_id)
+            and (not req_path or v.get("path") == req_path)
             and (not req_fmt or (v.get("format") or "").lower() == req_fmt)
             for v in verified_artifacts
         )

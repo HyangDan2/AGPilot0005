@@ -168,13 +168,41 @@ class OmniToolRuntime:
 
     # -- catalogue ---------------------------------------------------------------------
     async def ensure_catalogue(self, *, timeout: float = 5.0) -> None:
-        """Discover the MCP servers this caller may see, once per process lifetime.
+        """Discover AGTools manifests (A2-01) and accessible MCP servers into UnifiedToolRegistry.
 
-        A registered server that was never discovered has no tools to expose, so a chat
-        could not call it.  Discovery is bounded and best-effort: an unreachable server
-        degrades to "no MCP tools" instead of failing the chat.
+        AGTools discovery reads endpoint, timeout, and auth strictly from runtime Settings/Env
+        (zero hardcoded test URLs). MCP discovery remains scoped by caller ACL.
         """
-        if self.mcp is None or self.registry is None:
+        if self.registry is None:
+            return
+        # A2-01: Product-path AGTools Dynamic Discovery (config-injected via Settings/Env)
+        from app.config import settings as _settings
+        from app.tools.dynamic_discovery import DynamicCapabilityDiscovery
+
+        agtools_url = (
+            getattr(_settings, "AGTOOLS_BASE_URL", "")
+            or getattr(_settings, "AGTOOLS_URL", "")
+            or ""
+        ).strip()
+        if agtools_url and getattr(_settings, "AGTOOLS_ENABLED", True):
+            eff_timeout = float(getattr(_settings, "AGTOOLS_TIMEOUT_SECONDS", 0) or timeout)
+            discovery = DynamicCapabilityDiscovery(self.registry, timeout_seconds=eff_timeout)
+            for mpath, mgroup in (
+                ("/api/v1/tools/manifest", "tools_manifest"),
+                ("/api/v1/r3/office/capabilities", "r3_office"),
+            ):
+                try:
+                    await asyncio.wait_for(
+                        discovery.sync_agtools_from_http(
+                            manifest_path=mpath,
+                            manifest_group=mgroup,
+                        ),
+                        timeout=eff_timeout,
+                    )
+                except Exception:  # noqa: BLE001 - registry already marked stale fail-closed
+                    continue
+
+        if self.mcp is None:
             return
         servers = self._accessible_servers() or set()
         for server in sorted(servers):
@@ -620,7 +648,10 @@ class OmniToolRuntime:
         if side_effect in SIDE_EFFECT_STEPS:
             self.execution_ledger.succeed(run_key, step_key, value, idempotency_key=idem_key, scope_key=scope_key)
             if isinstance(value, Mapping) and (value.get("path") or value.get("artifact_id") or value.get("document_id") or value.get("file_id")):
-                self.written_artifacts.append(dict(value))
+                entry = dict(value)
+                if self.execution_id and not entry.get("run_id"):
+                    entry["run_id"] = self.execution_id
+                self.written_artifacts.append(entry)
 
         await self.after_tool_call(name)
         if spec.side_effect == "write" and "path" in args:

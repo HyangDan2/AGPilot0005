@@ -105,9 +105,26 @@ class DynamicCapabilityDiscovery:
         from app.config import settings
 
         self.registry = registry
-        self.agtools_base_url = (agtools_base_url or getattr(settings, "AGTOOLS_BASE_URL", "") or "").rstrip("/")
-        self.service_token = service_token if service_token is not None else getattr(settings, "AGTOOLS_SERVICE_TOKEN", "")
-        self.timeout_seconds = float(timeout_seconds or getattr(settings, "TOOL_TIMEOUT_SECONDS", 15.0) or 15.0)
+        raw_url = (
+            agtools_base_url
+            or getattr(settings, "AGTOOLS_BASE_URL", "")
+            or getattr(settings, "AGTOOLS_URL", "")
+            or ""
+        ).strip().rstrip("/")
+        if raw_url.endswith("/api/v1"):
+            raw_url = raw_url[:-len("/api/v1")].rstrip("/")
+        self.agtools_base_url = raw_url
+        self.service_token = (
+            service_token
+            if service_token is not None
+            else (getattr(settings, "AGTOOLS_SERVICE_TOKEN", "") or getattr(settings, "AGTOOLS_TOKEN", ""))
+        )
+        self.timeout_seconds = float(
+            timeout_seconds
+            or getattr(settings, "AGTOOLS_TIMEOUT_SECONDS", 0)
+            or getattr(settings, "TOOL_TIMEOUT_SECONDS", 15.0)
+            or 15.0
+        )
 
     def _default_headers(self, headers: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
         merged = dict(headers or {})
@@ -194,7 +211,10 @@ class DynamicCapabilityDiscovery:
                 raise ToolSpecError(f"agtools_manifest_http_{resp.status_code}")
             raw_payload = resp.json()
             normalized = self.normalize_agtools_payload(raw_payload)
-        except ToolSpecError:
+        except ToolSpecError as exc:
+            # A2-01: Explicitly mark stale on normalization/contract failure too
+            if not self.registry.agtools_stale_reason:
+                self.registry.mark_agtools_stale(f"normalize_error:{exc}")
             raise
         except Exception as exc:  # noqa: BLE001
             self.registry.mark_agtools_stale(f"fetch_error:{type(exc).__name__}")
@@ -209,9 +229,22 @@ class DynamicCapabilityDiscovery:
                 ep_path = str(endpoint.get("path") or "")
                 if not ep_path:
                     raise ToolSpecError(f"missing_endpoint:{name}")
+                remaining = dict(args or {})
+                # Substitute declared path parameters (e.g. /documents/{doc_id}/outline)
+                for key in list(remaining.keys()):
+                    placeholder = "{" + key + "}"
+                    if placeholder in ep_path:
+                        ep_path = ep_path.replace(placeholder, str(remaining.pop(key)))
                 ep_url = resolved_base + "/" + ep_path.lstrip("/")
+                req_kwargs: Dict[str, Any] = {"headers": resolved_headers}
+                # A2-01: Standard HTTP semantics — GET/HEAD/DELETE use query params, NEVER a JSON body!
+                if method in ("GET", "HEAD", "DELETE"):
+                    if remaining:
+                        req_kwargs["params"] = remaining
+                else:
+                    req_kwargs["json"] = remaining
                 async with httpx.AsyncClient(timeout=float(endpoint.get("timeout_seconds") or resolved_timeout)) as c:
-                    r = await c.request(method, ep_url, json=args, headers=resolved_headers)
+                    r = await c.request(method, ep_url, **req_kwargs)
                     r.raise_for_status()
                     return r.json()
             invoker = _default_http_invoker
