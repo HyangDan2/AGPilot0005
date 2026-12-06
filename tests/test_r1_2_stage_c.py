@@ -146,6 +146,9 @@ async def test_fix_211_sse_http_410_api_and_disconnect_does_not_cancel_run():
 @pytest.mark.asyncio
 async def test_fix_212_legacy_terminal_fence_blocks_late_mutation():
     class UncancellableLateGateway:
+        async def get_route_limits(self, route=None):
+            return {"route": route or "agcore-test", "provider_id": "test-mock", "model": "test-mock", "context_tokens": 32768, "max_output_tokens": 4096}
+
         async def execute(self, **kwargs):
             try:
                 await asyncio.sleep(0.15)

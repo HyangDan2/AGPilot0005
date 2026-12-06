@@ -35,6 +35,15 @@ class RecordedGatewayClient:
     def remaining_unused(self) -> int:
         return max(0, len(self._steps) - self._idx)
 
+    async def get_route_limits(self, route: Optional[str] = None) -> Dict[str, Any]:
+        return {
+            "route": route or "agcore-test",
+            "provider_id": "replay-mock",
+            "model": "replay-mock",
+            "context_tokens": 32768,
+            "max_output_tokens": 4096,
+        }
+
     async def execute(
         self,
         *,

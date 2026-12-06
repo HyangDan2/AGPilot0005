@@ -58,6 +58,9 @@ async def test_typed_stream_keeps_reasoning_separate_and_context_metadata():
 async def test_agent_reasoning_option_and_event_flow():
     seen=[]
     class Client:
+        async def get_route_limits(self, route=None):
+            return {"route": route or "agcore-test", "provider_id": "test-mock", "model": "test-mock", "context_tokens": 32768, "max_output_tokens": 4096}
+
         async def execute(self, **kwargs):
             seen.append(kwargs['reasoning_effort'])
             await kwargs['on_reasoning_delta']('처리 요약')

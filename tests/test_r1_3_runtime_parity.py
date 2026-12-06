@@ -79,6 +79,15 @@ class ScriptedGateway:
         self.script = list(script)
         self.calls: List[Dict[str, Any]] = []
 
+    async def get_route_limits(self, route=None):
+        return {
+            "route": route or "agcore-test",
+            "provider_id": "scripted-mock",
+            "model": "scripted-mock",
+            "context_tokens": 32768,
+            "max_output_tokens": 4096,
+        }
+
     async def execute(
         self,
         messages,

@@ -2,6 +2,23 @@ import pytest
 from httpx import AsyncClient, ASGITransport
 from app.main import app
 
+
+@pytest.fixture(autouse=True)
+def _mock_direct_demo_provider_contract(monkeypatch):
+    """G-02: Explicit test-side Mock Provider Contract for DirectLLMClient in demo API tests."""
+    from app.api.demo import DirectLLMClient
+
+    async def _limits(self, route=None):
+        return {
+            "route": route or "demo-console",
+            "provider_id": "demo-direct-mock",
+            "model": getattr(self, "model", "mock-model"),
+            "context_tokens": 32768,
+            "max_output_tokens": 4096,
+        }
+
+    monkeypatch.setattr(DirectLLMClient, "get_route_limits", _limits, raising=False)
+
 @pytest.mark.asyncio
 async def test_demo_tools_api():
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
