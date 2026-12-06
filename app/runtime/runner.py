@@ -339,6 +339,15 @@ class AgentRunner:
         owner_id: str = "default_user",
         caller_scope: Optional[Any] = None,
         shared_services: Optional[Any] = None,
+        *,
+        run_id_override: Optional[str] = None,
+        shared_runtime_override: Optional[Any] = None,
+        system_prompt_override: Optional[str] = None,
+        require_provider_contract: bool = False,
+        context_budget_override: Optional[int] = None,
+        check_live_tool_policy: bool = True,
+        backing_store: Optional[Any] = None,
+        skip_workspace_open: bool = False,
     ) -> AgentRunSession:
         # FIX-202 & CR-02: Fail-closed authentication check & immutable ExecutionScope propagation
         if caller_scope is not None:
@@ -371,7 +380,7 @@ class AgentRunner:
             )
             if active_count >= self.max_active_runs:
                 raise RuntimeError("active_run_limit_exceeded")
-            run_id = f"{prefix}{uuid.uuid4().hex[:16]}"
+            run_id = run_id_override or f"{prefix}{uuid.uuid4().hex[:16]}"
             self._reserved_run_ids.add(run_id)
 
         committed = False
@@ -407,7 +416,12 @@ class AgentRunner:
                 document_owner_id.reset(owner_token)
 
             active_tool_names = [t.name for t in registry.list_tools(service=service_id)]
-            messages = [GatewayMessage(role="system", content=ContextAdapter.build_system_message(active_tool_names))]
+            base_sys = (
+                system_prompt_override
+                if system_prompt_override is not None
+                else ContextAdapter.build_system_message(active_tool_names)
+            )
+            messages = [GatewayMessage(role="system", content=base_sys)]
             # FIX-02 P1: the ordinary Omni path sees the same Skills / Rules / Tool Registry /
             # MCP catalogue as the workflow path.  Pure context (no tool execution, no model
             # call), so a plain chat remains one turn; absent wiring adds nothing at all.
@@ -424,7 +438,7 @@ class AgentRunner:
             workspace_inventory: List[DocumentReference] = []
             workspace_missing: List[tuple] = []
             workspace_id: Optional[str] = (req.workspace_id or "").strip() or None
-            if workspace_id is not None:
+            if workspace_id is not None and not skip_workspace_open:
                 from app.config import is_workspace_enabled, is_workspace_enabled_for_service
 
                 if not is_workspace_enabled():
@@ -643,7 +657,11 @@ class AgentRunner:
                 workspace_id=workspace_id,
                 workspace_bound=req.bind_workspace,
                 shared_context=shared_context,
-                shared_runtime=getattr(shared_services, "tool_runtime", None),
+                shared_runtime=shared_runtime_override if shared_runtime_override is not None else getattr(shared_services, "tool_runtime", None),
+                require_provider_contract=bool(require_provider_contract),
+                context_budget_override=context_budget_override,
+                check_live_tool_policy=bool(check_live_tool_policy),
+                backing_store=backing_store,
                 approvals=list(req.approvals or ()),
                 document_titles=titles,
                 messages=messages,
@@ -721,30 +739,64 @@ class AgentRunner:
         start_time = time.time()
 
         try:
+            from app.core.runtime_config import ProviderContractUnavailableError, resolve_provider_context_budget
+            from app.gateway.client import gateway_client as _default_gateway_client
+            from app.runtime.delivery_gate import verify_actual_delivery
             from app.runtime.langgraph_r1 import LangGraphR1Runtime
             from app.runtime.policy.constraints import ConstraintSpec
             from app.tracing.store import get_trajectory_logger
 
-            allowed_tool_set = {t.name for t in registry.list_tools(service=state.service_id)}
-            # FIX-05: shared-stack tools (MCP / unified-only / skill.load) are reachable from
-            # this run only when they are exposed for its scope; the constraint set must
-            # agree with what the model was shown.
+            # A-04: Provider-driven dynamic context budget on the common product execution path
+            effective_client = state.custom_client if state.custom_client is not None else _default_gateway_client
+            provider_budget = await resolve_provider_context_budget(
+                effective_client,
+                route=getattr(effective_client, "route", None) or state.service_id,
+                require_contract=bool(state.require_provider_contract),
+            )
+            confirmed_input_budget = int(provider_budget["input_budget_tokens"])
+            if state.context_budget_override is not None:
+                if provider_budget.get("confirmed") and int(state.context_budget_override) > confirmed_input_budget:
+                    raise ProviderContractUnavailableError(
+                        "context_budget_exceeds_provider_limit",
+                        f"requested {state.context_budget_override} > provider limit {confirmed_input_budget}",
+                    )
+                effective_context_budget = int(state.context_budget_override)
+            elif provider_budget.get("confirmed"):
+                effective_context_budget = confirmed_input_budget
+            else:
+                effective_context_budget = int(settings.CONTEXT_BUDGET_TOKENS)
+
+            state.context_report = {
+                **(state.context_report or {}),
+                "provider_contract": provider_budget,
+                "effective_input_budget_tokens": effective_context_budget,
+                "entrypoint": "AgentRunner._run_loop",
+            }
+
             shared_runtime = getattr(state, "shared_runtime", None)
+            shared_names: set[str] = set()
             if shared_runtime is not None:
                 try:
-                    allowed_tool_set |= set(shared_runtime.tool_names())
+                    shared_names = set(shared_runtime.tool_names())
                 except Exception:  # noqa: BLE001 - a broken catalogue cannot widen authority
-                    pass
-            constraints = ConstraintSpec.from_runtime(
+                    shared_names = set()
+            if shared_runtime is not None and getattr(shared_runtime, "exclusive_definitions", False):
+                allowed_tool_set = set(shared_names)
+            else:
+                allowed_tool_set = {t.name for t in registry.list_tools(service=state.service_id)} | shared_names
+
+            constraints = ConstraintSpec(
                 service_id=state.service_id,
                 owner_id=state.owner_id,
                 authenticated=bool(state.authenticated),
-                allowed_tools=allowed_tool_set,
+                allowed_tools=frozenset(allowed_tool_set),
+                shared_capabilities=frozenset(shared_names),
                 max_steps=state.max_steps,
                 max_tool_calls=state.max_tool_calls,
                 time_budget_seconds=run_deadline.remaining_seconds(),
-                context_budget_tokens=settings.CONTEXT_BUDGET_TOKENS,
+                context_budget_tokens=effective_context_budget,
                 default_reasoning_effort=state.reasoning_effort or "default",
+                check_live_tool_policy=bool(state.check_live_tool_policy),
             )
             traj_logger = get_trajectory_logger() if settings.TRAJECTORY_ENABLED else None
             r1_runtime = LangGraphR1Runtime(trajectory_logger=traj_logger)
@@ -754,8 +806,8 @@ class AgentRunner:
             try:
                 async with asyncio.timeout(run_deadline.remaining_seconds()):
                     r1_res = await r1_runtime.execute(
-                    state,
-                    constraints,
+                        state,
+                        constraints,
                         emit=session.emit,
                         deadline=run_deadline,
                         fence=session.fence,
@@ -767,6 +819,57 @@ class AgentRunner:
                     session.finished_at = time.time()
                 return
             session.finished_at = time.time()
+
+            # A-01: Approval pause handling on the unified execution path
+            pending_approval = getattr(shared_runtime, "pending_approval", None) if shared_runtime is not None else None
+            if pending_approval is not None:
+                state.status = "partial"
+                state.delivery_verdict = {
+                    "status": "awaiting_approval",
+                    "partial": False,
+                    "outcome": "awaiting_human_approval",
+                    "reasons": ["awaiting_approval"],
+                    "verified_artifacts": [],
+                }
+                session.event_bus.publish_terminal(
+                    "run.awaiting_approval",
+                    "awaiting_approval",
+                    {
+                        "approval_id": pending_approval.approval_id,
+                        "tool_name": pending_approval.tool_name,
+                        "args_hash": pending_approval.args_hash,
+                        "reason": pending_approval.reason,
+                        "terminal_status": "awaiting_approval",
+                        "runtime_engine": "langgraph_r1",
+                    },
+                )
+                session.fence.try_finalize("partial")
+                return
+
+            # A-05: Actual Delivery Hard Gate executed inside _run_loop() before run.completed
+            verdict = None
+            if shared_runtime is not None and state.status in ("completed", "partial"):
+                verdict = verify_actual_delivery(
+                    state,
+                    shared_runtime=shared_runtime,
+                    backing_store=state.backing_store,
+                )
+                state.delivery_verdict = {
+                    "status": verdict.status,
+                    "partial": verdict.partial,
+                    "outcome": verdict.outcome,
+                    "reasons": list(verdict.reasons),
+                    "verified_artifacts": list(verdict.verified_artifacts),
+                }
+                if verdict.status == "failed":
+                    state.status = "failed"
+                    state.error = {
+                        "code": verdict.outcome or "delivery_verification_failed",
+                        "message": "; ".join(verdict.reasons) or "Actual delivery verification failed.",
+                    }
+                elif verdict.partial:
+                    state.status = "partial"
+
             claim_finding = None
             if state.status in ("completed", "partial"):
                 # WO-R3.1 WO-03: a claim the tools did not back is corrected, visibly, by the runtime.
@@ -791,6 +894,9 @@ class AgentRunner:
                     "reason_code": r1_res.get("last_fallback_reason"),
                     "runtime_engine": "langgraph_r1",
                 }
+                if verdict is not None:
+                    terminal_payload["outcome"] = verdict.outcome
+                    terminal_payload["verified_artifacts"] = list(verdict.verified_artifacts)
                 # WO-R21-ADD-01: a partial answer is still an answer — deliver the secured
                 # evidence and the missing references with their reasons, never silently.
                 terminal_payload["partial"] = state.status == "partial"
@@ -844,6 +950,12 @@ class AgentRunner:
             if session.fence.try_finalize("failed"):
                 state.status = "failed"
                 state.error = {"code": "run_timeout", "message": f"전체 실행 제한 시간({timeout_seconds}초)을 초과했습니다."}
+                session.finished_at = time.time()
+                await session.emit("run.failed", state.error)
+        except ProviderContractUnavailableError as exc:
+            if session.fence.try_finalize("failed"):
+                state.status = "failed"
+                state.error = {"code": exc.code, "message": str(exc)}
                 session.finished_at = time.time()
                 await session.emit("run.failed", state.error)
         except DocumentReferenceError as exc:
@@ -926,154 +1038,158 @@ class AgentRunner:
         reasoning_effort: str = "off",
         run_id: Optional[str] = None,
         is_cancelled: Any = None,
+        backing_store: Any = None,
     ) -> Any:
-        """FIX-001: Unified AgentRunner entrypoint for autonomous execution on Sole R1 LangGraph.
-
-        Both product API callers and benchmark suites run through this same AgentRunner method
-        so runtime state, session tracking, provider-driven dynamic context budget, ActionValidator,
-        ToolDispatcher._execute_shared, ApprovalAuthority, and Actual Delivery verification are
-        100% identical (AQ-01, AQ-17).
-        """
-        from app.core.runtime_config import resolve_provider_context_budget
-        from app.runtime.autonomous_harness import (
-            AutonomousRunResult,
-            AutonomousToolBridge,
-            build_harness_system_prompt,
-            verify_actual_delivery,
-        )
-        from app.runtime.langgraph_r1 import LangGraphR1Runtime
-        from app.runtime.policy.constraints import ConstraintSpec
-        from app.workflow.authorization import RuleEnforcer
-        from app.workflow.office_adapter import default_office_capability_specs
+        """A-01 Thin Facade: delegates 100% of execution to create_run() -> start_run() -> _run_loop()."""
+        from app.core.auth import ExecutionScope
+        from app.runtime.autonomous_harness import AutonomousRunResult, build_harness_system_prompt
+        from app.schemas.agent import AgentRunOptions
+        from app.tools.dynamic_discovery import DynamicCapabilityDiscovery
+        from app.workflow.omni_tools import OmniToolRuntime
         from app.workflow.registry import UnifiedToolRegistry, UnifiedToolSpec
 
         started = time.perf_counter()
         rid = run_id or f"autrun_{uuid.uuid4().hex[:16]}"
 
-        # FIX-002: Populate UnifiedToolRegistry dynamically from owning adapters (zero shadow catalogue)
+        # A-02 / A-03: Populate UnifiedToolRegistry from owning providers (zero AGTools hardcoding in AGCore)
         reg = unified_registry if unified_registry is not None else UnifiedToolRegistry(bridge_legacy=False)
         if office is not None:
             specs_getter = getattr(office, "capability_specs", None)
-            raw_specs = specs_getter() if callable(specs_getter) else default_office_capability_specs()
-            office_caps = set(getattr(office, "capabilities", ()) or ())
-            for raw in raw_specs:
-                cap_name = str(raw.get("capability") or f"{raw.get('namespace')}.{raw.get('name')}")
-                if office_caps and cap_name not in office_caps:
-                    continue
-                if reg.get(cap_name) is None:
-                    reg.register(UnifiedToolSpec(**raw), supersede=True)
+            if callable(specs_getter):
+                for raw in specs_getter():
+                    cap_name = str(raw.get("capability") or f"{raw.get('namespace')}.{raw.get('name')}")
+                    if reg.get(cap_name) is None:
+                        reg.register(UnifiedToolSpec(**raw), supersede=True)
+            else:
+                # Native AGCore capabilities only if adapter has no fixture specs
+                DynamicCapabilityDiscovery(reg).sync_native()
 
-        # FIX-004: Resolve dynamic context budget from active Provider / Gateway / Adapter contract
-        provider_budget = await resolve_provider_context_budget(
-            client,
-            route=getattr(client, "route", None) or context.service_id,
-            require_contract=require_provider_contract,
-        )
-        effective_budget = (
-            int(context_budget_tokens)
-            if context_budget_tokens is not None
-            else int(provider_budget["input_budget_tokens"])
-        )
+        # Simple dict-list skills adapter for OmniToolRuntime when raw skill dicts are passed
+        skills_engine = skills
+        if isinstance(skills, (list, tuple)):
+            class _InlineSkills:
+                def __init__(self, items):
+                    self._items = [dict(x) for x in items if isinstance(x, dict) and x.get("name")]
+                def discover_skills(self):
+                    from types import SimpleNamespace
+                    return [SimpleNamespace(name=x["name"], description=x.get("description", "")) for x in self._items]
+                def load_skill(self, name):
+                    from types import SimpleNamespace
+                    for x in self._items:
+                        if x["name"] == name:
+                            return SimpleNamespace(name=name, instructions=x.get("instructions") or x.get("body") or x.get("description", ""), references=x.get("references") or {})
+                    raise KeyError(name)
+            skills_engine = _InlineSkills(skills)
 
-        rule_enforcer = RuleEnforcer(dict(rules_effective or {}))
-        bridge = AutonomousToolBridge(
-            run_id=rid,
-            context=context,
-            allowed_capabilities=allowed_capabilities,
-            office=office,
+        # A-06: Single shared execution authority (OmniToolRuntime)
+        omni_runtime = OmniToolRuntime(
+            registry=reg,
             mcp=mcp,
-            unified_registry=reg,
-            skills=skills,
-            rule_enforcer=rule_enforcer,
             hooks=hooks,
+            skills=skills_engine,
+            rules=dict(rules_effective or {}),
+            context=context,
+            service_id=context.service_id,
+            workspace_id=context.workspace_id,
+            max_tool_calls=max_tool_calls,
+            approvals=approval_authority,
+            approval_grants=approval_tokens,
+            execution_id=rid,
+            office=office,
+            allowed_capabilities=list(allowed_capabilities),
             execution_ledger=execution_ledger,
-            approval_authority=approval_authority,
-            approval_required_tools=approval_required_tools,
-            approval_tokens=approval_tokens,
+            approval_required_tools=list(approval_required_tools),
             caller_permission=caller_permission,
             is_cancelled=is_cancelled,
+            exclusive_definitions=True,
+            pause_on_missing_approval=True,
+            side_effects_require_approval=False,
         )
 
         system_prompt = build_harness_system_prompt(
             workspace_id=context.workspace_id,
-            skills=skills,
+            skills=skills if isinstance(skills, (list, tuple)) else None,
             rules_effective=rules_effective,
             memory_snippets=memory_snippets,
-            tool_contracts=bridge.contract_hints(),
+            tool_contracts=omni_runtime.contract_hints(),
         )
 
-        state = AgentState(
-            run_id=rid,
-            owner_id=context.owner_id,
+        if not authenticated:
+            elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
+            return AutonomousRunResult(
+                run_id=rid,
+                status="failed",
+                partial=False,
+                outcome="auth_failure",
+                final_answer=None,
+                traces=[],
+                verified_artifacts=[],
+                pending_approval=None,
+                hook_events=[],
+                step_count=0,
+                tool_call_count=0,
+                elapsed_ms=elapsed_ms,
+                error={"code": "auth_failure", "message": "Unauthenticated caller refused."},
+            )
+
+        scope = ExecutionScope(
+            authenticated=True,
+            auth_source="verified_context",
             tenant_id=context.tenant_id,
-            service_id=context.service_id,
-            authenticated=bool(authenticated),
-            workspace_id=context.workspace_id,
-            request_message=query,
-            messages=[
-                GatewayMessage(role="system", content=system_prompt),
-                GatewayMessage(role="user", content=query),
-            ],
-            max_steps=max_steps,
-            max_tool_calls=max_tool_calls,
-            status="running",
-            stream=False,
-            reasoning_effort=reasoning_effort,
-            custom_client=client,
-            shared_runtime=bridge,
-            context_report={
-                "provider_contract": provider_budget,
-                "effective_input_budget_tokens": effective_budget,
-                "entrypoint": "AgentRunner.run_autonomous",
-            },
-        )
-        session = AgentRunSession(state)
-        async with self._lock:
-            self.sessions[rid] = session
-
-        cap_set = frozenset(bridge.tool_names())
-        constraints = ConstraintSpec(
             owner_id=context.owner_id,
             service_id=context.service_id,
-            authenticated=bool(authenticated),
-            allowed_tools=cap_set,
-            shared_capabilities=cap_set,
-            max_steps=max_steps,
-            max_tool_calls=max_tool_calls,
-            context_budget_tokens=effective_budget,
-            time_budget_seconds=120.0,
-            default_reasoning_effort=reasoning_effort,
-            check_live_tool_policy=bool(check_live_tool_policy),
+            role="admin" if caller_permission == "admin" else "user",
+        )
+        req = AgentRunRequest(
+            message=query,
+            workspace_id=context.workspace_id,
+            stream=False,
+            options=AgentRunOptions(
+                max_steps=max_steps,
+                max_tool_calls=max_tool_calls,
+                reasoning_effort=reasoning_effort,
+            ),
         )
 
-        r1_runtime = LangGraphR1Runtime()
-        await r1_runtime.execute(
-            state,
-            constraints,
-            emit=session.emit,
-            deadline=HardDeadline(120.0),
-            fence=session.fence,
+        # A-01: Execute strictly through the single product body: create_run() -> start_run() -> _run_loop()
+        session = await self.create_run(
+            req,
+            service_id=context.service_id,
+            custom_client=client,
+            owner_id=context.owner_id,
+            caller_scope=scope,
+            run_id_override=rid,
+            shared_runtime_override=omni_runtime,
+            system_prompt_override=system_prompt,
+            require_provider_contract=require_provider_contract,
+            context_budget_override=context_budget_tokens,
+            check_live_tool_policy=check_live_tool_policy,
+            backing_store=backing_store if backing_store is not None else office,
+            skip_workspace_open=True,
         )
-        session.finished_at = time.time()
+        await self.start_run(session)
+        if session.task is not None:
+            await session.task
 
-        verdict = verify_actual_delivery(state, bridge)
+        st = session.state
+        vd = st.delivery_verdict or {}
         elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
         return AutonomousRunResult(
             run_id=rid,
-            status=verdict.status,
-            partial=verdict.partial,
-            outcome=verdict.outcome,
-            final_answer=state.final_answer,
-            traces=list(state.traces),
-            verified_artifacts=verdict.verified_artifacts,
-            pending_approval=bridge.pending_approval,
-            hook_events=list(bridge.hook_events),
-            step_count=state.step_count,
-            tool_call_count=state.tool_call_count,
+            status=str(vd.get("status") or st.status),
+            partial=bool(vd.get("partial", st.status == "partial")),
+            outcome=vd.get("outcome"),
+            final_answer=st.final_answer,
+            traces=list(st.traces),
+            verified_artifacts=list(vd.get("verified_artifacts") or []),
+            pending_approval=omni_runtime.pending_approval,
+            hook_events=list(omni_runtime.hook_events),
+            step_count=st.step_count,
+            tool_call_count=st.tool_call_count,
             elapsed_ms=elapsed_ms,
-            usage=dict(state.usage or {}),
-            context_report=dict(state.context_report or {}),
-            error=state.error,
+            usage=dict(st.usage or {}),
+            context_report=dict(st.context_report or {}),
+            error=st.error,
         )
 
     def open_event_stream(self, run_id: str, *, last_event_id: Optional[str] = None) -> AsyncGenerator[str, None]:

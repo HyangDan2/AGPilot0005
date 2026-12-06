@@ -75,8 +75,14 @@ class AgentState(BaseModel):
 
     # FIX-02 P1: common R3 stack exposed to this run (capabilities / skills / rules / MCP).
     shared_context: Dict[str, Any] = Field(default_factory=dict)
-    # FIX-05: executable shared tool runtime (MCP tools, unified registry, lazy skills).
+    # FIX-05 / A-06: single executable shared tool runtime (OmniToolRuntime).
     shared_runtime: Optional[Any] = None
+    # A-04 / A-05: provider contract & actual delivery hard gate fields on unified AgentState
+    require_provider_contract: bool = False
+    context_budget_override: Optional[int] = None
+    check_live_tool_policy: bool = True
+    backing_store: Optional[Any] = None
+    delivery_verdict: Optional[Dict[str, Any]] = None
 
     model_config = {"arbitrary_types_allowed": True}
 

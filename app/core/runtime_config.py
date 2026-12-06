@@ -332,6 +332,7 @@ async def resolve_provider_context_budget(
     getter = getattr(client, "get_route_limits", None)
     if callable(getter) and (
         force_refresh
+        or require_contract
         or existing is None
         or (time.time() - existing.synced_at) >= CONTRACT_SYNC_TTL_SECONDS
     ):
@@ -340,6 +341,13 @@ async def resolve_provider_context_budget(
             if isinstance(fetched, dict) and "context_tokens" in fetched and "max_output_tokens" in fetched:
                 limits = fetched
                 sync_route_contract(target, limits)
+            elif require_contract:
+                raise ProviderContractUnavailableError(
+                    "provider_contract_unavailable",
+                    f"Provider returned incomplete limits payload for route={target!r}",
+                )
+        except ProviderContractUnavailableError:
+            raise
         except Exception as exc:  # noqa: BLE001
             if require_contract:
                 raise ProviderContractUnavailableError("provider_contract_unavailable", str(exc)) from exc

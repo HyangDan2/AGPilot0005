@@ -8,7 +8,6 @@ from typing import Any, Dict, List, Optional
 import pytest
 
 from app.runtime.autonomous_harness import (
-    AutonomousToolBridge,
     build_harness_system_prompt,
     run_autonomous_agent,
 )
@@ -17,7 +16,7 @@ from app.schemas.gateway import FunctionCall, GatewayMessage, ModelReply, ModelU
 from app.tools.policy import tool_policy
 from app.workflow.hooks import HookDefinition, HookEvent, HookRegistry
 from app.workflow.ledger import ExecutionLedger
-from app.workflow.office_adapter import AdapterCallScope, OfficeAdapterError, OfficeResult
+from app.workflow.office_adapter import AdapterCallScope, MockOfficeAdapter, OfficeAdapterError, OfficeResult
 from app.workflow.safety import ApprovalAuthority, ExecutionContext, approval_args_hash
 
 
@@ -69,6 +68,9 @@ class _MockOffice:
         self._transient_fail_once = transient_fail_once
         self._failed_once = False
 
+    def capability_specs(self):
+        return MockOfficeAdapter().capability_specs()
+
     async def invoke(self, capability: str, params: Dict[str, Any], *, call_scope: AdapterCallScope) -> OfficeResult:
         self.calls.append({"capability": capability, "params": dict(params), "scope": call_scope.workspace_id})
         if capability == "workspace.rag.search":
@@ -100,29 +102,31 @@ class _FakeMCPClient:
     def __init__(self) -> None:
         self.calls: List[Dict[str, Any]] = []
 
+    def servers(self, context: Any) -> List[str]:
+        return ["demo"]
+
     async def call_tool(self, server_id: str, tool_name: str, args: Dict[str, Any], *, user_approved: bool, context: Any):
         self.calls.append({"server_id": server_id, "tool_name": tool_name, "args": dict(args)})
         return _FakeMCPResult(content={"echo": args.get("text", ""), "server": server_id})
 
 
-class _FakeUnifiedSpec:
-    def __init__(self, qualified_name: str, description: str, parameters: Dict[str, Any], *, is_read_only: bool = True):
-        self.qualified_name = qualified_name
-        self.description = description
-        self.parameters = parameters
-        self.is_read_only = is_read_only
-        self.side_effect = "read" if is_read_only else "write"
+def _make_mcp_registry():
+    from app.workflow.registry import UnifiedToolRegistry, UnifiedToolSpec
 
-
-class _FakeUnifiedRegistry:
-    def __init__(self, specs: Dict[str, _FakeUnifiedSpec]) -> None:
-        self._specs = specs
-
-    def get(self, name: str):
-        return self._specs.get(name)
-
-    async def execute(self, name: str, args: Dict[str, Any], *, context: Any, granted_permission: str):
-        return {"executed": name, "args": args, "permission": granted_permission}
+    reg = UnifiedToolRegistry(bridge_legacy=False)
+    reg.register(
+        UnifiedToolSpec(
+            name="echo",
+            namespace="mcp.demo",
+            capability="mcp.demo.echo",
+            description="Echo text via MCP server",
+            input_schema={"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
+            permission="read",
+            side_effect="read",
+            source="mcp",
+        )
+    )
+    return reg
 
 
 def _ctx(ws: str = "ws-r35") -> ExecutionContext:
@@ -439,16 +443,7 @@ async def test_r35_transient_error_autonomous_retry_recovery():
 async def test_r35_mcp_tool_execution_and_actual_delivery_zero_hits():
     """MCP tool executes through AutonomousToolBridge; zero-hit search is marked partial/no_results."""
     mcp = _FakeMCPClient()
-    unified = _FakeUnifiedRegistry(
-        {
-            "mcp.demo.echo": _FakeUnifiedSpec(
-                "mcp.demo.echo",
-                "Echo text via MCP server",
-                {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
-                is_read_only=True,
-            )
-        }
-    )
+    unified = _make_mcp_registry()
     client_mcp = _ScriptedClient(
         [
             GatewayMessage(role="assistant", content=None, tool_calls=[_tc("c1", "mcp.demo.echo", {"text": "hello-mcp"})]),

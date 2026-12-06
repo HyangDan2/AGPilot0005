@@ -16,6 +16,7 @@ EventType = Literal[
     "answer.delta",
     "evidence.coverage",
     "run.completed",
+    "run.awaiting_approval",
     "run.failed",
     "run.cancelled",
     # R2 Canvas artifact events (additive; WO-C06)

@@ -26,15 +26,23 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+from app.tools.dispatcher import _validate_args_against_schema
 from app.workflow.authorization import RuleEnforcer, RuleViolation
 from app.workflow.hooks import HookEvent, HookValidationError
-from app.workflow.ledger import SIDE_EFFECT_STEPS
+from app.workflow.ledger import ExecutionLedger, SIDE_EFFECT_STEPS
+from app.workflow.office_adapter import AdapterCallScope, OfficeAdapterError, OfficeResult
 from app.workflow.registry import UnifiedToolRegistry, UnifiedToolSpec
-from app.workflow.safety import ApprovalBinding, approval_args_hash
+from app.workflow.safety import ApprovalBinding, ApprovalError, ScopeViolation, approval_args_hash
 
-__all__ = ["OmniToolRuntime", "OmniToolError", "SKILL_LOAD_TOOL", "OmniToolPolicyDecision"]
+__all__ = [
+    "OmniToolRuntime",
+    "OmniToolError",
+    "SKILL_LOAD_TOOL",
+    "OmniToolPolicyDecision",
+    "ApprovalPause",
+]
 
 SKILL_LOAD_TOOL = "skill.load"
 
@@ -80,8 +88,20 @@ class OmniToolPolicyDecision:
         }
 
 
+@dataclass(frozen=True)
+class ApprovalPause:
+    """Structured pause state emitted when human approval is required before a side effect."""
+
+    approval_id: str
+    run_id: str
+    tool_name: str
+    arguments: Dict[str, Any]
+    args_hash: str
+    reason: str = "approval_required"
+
+
 class OmniToolRuntime:
-    """The shared workflow stack, executable from an ordinary agent run."""
+    """The single shared execution authority for ordinary agent runs and autonomous runs (A-06)."""
 
     def __init__(
         self,
@@ -100,6 +120,16 @@ class OmniToolRuntime:
         approvals: Any = None,
         approval_grants: Optional[Mapping[str, Any]] = None,
         execution_id: str = "",
+        # A-06 unified authority options (absorbed from former AutonomousToolBridge)
+        office: Any = None,
+        allowed_capabilities: Optional[Sequence[str]] = None,
+        execution_ledger: Optional[ExecutionLedger] = None,
+        approval_required_tools: Sequence[str] = (),
+        caller_permission: str = "write",
+        is_cancelled: Optional[Callable[[], bool]] = None,
+        exclusive_definitions: bool = False,
+        pause_on_missing_approval: bool = False,
+        side_effects_require_approval: bool = True,
     ) -> None:
         self.registry = registry
         self.mcp = mcp
@@ -115,13 +145,26 @@ class OmniToolRuntime:
         self.max_tool_calls = max_tool_calls if max_tool_calls is not None else rules_max(rules)
         self.last_definitions: List[Dict[str, Any]] = []
         self.denied: Dict[str, str] = {}
-        # FIX-01: the shared Approval Authority and the approvals this call already holds
-        # (tool name -> token).  A side-effecting tool without one never executes here.
         self.approvals = approvals
         self.approval_grants: Dict[str, Any] = dict(approval_grants or {})
         self.execution_id = str(execution_id or "")
         self.approved_calls: Dict[str, str] = {}
         self.executed: List[str] = []
+        self.office = office
+        self.allowed_capabilities: Optional[Tuple[str, ...]] = (
+            tuple(dict.fromkeys(allowed_capabilities)) if allowed_capabilities is not None else None
+        )
+        self.execution_ledger = execution_ledger or ExecutionLedger()
+        self.approval_required_tools = frozenset(approval_required_tools)
+        self.caller_permission = caller_permission if caller_permission in ("read", "write", "admin") else "read"
+        self.is_cancelled = is_cancelled or (lambda: False)
+        self.exclusive_definitions = bool(exclusive_definitions)
+        self.pause_on_missing_approval = bool(pause_on_missing_approval)
+        self.side_effects_require_approval = bool(side_effects_require_approval)
+        self.pending_approval: Optional[ApprovalPause] = None
+        self.written_artifacts: List[Dict[str, Any]] = []
+        self.hook_events: List[str] = []
+        self.dispatched_calls: List[Dict[str, Any]] = []
 
     # -- catalogue ---------------------------------------------------------------------
     async def ensure_catalogue(self, *, timeout: float = 5.0) -> None:
@@ -180,7 +223,10 @@ class OmniToolRuntime:
             return []
         servers = self._accessible_servers()
         chosen: List[UnifiedToolSpec] = []
+        allow_set = set(self.allowed_capabilities) if self.allowed_capabilities is not None else None
         for spec in self.registry.list_specs():
+            if allow_set is not None and spec.qualified_name not in allow_set:
+                continue
             if spec.qualified_name in self.legacy_names:
                 continue  # already exposed natively by the legacy catalogue
             if spec.source == "mcp":
@@ -192,6 +238,20 @@ class OmniToolRuntime:
                 continue
             chosen.append(spec)
         return chosen
+
+    def contract_hints(self) -> List[str]:
+        """Expose owner-declared output/error contracts to the Harness prompt."""
+        hints: List[str] = []
+        for spec in self.exposed_specs():
+            err_c = getattr(spec, "error_contract", None) or {}
+            retryable = err_c.get("retryable_codes") or []
+            terminal = err_c.get("terminal_codes") or []
+            if retryable or terminal:
+                hints.append(
+                    f"{spec.qualified_name} (side_effect={spec.side_effect}): "
+                    f"retryable={list(retryable)}, terminal={list(terminal)}"
+                )
+        return hints
 
     def tool_names(self) -> List[str]:
         names = [spec.qualified_name for spec in self.exposed_specs()]
@@ -275,7 +335,10 @@ class OmniToolRuntime:
         approval = bool(getattr(resolved, "approval_required", False))
         if approval:
             reasons.append("spec_approval_required")
-        if side_effect in SIDE_EFFECT_STEPS and not approval:
+        if name in self.approval_required_tools and not approval:
+            approval = True
+            reasons.append("explicit_approval_required")
+        if self.side_effects_require_approval and side_effect in SIDE_EFFECT_STEPS and not approval:
             approval = True
             reasons.append(f"side_effect:{side_effect}")
         if self.rules.needs_approval(name, capability) and not approval:
@@ -314,6 +377,20 @@ class OmniToolRuntime:
             "reason": decision.reason or "side_effect_requires_approval",
         }
         if token is None:
+            if self.pause_on_missing_approval:
+                digest = approval_args_hash(dict(arguments))
+                self.pending_approval = ApprovalPause(
+                    approval_id=f"apreq_{self.execution_id or 'run'}_{digest[:12]}",
+                    run_id=self.execution_id,
+                    tool_name=name,
+                    arguments=dict(arguments),
+                    args_hash=digest,
+                )
+                raise OmniToolError(
+                    "awaiting_approval",
+                    f"Human approval required before executing {name}.",
+                    context=delegation,
+                )
             raise OmniToolError(
                 "approval_required",
                 f"{name}: {decision.reason or 'side_effect_requires_approval'}",
@@ -325,9 +402,8 @@ class OmniToolRuntime:
                 "approval_unverifiable", f"{name}: approval authority unavailable", context=delegation,
             )
         expected = ApprovalBinding(
+            run_id=self.execution_id or None,
             capability=decision.capability,
-            # ``args_hash`` already binds the exact arguments (path/id/amount); ``target`` is
-            # only a display hint, so it is not repeated here.
             args_hash=approval_args_hash(dict(arguments)),
         )
         try:
@@ -435,10 +511,12 @@ class OmniToolRuntime:
         return self.registry.get(name)
 
     async def _dispatch_hook(self, event: HookEvent, payload: Mapping[str, Any]) -> None:
+        self.hook_events.append(str(getattr(event, "value", event)))
         if self.hooks is None:
             return
         try:
-            result = self.hooks.dispatch(event, dict(payload), granted_permission="admin")
+            # A-06: Pass actual caller_permission — never escalate to hardcoded "admin"
+            result = self.hooks.dispatch(event, dict(payload), granted_permission=self.caller_permission)
             if hasattr(result, "__await__"):
                 result = await result
         except HookValidationError:
@@ -451,25 +529,110 @@ class OmniToolRuntime:
     # -- execution ---------------------------------------------------------------------
     async def execute(self, name: str, arguments: Optional[Mapping[str, Any]] = None, *, timeout: Optional[float] = None) -> Any:
         args = dict(arguments or {})
-        self.check_tool(name, args)
+        if self.is_cancelled():
+            raise OmniToolError("run_cancelled", "run cancelled before dispatch", retryable=False)
+
         if name == SKILL_LOAD_TOOL:
-            return self.load_skill(str(args.get("name") or ""), args.get("reference"))
+            self.check_tool(name, args)
+            await self.before_tool_call(name, args)
+            out = self.load_skill(str(args.get("name") or ""), args.get("reference"))
+            self.note_tool_call(name)
+            await self.after_tool_call(name)
+            return out
+
+        spec = self._spec_for(name)
+        if spec is None:
+            raise OmniToolError("capability_unavailable", f"{name} is disabled or not registered", retryable=False)
+
+        # Schema validation derived strictly from UnifiedToolSpec.input_schema
+        schema_err = _validate_args_against_schema(args, spec.input_schema)
+        if schema_err:
+            raise OmniToolError("invalid_arguments", schema_err, retryable=False)
+
+        # Schema-driven workspace scope binding (zero hardcoded tool names!)
+        ws_id = self.workspace_id or (getattr(self.context, "workspace_id", None) if self.context is not None else None)
+        schema_props = (spec.input_schema or {}).get("properties") or {}
+        if ws_id and "workspace_id" in schema_props:
+            if not args.get("workspace_id"):
+                args["workspace_id"] = ws_id
+            elif str(args["workspace_id"]) != str(ws_id):
+                raise OmniToolError(
+                    "scope_mismatch",
+                    f"workspace_id {args['workspace_id']!r} outside authorized scope",
+                    retryable=False,
+                )
+
+        self.check_tool(name, args)
         await self.before_tool_call(name, args)
+        if spec.side_effect == "write" and "path" in args:
+            await self._dispatch_hook(
+                HookEvent.BEFORE_FILE_WRITE,
+                {"run_id": self.execution_id, "workspace_id": args.get("workspace_id"), "path": args.get("path")},
+            )
+
+        # Idempotency ledger claim for side-effecting calls
+        side_effect = str(spec.side_effect or "read")
+        args_digest = approval_args_hash(args)
+        run_key = self.execution_id or "omni"
+        scope_key = self.context.scope_hash() if hasattr(self.context, "scope_hash") else run_key
+        idem_key = f"{run_key}:{name}:{args_digest}"
+        step_key = f"{name}:{args_digest[:12]}"
+        if side_effect in SIDE_EFFECT_STEPS:
+            claim = self.execution_ledger.claim(
+                run_key, step_key, idempotency_key=idem_key, scope_key=scope_key, side_effect=side_effect, attempt=1,
+            )
+            if not claim.granted:
+                if claim.status == "replay":
+                    return claim.replay_result
+                raise OmniToolError("duplicate_side_effect_blocked", claim.detail or "already claimed", retryable=False)
+
         try:
-            spec = self._spec_for(name)
-            if spec is None:
-                raise OmniToolError("tool_not_found", name)
-            if spec.source == "mcp":
+            self.dispatched_calls.append({"capability": name, "arguments": dict(args)})
+            if self.office is not None and name in getattr(self.office, "capabilities", ()):
+                call_scope = AdapterCallScope.from_context(self.context)
+                res = await self.office.invoke(name, dict(args), call_scope=call_scope)
+                if isinstance(res, OfficeResult) and not res.ok:
+                    raise OfficeAdapterError("capability_failed", str(res.data)[:200])
+                value = res.data if isinstance(res, OfficeResult) else res
+            elif spec.source == "mcp":
                 value = await self._call_mcp(spec, args)
             else:
                 value = await self._call_registry(spec, args)
+        except OfficeAdapterError as exc:
+            retryable = (
+                side_effect in ("none", "read")
+                and exc.code in ("transient_backend", "timeout", "rate_limited", "temporarily_unavailable")
+            )
+            if side_effect in SIDE_EFFECT_STEPS:
+                self.execution_ledger.fail(run_key, step_key, f"{exc.code}: {exc}", idempotency_key=idem_key, scope_key=scope_key)
+            raise OmniToolError(exc.code or "office_error", str(exc), retryable=retryable) from exc
         except (HookValidationError, RuleViolation, OmniToolError):
+            if side_effect in SIDE_EFFECT_STEPS:
+                self.execution_ledger.fail(run_key, step_key, "policy_error", idempotency_key=idem_key, scope_key=scope_key)
             raise
+        except (ScopeViolation, ApprovalError) as exc:
+            if side_effect in SIDE_EFFECT_STEPS:
+                self.execution_ledger.fail(run_key, step_key, f"{exc.code}: {exc}", idempotency_key=idem_key, scope_key=scope_key)
+            raise OmniToolError(exc.code, str(exc), retryable=False) from exc
         except Exception as exc:  # noqa: BLE001 - classified by the dispatcher
-            raise OmniToolError("tool_execution_failed", f"{name}: {type(exc).__name__}") from exc
+            if side_effect in SIDE_EFFECT_STEPS:
+                self.execution_ledger.fail(run_key, step_key, str(exc), idempotency_key=idem_key, scope_key=scope_key)
+            code = "agtools_contract_stale" if "agtools_contract_stale" in str(exc) else "tool_execution_failed"
+            raise OmniToolError(code, f"{name}: {exc}", retryable=False) from exc
         finally:
             self.note_tool_call(name)
+
+        if side_effect in SIDE_EFFECT_STEPS:
+            self.execution_ledger.succeed(run_key, step_key, value, idempotency_key=idem_key, scope_key=scope_key)
+            if isinstance(value, Mapping) and (value.get("path") or value.get("artifact_id") or value.get("document_id") or value.get("file_id")):
+                self.written_artifacts.append(dict(value))
+
         await self.after_tool_call(name)
+        if spec.side_effect == "write" and "path" in args:
+            await self._dispatch_hook(
+                HookEvent.AFTER_FILE_WRITE,
+                {"run_id": self.execution_id, "workspace_id": args.get("workspace_id"), "path": args.get("path")},
+            )
         return value
 
     async def _call_mcp(self, spec: UnifiedToolSpec, args: Mapping[str, Any]) -> Any:
@@ -495,11 +658,9 @@ class OmniToolRuntime:
     async def _call_registry(self, spec: UnifiedToolSpec, args: Mapping[str, Any]) -> Any:
         if self.registry is None:
             raise OmniToolError("tool_not_found", spec.qualified_name)
-        # The granted floor is the declared permission - never more than the spec allows, and
-        # never derived from the model's arguments.
-        granted = str(getattr(spec, "permission", "read") or "read")
+        # A-06: Pass caller_permission capped to caller authority — never escalate
         return await self.registry.execute(
-            spec.qualified_name, dict(args), context=self.context, granted_permission=granted,
+            spec.qualified_name, dict(args), context=self.context, granted_permission=self.caller_permission,
         )
 
     # -- skills ------------------------------------------------------------------------
