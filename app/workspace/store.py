@@ -11,11 +11,18 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import unicodedata
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+
+
+def normalize_logical_name(name: str) -> Tuple[str, str]:
+    """Return (NFC-normalized logical name, Unicode casefolded collision key)."""
+    nfc = unicodedata.normalize("NFC", name or "")
+    return nfc, nfc.casefold()
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS workspace_meta (
@@ -69,12 +76,17 @@ CREATE TABLE IF NOT EXISTS workspace_file (
     rel_path TEXT,
     ext_mtime REAL,
     synced_at TEXT,
+    normalized_name TEXT,
+    casefold_name TEXT,
     FOREIGN KEY (workspace_id) REFERENCES workspace(workspace_id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_file_workspace ON workspace_file(workspace_id, parent_id, deleted_at);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_file_name
     ON workspace_file(workspace_id, IFNULL(parent_id, ''), name)
     WHERE deleted_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_file_casefold_name
+    ON workspace_file(workspace_id, IFNULL(parent_id, ''), casefold_name)
+    WHERE deleted_at IS NULL AND origin != 'external';
 CREATE UNIQUE INDEX IF NOT EXISTS uq_file_id_workspace ON workspace_file(file_id, workspace_id);
 
 CREATE TABLE IF NOT EXISTS workspace_file_revision (
@@ -251,6 +263,8 @@ _COLUMN_MIGRATIONS = (
     ("workspace_file", "rel_path", "rel_path TEXT"),
     ("workspace_file", "ext_mtime", "ext_mtime REAL"),
     ("workspace_file", "synced_at", "synced_at TEXT"),
+    ("workspace_file", "normalized_name", "normalized_name TEXT"),
+    ("workspace_file", "casefold_name", "casefold_name TEXT"),
 )
 
 _FILE_COLUMNS = (
@@ -273,6 +287,8 @@ _FILE_COLUMNS = (
     "rel_path",
     "ext_mtime",
     "synced_at",
+    "normalized_name",
+    "casefold_name",
 )
 
 
@@ -336,7 +352,7 @@ class WorkspaceStore:
 
     @staticmethod
     def _migrate(conn: sqlite3.Connection) -> None:
-        """Add Amendment 01 columns to a database created by the v1 schema."""
+        """Apply idempotent additive migrations (v1 -> v2 -> v3) preserving all rows, IDs, revisions & bindings."""
 
         for table, column, ddl in _COLUMN_MIGRATIONS:
             try:
@@ -345,6 +361,24 @@ class WorkspaceStore:
                 continue
             if column not in existing:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {ddl}")
+
+        rows = conn.execute(
+            "SELECT file_id, name FROM workspace_file WHERE normalized_name IS NULL OR casefold_name IS NULL"
+        ).fetchall()
+        for row in rows:
+            nfc, cf = normalize_logical_name(row["name"] or "")
+            conn.execute(
+                "UPDATE workspace_file SET normalized_name=?, casefold_name=? WHERE file_id=?",
+                (nfc, cf, row["file_id"]),
+            )
+        try:
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_file_casefold_name "
+                "ON workspace_file(workspace_id, IFNULL(parent_id, ''), casefold_name) "
+                "WHERE deleted_at IS NULL AND origin != 'external'"
+            )
+        except sqlite3.IntegrityError:
+            pass
 
     def schema_version(self) -> int:
         with self.read() as conn:
@@ -524,6 +558,11 @@ class WorkspaceStore:
         for column in ("size_bytes", "revision"):
             if payload.get(column) is None:
                 payload[column] = 0 if column == "size_bytes" else 1
+        nfc, cf = normalize_logical_name(str(payload.get("name") or ""))
+        if payload.get("normalized_name") is None:
+            payload["normalized_name"] = nfc
+        if payload.get("casefold_name") is None:
+            payload["casefold_name"] = cf
         with self.write() as conn:
             conn.execute(
                 f"INSERT INTO workspace_file({', '.join(_FILE_COLUMNS)}) VALUES("
@@ -539,12 +578,13 @@ class WorkspaceStore:
             return _row(conn.execute(sql, (workspace_id, file_id)).fetchone())
 
     def find_file_by_name(self, workspace_id: str, parent_id: Optional[str], name: str) -> Optional[Dict[str, Any]]:
+        _nfc, cf = normalize_logical_name(name)
         with self.read() as conn:
             return _row(
                 conn.execute(
                     "SELECT * FROM workspace_file WHERE workspace_id=? AND IFNULL(parent_id,'')=IFNULL(?,'') "
-                    "AND name=? AND deleted_at IS NULL",
-                    (workspace_id, parent_id, name),
+                    "AND (casefold_name=? OR (casefold_name IS NULL AND name=?)) AND deleted_at IS NULL",
+                    (workspace_id, parent_id, cf, name),
                 ).fetchone()
             )
 
@@ -594,11 +634,16 @@ class WorkspaceStore:
     def update_file(self, workspace_id: str, file_id: str, fields: Dict[str, Any]) -> None:
         if not fields:
             return
-        columns = ", ".join(f"{key}=:{key}" for key in fields)
+        updates = dict(fields)
+        if "name" in updates and updates["name"] is not None:
+            nfc, cf = normalize_logical_name(str(updates["name"]))
+            updates.setdefault("normalized_name", nfc)
+            updates.setdefault("casefold_name", cf)
+        columns = ", ".join(f"{key}=:{key}" for key in updates)
         with self.write() as conn:
             conn.execute(
                 f"UPDATE workspace_file SET {columns} WHERE workspace_id=:workspace_id AND file_id=:file_id",
-                {**fields, "workspace_id": workspace_id, "file_id": file_id},
+                {**updates, "workspace_id": workspace_id, "file_id": file_id},
             )
 
     def hard_delete_file(self, file_id: str) -> None:

@@ -71,16 +71,32 @@ class WorkspaceFailure(Exception):
         return self.error.http_status
 
 
+_CROSS_OS_INVALID_CHARS = re.compile(r'[<>:"/\\|?*]')
+_WINDOWS_RESERVED_STEMS = frozenset({
+    "con", "prn", "aux", "nul",
+    *(f"com{i}" for i in range(1, 10)),
+    *(f"lpt{i}" for i in range(1, 10)),
+})
+
+
 def validate_name(name: str, *, field: str = "name", max_length: int = 255) -> str:
-    cleaned = (name or "").strip()
+    import unicodedata
+
+    raw = name or ""
+    if raw != raw.rstrip(" ."):
+        raise WorkspaceFailure(WorkspaceErrorCode.INVALID_PATH, f"trailing space or dot rejected in {field}")
+    cleaned = unicodedata.normalize("NFC", raw.strip())
     if cleaned in _RESERVED_NAMES:
         raise WorkspaceFailure(WorkspaceErrorCode.INVALID_PATH, f"invalid {field}")
     if len(cleaned) > max_length:
         raise WorkspaceFailure(WorkspaceErrorCode.INVALID_PATH, f"{field} too long")
-    if _CONTROL_CHARS.search(cleaned) or "/" in cleaned or "\\" in cleaned:
+    if _CONTROL_CHARS.search(cleaned) or _CROSS_OS_INVALID_CHARS.search(cleaned):
         raise WorkspaceFailure(WorkspaceErrorCode.INVALID_PATH, f"invalid characters in {field}")
     if cleaned.startswith(".") and cleaned in {".", ".."}:
         raise WorkspaceFailure(WorkspaceErrorCode.INVALID_PATH, f"invalid {field}")
+    stem = cleaned.split(".", 1)[0].casefold()
+    if stem in _WINDOWS_RESERVED_STEMS:
+        raise WorkspaceFailure(WorkspaceErrorCode.INVALID_PATH, f"reserved device name in {field}")
     return cleaned
 
 
