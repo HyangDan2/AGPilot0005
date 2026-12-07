@@ -6,8 +6,6 @@ from typing import Any, List, Literal, Mapping, Optional
 from starlette.concurrency import run_in_threadpool
 from app.adapters.document import document_adapter
 from app.api.conversations import resolve_run_binding
-from app.api.document_analysis import require_analysis_session
-from app.config import is_durable_analysis_enabled_for_service
 from app.core.auth import (
     current_execution_scope,
     current_run_conversation_id,
@@ -52,60 +50,6 @@ class RunApprovalRequest(BaseModel):
     expected_contract_revision: Optional[str] = None
     expected_target_revision: Optional[int] = None
     reason: Optional[str] = None
-
-
-async def _create_workflow_run(req: AgentRunRequest, scope):
-    """Execute the request on the shared R3 workflow runtime (FIX-04).
-
-    Identity comes from the authenticated scope; the body only contributes the message, the
-    capabilities it wants and its context.  Status is mapped into the agent status
-    vocabulary so the existing client contract keeps working.
-    """
-    from app.api.workflow import get_workflow_service
-    from app.workflow.omni import AGENT_STATUS_MAP, OmniRuntimeBridge
-    from app.workflow.runtime import WorkflowRuntimeError
-    from app.workflow.safety import ApprovalError, ScopeViolation
-
-    bridge = OmniRuntimeBridge(get_workflow_service())
-    try:
-        result = await bridge.start_from_agent_request(req, scope)
-    except ScopeViolation as exc:
-        raise HTTPException(403, exc.code) from exc
-    except ApprovalError as exc:
-        raise HTTPException(403, exc.code) from exc
-    except WorkflowRuntimeError as exc:
-        raise HTTPException(exc.http_status, exc.code) from exc
-    await _bind_conversation_execution(req, result.run_id)
-    status = AGENT_STATUS_MAP.get(result.status, "running")
-    coverage = dict(getattr(result, "evidence_coverage", {}) or {})
-    partial = bool(getattr(result, "partial", False))
-    if status == "completed" and (partial or (coverage and coverage.get("complete") is False and coverage.get("declared"))):
-        # HOTFIX-08B (4e12f7a): a run whose declared sources were not all covered is
-        # reported as ``partial`` rather than as a full completion.
-        status = "partial"
-    payload = {
-        "run_id": result.run_id,
-        "agent_id": req.agent_id,
-        "session_id": req.session_id,
-        "status": status,
-        "executor": "workflow",
-        "workflow_status": result.status,
-        "created_at": time.time(),
-        "sources": list(getattr(result, "sources", []) or []),
-        "evidence_coverage": coverage,
-        # FIX-05: the same partial projection the workflow snapshot and SSE frame carry.
-        "partial": partial,
-        "partial_reasons": dict(getattr(result, "partial_reasons", {}) or {}),
-        "missing_references": list(getattr(result, "missing_references", []) or []),
-        "workflow": result.model_dump(mode="json"),
-    }
-    if result.status == "awaiting_approval":
-        payload["approval_endpoint"] = f"/api/v1/agent/workflows/runs/{result.run_id}/approve"
-    return JSONResponse(status_code=202 if status in ("queued", "running", "paused", "needs_input") else 200, content=payload)
-
-
-def durable_job(run_id):
-    return 'ana_' + run_id[4:] if re.fullmatch(r'run-[a-f0-9]{32}', run_id) else None
 
 
 def require_run_session(session, request: Request) -> None:
@@ -202,21 +146,13 @@ async def create_agent_run(req: AgentRunRequest, request: Request):
             raise HTTPException(422, "source_conversation_required")
         if any(ref.kind == "workspace_file" for ref in req.source_refs) and not req.workspace_id:
             raise HTTPException(422, "source_workspace_required")
-        if req.execution_mode == "document_analysis":
-            raise HTTPException(422, "source_refs_require_omni")
         req = req.model_copy(update={
             "context_refs": list(dict.fromkeys([*req.context_refs, *explicit_attachments])),
         })
     mode = req.execution_mode
     workspace_active = bool((req.workspace_id or "").strip())
-    has_document_refs = bool(req.context_refs or req.analysis_refs)
-    analysis_enabled = is_durable_analysis_enabled_for_service(service_id)
     managed_attachments = [ref for ref in req.context_refs if is_session_attachment(ref)]
-    managed_history = None
-    if analysis_enabled and req.analysis_refs and not workspace_active:
-        detect = getattr(services(request.app), "references_attachments", None)
-        managed_history = detect and detect(req.analysis_refs, owner, service_id, scope.tenant_id)
-    if managed_attachments or managed_history:
+    if managed_attachments:
         if not attachments_enabled(service_id):
             raise HTTPException(403, "session_attachments_disabled")
         if not req.bind_workspace or not req.conversation_id:
@@ -226,13 +162,7 @@ async def create_agent_run(req: AgentRunRequest, request: Request):
         req = req.model_copy(update={"session_id": req.conversation_id})
     if mode == "workspace" and not workspace_active:
         raise HTTPException(422, "workspace_id_required")
-    if workspace_active and mode not in (None, "workspace", "workflow"):
-        raise HTTPException(422, "workspace_execution_mode_required")
-    if mode == "document_analysis" and not has_document_refs:
-        raise HTTPException(422, "document_references_required")
-    # WO-R36-PRE STEP 1 (FIX-01 / FIX-03): ALL Product runs (including execution_mode="workflow"
-    # and document references) enter the single unified AgentRunner + Autonomous Harness path.
-    # Independent WorkflowRuntime and document_analysis execution routing is permanently disabled.
+    # WO-R36-PRE STEP 2-A: Single Entry -> AgentRunner + Autonomous Harness (zero workflow/document routing).
     if workspace_active:
         # Keep the Workspace executor and admit only conversation-scoped attachments and the
         # Workspace files the client selected for this turn (WO-R21-ADD-01).
@@ -320,17 +250,6 @@ async def create_agent_run(req: AgentRunRequest, request: Request):
 async def get_agent_run(run_id: str, request: Request):
     """Retrieves current run status, final answer, and execution traces."""
     scope = require_authenticated_caller(request)
-    if run_id.startswith("wfrun_"):
-        return _workflow_run_response(run_id, request, scope)
-    job_id = durable_job(run_id)
-    if job_id:
-        manager = services(request.app)
-        require_analysis_session(manager, job_id, request)
-        job = manager.get(job_id, scope.owner_id, scope.service_id, tenant_id=scope.tenant_id)
-        if job is None: raise HTTPException(404, 'Run not found')
-        return AgentRunResponse(run_id=run_id, agent_id='general-agent', status=job['status'], answer=job['answer'], model_label=job.get('model_label'),
-            usage={'job_id':job_id,'model_calls':job['model_calls'],'document_calls':job.get('document_calls',0)},
-            created_at=job['created_at'], error={'code':job['error_code'],'message':job['error_code']} if job['error_code'] else None)
     session, lookup_err = runner.lookup_session(
         run_id,
         owner_id=scope.owner_id,
@@ -445,62 +364,10 @@ def _declared_source_view(sources: Any) -> List[Any]:
     return projected
 
 
-def _workflow_run_response(run_id: str, request: Request, scope) -> AgentRunResponse:
-    """FIX-04: surface an R3 workflow run through the agent status contract."""
-    from app.api.workflow import get_workflow_service
-    from app.workflow.omni import AGENT_STATUS_MAP
-
-    service = get_workflow_service()
-    checkpoint = service.authorize_run(run_id, scope)          # 404 for other owners
-    context = service.run_context(scope, checkpoint)           # re-verifies scope + binding
-    payload = service.runtime.get(run_id, context=context)
-    trajectory = payload.get("trajectory") or {}
-    checkpoint_view = payload.get("checkpoint") or {}
-    status = AGENT_STATUS_MAP.get(str(checkpoint_view.get("status")), "running")
-    coverage = dict(payload.get("evidence_coverage") or (trajectory.get("metadata") or {}).get("evidence_coverage") or {})
-    partial = bool(payload.get("partial"))
-    if status == "completed" and (partial or (coverage and coverage.get("complete") is False and coverage.get("declared"))):
-        status = "partial"
-    return AgentRunResponse(
-        run_id=run_id,
-        agent_id="workflow",
-        status=status,
-        answer=json.dumps(
-            {"workflow_status": checkpoint_view.get("status"),
-             "plan_id": checkpoint_view.get("plan_id"),
-             "completed_steps": checkpoint_view.get("completed_steps")},
-            ensure_ascii=False,
-        ),
-        # FIX-05: REST ``/agent/runs/{id}`` carries the same declared sources as the POST.
-        sources=_declared_source_view(payload.get("sources")),
-        evidence_coverage=coverage,
-        partial_reasons=dict(payload.get("partial_reasons") or {}),
-        missing_references=list(payload.get("missing_references") or []),
-        usage={
-            "steps": len(checkpoint_view.get("completed_steps") or []),
-            "plan_version": checkpoint_view.get("plan_version"),
-            "replans": checkpoint_view.get("replans"),
-            "partial": partial,
-        },
-        created_at=checkpoint.created_at.timestamp(),
-        error=({"code": str(trajectory.get("status_reason") or ""), "message": str(trajectory.get("status_reason") or "")}
-               if checkpoint_view.get("status") in ("failed", "recovery_required") else None),
-    )
-
-
 @router.get("/runs/{run_id}/events")
 async def get_agent_events(run_id: str, request: Request):
     """Streams SSE events for a specific run with Last-Event-ID replay and HTTP 410 expiration."""
     scope = require_authenticated_caller(request)
-    job_id = durable_job(run_id)
-    if job_id:
-        manager = services(request.app)
-        require_analysis_session(manager, job_id, request)
-        job = manager.get(job_id, scope.owner_id, scope.service_id, tenant_id=scope.tenant_id)
-        if job is None: raise HTTPException(404, 'Run not found')
-        async def snapshot():
-            yield 'event: run.deferred\ndata: ' + json.dumps({'run_id':run_id,'job_id':job_id,'status':job['status']}) + '\n\n'
-        return StreamingResponse(snapshot(), media_type='text/event-stream', headers={'Cache-Control':'no-store'})
     session, lookup_err = runner.lookup_session(
         run_id,
         owner_id=scope.owner_id,
@@ -632,13 +499,6 @@ async def approve_agent_run(run_id: str, body: RunApprovalRequest, request: Requ
 async def cancel_agent_run(run_id: str, request: Request):
     """Cancels an in-progress agent run."""
     scope = require_authenticated_caller(request)
-    job_id = durable_job(run_id)
-    if job_id:
-        manager = services(request.app)
-        require_analysis_session(manager, job_id, request)
-        job = manager.cancel(job_id, scope.owner_id, scope.service_id, tenant_id=scope.tenant_id)
-        if job is None: raise HTTPException(404, 'Run not found')
-        return {'run_id':run_id,'status':job['status']}
     session, lookup_err = runner.lookup_session(
         run_id,
         owner_id=scope.owner_id,

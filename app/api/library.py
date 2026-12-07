@@ -30,17 +30,14 @@ def _actor(scope: ExecutionScope) -> str:
 
 
 def known_capabilities() -> Optional[List[str]]:
-    """Capabilities the running stack can serve (None when the workflow stack is not wired)."""
+    """Capabilities the running stack can serve."""
     try:
-        from app.api.workflow import peek_workflow_service
+        from app.workflow.omni import get_omni_bridge
 
-        service = peek_workflow_service()
-        if service is None:
+        bridge = get_omni_bridge(create=False)
+        if bridge is None or bridge.registry is None:
             return None
-        runtime = service.runtime
-        names = {spec.capability for spec in runtime.registry.list_specs()} if runtime.registry is not None else set()
-        if runtime.office is not None:
-            names |= set(getattr(runtime.office, "capabilities", ()) or ())
+        names = {spec.capability for spec in bridge.registry.list_specs()}
         return sorted(names)
     except Exception:  # noqa: BLE001 - validation then skips the capability check
         return None
@@ -197,12 +194,12 @@ async def hook_handlers(scope: ExecutionScope = Depends(require_authenticated_ca
 
 def runtime_status() -> Dict[str, Any]:
     try:
-        from app.api.workflow import peek_workflow_service
+        from app.workflow.omni import get_omni_bridge
 
-        service = peek_workflow_service()
+        bridge = get_omni_bridge(create=False)
     except Exception:  # noqa: BLE001
-        service = None
-    library = getattr(service, "library", None) if service is not None else None
+        bridge = None
+    library = getattr(bridge, "library", None) if bridge is not None else None
     if library is None:
         return {"wired": False}
     return {"wired": True, **library.status()}

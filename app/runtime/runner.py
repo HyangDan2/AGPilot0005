@@ -704,10 +704,11 @@ class AgentRunner:
                 skill_name = skill_match.group(1)
                 try:
                     if engine is None:
-                        from app.api.workflow import get_workflow_service
+                        from app.workflow.omni import get_omni_bridge
                         from app.library.scoped import get_scoped_catalog
 
-                        engine = get_scoped_catalog().engine_for(get_workflow_service().runtime.skills, workspace_id,
+                        _b = get_omni_bridge(create=True)
+                        engine = get_scoped_catalog().engine_for(_b.skills if _b is not None else None, workspace_id,
                                                                  caller_scope or SimpleNamespace(
                                                                      tenant_id=tenant_id, owner_id=owner_id, service_id=service_id))
                     loaded_skill = engine.load_skill(skill_name)

@@ -48,23 +48,19 @@ def _call(fn, *args, **kwargs):
 
 def runtime_view(workspace_id: str, scope: ExecutionScope) -> Dict[str, Any]:
     """What the runtime holds for this workspace right now (read back after every change)."""
-    from app.api.workflow import get_workflow_service
+    from app.workflow.omni import get_omni_bridge
     from app.library.scoped import get_project_hooks, get_scoped_catalog, project_rules
 
     project = get_project_customizations()
-    service = get_workflow_service()
-    runtime = service.runtime
-    engine = get_scoped_catalog().engine_for(runtime.skills, workspace_id, scope)
+    bridge = get_omni_bridge(create=True)
+    engine = get_scoped_catalog().engine_for(bridge.skills if bridge is not None else None, workspace_id, scope)
     project_skills = list(getattr(engine, "project_skills", []))
-    hooks = get_project_hooks().sync(runtime.hooks, workspace_id, scope)
+    hooks = get_project_hooks().sync(bridge.hooks if bridge is not None else None, workspace_id, scope)
     rules = project_rules(project, workspace_id, scope)
     effective: Dict[str, Any] = {}
+    conflicts: List[Dict[str, Any]] = []
     try:
-        from app.workflow.runtime import WorkflowRunRequest
-
-        resolution = runtime.build_rules_engine(WorkflowRunRequest(context={"rules": rules})).resolve()
-        effective = dict(resolution.effective)
-        conflicts = [item.model_dump(mode="json") for item in getattr(resolution, "conflicts", [])][:20]
+        effective = bridge.resolve_rules(extra_rules=rules) if bridge is not None else {}
     except Exception as exc:  # noqa: BLE001
         conflicts = [{"error": str(exc)[:200]}]
     from app.api.workflows_library import project_workflows

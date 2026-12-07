@@ -120,10 +120,10 @@ class VerificationService:
         if self._rules is not None:
             return self._rules(key, default)
         try:
-            from app.api.workflow import peek_workflow_service
+            from app.workflow.omni import get_omni_bridge
 
-            service = peek_workflow_service()
-            library = getattr(service, "library", None) if service is not None else None
+            bridge = get_omni_bridge(create=False)
+            library = getattr(bridge, "library", None) if bridge is not None else None
             if library is not None:
                 return library.rule_value(key, default)
         except Exception:  # noqa: BLE001
