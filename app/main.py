@@ -12,7 +12,6 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.openapi.docs import get_swagger_ui_html
 from app.api.agent import router as agent_router
-from app.api.document_analysis import router as document_analysis_router
 from app.api.demo import router as demo_router
 from app.api.health import router as health_router
 from app.api.config import router as config_router
@@ -22,9 +21,7 @@ from app.api.canvas import router as canvas_router
 from app.api.workflow import router as workflow_router
 from app.workspace.api import router as workspace_router
 from app.knowledge.api import router as knowledge_router
-from app.knowledge.r3_bridge import router as r3_office_router
 from app.tools.policy import tool_policy
-from app.tools.registry import registry
 from app.config import is_workspace_enabled, settings
 from app.core.runtime_config import sync_contracts_from_gateway
 from app.gateway.client import gateway_client
@@ -39,7 +36,10 @@ async def lifespan(_app: FastAPI):
     validate_boot_configuration()
     # WO-INT-03: the HD2AI Admin route was retired; Beta and Public are the HD2AI routes.
     await sync_contracts_from_gateway(gateway_client, list(dict.fromkeys([gateway_client.route, "hd2ai-beta", "hd2ai-public"])))
-    await tool_policy.sync_all(registry)
+    from app.workflow.omni import get_omni_bridge
+
+    bridge = await asyncio.to_thread(get_omni_bridge)
+    await tool_policy.sync_all(bridge.registry)
     workspace = None
     memory_worker = None
     try:
@@ -52,16 +52,6 @@ async def lifespan(_app: FastAPI):
         if is_workspace_enabled():
             workspace = await asyncio.to_thread(get_workspace_runtime)
             workspace.start_workers()
-        # WO-R33: the shared workflow stack is what applies the Built-in Library (skills, hooks, rules)
-        # and serves artifact.verify; build it at boot so chat and workflow runs see it from the first
-        # request (a broken stack is logged and the service still starts, as before).
-        if os.environ.get("AGCORE_LIBRARY_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off"):
-            try:
-                from app.api.workflow import get_workflow_service
-
-                await asyncio.to_thread(get_workflow_service)
-            except Exception:  # noqa: BLE001
-                logging.getLogger("agcore.library").exception("workflow stack could not be built at startup")
         yield
     finally:
         if memory_worker is not None:
@@ -154,12 +144,10 @@ app.include_router(config_router, prefix="/api/v1")
 app.include_router(tools_admin_router, prefix="/api/v1")
 app.include_router(agent_router, prefix="/api/v1")
 app.include_router(conversations_router, prefix="/api/v1")
-app.include_router(document_analysis_router, prefix="/api/v1")
 app.include_router(canvas_router, prefix="/api/v1")
 app.include_router(workflow_router, prefix="/api/v1")
 app.include_router(workspace_router)
 app.include_router(knowledge_router)
-app.include_router(r3_office_router)
 app.include_router(demo_router, prefix="/api/v1")
 # WO-PRERELEASE-01 WP-09: content PDF export and render capabilities.
 from app.api.render import router as render_router  # noqa: E402

@@ -28,9 +28,8 @@ from app.main import app
 from app.runtime.runner import AgentRunner, HarnessInitializationError
 from app.schemas.agent import AgentRunRequest
 from app.schemas.gateway import ModelReply
-from app.tools.registry import EvidenceContract, ToolRegistry
 from app.workflow.omni_tools import OmniToolRuntime
-from app.workflow.registry import UnifiedToolRegistry, UnifiedToolSpec
+from app.workflow.registry import EvidenceContract, UnifiedToolRegistry, UnifiedToolSpec
 from app.workflow.safety import ApprovalAuthority, ExecutionContext, approval_args_hash
 
 
@@ -161,9 +160,6 @@ async def test_neg_hf_02_run_autonomous_init_failure_returns_clean_failure_resul
 # =============================================================================
 
 def test_fix_03_native_evidence_contract_preserved_on_unified_spec_and_tracker() -> None:
-    legacy_reg = ToolRegistry()
-    legacy_reg._tools.clear()
-    legacy_reg._handlers.clear()
     ev_contract = EvidenceContract(
         kind="workspace_file",
         rows=("hits",),
@@ -171,19 +167,29 @@ def test_fix_03_native_evidence_contract_preserved_on_unified_spec_and_tracker()
         text_fields=("snippet", "content"),
         argument_field="file_ids",
     )
-    legacy_reg.register(
-        name="workspace_retrieve",
-        description="Retrieve workspace evidence",
-        parameters={"type": "object", "properties": {"workspace_id": {"type": "string"}, "query": {"type": "string"}}},
+    unified = UnifiedToolRegistry()
+    unified.register(
+        UnifiedToolSpec(
+            name="workspace_retrieve",
+            namespace="builtin",
+            version="1.0.0",
+            description="Retrieve workspace evidence",
+            input_schema={"type": "object", "properties": {"workspace_id": {"type": "string"}, "query": {"type": "string"}}},
+            output_schema={"type": "object"},
+            capability="workspace_retrieve",
+            permission="read",
+            side_effect="read",
+            timeout_seconds=30.0,
+            error_contract={"type": "object", "error_codes": ["tool_error"]},
+            approval_required=False,
+            source="builtin",
+            requires_workspace_context=True,
+            context_inputs=("workspace_id",),
+            evidence=ev_contract.model_dump(),
+        ),
         handler=lambda workspace_id, query: {"hits": []},
-        is_read_only=True,
-        requires_workspace_context=True,
-        context_inputs=("workspace_id",),
-        evidence=ev_contract,
+        supersede=True,
     )
-
-    unified = UnifiedToolRegistry(bridge_legacy=False)
-    unified.bridge_legacy(legacy_registry=legacy_reg)
     spec = unified.get("builtin.workspace_retrieve")
     assert spec is not None
     assert spec.evidence is not None
@@ -228,7 +234,7 @@ async def test_fix_04_omni_native_approval_bridge_is_strictly_target_scoped() ->
         captured_approvals.append(current_run_approvals.get() or frozenset())
         return {"deleted": True, "path": path}
 
-    reg = UnifiedToolRegistry(bridge_legacy=False)
+    reg = UnifiedToolRegistry()
     reg.register(
         UnifiedToolSpec(
             name="workspace_delete_file",

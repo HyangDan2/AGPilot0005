@@ -22,6 +22,7 @@ Design notes
 from __future__ import annotations
 
 import inspect
+import os
 import re
 from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple
 
@@ -38,7 +39,35 @@ __all__ = [
     "UnifiedToolSpec",
     "ToolRegistrationResult",
     "UnifiedToolRegistry",
+    "ContextInput",
+    "EvidenceContract",
+    "CANVAS_TOOLS_ENV",
+    "canvas_tools_enabled",
+    "register_native_builtins",
 ]
+
+
+CANVAS_TOOLS_ENV = "AGCORE_CANVAS_TOOLS_ENABLED"
+_TRUTHY = ("1", "true", "yes", "on")
+
+
+def canvas_tools_enabled() -> bool:
+    """Read the opt-in flag at call time (1/true/yes/on, case-insensitive)."""
+    return (os.environ.get(CANVAS_TOOLS_ENV) or "").strip().lower() in _TRUTHY
+
+
+ContextInput = Literal["conversation_id", "workspace_id"]
+
+
+class EvidenceContract(BaseModel):
+    kind: Literal["workspace_file", "session_attachment"]
+    rows: tuple[str, ...] = ()
+    id_field: str
+    text_fields: tuple[str, ...]
+    argument_field: Optional[str] = None
+    fallback_inputs: Optional[Dict[str, str]] = None
+    fallback_options: Dict[str, Any] = {}
+
 
 ToolSource = Literal["builtin", "agtools", "mcp", "skill", "downstream"]
 SideEffect = Literal["none", "read", "write", "external", "destructive"]
@@ -217,14 +246,11 @@ class ToolRegistrationResult(BaseModel):
 class UnifiedToolRegistry:
     """Catalogue of every tool an R3 workflow may call."""
 
-    def __init__(self, *, legacy_registry: Any = None, bridge_legacy: bool = True) -> None:
+    def __init__(self) -> None:
         self._specs: Dict[str, UnifiedToolSpec] = {}
-        self._legacy_handlers: Dict[str, Callable[..., Any]] = {}
+        self._handlers: Dict[str, Callable[..., Any]] = {}
         self._capability_owner: Dict[str, UnifiedToolSpec] = {}
         self._namespaces: Dict[str, ToolSource] = {}
-        self._legacy = legacy_registry
-        self._bridge_legacy_enabled = bridge_legacy
-        self._bridged = False
         self._agtools_manifest_hash: Optional[str] = None
         self._agtools_manifest_version: Optional[str] = None
         self._agtools_stale_reason: Optional[str] = None
@@ -271,7 +297,7 @@ class UnifiedToolRegistry:
             superseded = owner.qualified_name
             # Only one live implementation per capability: retire the previous tool.
             self._specs.pop(owner.qualified_name, None)
-            self._legacy_handlers.pop(owner.qualified_name, None)
+            self._handlers.pop(owner.qualified_name, None)
             self._capability_owner.pop(spec.capability, None)
 
         namespace_owner = self._namespaces.get(spec.namespace)
@@ -284,7 +310,7 @@ class UnifiedToolRegistry:
         if handler is not None:
             if not callable(handler):
                 raise ToolSpecError("handler_must_be_callable")
-            self._legacy_handlers[qualified] = handler
+            self._handlers[qualified] = handler
         return ToolRegistrationResult(
             qualified_name=qualified,
             source=spec.source,
@@ -294,102 +320,12 @@ class UnifiedToolRegistry:
 
     def unregister(self, qualified_name: str) -> None:
         spec = self._specs.pop(qualified_name, None)
-        self._legacy_handlers.pop(qualified_name, None)
+        self._handlers.pop(qualified_name, None)
         if spec is not None and self._capability_owner.get(spec.capability) is spec:
             self._capability_owner.pop(spec.capability, None)
 
-    # -- legacy bridge -----------------------------------------------------------------
-    def bridge_legacy(
-        self,
-        legacy_registry: Any = None,
-        *,
-        force: bool = False,
-        exclude_namespaces: Optional[Iterable[str]] = None,
-    ) -> List[UnifiedToolSpec]:
-        """Import AGCore's existing ``ToolRegistry`` tools as ``source="builtin"``."""
-        if self._bridged and not force:
-            return []
-        registry = legacy_registry or self._legacy
-        if registry is None:
-            import importlib
-
-            # ``app.tools.__init__`` re-exports the singleton under the module's name,
-            # so the module itself must be fetched through importlib.
-            legacy_module = importlib.import_module("app.tools.registry")
-            registry = legacy_module.registry
-        self._legacy = registry
-
-        excluded = {str(ns).strip().lower() for ns in (exclude_namespaces or ()) if str(ns).strip()}
-        bridged: List[UnifiedToolSpec] = []
-        for registration in registry.list_tools():
-            spec = self._spec_from_registration(registration)
-            if spec.namespace.lower() in excluded:
-                continue
-            if spec.qualified_name in self._specs:
-                continue
-            self.register(spec)
-            handler = registry.get_handler(registration.name)
-            if handler is not None:
-                self._legacy_handlers[spec.qualified_name] = handler
-            bridged.append(spec)
-        self._bridged = True
-        return bridged
-
-    @staticmethod
-    def _spec_from_registration(registration: Any) -> UnifiedToolSpec:
-        qualified = registration.name
-        if "." in qualified:
-            namespace, name = qualified.split(".", 1)
-        else:
-            namespace, name = "builtin", qualified
-        read_only = bool(getattr(registration, "is_read_only", True))
-        raw_se = getattr(registration, "side_effect", None)
-        side_effect: SideEffect = (
-            raw_se if raw_se in ("none", "read", "write", "external", "destructive")
-            else ("read" if read_only else "write")
-        )
-        raw_appr = getattr(registration, "approval_required", None)
-        approval_req = bool(raw_appr) if raw_appr is not None else (not read_only)
-        raw_allowed = getattr(registration, "allowed_services", None)
-        allowed_services = tuple(str(s) for s in raw_allowed) if raw_allowed else None
-        raw_ctx_inputs = getattr(registration, "context_inputs", ()) or ()
-        context_inputs = tuple(str(k) for k in raw_ctx_inputs)
-        raw_evidence = getattr(registration, "evidence", None)
-        evidence_payload = (
-            raw_evidence.model_dump()
-            if hasattr(raw_evidence, "model_dump")
-            else (dict(raw_evidence) if isinstance(raw_evidence, dict) else None)
-        )
-        return UnifiedToolSpec(
-            name=name,
-            namespace=namespace,
-            version="1.0.0",
-            description=getattr(registration, "description", "") or "",
-            input_schema=getattr(registration, "parameters", {}) or {"type": "object", "properties": {}},
-            output_schema={"type": "object"},
-            capability=qualified,
-            permission="read" if read_only else "write",
-            side_effect=side_effect,
-            timeout_seconds=30.0,
-            error_contract={
-                "type": "object",
-                "error_codes": ["tool_error", "tool_timeout", "tool_denied"],
-            },
-            approval_required=approval_req,
-            source="builtin",
-            allowed_services=allowed_services,
-            requires_workspace_context=bool(getattr(registration, "requires_workspace_context", False)),
-            context_inputs=context_inputs,
-            evidence=evidence_payload,
-        )
-
     # -- lookup ------------------------------------------------------------------------
-    def _ensure(self) -> None:
-        if self._bridge_legacy_enabled and not self._bridged:
-            self.bridge_legacy()
-
     def get(self, qualified_name: str) -> Optional[UnifiedToolSpec]:
-        self._ensure()
         return self._specs.get(qualified_name)
 
     def require(self, qualified_name: str) -> UnifiedToolSpec:
@@ -402,44 +338,35 @@ class UnifiedToolRegistry:
         return self.get(str(qualified_name)) is not None
 
     def __len__(self) -> int:
-        self._ensure()
         return len(self._specs)
 
     def list_specs(self, *, source: Optional[ToolSource] = None) -> List[UnifiedToolSpec]:
-        self._ensure()
         specs = list(self._specs.values())
         if source is not None:
             specs = [spec for spec in specs if spec.source == source]
         return sorted(specs, key=lambda spec: spec.qualified_name)
 
     def by_namespace(self, namespace: str) -> List[UnifiedToolSpec]:
-        self._ensure()
         return [spec for spec in self.list_specs() if spec.namespace == namespace or spec.namespace.startswith(namespace + ".")]
 
     def by_capability(self, capability: str) -> List[UnifiedToolSpec]:
-        self._ensure()
         return [spec for spec in self.list_specs() if spec.capability == capability]
 
     def by_permission(self, permission: Permission) -> List[UnifiedToolSpec]:
-        self._ensure()
         return [spec for spec in self.list_specs() if spec.permission == permission]
 
     def by_side_effect(self, side_effect: SideEffect) -> List[UnifiedToolSpec]:
-        self._ensure()
         return [spec for spec in self.list_specs() if spec.side_effect == side_effect]
 
     def requiring_approval(self) -> List[UnifiedToolSpec]:
-        self._ensure()
         return [spec for spec in self.list_specs() if spec.approval_required]
 
     def namespaces(self) -> Dict[str, ToolSource]:
-        self._ensure()
         return dict(self._namespaces)
 
     # -- lazy schema exposure ----------------------------------------------------------
     def select(self, qualified_names: Sequence[str]) -> List[UnifiedToolSpec]:
         """Return exactly the requested specs (unknown names are skipped)."""
-        self._ensure()
         chosen: List[UnifiedToolSpec] = []
         for name in qualified_names:
             spec = self._specs.get(name)
@@ -662,7 +589,7 @@ class UnifiedToolRegistry:
 
         # --- Phase 2: Transactional Commit with Full Snapshot Rollback on Failure (A2-01) ---
         snap_specs = dict(self._specs)
-        snap_handlers = dict(self._legacy_handlers)
+        snap_handlers = dict(self._handlers)
         snap_owners = dict(self._capability_owner)
         snap_namespaces = dict(self._namespaces)
         snap_endpoints = {k: dict(v) for k, v in self._agtools_endpoints.items()}
@@ -698,7 +625,7 @@ class UnifiedToolRegistry:
             self._agtools_groups[manifest_group] = set(active_names)
         except Exception as exc:  # noqa: BLE001 - rollback to exact prior snapshot
             self._specs = snap_specs
-            self._legacy_handlers = snap_handlers
+            self._handlers = snap_handlers
             self._capability_owner = snap_owners
             self._namespaces = snap_namespaces
             self._agtools_endpoints = snap_endpoints
@@ -726,8 +653,7 @@ class UnifiedToolRegistry:
 
     # -- execution ---------------------------------------------------------------------
     def get_handler(self, qualified_name: str) -> Optional[Callable[..., Any]]:
-        self._ensure()
-        return self._legacy_handlers.get(qualified_name)
+        return self._handlers.get(qualified_name)
 
     async def execute(
         self,
@@ -749,7 +675,7 @@ class UnifiedToolRegistry:
                 raise RuntimeError(f"agtools_contract_stale: {stale}")
         if _PERMISSIONS.index(spec.permission) > _PERMISSIONS.index(granted_permission):
             raise PermissionError(f"permission_denied: {qualified_name} requires {spec.permission}")
-        handler = self._legacy_handlers.get(qualified_name)
+        handler = self._handlers.get(qualified_name)
         if handler is None:
             raise ToolNotFound(f"{qualified_name} (no handler bound)")
         kwargs = dict(arguments or {})
@@ -763,7 +689,6 @@ class UnifiedToolRegistry:
 
     # -- diagnostics -------------------------------------------------------------------
     def describe(self) -> Dict[str, Any]:
-        self._ensure()
         counts: Dict[str, int] = {}
         for spec in self._specs.values():
             counts[spec.source] = counts.get(spec.source, 0) + 1
@@ -773,3 +698,79 @@ class UnifiedToolRegistry:
             "namespaces": dict(self._namespaces),
             "approval_required": len(self.requiring_approval()),
         }
+
+
+def register_native_builtins(registry: UnifiedToolRegistry) -> List[str]:
+    """Register AGCore-owned native builtin capabilities directly into UnifiedToolRegistry."""
+    from app.tools.builtin.math import calculate
+    from app.tools.builtin.system import echo, get_datetime
+
+    registered: List[str] = []
+    specs = [
+        (
+            UnifiedToolSpec(
+                name="echo",
+                namespace="system",
+                version="1.0.0",
+                description="입력받은 텍스트를 그대로 반환합니다.",
+                input_schema={
+                    "type": "object",
+                    "properties": {"text": {"type": "string", "description": "반환할 텍스트"}},
+                    "required": ["text"],
+                },
+                output_schema={"type": "object"},
+                capability="system.echo",
+                permission="read",
+                side_effect="none",
+                timeout_seconds=10.0,
+                error_contract={"type": "object", "error_codes": ["tool_error"]},
+                approval_required=False,
+                source="builtin",
+            ),
+            echo,
+        ),
+        (
+            UnifiedToolSpec(
+                name="get_datetime",
+                namespace="system",
+                version="1.0.0",
+                description="현재 시스템의 날짜와 시간 정보를 조회합니다.",
+                input_schema={"type": "object", "properties": {}},
+                output_schema={"type": "object"},
+                capability="system.get_datetime",
+                permission="read",
+                side_effect="read",
+                timeout_seconds=10.0,
+                error_contract={"type": "object", "error_codes": ["tool_error"]},
+                approval_required=False,
+                source="builtin",
+            ),
+            get_datetime,
+        ),
+        (
+            UnifiedToolSpec(
+                name="calculate",
+                namespace="math",
+                version="1.0.0",
+                description="안전한 사칙연산 및 기본 수학 표현식을 계산합니다.",
+                input_schema={
+                    "type": "object",
+                    "properties": {"expression": {"type": "string", "description": "계산할 수식"}},
+                    "required": ["expression"],
+                },
+                output_schema={"type": "object"},
+                capability="math.calculate",
+                permission="read",
+                side_effect="none",
+                timeout_seconds=10.0,
+                error_contract={"type": "object", "error_codes": ["tool_error"]},
+                approval_required=False,
+                source="builtin",
+            ),
+            calculate,
+        ),
+    ]
+    for spec, handler in specs:
+        registry.register(spec, handler=handler, supersede=True)
+        registered.append(spec.qualified_name)
+    return registered

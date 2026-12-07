@@ -672,43 +672,13 @@ def aggregate(results: List[Mapping[str, Any]]) -> str:
     return "GO"
 
 
-# --------------------------------------------------------------------------------------
-# Correction through the ordinary agent runtime
-# --------------------------------------------------------------------------------------
-async def agent_corrector(task: Mapping[str, Any], scope: Any) -> Dict[str, Any]:
-    """Ask the Omni agent to rewrite exactly one file (new revision) to fix the listed failures."""
-    from app.runtime.runner import runner
-    from app.schemas.agent import AgentRunRequest
-
-    failures = "\n".join(f"- {item['description']} (근거: {item['evidence'][:200]})" for item in task["failures"])
-    current = task.get("current_text") or ""
-    body = (f"\n\n현재 파일 전체 내용:\n```\n{current}\n```\n" if current else "")
-    message = (f"검증에서 `{task['path']}` 파일({task['kind']})이 아래 기준을 통과하지 못했습니다.\n{failures}{body}\n"
-               f"이 파일(검증용 작업 사본)만 고쳐서 같은 경로 `{task['path']}`에 **파일 전체**를 다시 저장하세요. "
-               "기존의 제목·문단·표·목록은 한 줄도 지우지 말고 그대로 둔 채, 기준을 만족하는 데 필요한 부분만 추가하거나 고치세요. "
-               "다른 파일은 만들거나 바꾸지 마세요. 사실을 지어내지 마세요.")
-    request = AgentRunRequest(agent_id="general-agent", message=message, stream=False,
-                              conversation_id=task["conversation_id"], session_id=task["conversation_id"],
-                              workspace_id=task["workspace_id"], bind_workspace=True, execution_mode="workspace",
-                              options={"reasoning_effort": "off"})
-    session = await runner.create_run(request, service_id=getattr(scope, "service_id", None),
-                                      owner_id=getattr(scope, "owner_id", None), caller_scope=scope)
-    await runner.start_run(session)
-    for _ in range(600):
-        status = session.state.status
-        if status in ("completed", "failed", "cancelled", "partial", "needs_input"):
-            break
-        await asyncio.sleep(1)
-    return {"run_id": session.state.run_id, "status": session.state.status}
-
-
 _SERVICE: Optional[VerificationService] = None
 
 
 def get_verification_service() -> VerificationService:
     global _SERVICE
     if _SERVICE is None:
-        _SERVICE = VerificationService(corrector=agent_corrector)
+        _SERVICE = VerificationService(corrector=None)
     return _SERVICE
 
 

@@ -19,7 +19,6 @@ from app.canvas.errors import CanvasError, CanvasErrorCode
 from app.canvas.events import GenerationService, events_contract
 from app.canvas.export import provider_for
 from app.canvas.manager import ArtifactManager
-from app.canvas.omni import omni_integration_report, workspace_save_contract
 from app.canvas.revisions import PatchEngine, RevisionManager
 from app.canvas.storage import SCHEMA_VERSION, SqliteCanvasStorage
 from app.canvas.tools import CANVAS_TOOL_MANIFEST
@@ -127,8 +126,6 @@ class CanvasService:
                 ),
             },
             "approval": approval_policy(),
-            "omni": omni_integration_report(),
-            "workspace_save": workspace_save_contract(),
             "export": self.exporter.describe(),
             "events": events_contract(),
             "tools": [tool["name"] for tool in CANVAS_TOOL_MANIFEST],

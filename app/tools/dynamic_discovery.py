@@ -20,78 +20,8 @@ import httpx
 from app.workflow.registry import ToolSpecError, UnifiedToolRegistry, UnifiedToolSpec
 
 __all__ = [
-    "native_agcore_capability_specs",
     "DynamicCapabilityDiscovery",
 ]
-
-
-def native_agcore_capability_specs() -> List[Dict[str, Any]]:
-    """AGCore-owned Native Capability contracts (workspace.rag.search, workspace.file.write).
-
-    AGTools capabilities (office.*, document.*, web.*, docx.*) are NOT defined here —
-    they are owned and published by AGTools and discovered dynamically.
-    """
-    return [
-        {
-            "name": "rag.search",
-            "namespace": "workspace",
-            "version": "1.0.0",
-            "capability": "workspace.rag.search",
-            "source": "builtin",
-            "permission": "read",
-            "side_effect": "read",
-            "approval_required": False,
-            "timeout_seconds": 30.0,
-            "description": "Search workspace documents for matching text snippets and hit count.",
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "workspace_id": {"type": "string", "description": "Active workspace ID"},
-                    "query": {"type": "string", "description": "Search query term or phrase"},
-                    "limit": {"type": "integer", "description": "Maximum hits to return", "minimum": 1, "maximum": 20},
-                },
-                "required": ["query"],
-            },
-            "output_schema": {
-                "type": "object",
-                "properties": {"hit_count": {"type": "integer"}, "hits": {"type": "array"}},
-            },
-            "error_contract": {
-                "retryable_codes": ["transient_backend", "timeout", "temporarily_unavailable"],
-                "terminal_codes": ["scope_mismatch", "invalid_arguments"],
-            },
-        },
-        {
-            "name": "file.write",
-            "namespace": "workspace",
-            "version": "1.0.0",
-            "capability": "workspace.file.write",
-            "source": "builtin",
-            "permission": "write",
-            "side_effect": "write",
-            "approval_required": False,
-            "timeout_seconds": 30.0,
-            "description": "Write or update a text/markdown file in the active workspace.",
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "workspace_id": {"type": "string", "description": "Active workspace ID"},
-                    "path": {"type": "string", "description": "Relative target file path (e.g. results/out.md)"},
-                    "content": {"type": "string", "description": "Exact text content to write"},
-                    "overwrite": {"type": "boolean", "description": "Allow overwriting an existing file"},
-                },
-                "required": ["path", "content"],
-            },
-            "output_schema": {
-                "type": "object",
-                "properties": {"path": {"type": "string"}, "bytes": {"type": "integer"}},
-            },
-            "error_contract": {
-                "retryable_codes": [],
-                "terminal_codes": ["scope_mismatch", "invalid_arguments", "approval_required"],
-            },
-        },
-    ]
 
 
 class DynamicCapabilityDiscovery:
@@ -134,16 +64,6 @@ class DynamicCapabilityDiscovery:
         if self.service_token and "X-Service-Token" not in merged:
             merged["X-Service-Token"] = str(self.service_token)
         return merged
-
-    def sync_native(self, *, handler_factory: Optional[Callable[[str], Callable[..., Any]]] = None) -> List[str]:
-        """Register AGCore's own native capability contracts."""
-        registered: List[str] = []
-        for raw in native_agcore_capability_specs():
-            spec = UnifiedToolSpec(**raw)
-            handler = handler_factory(spec.qualified_name) if callable(handler_factory) else None
-            self.registry.register(spec, handler=handler, supersede=True)
-            registered.append(spec.qualified_name)
-        return registered
 
     @staticmethod
     def _normalize_entry(meta: Mapping[str, Any], *, fallback_name: str = "", default_version: str = "1.0.0") -> Dict[str, Any]:

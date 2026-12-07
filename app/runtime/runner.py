@@ -3,7 +3,6 @@ import asyncio
 import os
 from types import SimpleNamespace
 import inspect
-from app.tools.registry import registry
 from app.tools.adapters import ContextAdapter
 from app.gateway.client import GatewayStreamError
 import time
@@ -720,16 +719,8 @@ class AgentRunner:
                                    "사용자에게 그 사실을 알리고, 스킬 없이 진행할지 물어보세요.]")
             # The summary is reference data in the user turn (never a system message: override routes drop those).
             summary_prefix = (summary_block + "\n\n") if summary_block else ""
-            # WO-R34 D3: a new-document request streams its body as answer text (content-first mode).
-            from app.runtime import content_first as cf_mode
-
-            content_first_state = None
-            if cf_mode.enabled() and not examples and cf_mode.detect(
-                    req.message, workspace_id=workspace_id, tool_names=active_tool_names):
-                content_first_state = {"mode": "content_first"}
             messages.append(GatewayMessage(role="user", content=summary_prefix + req.message + examples_context(examples)
-                                           + memory_block + skill_block
-                                           + (cf_mode.INSTRUCTION if content_first_state else "")))
+                                           + memory_block + skill_block))
             if memory_used:
                 shared_context["memory"] = memory_used
 
@@ -775,7 +766,6 @@ class AgentRunner:
                 status="queued",
                 custom_client=custom_client,
                 archive_ref=archive_ref,
-                content_first=content_first_state,
                 context_report={
                     **_context_report(
                         messages,
@@ -1415,25 +1405,16 @@ class AgentRunner:
         from app.core.auth import ExecutionScope
         from app.runtime.autonomous_harness import AutonomousRunResult, build_harness_system_prompt
         from app.schemas.agent import AgentRunOptions
-        from app.tools.dynamic_discovery import DynamicCapabilityDiscovery
         from app.workflow.omni_tools import OmniToolRuntime
-        from app.workflow.registry import UnifiedToolRegistry, UnifiedToolSpec
+        from app.workflow.registry import UnifiedToolRegistry, UnifiedToolSpec, register_native_builtins
 
         started = time.perf_counter()
         rid = run_id or f"autrun_{uuid.uuid4().hex[:16]}"
 
         # A-02 / A-03: Populate UnifiedToolRegistry from owning providers (zero AGTools hardcoding in AGCore)
-        reg = unified_registry if unified_registry is not None else UnifiedToolRegistry(bridge_legacy=False)
-        if office is not None:
-            specs_getter = getattr(office, "capability_specs", None)
-            if callable(specs_getter):
-                for raw in specs_getter():
-                    cap_name = str(raw.get("capability") or f"{raw.get('namespace')}.{raw.get('name')}")
-                    if reg.get(cap_name) is None:
-                        reg.register(UnifiedToolSpec(**raw), supersede=True)
-            else:
-                # Native AGCore capabilities only if adapter has no fixture specs
-                DynamicCapabilityDiscovery(reg).sync_native()
+        reg = unified_registry if unified_registry is not None else UnifiedToolRegistry()
+        if unified_registry is None:
+            register_native_builtins(reg)
 
         # Simple dict-list skills adapter for OmniToolRuntime when raw skill dicts are passed
         skills_engine = skills
@@ -1466,7 +1447,6 @@ class AgentRunner:
             approvals=approval_authority,
             approval_grants=approval_tokens,
             execution_id=rid,
-            office=office,
             allowed_capabilities=list(allowed_capabilities),
             execution_ledger=execution_ledger,
             approval_required_tools=list(approval_required_tools),

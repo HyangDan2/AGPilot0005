@@ -394,16 +394,34 @@ class ToolPolicyStore:
         url = base_url + manifest_path
         headers = auth_headers(prov.get("auth_preset") or "none")
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                resp = await client.get(url, headers=headers)
-                resp.raise_for_status()
-                manifest = resp.json()
-            tools = manifest.get("tools") or []
-            prov["tools"] = tools
+            if prov.get("id") == "agtools" and not settings.AGTOOLS_ENABLED:
+                return prov
+            if not prov.get("enabled", True):
+                return prov
+            from app.tools.dynamic_discovery import DynamicCapabilityDiscovery
+
+            discovery = DynamicCapabilityDiscovery(
+                tool_registry,
+                agtools_base_url=prov.get("base_url") or "",
+            )
+            await discovery.sync_agtools_from_http(
+                manifest_path=prov.get("manifest_path") or "/api/v1/tools/manifest",
+                manifest_group=str(prov.get("id") or "agtools"),
+                headers=headers,
+            )
+            prov["tools"] = [
+                {
+                    "name": spec.qualified_name,
+                    "description": spec.description,
+                    "is_read_only": spec.is_read_only,
+                    "kind": "http",
+                    "enabled": True,
+                }
+                for spec in tool_registry.list_specs(source="agtools")
+            ]
             prov["last_sync_at"] = time.time()
             prov["last_sync_ok"] = True
             prov["last_error"] = None
-            self._register_http_tools(prov, tool_registry)
             try:
                 self.save(policy)
             except OSError:
@@ -418,47 +436,6 @@ class ToolPolicyStore:
             except OSError:
                 self._cache = policy
             return prov
-
-    def _register_http_tools(self, prov: Dict[str, Any], tool_registry: Any) -> None:
-        if prov.get("id") == "agtools" and not settings.AGTOOLS_ENABLED:
-            return
-        if not prov.get("enabled", True):
-            return
-        base_url = prov.get("base_url") or ""
-        preset = prov.get("auth_preset") or "none"
-        for tool in prov.get("tools") or []:
-            if tool.get("kind") != "http" or not tool.get("enabled", True):
-                continue
-            ep = tool.get("endpoint") or {}
-            method = str(ep.get("method") or "POST").upper()
-            path = str(ep.get("path") or "")
-            timeout = float(ep.get("timeout_seconds") or 15.0)
-            target_url = base_url.rstrip("/") + path
-
-            async def _make_handler(
-                _method=method,
-                _url=target_url,
-                _preset=preset,
-                _timeout=timeout,
-                **kwargs,
-            ):
-                hdrs = auth_headers(_preset)
-                async with httpx.AsyncClient(timeout=_timeout) as client:
-                    if _method == "GET":
-                        r = await client.get(_url, params=kwargs, headers=hdrs)
-                    else:
-                        r = await client.post(_url, json=kwargs, headers=hdrs)
-                    if r.status_code >= 400:
-                        return {"error": True, "code": f"http_{r.status_code}", "message": r.text[:300]}
-                    return r.json()
-
-            tool_registry.register(
-                name=tool["name"],
-                description=tool.get("description") or tool["name"],
-                parameters=tool.get("parameters") or {"type": "object", "properties": {}},
-                handler=_make_handler,
-                is_read_only=bool(tool.get("is_read_only", True)),
-            )
 
     async def sync_all(self, tool_registry: Any) -> Dict[str, Any]:
         policy = self.load()

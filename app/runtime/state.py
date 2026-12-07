@@ -14,8 +14,6 @@ class AgentState(BaseModel):
     archive_ref: Optional[Dict[str, Any]] = None
     #: WO-R34 WP-05: context report (per-component tokens, archive/summary state, stage latencies)
     context_report: Optional[Dict[str, Any]] = None
-    #: WO-R34 D3: content-first document mode for this run (candidate state, never client input)
-    content_first: Optional[Dict[str, Any]] = None
     service_id: Optional[str] = None
     owner_id: str = "default_user"
     tenant_id: str = "default_tenant"
@@ -92,7 +90,6 @@ class AgentState(BaseModel):
     @property
     def verification_partial_reasons(self) -> Dict[str, str]:
         """Expose outstanding verification failures from the canonical write paths."""
-        verification = ((self.content_first or {}).get("result") or {}).get("verification") or {}
         failures = set()
         for trace in self.traces:
             args = trace.arguments
@@ -102,7 +99,7 @@ class AgentState(BaseModel):
                 failures.add(key)
             elif trace.status == "completed":
                 failures.discard(key)
-        if failures or verification.get("verdict") in {"UNVERIFIED", "NO_GO"}:
+        if failures:
             return {"artifact_verification_required": "a candidate could not pass verification and was not saved"}
         return {}
 

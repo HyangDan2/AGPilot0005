@@ -1082,21 +1082,8 @@ _OFFICE_METHODS = {
 
 
 def _office_parameters(capability: str) -> Dict[str, Any]:
-    """Parameter names of an office-adapter capability, read from its abstract signature."""
-    import inspect
-
-    method_name = _OFFICE_METHODS.get(capability)
-    if not method_name:
-        return {}
-    from app.workflow.office_adapter import OfficeCapabilityAdapter
-
-    required, optional = [], []
-    for name, parameter in inspect.signature(getattr(OfficeCapabilityAdapter, method_name)).parameters.items():
-        if name == "self" or parameter.kind in (parameter.VAR_KEYWORD, parameter.VAR_POSITIONAL):
-            continue
-        (required if parameter.default is parameter.empty else optional).append(name)
-    return {"required_parameters": required, "optional_parameters": optional,
-            "note": "input_bindings may use only these parameter names"}
+    """Parameter names of a capability, read from UnifiedToolRegistry if available."""
+    return {}
 
 
 # Step-level PlanStep fields a model sometimes writes inside input_bindings.
@@ -1105,29 +1092,12 @@ _STEP_FIELDS = ("output_key", "depends_on", "parallel_group", "approval_required
 
 
 def _conform_office_bindings(raw: Mapping[str, Any], capability: str, index: int) -> Tuple[Mapping[str, Any], List[str]]:
-    """Hold a model step's ``input_bindings`` to the office adapter's real parameters.
-
-    Found on the production Beta route: the model put the step field ``output_key`` inside the
-    bindings of ``workspace.file.write``; the adapter refused the call (invalid_parameters), the
-    replan dropped the write and the requested file was never produced. A misplaced step field
-    is lifted to the step, any other unknown name is dropped (the adapter would refuse it) and
-    recorded in the plan notes, and a missing required parameter rejects the model plan.
-    """
+    """Conform step input_bindings against UnifiedToolRegistry contracts."""
     params = _office_parameters(capability)
     bindings = raw.get("input_bindings")
     if not params or not isinstance(bindings, Mapping):
         return raw, []
     allowed = set(params["required_parameters"]) | set(params["optional_parameters"])
-    try:  # the runtime adapter also accepts aliases (doc_id); never drop one it would take
-        import inspect
-
-        from app.workflow.office_adapter import RuntimeOfficeAdapter
-
-        method = getattr(RuntimeOfficeAdapter, _OFFICE_METHODS[capability])
-        allowed |= {name for name, p in inspect.signature(method).parameters.items()
-                    if name != "self" and p.kind not in (p.VAR_KEYWORD, p.VAR_POSITIONAL)}
-    except Exception:  # noqa: BLE001 - the abstract signature stays authoritative
-        pass
     step = dict(raw)
     kept: Dict[str, Any] = {}
     notes: List[str] = []

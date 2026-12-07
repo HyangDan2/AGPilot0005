@@ -10,7 +10,6 @@ from app.runtime.public_grounding import public_outline_calls, public_section_ca
 from app.schemas.gateway import GatewayMessage, ToolCall, ToolDefinition, ToolFunctionDefinition
 from app.tools.dispatcher import dispatcher
 from app.schemas.agent import ToolExecutionTrace
-from app.tools.registry import registry
 from app.adapters.document import document_owner_id, tool_token_budget
 from app.core.auth import current_run_workspace_binding
 from app.core.session_attachments import is_session_attachment
@@ -21,8 +20,6 @@ from app.knowledge.references import EvidenceTracker, SynthesisBudget, enrichmen
 def _budget_focus(state: AgentState) -> Optional[BudgetFocus]:
     if os.environ.get("AGCORE_ADAPTIVE_CONTEXT_BUDGET_ENABLED", "").lower() not in ("1", "true", "yes"):
         return None
-    if state.content_first:
-        return "artifact"
     if state.context_refs or (state.references and state.references.has_requested):
         return "grounded"
     if state.pending_tool_calls or state.tool_call_count:
@@ -172,7 +169,7 @@ async def model_node(
     selected = evidence_strategy_override
     dedup_config = os.environ.get("AGCORE_CONTEXT_DEDUP_ENABLED")
     dedup = str(dedup_config).lower() in {"1", "true", "yes"}
-    protected = bool(state.content_first or public_grounding or (state.evidence and state.evidence.incomplete))
+    protected = bool(public_grounding or (state.evidence and state.evidence.incomplete))
     if not protected and selected is None and adaptive_evidence_policy_enabled() and policy_evidence_features(state)["verification_required"]:
         selected = EvidenceStrategy.SELECTIVE_VERIFICATION
     packet = None if protected else packet_for(state.messages, state.request_message, inspect_only=selected is not None or dedup)

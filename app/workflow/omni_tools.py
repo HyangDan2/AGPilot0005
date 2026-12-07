@@ -1,7 +1,7 @@
 """FIX-05 unified Omni tool runtime.
 
 The ordinary agent path (``/agent/runs`` → ``AgentRunner`` → ``langgraph_r1``) used only the
-legacy ``app.tools.registry`` catalogue: an MCP server registered in the workflow stack was
+single ``UnifiedToolRegistry`` catalogue: all native, AGTools HTTP, and MCP tools share one boundary.
 invisible to a chat, rules were prose in a system prompt, and pre/post-tool hooks fired only
 inside a workflow.  :class:`OmniToolRuntime` makes the same stack executable on that path:
 
@@ -32,7 +32,6 @@ from app.tools.dispatcher import _validate_args_against_schema
 from app.workflow.authorization import RuleEnforcer, RuleViolation
 from app.workflow.hooks import HookEvent, HookValidationError
 from app.workflow.ledger import ExecutionLedger, SIDE_EFFECT_STEPS
-from app.workflow.office_adapter import AdapterCallScope, OfficeAdapterError, OfficeResult
 from app.workflow.registry import UnifiedToolRegistry, UnifiedToolSpec
 from app.workflow.safety import ApprovalBinding, ApprovalError, ScopeViolation, approval_args_hash
 
@@ -208,14 +207,11 @@ class OmniToolRuntime:
         context: Any = None,
         service_id: Optional[str] = None,
         workspace_id: Optional[str] = None,
-        legacy_names: Iterable[str] = (),
         tool_policy: Any = None,
         max_tool_calls: Optional[int] = None,
         approvals: Any = None,
         approval_grants: Optional[Mapping[str, Any]] = None,
         execution_id: str = "",
-        # A-06 unified authority options (absorbed from former AutonomousToolBridge)
-        office: Any = None,
         allowed_capabilities: Optional[Sequence[str]] = None,
         execution_ledger: Optional[ExecutionLedger] = None,
         approval_required_tools: Sequence[str] = (),
@@ -233,7 +229,6 @@ class OmniToolRuntime:
         self.context = context
         self.service_id = service_id
         self.workspace_id = workspace_id
-        self.legacy_names = {str(name) for name in legacy_names}
         self.tool_policy = tool_policy
         self.tool_calls = 0
         self.max_tool_calls = max_tool_calls if max_tool_calls is not None else rules_max(rules)
@@ -244,7 +239,6 @@ class OmniToolRuntime:
         self.execution_id = str(execution_id or "")
         self.approved_calls: Dict[str, str] = {}
         self.executed: List[str] = []
-        self.office = office
         self.allowed_capabilities: Optional[Tuple[str, ...]] = (
             tuple(dict.fromkeys(allowed_capabilities)) if allowed_capabilities is not None else None
         )
@@ -377,8 +371,6 @@ class OmniToolRuntime:
         for spec in self.registry.list_specs():
             if allow_set is not None and spec.qualified_name not in allow_set:
                 continue
-            if spec.qualified_name in self.legacy_names:
-                continue  # already exposed natively by the legacy catalogue
             if spec.requires_workspace_context and not scope_vals.get("workspace_id"):
                 self.denied[spec.qualified_name] = "workspace_context_required"
                 continue
@@ -838,13 +830,7 @@ class OmniToolRuntime:
 
         try:
             self.dispatched_calls.append({"capability": name, "arguments": dict(args)})
-            if self.office is not None and name in getattr(self.office, "capabilities", ()):
-                call_scope = AdapterCallScope.from_context(self.context)
-                res = await self.office.invoke(name, dict(args), call_scope=call_scope)
-                if isinstance(res, OfficeResult) and not res.ok:
-                    raise OfficeAdapterError("capability_failed", str(res.data)[:200])
-                value = res.data if isinstance(res, OfficeResult) else res
-            elif spec.source == "mcp":
+            if spec.source == "mcp":
                 value = await self._call_mcp(spec, args)
             else:
                 value = await self._call_registry(spec, args)
@@ -866,14 +852,6 @@ class OmniToolRuntime:
                 raise OmniToolError(err_code, err_msg, context={"raw_result": dict(value)}, retryable=False)
             # STEP 2-C: Declarative provider-generated binary artifact persistence inside OmniToolRuntime
             value = await self._persist_declared_artifact(spec, args, value)
-        except OfficeAdapterError as exc:
-            retryable = (
-                side_effect in ("none", "read")
-                and exc.code in ("transient_backend", "timeout", "rate_limited", "temporarily_unavailable")
-            )
-            if side_effect in SIDE_EFFECT_STEPS:
-                self.execution_ledger.fail(run_key, step_key, f"{exc.code}: {exc}", idempotency_key=idem_key, scope_key=scope_key)
-            raise OmniToolError(exc.code or "office_error", str(exc), retryable=retryable) from exc
         except (HookValidationError, RuleViolation, OmniToolError):
             if side_effect in SIDE_EFFECT_STEPS:
                 self.execution_ledger.fail(run_key, step_key, "policy_error", idempotency_key=idem_key, scope_key=scope_key)

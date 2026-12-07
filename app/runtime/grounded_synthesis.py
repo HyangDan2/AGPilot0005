@@ -170,7 +170,7 @@ def policy_evidence_features(state) -> dict:
     outcome = result_class(last.error_code, result) if last else None
     return {"references_requested": bool(state.context_refs or (state.references and state.references.has_requested)),
             "evidence_incomplete": bool(state.evidence and state.evidence.incomplete),
-            "protected_workflow": bool(state.content_first),
+            "protected_workflow": False,
             "verification_required": bool(_VERIFY.search(request)),
             "recoverable_failure": outcome in {"retryable_error", "invalid_argument"},
             "last_tool_outcome": outcome,

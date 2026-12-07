@@ -23,7 +23,6 @@ from app.runtime.delivery_gate import verify_actual_delivery
 from app.runtime.state import AgentState
 from app.schemas.gateway import GatewayMessage
 from app.tools.dynamic_discovery import DynamicCapabilityDiscovery
-from app.tools.registry import ToolRegistry
 from app.workflow.omni_tools import OmniToolError, OmniToolRuntime, extract_written_artifact
 from app.workflow.registry import UnifiedToolRegistry, UnifiedToolSpec
 from app.workflow.safety import ApprovalAuthority, ExecutionContext, approval_args_hash
@@ -95,7 +94,7 @@ async def test_gap01_agtools_scope_headers_and_workspace_office_bridge(
 
     monkeypatch.setattr(httpx.AsyncClient, "request", _fake_request)
 
-    reg = UnifiedToolRegistry(bridge_legacy=False)
+    reg = UnifiedToolRegistry()
     disc = DynamicCapabilityDiscovery(reg, agtools_base_url="http://127.0.0.1:2150", service_token="svc-tok")
 
     async def _fake_get(self: httpx.AsyncClient, url: str, **kwargs: Any) -> httpx.Response:
@@ -208,13 +207,8 @@ async def test_gap02_nested_workspace_create_file_normalized_into_written_artifa
     scope = _scope(owner="step2-gap02", tenant="step2-gap02")
     ws = ws_rt.manager.create_workspace(scope, name="step2-gap02")
 
-    legacy_reg = ToolRegistry()
-    legacy_reg._tools.clear()
-    legacy_reg._handlers.clear()
-    install_workspace_tools(legacy_reg)
-
-    unified = UnifiedToolRegistry(bridge_legacy=False)
-    unified.bridge_legacy(legacy_registry=legacy_reg)
+    unified = UnifiedToolRegistry()
+    install_workspace_tools(unified)
 
     spec = unified.get("builtin.workspace_create_file")
     assert spec is not None
@@ -284,13 +278,8 @@ async def test_gap03_workspace_delete_file_pauses_for_approval_and_resumes_clean
     ws = ws_rt.manager.create_workspace(scope, name="step2-gap03")
     ws_rt.manager.upload_file(ws.workspace_id, scope, "obsolete.txt", [b"delete me"], overwrite=True)
 
-    legacy_reg = ToolRegistry()
-    legacy_reg._tools.clear()
-    legacy_reg._handlers.clear()
-    install_workspace_tools(legacy_reg)
-
-    unified = UnifiedToolRegistry(bridge_legacy=False)
-    unified.bridge_legacy(legacy_registry=legacy_reg)
+    unified = UnifiedToolRegistry()
+    install_workspace_tools(unified)
 
     spec = unified.get("builtin.workspace_delete_file")
     assert spec is not None
@@ -422,7 +411,7 @@ async def test_step2c_existing_file_overwrite_pauses_for_approval_and_resumes() 
     ws = ws_rt.manager.create_workspace(scope, name="step2c-overwrite")
     ws_rt.manager.upload_file(ws.workspace_id, scope, "report.md", [b"v1"], overwrite=True)
 
-    unified = UnifiedToolRegistry(bridge_legacy=False)
+    unified = UnifiedToolRegistry()
     install_workspace_tools(unified)
 
     auth = ApprovalAuthority(secret=b"step2c-overwrite-secret-32bytes!")

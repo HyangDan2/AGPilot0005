@@ -162,23 +162,23 @@ async def _dynamic(scope: ExecutionScope, workspace_id: Optional[str]) -> Dict[s
     except Exception:  # noqa: BLE001
         pass
     try:
-        from app.api.workflow import peek_workflow_service
+        from app.workflow.omni import get_omni_bridge
 
-        service = peek_workflow_service()
-        if service is not None and service.runtime.skills is not None:
-            engine = service.runtime.skills
+        bridge = get_omni_bridge()
+        if bridge.skills is not None:
+            engine = bridge.skills
             if workspace_id:
                 from app.library.scoped import get_scoped_catalog
 
                 engine = get_scoped_catalog().engine_for(engine, workspace_id, scope)
             out["skills"] = [{"name": s.name, "description": s.description, "scope": s.scope, "version": s.version}
                              for s in engine.discover_skills()]
-            if service.runtime.mcp is not None:
+            if bridge.mcp is not None:
                 from app.workflow.safety import ExecutionContext
 
                 context = ExecutionContext(tenant_id=str(scope.tenant_id or ""), owner_id=str(scope.owner_id or ""),
                                            service_id=str(scope.service_id) if scope.service_id else None)
-                out["mcp"] = [{"server_id": name} for name in sorted(service.runtime.mcp.servers(context))]
+                out["mcp"] = [{"server_id": name} for name in sorted(bridge.mcp.servers(context))]
     except Exception:  # noqa: BLE001
         pass
     return out

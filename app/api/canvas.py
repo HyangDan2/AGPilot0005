@@ -227,11 +227,6 @@ async def artifact_types(request: Request) -> Dict[str, Any]:
         raise _http(exc) from exc
 
 
-@router.get("/tools/manifest")
-async def canvas_tool_manifest() -> Dict[str, Any]:
-    return tools_manifest()
-
-
 # --------------------------------------------------------------------------- artifacts
 
 
@@ -664,30 +659,6 @@ async def reject_edit_proposal(
     scope = _scope(request)
     try:
         return _service(request).proposals.reject(scope, proposal_id, reason=(body.reason if body else None))
-    except CanvasError as exc:
-        raise _http(exc) from exc
-
-
-# --------------------------------------------------------------------------- generation (dev contract)
-
-
-@router.post("/generations")
-async def generate_artifact(
-    body: GenerationRequest,
-    request: Request,
-    stream: bool = Query(default=False),
-):
-    scope = _scope(request)
-    service = _service(request)
-    try:
-        service.generation.ensure_dev_preview()
-        if stream:
-            return StreamingResponse(
-                service.generation.stream(scope, body),
-                media_type="text/event-stream",
-                headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no", "Vary": "Accept"},
-            )
-        return service.generation.generate(scope, body)
     except CanvasError as exc:
         raise _http(exc) from exc
 

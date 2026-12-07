@@ -385,7 +385,7 @@ class WorkspaceToolPolicy:
     capabilities are refused instead of being executed on an opaque id.
 
     Adapter-delegated capabilities (the R2.1 boundary, e.g. ``workspace.rag.search`` and
-    ``workspace.file.write`` served by ``RuntimeOfficeAdapter``) are gated the same way in
+    ``workspace.file.write``) are gated the same way in
     **both directions** since FIX-03: attribution always, the Workspace/Canvas feature flag
     for every call (read-only included), and a liveness check of the binding through the
     configured verifier.  A deployment with Workspace switched off can no longer read from

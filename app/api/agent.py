@@ -10,14 +10,11 @@ from app.core.auth import (
     current_execution_scope,
     current_run_conversation_id,
     require_authenticated_caller,
-    scoped_analysis_owner,
 )
 from app.runtime.event_bus import EventReplayExpiredError
 from app.core.session_attachments import ATTACHMENT_RUN_PREFIX, attachments_enabled, is_session_attachment
 from app.runtime.runner import runner, DocumentReferenceError, SOURCE_RUN_PREFIX
 from app.schemas.agent import AgentRunRequest, AgentRunResponse
-from app.tools.registry import registry
-from app.runtime.tasks.bootstrap import services
 from app.tracing.store import get_trajectory_logger
 import hashlib
 import json
@@ -149,7 +146,6 @@ async def create_agent_run(req: AgentRunRequest, request: Request):
         req = req.model_copy(update={
             "context_refs": list(dict.fromkeys([*req.context_refs, *explicit_attachments])),
         })
-    mode = req.execution_mode
     workspace_active = bool((req.workspace_id or "").strip())
     managed_attachments = [ref for ref in req.context_refs if is_session_attachment(ref)]
     if managed_attachments:
@@ -160,9 +156,7 @@ async def create_agent_run(req: AgentRunRequest, request: Request):
         if req.session_id is not None and req.session_id != req.conversation_id:
             raise HTTPException(409, "attachment_conversation_conflict")
         req = req.model_copy(update={"session_id": req.conversation_id})
-    if mode == "workspace" and not workspace_active:
-        raise HTTPException(422, "workspace_id_required")
-    # WO-R36-PRE STEP 2-A: Single Entry -> AgentRunner + Autonomous Harness (zero workflow/document routing).
+    # WO-R36-PRE-FINAL: Single Entry -> AgentRunner + Autonomous Harness (zero execution_mode authority split).
     if workspace_active:
         # Keep the Workspace executor and admit only conversation-scoped attachments and the
         # Workspace files the client selected for this turn (WO-R21-ADD-01).
@@ -632,17 +626,19 @@ async def get_run_trajectory(run_id: str, request: Request):
 
 @router.get("/agents")
 async def list_agents():
-    """Lists registered agents and their allowed tools."""
-    tools = registry.list_tools()
+    """Lists registered agents and their allowed tools from the single UnifiedToolRegistry."""
+    from app.workflow.omni import get_omni_bridge
+
+    bridge = get_omni_bridge()
+    specs = bridge.registry.list_specs() if bridge.registry is not None else []
     return {
         "agents": [
             {
                 "id": "general-agent",
                 "name": "General Assistant Agent",
                 "description": "다양한 도구를 활용할 수 있는 범용 에이전트",
-                "allowed_tools": [t.name for t in tools],
-                # FIX-04: the R3 workflow graph is exposed as a capability of this agent.
-                "capabilities": ["workflow.run"],
+                "allowed_tools": [s.qualified_name for s in specs],
+                "capabilities": ["agent.run"],
             }
         ]
     }

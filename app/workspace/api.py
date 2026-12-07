@@ -1,6 +1,6 @@
 """REST API for the R2-W workspace engine (contract §3).
 
-Mounted by the independent preview app (`app.workspace.preview_app`) today; the R1.3 runtime is
+Mounted under /api/v1/workspaces on the main AGCore FastAPI app;
 untouched. Every endpoint derives tenant/owner/service from the verified ExecutionScope.
 """
 from __future__ import annotations
@@ -705,55 +705,6 @@ def chat_context(
         runtime.manager, runtime.retriever, workspace_id, scope, selection=selection, settings=runtime.settings
     )
     return context.model_dump(mode="json")
-
-
-@router.post("/{workspace_id}/agent/turn")
-@guarded
-async def agent_turn(
-    workspace_id: str,
-    body: Dict[str, Any],
-    scope: ExecutionScope = Depends(get_scope),
-    runtime: WorkspaceRuntime = Depends(get_workspace_runtime),
-) -> Dict[str, Any]:
-    """WO-R36-PRE STEP 2-D: Delegates workspace agent turn to the single common AgentRunner."""
-    from app.runtime.runner import runner
-    from app.schemas.agent import AgentRunRequest
-    from app.workspace.chat import WorkspaceChatSelection, build_workspace_chat_context
-
-    message = str(body.get("message") or "").strip()
-    if not message:
-        raise HTTPException(status_code=422, detail={"code": "invalid_request", "message": "message required"})
-    selection = WorkspaceChatSelection(
-        workspace_id=workspace_id,
-        context_budget_tokens=body.get("context_budget_tokens"),
-        granted_capabilities=body.get("capability"),
-    )
-    scope_context = build_workspace_chat_context(
-        runtime.manager, runtime.retriever, workspace_id, scope, selection=selection, settings=runtime.settings
-    )
-    agent_req = AgentRunRequest(
-        message=message,
-        workspace_id=workspace_id,
-        bind_workspace=True,
-        conversation_id=body.get("conversation_id"),
-        approvals=list(body.get("approvals") or ()),
-        stream=False,
-    )
-    session = await runner.create_run(
-        agent_req,
-        service_id=scope.service_id,
-        caller_scope=scope,
-    )
-    await runner.start_run(session)
-    if session.task is not None:
-        await session.task
-    return {
-        "run_id": session.state.run_id,
-        "status": session.state.status,
-        "answer": session.state.final_answer or "",
-        "traces": [t.model_dump(mode="json") for t in session.state.traces],
-        "workspace_context": scope_context.model_dump(mode="json"),
-    }
 
 
 # WO-PRERELEASE-01 WP-09: structured preview and PDF export of a workspace file.

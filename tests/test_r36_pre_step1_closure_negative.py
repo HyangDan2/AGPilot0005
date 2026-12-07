@@ -25,10 +25,9 @@ from app.runtime.state import AgentState
 from app.schemas.agent import AgentRunRequest
 from app.schemas.gateway import GatewayMessage, ModelReply, ToolCall
 from app.tools.dispatcher import ToolDispatcher
-from app.tools.registry import EvidenceContract, ToolRegistry
 from app.workflow.ledger import ExecutionLedger
 from app.workflow.omni_tools import OmniToolError, OmniToolRuntime
-from app.workflow.registry import UnifiedToolRegistry, UnifiedToolSpec
+from app.workflow.registry import EvidenceContract, UnifiedToolRegistry, UnifiedToolSpec
 from app.workflow.safety import ApprovalAuthority, ExecutionContext, approval_args_hash
 
 
@@ -81,7 +80,7 @@ async def test_neg_01_approval_integrity_blocks_unapproved_and_invalid_tokens():
         observed_native_approvals.append(current_run_approvals.get() or frozenset())
         return {"deleted": True, "path": path}
 
-    reg = UnifiedToolRegistry(bridge_legacy=False)
+    reg = UnifiedToolRegistry()
     reg.register(
         UnifiedToolSpec(
             name="workspace_delete_file",
@@ -194,7 +193,7 @@ async def test_neg_01_approval_integrity_blocks_unapproved_and_invalid_tokens():
 )
 async def test_neg_02_result_integrity_failed_payloads_never_succeed(payload: Dict[str, Any], expected_code: str):
     ledger = ExecutionLedger()
-    reg = UnifiedToolRegistry(bridge_legacy=False)
+    reg = UnifiedToolRegistry()
     reg.register(
         UnifiedToolSpec(
             name="file.write",
@@ -309,31 +308,38 @@ async def test_neg_04_scope_binding_and_native_contracts_enforced():
         called_args.append({"workspace_id": workspace_id, "conversation_id": conversation_id, "query": query})
         return {"ok": True}
 
-    legacy_reg = ToolRegistry()
-    legacy_reg._tools.clear()
-    legacy_reg._handlers.clear()
-    legacy_reg.register(
-        name="workspace_scoped_read",
-        description="Scoped workspace read",
-        parameters={
-            "type": "object",
-            "properties": {
-                "workspace_id": {"type": "string"},
-                "conversation_id": {"type": "string"},
-                "query": {"type": "string"},
+    unified = UnifiedToolRegistry()
+    unified.register(
+        UnifiedToolSpec(
+            name="workspace_scoped_read",
+            namespace="builtin",
+            version="1.0.0",
+            description="Scoped workspace read",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "workspace_id": {"type": "string"},
+                    "conversation_id": {"type": "string"},
+                    "query": {"type": "string"},
+                },
+                "required": ["workspace_id", "conversation_id", "query"],
             },
-            "required": ["workspace_id", "conversation_id", "query"],
-        },
+            output_schema={"type": "object"},
+            capability="workspace_scoped_read",
+            permission="read",
+            side_effect="read",
+            timeout_seconds=30.0,
+            error_contract={"type": "object", "error_codes": ["tool_error"]},
+            approval_required=False,
+            source="builtin",
+            allowed_services=("allowed-svc",),
+            requires_workspace_context=True,
+            context_inputs=("workspace_id", "conversation_id"),
+            evidence=EvidenceContract(kind="workspace_file", id_field="file_id", text_fields=("content",)).model_dump(),
+        ),
         handler=_ws_tool,
-        allowed_services=["allowed-svc"],
-        is_read_only=True,
-        requires_workspace_context=True,
-        context_inputs=("workspace_id", "conversation_id"),
-        evidence=EvidenceContract(kind="workspace_file", id_field="file_id", text_fields=("content",)),
+        supersede=True,
     )
-
-    unified = UnifiedToolRegistry(bridge_legacy=False)
-    unified.bridge_legacy(legacy_registry=legacy_reg)
     spec = unified.get("builtin.workspace_scoped_read")
     assert spec is not None
     assert spec.allowed_services == ("allowed-svc",)

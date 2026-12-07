@@ -29,27 +29,7 @@ __all__ = [
     "ToolAuthorizationPolicy",
     "RuleEnforcer",
     "RuleViolation",
-    "STEP_PERMISSION_HINTS",
-    "STEP_SIDE_EFFECT_HINTS",
 ]
-
-#: Permission floor a capability implies when no registry spec exists (adapter-delegated
-#: capabilities, mainly).  The registry spec always wins when one is registered.
-STEP_PERMISSION_HINTS: Tuple[Tuple[str, str], ...] = (
-    ("workspace.rag.search", "read"),
-    ("office.xlsx.analyze", "read"),
-    ("office.docx.compare", "read"),
-    ("office.pptx.generate", "write"),
-    ("workspace.file.write", "write"),
-)
-
-STEP_SIDE_EFFECT_HINTS: Tuple[Tuple[str, str], ...] = (
-    ("workspace.rag.search", "read"),
-    ("office.xlsx.analyze", "read"),
-    ("office.docx.compare", "read"),
-    ("office.pptx.generate", "write"),
-    ("workspace.file.write", "write"),
-)
 
 _PERMISSION_RANK = {"read": 0, "write": 1, "admin": 2}
 
@@ -152,18 +132,13 @@ class ToolAuthorizationPolicy:
         if capability not in granted:
             raise AuthorizationError("capability_not_granted", capability)
         spec = self._resolve_spec(step)
-        if spec is not None:
-            permission = str(getattr(spec, "permission", "read") or "read")
-            side_effect = str(getattr(spec, "side_effect", "read") or "read")
-            approval = bool(getattr(spec, "approval_required", False))
-            source = str(getattr(spec, "source", "registry") or "registry")
-            tool_name = str(getattr(spec, "qualified_name", capability))
-        else:
-            permission = self._hint(STEP_PERMISSION_HINTS, capability, "write")
-            side_effect = self._hint(STEP_SIDE_EFFECT_HINTS, capability, "external" if capability.startswith("mcp.") else "write")
-            approval = False
-            source = "capability"
-            tool_name = capability
+        if spec is None:
+            raise AuthorizationError("unknown_capability", capability)
+        permission = str(getattr(spec, "permission", "read") or "read")
+        side_effect = str(getattr(spec, "side_effect", "read") or "read")
+        approval = bool(getattr(spec, "approval_required", False))
+        source = str(getattr(spec, "source", "registry") or "registry")
+        tool_name = str(getattr(spec, "qualified_name", capability))
         # A destructive tool always needs the human gate, whatever the plan says.
         if side_effect == "destructive":
             approval = True

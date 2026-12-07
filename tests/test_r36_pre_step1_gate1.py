@@ -27,7 +27,6 @@ from app.runtime.state import AgentState
 from app.schemas.agent import AgentRunRequest
 from app.schemas.gateway import GatewayMessage, ModelReply, ToolCall
 from app.tools.dispatcher import ToolDispatcher
-from app.workflow import build_workflow_stack
 from app.workflow.omni import get_omni_bridge
 from app.workflow.omni_tools import OmniToolRuntime
 from app.workflow.registry import UnifiedToolRegistry
@@ -82,10 +81,10 @@ class _CapturingClient:
         )
 
 
-def test_fix03_legacy_workflow_and_analysis_endpoints_return_410():
+def test_fix03_legacy_workflow_and_analysis_endpoints_deleted():
     client = TestClient(app)
 
-    # 1. Legacy workflow execution endpoints -> 410 Gone
+    # 1. Legacy workflow execution endpoints -> physically deleted (404 Not Found)
     for path, body in (
         ("/api/v1/agent/workflows/plan", {"query": "hello"}),
         ("/api/v1/agent/workflows/runs", {"query": "hello"}),
@@ -93,36 +92,37 @@ def test_fix03_legacy_workflow_and_analysis_endpoints_return_410():
         ("/api/v1/agent/workflows/runs/wf_demo/recovery", {"action": "abandon"}),
     ):
         resp = client.post(path, json=body, headers=AUTH_HEADERS)
-        assert resp.status_code == 410, f"{path} returned {resp.status_code}: {resp.text}"
-        assert "legacy_workflow_execution_disabled" in resp.text
+        assert resp.status_code == 404, f"{path} returned {resp.status_code}: {resp.text}"
 
-    # 2. Legacy Workflow Library direct execution -> 410 Gone
+    # 2. Legacy Workflow Library direct execution -> physically deleted (404 Not Found)
     resp_lib = client.post("/api/v1/workflow-library/demo-wf/runs", json={}, headers=AUTH_HEADERS)
-    assert resp_lib.status_code == 410, f"workflow-library/runs returned {resp_lib.status_code}: {resp_lib.text}"
-    assert "legacy_workflow_library_execution_disabled" in resp_lib.text
+    assert resp_lib.status_code == 404, f"workflow-library/runs returned {resp_lib.status_code}: {resp_lib.text}"
 
-    # 3. Legacy Document Analysis creation & resume -> 410 Gone
+    # 3. Legacy Document Analysis creation & resume -> physically deleted (404 Not Found)
     resp_da = client.post(
         "/api/v1/agent/analyses",
         json={"message": "summarize doc", "context_refs": ["doc_1"]},
         headers=AUTH_HEADERS,
     )
-    assert resp_da.status_code == 410, f"analyses POST returned {resp_da.status_code}: {resp_da.text}"
-    assert "legacy_document_analysis_disabled" in resp_da.text
+    assert resp_da.status_code == 404, f"analyses POST returned {resp_da.status_code}: {resp_da.text}"
 
     resp_da_res = client.post("/api/v1/agent/analyses/job_1/resume", headers=AUTH_HEADERS)
-    assert resp_da_res.status_code == 410, f"analyses resume returned {resp_da_res.status_code}: {resp_da_res.text}"
-    assert "legacy_document_analysis_disabled" in resp_da_res.text
+    assert resp_da_res.status_code == 404, f"analyses resume returned {resp_da_res.status_code}: {resp_da_res.text}"
 
-    # 4. Read-only / admin routes remain preserved
+    # 4. Workspace agent turn & Canvas generations -> physically deleted (404 Not Found)
+    assert client.post("/api/v1/workspaces/ws_demo/agent/turn", json={"message": "hi"}, headers=AUTH_HEADERS).status_code == 404
+    assert client.post("/api/v1/canvas/generations", json={}, headers=AUTH_HEADERS).status_code == 404
+    assert client.get("/api/v1/canvas/tools/manifest", headers=AUTH_HEADERS).status_code == 404
+
+    # 5. Read-only / admin routes remain preserved
     assert client.get("/api/v1/agent/workflows/tools", headers=AUTH_HEADERS).status_code == 200
     assert client.get("/api/v1/agent/workflows/skills", headers=AUTH_HEADERS).status_code == 200
     assert client.get("/api/v1/agent/workflows/mcp/servers", headers=AUTH_HEADERS).status_code == 200
 
 
-def test_fix02_strict_capability_ownership_in_workflow_stack():
-    stack = build_workflow_stack()
-    specs = stack.registry.list_specs()
+def test_fix02_strict_capability_ownership_in_sole_registry():
+    bridge = get_omni_bridge()
+    specs = bridge.registry.list_specs()
     names = {s.qualified_name for s in specs}
 
     # AGCore-owned native capabilities are present as builtin
@@ -155,10 +155,10 @@ async def test_fix04_dispatcher_blocks_legacy_direct_execution():
     assert res_none.trace.error_code == "legacy_execution_disabled"
 
     # Case 2: shared OmniToolRuntime that does NOT expose math.calculate -> refused, never falls back to legacy
-    empty_runtime = OmniToolRuntime(registry=UnifiedToolRegistry(bridge_legacy=False), exclusive_definitions=True)
+    empty_runtime = OmniToolRuntime(registry=UnifiedToolRegistry(), exclusive_definitions=True)
     res_unexposed = await dispatcher.execute_tool_call(call, shared=empty_runtime)
     assert res_unexposed.is_error is True
-    assert res_unexposed.trace.error_code == "legacy_execution_disabled"
+    assert res_unexposed.trace.error_code == "tool_not_found"
 
 
 @pytest.mark.asyncio
@@ -182,11 +182,10 @@ async def test_fix04_product_and_runner_unified_autonomous_harness_init():
     assert session.state.context_report.get("harness") == "autonomous"
     assert session.state.context_report.get("exclusive_definitions") is True
 
-    # 2. OmniToolRuntime attached with exclusive_definitions=True, legacy_names=set(), approval authority & policy preserved
+    # 2. OmniToolRuntime attached with exclusive_definitions=True, approval authority & policy preserved
     shared_rt = session.state.shared_runtime
     assert shared_rt is not None
     assert shared_rt.exclusive_definitions is True
-    assert shared_rt.legacy_names == set()
     assert shared_rt.approvals is not None
     assert shared_rt.tool_policy is not None
 
@@ -202,7 +201,7 @@ async def test_fix04_product_and_runner_unified_autonomous_harness_init():
 @pytest.mark.asyncio
 async def test_fix03_graph_no_forced_document_tool_calls():
     fake_client = _CapturingClient("Autonomous decision.")
-    empty_rt = OmniToolRuntime(registry=UnifiedToolRegistry(bridge_legacy=False), exclusive_definitions=True)
+    empty_rt = OmniToolRuntime(registry=UnifiedToolRegistry(), exclusive_definitions=True)
     state = AgentState(
         run_id="run-no-force",
         service_id="hd2ai-public",

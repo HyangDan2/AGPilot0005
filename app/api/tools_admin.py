@@ -5,7 +5,7 @@ from pydantic import BaseModel, Field, StrictBool
 
 from app.core.auth import require_admin_caller
 from app.tools.policy import VALID_ID, tool_policy, validate_provider_url
-from app.tools.registry import registry
+from app.workflow.omni import get_omni_bridge
 
 router = APIRouter(prefix="/config/tools", tags=["Tools Policy"], dependencies=[Depends(require_admin_caller)])
 
@@ -32,13 +32,14 @@ class ServiceBindingUpsert(BaseModel):
 
 def _snapshot():
     policy = tool_policy.load()
+    reg = get_omni_bridge().registry
     catalog = [
         {
-            "name": reg.name,
-            "description": reg.description,
-            "is_read_only": reg.is_read_only,
+            "name": spec.qualified_name,
+            "description": spec.description,
+            "is_read_only": spec.is_read_only,
         }
-        for reg in registry._tools.values()
+        for spec in (reg.list_specs() if reg is not None else [])
     ]
     bindings = policy.get("service_bindings", {})
     profile_usage = {}
@@ -61,13 +62,14 @@ async def get_tools_snapshot():
 
 @router.post("/sync")
 async def sync_all_providers(provider_id: Optional[str] = None):
+    reg = get_omni_bridge().registry
     if provider_id:
         try:
-            await tool_policy.sync_provider(provider_id, registry)
+            await tool_policy.sync_provider(provider_id, reg)
         except KeyError as exc:
             raise HTTPException(404, str(exc)) from exc
     else:
-        await tool_policy.sync_all(registry)
+        await tool_policy.sync_all(reg)
     return _snapshot()
 
 

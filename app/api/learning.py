@@ -26,19 +26,6 @@ def _err(exc: Exception) -> HTTPException:
 
 def run_record(run_id: str, scope: ExecutionScope) -> Dict[str, Any]:
     """The facts learning may use about a run: status, request, answer head, tool sequence."""
-    if run_id.startswith("wfrun_"):
-        from app.api.workflow import _service
-
-        service = _service()
-        checkpoint = service.authorize_run(run_id, scope)
-        context = service.run_context(scope, checkpoint)
-        payload = service.runtime.get(run_id, context=context)
-        status = (payload.get("checkpoint") or {}).get("status")
-        traces = [{"tool_name": step.get("capability"), "status": step.get("status"), "arguments": {}}
-                  for step in payload.get("steps") or []]
-        return {"run_id": run_id, "status": status, "traces": traces,
-                "request": str((checkpoint.metadata or {}).get("query") or (checkpoint.plan or {}).get("goal") or ""),
-                "answer": "", "workspace_id": (checkpoint.scope or {}).get("workspace_id")}
     from app.runtime.runner import runner
 
     session, error = runner.lookup_session(run_id, owner_id=scope.owner_id, service_id=scope.service_id,
@@ -53,11 +40,11 @@ def run_record(run_id: str, scope: ExecutionScope) -> Dict[str, Any]:
 
 
 def existing_skills(workspace_id: str, scope: ExecutionScope) -> List[Dict[str, Any]]:
-    from app.api.workflow import get_workflow_service
+    from app.workflow.omni import get_omni_bridge
     from app.library.scoped import get_scoped_catalog
 
-    runtime = get_workflow_service().runtime
-    engine = get_scoped_catalog().engine_for(runtime.skills, workspace_id, scope)
+    bridge = get_omni_bridge()
+    engine = get_scoped_catalog().engine_for(bridge.skills, workspace_id, scope)
     names = [{"name": item.name, "description": item.description} for item in engine.discover_skills()]
     # unregistered project folders (invalid or shadowing) still reserve their names
     for item in get_project_customizations().items(workspace_id, scope, "skills"):
@@ -67,11 +54,11 @@ def existing_skills(workspace_id: str, scope: ExecutionScope) -> List[Dict[str, 
 
 
 def refresh_registry(workspace_id: str, scope: ExecutionScope) -> Dict[str, Any]:
-    from app.api.workflow import get_workflow_service
+    from app.workflow.omni import get_omni_bridge
     from app.library.scoped import get_scoped_catalog
 
-    runtime = get_workflow_service().runtime
-    engine = get_scoped_catalog().engine_for(runtime.skills, workspace_id, scope)
+    bridge = get_omni_bridge()
+    engine = get_scoped_catalog().engine_for(bridge.skills, workspace_id, scope)
     return {"project_skills": list(getattr(engine, "project_skills", [])),
             "conflicts": list(getattr(engine, "project_conflicts", []))}
 

@@ -62,17 +62,6 @@ from app.workflow.mcp import (
     default_client_factory,
     unavailable_client_factory,
 )
-from app.workflow.office_adapter import (
-    MockOfficeAdapter,
-    OFFICE_CAPABILITIES,
-    OfficeAdapterError,
-    OfficeAdapterUnavailable,
-    OfficeCapabilityAdapter,
-    OfficeResult,
-    RuntimeOfficeAdapter,
-    assert_adapter_allowed,
-    get_office_adapter,
-)
 from app.workflow.registry import (
     DuplicateCapabilityError,
     ToolCollisionError,
@@ -161,14 +150,6 @@ from app.workflow.trajectory import (
     ToolCallRecord,
     WorkflowTrajectory,
 )
-from app.workflow.runtime import (
-    WORKFLOW_EVENT_TYPES,
-    WorkflowRunRequest,
-    WorkflowRunResult,
-    WorkflowRuntime,
-    WorkflowRuntimeError,
-    get_compiled_workflow_graph,
-)
 from app.workflow.skills import (
     BUILTIN_SKILL_NAMES,
     LoadedSkill,
@@ -216,10 +197,6 @@ __all__ = [
     # budget
     "ContextBudgetManager", "ContextSegment", "ContextKind", "BudgetPlan",
     "CompactionResult", "BudgetExceeded",
-    # office adapter
-    "OfficeCapabilityAdapter", "MockOfficeAdapter", "RuntimeOfficeAdapter",
-    "OfficeResult", "OfficeAdapterError", "OfficeAdapterUnavailable",
-    "OFFICE_CAPABILITIES", "get_office_adapter", "assert_adapter_allowed",
     # planner
     "Planner", "PlannerRequest", "PlannerDecision", "PlannerError",
     "LLMPlannerAdapter", "LLMPlannerError", "build_llm_planner",
@@ -232,87 +209,4 @@ __all__ = [
     "WorkflowTrajectory", "StepRecord", "ToolCallRecord", "SkillSelectionRecord",
     "RetryRecord", "ReplanRecord", "FailureRecord", "ArtifactRecord",
     "MCPExecutionRecord", "TokenUsage",
-    # runtime
-    "WorkflowRuntime", "WorkflowRunRequest", "WorkflowRunResult", "WorkflowRuntimeError",
-    "WORKFLOW_EVENT_TYPES", "get_compiled_workflow_graph",
-    # wiring
-    "WorkflowStack", "build_workflow_stack",
 ]
-
-
-@dataclass
-class WorkflowStack:
-    """A default, fully wired set of R3 engines (one per execution environment)."""
-
-    registry: UnifiedToolRegistry
-    skills: SkillsEngine
-    rules: RulesEngine
-    hooks: HookRegistry
-    budget: ContextBudgetManager
-    safety: dict = field(default_factory=dict)
-    mcp: Optional[MCPClientManager] = None
-    office: Optional[OfficeCapabilityAdapter] = None
-    planner: Optional[Planner] = None
-
-
-def build_workflow_stack(
-    *,
-    max_context_tokens: int = 12_000,
-    max_step_budget: int = 10,
-    max_tool_calls: int = 6,
-    workspace_root: Optional[str] = None,
-    office_adapter: Optional[OfficeCapabilityAdapter] = None,
-    approval_secret: Optional[str] = None,
-    ledger_path: Optional[str] = None,
-    ledger_backend: str = "memory",
-    gateway: Optional[object] = None,
-    enable_llm_planner: Optional[bool] = None,
-) -> WorkflowStack:
-    """Construct the engines in dependency order (no network, no FastAPI).
-
-    ``approval_secret`` defaults to a fresh random secret: approval tokens are only
-    meaningful inside the process that issued them, never across restarts.
-    ``ledger_backend="sqlite"`` gives the FIX-02 execution ledger a durable store; the
-    default in-memory ledger is for tests.  The LLM planner (FIX-05) is only attached when
-    it is explicitly enabled, so the deterministic planner remains the default.
-    """
-    import secrets
-
-    # WO-R36-PRE STEP 1 (FIX-02): Strict Capability Ownership — AGCore native registry bridges
-    # ONLY AGCore-owned capabilities (system.*, math.*, workspace*, canvas.*). AGTools-owned
-    # capabilities (document.*, office.*, web.*, docx.*) are discovered dynamically via AGTools
-    # manifests and NEVER redefined as AGCore native builtins.
-    registry = UnifiedToolRegistry()
-    registry.bridge_legacy(exclude_namespaces=("document", "office", "web", "docx"))
-    skills = SkillsEngine()
-    rules = RulesEngine(workspace_root=workspace_root)
-    hooks = HookRegistry()
-    budget = ContextBudgetManager(
-        max_context_tokens=max_context_tokens,
-        max_step_budget=max_step_budget,
-        max_tool_calls=max_tool_calls,
-    )
-    safety = {
-        "approvals": ApprovalAuthority(approval_secret or secrets.token_urlsafe(32)),
-        "injection": PromptInjectionGuard(),
-        "idempotency": IdempotencyLedger(),
-        "execution_ledger": ExecutionLedger(path=ledger_path, backend=ledger_backend),  # type: ignore[arg-type]
-        "run_guard": RunExecutionGuard(),
-    }
-    mcp = MCPClientManager(registry, injection_guard=safety["injection"])
-    llm = build_llm_planner(gateway, registry=registry, enabled=enable_llm_planner)
-    planner = Planner(
-        skills=skills, registry=registry, rules=rules, max_steps=max_step_budget,
-        max_estimated_tokens=max_context_tokens, llm=llm,
-    )
-    return WorkflowStack(
-        registry=registry,
-        skills=skills,
-        rules=rules,
-        hooks=hooks,
-        budget=budget,
-        safety=safety,
-        mcp=mcp,
-        office=office_adapter,
-        planner=planner,
-    )

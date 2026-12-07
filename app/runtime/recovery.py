@@ -22,7 +22,6 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 DENIAL_CODES = {"forbidden", "permission_denied", "access_denied", "capability_denied"}
 RETRYABLE_CODES = {"tool_timeout", "upstream_timeout", "temporarily_unavailable", "index_not_ready", "stale_reference", "transient_backend", "rate_limited"}
 _IDENTICAL_READ_RETRY = {"tool_timeout", "upstream_timeout", "temporarily_unavailable"}
-_REPLAY_SAFE_READS = {"workspace_retrieve", "workspace_read_file", "document.get_outline", "document.read_section", "document.read_chunk", "document.search"}
 _AMBIGUOUS = {"tool_timeout", "upstream_timeout", "execution_error"}
 TARGET_KEYS = ("file_id", "document_id", "doc_id", "workspace_id", "artifact_id", "path")
 
@@ -104,7 +103,7 @@ def recovery_read(trace):
     if code in _AMBIGUOUS and _workspace_write(name):
         locator = {k:args[k] for k in ('workspace_id','file_id','path') if args.get(k)}
         return ('workspace_read_file',{**locator,'mode':'auto'}) if locator.get('workspace_id') and len(locator)>1 else None
-    if code in _IDENTICAL_READ_RETRY and name in _REPLAY_SAFE_READS and os.environ.get('AGCORE_RESULT_AWARE_RECOVERY_ENABLED','').lower() in {'1','true','yes'}:
+    if code in _IDENTICAL_READ_RETRY and not _workspace_write(name) and os.environ.get('AGCORE_RESULT_AWARE_RECOVERY_ENABLED','').lower() in {'1','true','yes'}:
         return name,args
     return None
 
@@ -197,7 +196,7 @@ def screen(traces: Sequence[Any], calls: Sequence[Any], *, scope=None, identitie
         if key in failed:
             previous = failed[key]
             if (
-                (retry_enabled and name in _REPLAY_SAFE_READS and previous in _IDENTICAL_READ_RETRY)
+                (retry_enabled and not write and previous in _IDENTICAL_READ_RETRY)
                 or (not write and previous in {"transient_backend", "rate_limited"})
             ) and attempts[key] == 1:
                 attempts[key] += 1

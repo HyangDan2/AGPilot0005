@@ -6,7 +6,6 @@ from typing import Any, Dict, List, Optional, Tuple
 from app.config import settings
 from app.schemas.agent import ToolExecutionTrace
 from app.schemas.gateway import ToolCall
-from app.tools.registry import registry
 from app.tools.policy import tool_policy
 
 class DispatchResult:
@@ -159,7 +158,7 @@ def _apply_dynamic_tool_budget(
 
 class ToolDispatcher:
     def __init__(self, tool_registry=None):
-        self.registry = tool_registry or registry
+        self.registry = tool_registry
 
     async def execute_tool_call(
         self,
@@ -228,17 +227,11 @@ class ToolDispatcher:
             return DispatchResult(call_id, func_name, error_json, trace, is_error=True)
 
         if not getattr(shared, "handles", lambda _n: False)(func_name):
-            legacy_exists = self.registry.get_registration(func_name) is not None
-            err_code = "legacy_execution_disabled" if legacy_exists else "tool_not_found"
             trace.status = "failed"
-            trace.error_code = err_code
-            trace.error_message = (
-                f"Legacy tool '{func_name}' cannot bypass OmniToolRuntime."
-                if legacy_exists
-                else f"도구 '{func_name}'을(를) 찾을 수 없습니다."
-            )
+            trace.error_code = "tool_not_found"
+            trace.error_message = f"도구 '{func_name}'을(를) 찾을 수 없습니다."
             error_json = json.dumps(
-                {"error": True, "code": err_code, "message": trace.error_message},
+                {"error": True, "code": "tool_not_found", "message": trace.error_message},
                 ensure_ascii=False,
             )
             return DispatchResult(call_id, func_name, error_json, trace, is_error=True)
@@ -342,13 +335,10 @@ class ToolDispatcher:
         read_only_indices: List[int] = []
         side_effect_indices: List[int] = []
         for idx, call in enumerate(calls):
-            if shared is not None and getattr(shared, "handles", lambda _n: False)(call.function.name):
-                # A shared tool's policy (MCP server policy / approval) is not known here,
-                # so it is executed sequentially like any other side effect.
-                side_effect_indices.append(idx)
-                continue
-            reg = self.registry.get_registration(call.function.name)
-            if reg is None or reg.is_read_only:
+            spec = None
+            if shared is not None and getattr(shared, "registry", None) is not None:
+                spec = shared.registry.get(call.function.name)
+            if spec is not None and spec.is_read_only and spec.source != "mcp":
                 read_only_indices.append(idx)
             else:
                 side_effect_indices.append(idx)

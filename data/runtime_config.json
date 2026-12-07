@@ -2,7 +2,41 @@
   "max_tool_calls": 16,
   "max_agent_steps": 20,
   "run_timeout_seconds": 180.0,
-  "token_budgets": {},
+  "token_budgets": {
+    "hd2ai-beta": {
+      "gateway_contract": {
+        "context_tokens": 32768,
+        "max_output_tokens": 4096,
+        "reasoning_effort": "off",
+        "revision": 0,
+        "version": 0,
+        "provider_id": "e2e",
+        "model_label": "e2e-model"
+      },
+      "recommended": {
+        "input_budget_tokens": 26624,
+        "output_ceiling_tokens": 4096,
+        "plan_max_tokens": 2048,
+        "verify_max_tokens": 2048,
+        "write_max_tokens": 4096,
+        "compose_max_tokens": 4096,
+        "reasoning_start_tokens": 4096,
+        "batch_prompt_bytes": 26624
+      },
+      "active": {
+        "input_budget_tokens": 26624,
+        "output_ceiling_tokens": 4096,
+        "plan_max_tokens": 2048,
+        "verify_max_tokens": 2048,
+        "write_max_tokens": 4096,
+        "compose_max_tokens": 4096,
+        "reasoning_start_tokens": 4096,
+        "batch_prompt_bytes": 26624
+      },
+      "is_customized": false,
+      "synced_at": 1796636922.040114
+    }
+  },
   "compaction_policy": {
     "safety_margin_ratio": 0.05,
     "recent_pool_ratio": 0.35,

@@ -116,17 +116,24 @@ class _SharedComponentHolder:
 
     def __init__(self) -> None:
         from app.workflow.scope import ToolAccessPolicy
+        from app.workflow.registry import canvas_tools_enabled, register_native_builtins
         from app.api.verification import register_artifact_verify
-        from app.tools.dynamic_discovery import DynamicCapabilityDiscovery
 
-        self.registry = UnifiedToolRegistry(bridge_legacy=False)
-        DynamicCapabilityDiscovery(self.registry).sync_native()
+        self.registry = UnifiedToolRegistry()
+        register_native_builtins(self.registry)
         try:
             from app.workspace.tools import install_workspace_tools
 
             install_workspace_tools(self.registry)
         except Exception:  # noqa: BLE001
             pass
+        if canvas_tools_enabled():
+            try:
+                from app.canvas.tools import install_canvas_tools
+
+                install_canvas_tools(self.registry)
+            except Exception:  # noqa: BLE001
+                pass
         try:
             register_artifact_verify(self.registry)
         except Exception:  # noqa: BLE001
@@ -139,14 +146,18 @@ class _SharedComponentHolder:
         self.execution_ledger = ExecutionLedger()
         self.rules = RulesEngine()
         self.tool_policy = ToolAccessPolicy()
-        self.office: Any = None
         self.library: Any = None
-        try:
-            from app.library.service import attach_library
+        if os.environ.get("AGCORE_LIBRARY_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off"):
+            try:
+                from app.library.runtime import LibraryRuntime, get_library_store
 
-            self.library = attach_library(self)
-        except Exception:  # noqa: BLE001
-            self.library = None
+                self.library = LibraryRuntime(
+                    get_library_store(),
+                    skills=self.skills,
+                    hooks=self.hooks,
+                )
+            except Exception:  # noqa: BLE001
+                self.library = None
 
     @property
     def runtime(self) -> "_SharedComponentHolder":
@@ -380,12 +391,10 @@ class OmniRuntimeBridge:
             context=execution_context,
             service_id=getattr(scope, "service_id", None),
             workspace_id=(str(getattr(agent_request, "workspace_id", "") or "") or None),
-            legacy_names=set(),
             tool_policy=getattr(self.service, "tool_policy", None),
             approvals=self.approvals,
             approval_grants={},
             execution_ledger=self.execution_ledger,
-            office=getattr(self.service, "office", None),
             caller_permission=("admin" if getattr(scope, "is_admin", False) else "write"),
             exclusive_definitions=True,
             pause_on_missing_approval=True,
@@ -433,7 +442,7 @@ class OmniRuntimeBridge:
 _OMNI_BRIDGE: Optional[OmniRuntimeBridge] = None
 
 
-def get_omni_bridge(create: bool = False) -> Optional[OmniRuntimeBridge]:
+def get_omni_bridge(create: bool = True) -> Optional[OmniRuntimeBridge]:
     """Return the single process-wide OmniRuntimeBridge (zero WorkflowService dependency)."""
     global _OMNI_BRIDGE
     if _OMNI_BRIDGE is None and create:

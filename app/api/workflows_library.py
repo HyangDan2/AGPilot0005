@@ -194,14 +194,3 @@ def _register_workspace_file(workspace_id: str, file_id: str, scope: ExecutionSc
     if not document_id:
         raise _err(502, "document_registration_failed", name)
     return str(document_id)
-
-
-@router.post("/{workflow_id}/runs")
-async def run(workflow_id: str, body: RunBody,
-              scope: ExecutionScope = Depends(require_authenticated_caller)) -> JSONResponse:
-    """WO-R36-PRE STEP 1 (FIX-03): Direct Workflow Library execution is retired."""
-    raise _err(
-        410,
-        "legacy_workflow_library_execution_disabled",
-        "Direct workflow library execution is retired; use POST /api/v1/agent/runs.",
-    )

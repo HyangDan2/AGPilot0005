@@ -227,7 +227,7 @@ async def test_a2_01_http_ensure_catalogue_and_get_query_params(monkeypatch: pyt
         monkeypatch.setattr(settings, "AGTOOLS_URL", f"{base_url}/api/v1")
         monkeypatch.setattr(settings, "AGTOOLS_TIMEOUT_SECONDS", 5.0)
 
-        reg = UnifiedToolRegistry(bridge_legacy=False)
+        reg = UnifiedToolRegistry()
         gw = _ScriptedGatewayClient([
             ModelReply(
                 content="",
@@ -308,7 +308,7 @@ async def test_a2_01_http_ensure_catalogue_and_get_query_params(monkeypatch: pyt
 async def test_a2_01_normalization_failure_marks_stale_and_commit_failure_rolls_back() -> None:
     from app.workflow.registry import ToolSpecError
 
-    reg = UnifiedToolRegistry(bridge_legacy=False)
+    reg = UnifiedToolRegistry()
     discovery = DynamicCapabilityDiscovery(reg)
 
     # Seed a valid spec via mocked HTTP transport
@@ -483,7 +483,7 @@ async def test_a2_03_http_approval_lifecycle_revalidation_and_deny(
         from app.workflow.hooks import HookRegistry
         from app.workflow.ledger import ExecutionLedger
 
-        reg = UnifiedToolRegistry(bridge_legacy=False)
+        reg = UnifiedToolRegistry()
 
         async def _write_handler(**kwargs: Any) -> Dict[str, Any]:
             side_effect_counter["count"] += 1
@@ -757,7 +757,7 @@ async def test_a2_04_http_real_workspace_artifacts_and_general_chat(
     ws = ws_mgr.create_workspace(alice_scope, "a2-delivery-ws")
 
     write_mode = {"kind": "valid_docx"}
-    reg = UnifiedToolRegistry(bridge_legacy=False)
+    reg = UnifiedToolRegistry()
 
     async def _ws_write_artifact(**kwargs: Any) -> Dict[str, Any]:
         filename = str(kwargs["filename"])
@@ -1021,7 +1021,7 @@ async def test_rc01_actual_agtools_r3_office_manifest_and_group_stale_isolation(
     mod = importlib.util.module_from_spec(spec_mod)
     sys.modules["_agtools_r3_caps_sole"] = mod
     spec_mod.loader.exec_module(mod)
-    caps_list = mod.project_r3_office_capabilities("r3-office/v1")
+    caps_list = mod.project_canonical_manifest_tools()
     provided_dict = {item["capability"]: item for item in caps_list}
     contract_val = "r3-office/v1"
     assert isinstance(provided_dict, dict) and "office.xlsx.analyze" in provided_dict
@@ -1072,7 +1072,7 @@ async def test_rc01_actual_agtools_r3_office_manifest_and_group_stale_isolation(
         monkeypatch.setattr(settings, "AGTOOLS_URL", f"http://127.0.0.1:{server.server_port}/api/v1")
         monkeypatch.setattr(settings, "AGTOOLS_TIMEOUT_SECONDS", 5.0)
 
-        reg = UnifiedToolRegistry(bridge_legacy=False)
+        reg = UnifiedToolRegistry()
         gw = _ScriptedGatewayClient([
             ModelReply(
                 content="",
@@ -1180,7 +1180,7 @@ async def test_rc02_server_side_revalidation_without_client_fields_and_cancel_pa
     assert stored.revision == 1
 
     side_effects = {"count": 0}
-    reg = UnifiedToolRegistry(bridge_legacy=False)
+    reg = UnifiedToolRegistry()
 
     async def _mutating_op(**kwargs: Any) -> Dict[str, Any]:
         side_effects["count"] += 1
@@ -1310,7 +1310,7 @@ async def test_rc03_delivery_contract_malformed_and_requirement_bound_recovery(
     )
     ws = ws_mgr.create_workspace(alice_scope, "rc03-ws")
 
-    reg = UnifiedToolRegistry(bridge_legacy=False)
+    reg = UnifiedToolRegistry()
 
     async def _write_or_fail(**kwargs: Any) -> Dict[str, Any]:
         fn = str(kwargs["filename"])

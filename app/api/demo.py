@@ -13,10 +13,6 @@ from app.config import settings
 from app.core.auth import ExecutionScope, require_authenticated_caller
 from app.gateway.client import authorized_gateway_clients, gateway_client
 from app.gateway.direct import DirectLLMClient, SSRFSecurityError, validate_base_url
-from app.runtime.runner import runner
-from app.schemas.agent import AgentRunOptions, AgentRunRequest
-from app.schemas.gateway import GatewayMessage
-from app.tools.registry import registry
 
 router = APIRouter(prefix="/demo", tags=["Demo Console"], dependencies=[Depends(require_authenticated_caller)])
 
@@ -26,17 +22,6 @@ class DemoConnectRequest(BaseModel):
     model: Optional[str] = None
     api_key: Optional[str] = None
     gateway_route: Optional[str] = None
-
-class DemoRunRequest(BaseModel):
-    mode: Literal["chat", "agent"] = "agent"
-    model_mode: Literal["direct", "gateway"] = "direct"
-    base_url: Optional[str] = None
-    model: Optional[str] = None
-    api_key: Optional[str] = None
-    gateway_route: Optional[str] = None
-    message: str
-    stream: bool = True
-    options: Optional[AgentRunOptions] = None
 
 
 def _resolve_authorized_gateway(route: Optional[str]):
@@ -178,17 +163,20 @@ async def test_connection(req: DemoConnectRequest):
 
 @router.get("/tools")
 async def list_demo_tools():
-    """Lists registered tools for the demo console."""
-    tools = registry.list_tools()
+    """Lists registered tools from the single UnifiedToolRegistry."""
+    from app.workflow.omni import get_omni_bridge
+
+    bridge = get_omni_bridge()
+    specs = bridge.registry.list_specs() if bridge.registry is not None else []
     return {
         "tools": [
             {
-                "name": t.name,
-                "description": t.description,
-                "parameters": t.parameters,
-                "is_read_only": t.is_read_only,
+                "name": s.qualified_name,
+                "description": s.description,
+                "parameters": s.parameters,
+                "is_read_only": s.side_effect == "read_only",
                 "active": True,
             }
-            for t in tools
+            for s in specs
         ]
     }
