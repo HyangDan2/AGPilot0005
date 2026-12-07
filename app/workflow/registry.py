@@ -110,6 +110,7 @@ class UnifiedToolSpec(BaseModel):
     allowed_services: Optional[Tuple[str, ...]] = None
     requires_workspace_context: bool = False
     context_inputs: Tuple[str, ...] = ()
+    evidence: Optional[Dict[str, Any]] = None
 
     @property
     def parameters(self) -> Dict[str, Any]:
@@ -347,6 +348,12 @@ class UnifiedToolRegistry:
         allowed_services = tuple(str(s) for s in raw_allowed) if raw_allowed else None
         raw_ctx_inputs = getattr(registration, "context_inputs", ()) or ()
         context_inputs = tuple(str(k) for k in raw_ctx_inputs)
+        raw_evidence = getattr(registration, "evidence", None)
+        evidence_payload = (
+            raw_evidence.model_dump()
+            if hasattr(raw_evidence, "model_dump")
+            else (dict(raw_evidence) if isinstance(raw_evidence, dict) else None)
+        )
         return UnifiedToolSpec(
             name=name,
             namespace=namespace,
@@ -367,6 +374,7 @@ class UnifiedToolRegistry:
             allowed_services=allowed_services,
             requires_workspace_context=bool(getattr(registration, "requires_workspace_context", False)),
             context_inputs=context_inputs,
+            evidence=evidence_payload,
         )
 
     # -- lookup ------------------------------------------------------------------------

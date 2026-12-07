@@ -787,12 +787,20 @@ class OmniToolRuntime:
                 from app.core.auth import current_run_approvals
 
                 existing = current_run_approvals.get() or frozenset()
-                grant_entries = {spec.qualified_name, spec.capability}
-                target_path = args.get("path") or args.get("target_path") or args.get("file_id")
-                for action in ("write", "delete", "overwrite", "move_overwrite"):
-                    grant_entries.add(f"{spec.capability}:{action}")
-                    if target_path:
-                        grant_entries.add(f"{spec.capability}:{action}:{target_path}")
+                grant_entries: set[str] = set()
+                raw_target = (
+                    args.get("output_path")
+                    or args.get("new_path")
+                    or args.get("path")
+                    or args.get("target_path")
+                    or args.get("file_id")
+                )
+                norm_target = str(raw_target or "").strip().lstrip("/")
+                if norm_target:
+                    # Exact path-scoped token recognized by app.core.auth.has_user_approval()
+                    grant_entries.add(f"{spec.capability}:{norm_target}")
+                else:
+                    grant_entries.add(spec.capability)
                 approval_token = current_run_approvals.set(frozenset(existing) | frozenset(grant_entries))
             except Exception:  # noqa: BLE001
                 approval_token = None

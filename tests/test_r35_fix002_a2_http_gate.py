@@ -405,7 +405,7 @@ async def test_a2_01_normalization_failure_marks_stale_and_commit_failure_rolls_
 @pytest.mark.asyncio
 async def test_a2_02_http_run_provider_contract_budget_and_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
     _install_trusted_proxy(monkeypatch)
-    monkeypatch.setattr("app.workflow.omni.get_omni_bridge", lambda create=False: None)
+    monkeypatch.setattr(settings, "AGTOOLS_ENABLED", False)
 
     # 1. Confirmed provider contract -> effective_input_budget_tokens matches provider & contract_ms recorded
     gw_ok = _ScriptedGatewayClient(

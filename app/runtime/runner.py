@@ -473,21 +473,11 @@ class AgentRunner:
                         role="user",
                     )
                     _bridge = get_omni_bridge(create=True)
-                    if _bridge is not None:
-                        effective_shared_services = _bridge.shared_services(req, _init_scope)
-                        if effective_shared_services is None or getattr(effective_shared_services, "tool_runtime", None) is None:
-                            raise HarnessInitializationError("omni_tool_runtime_unavailable")
-                    else:
-                        from app.workflow.omni_tools import OmniToolRuntime as _OmniToolRuntime
-                        from app.workflow.registry import UnifiedToolRegistry as _UnifiedToolRegistry
-
-                        shared_runtime_override = _OmniToolRuntime(
-                            registry=_UnifiedToolRegistry(bridge_legacy=False),
-                            service_id=service_id,
-                            workspace_id=(req.workspace_id or "").strip() or None,
-                            execution_id=run_id,
-                            exclusive_definitions=True,
-                        )
+                    if _bridge is None:
+                        raise HarnessInitializationError("omni_bridge_unavailable")
+                    effective_shared_services = _bridge.shared_services(req, _init_scope)
+                    if effective_shared_services is None or getattr(effective_shared_services, "tool_runtime", None) is None:
+                        raise HarnessInitializationError("omni_tool_runtime_unavailable")
                 except HarnessInitializationError:
                     raise
                 except Exception as exc:  # noqa: BLE001
@@ -1551,13 +1541,7 @@ class AgentRunner:
                 required_artifacts=list(required_artifacts or ()),
                 skip_workspace_open=True,
             )
-        except HarnessInitializationError as exc:
-            if session.fence.try_finalize("failed"):
-                state.status = "failed"
-                state.error = {"code": exc.code, "message": str(exc)}
-                session.finished_at = time.time()
-                await session.emit("run.failed", state.error)
-        except ProviderContractUnavailableError as exc:
+        except (HarnessInitializationError, ProviderContractUnavailableError) as exc:
             elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
             return AutonomousRunResult(
                 run_id=rid,

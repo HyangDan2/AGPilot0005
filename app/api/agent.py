@@ -262,16 +262,16 @@ async def create_agent_run(req: AgentRunRequest, request: Request):
             bridge = get_omni_bridge(create=True)
         except Exception as exc:  # noqa: BLE001
             raise HarnessInitializationError(f"omni_bridge_error: {exc}") from exc
-        shared_services = None
-        if bridge is not None:
-            await bridge.dispatch_session_start(req, scope)
-            try:
-                shared_services = bridge.shared_services(req, scope)
-            except Exception as exc:  # noqa: BLE001
-                raise HarnessInitializationError(f"shared_services_error: {exc}") from exc
-            if shared_services is None or getattr(shared_services, "tool_runtime", None) is None:
-                raise HarnessInitializationError("omni_tool_runtime_unavailable")
-            await shared_services.prepare()
+        if bridge is None:
+            raise HarnessInitializationError("omni_bridge_unavailable")
+        await bridge.dispatch_session_start(req, scope)
+        try:
+            shared_services = bridge.shared_services(req, scope)
+        except Exception as exc:  # noqa: BLE001
+            raise HarnessInitializationError(f"shared_services_error: {exc}") from exc
+        if shared_services is None or getattr(shared_services, "tool_runtime", None) is None:
+            raise HarnessInitializationError("omni_tool_runtime_unavailable")
+        await shared_services.prepare()
         session = await runner.create_run(
             req, service_id=service_id, owner_id=owner, caller_scope=scope,
             shared_services=shared_services,

@@ -175,7 +175,7 @@ async def test_neg_01_approval_integrity_blocks_unapproved_and_invalid_tokens():
     res = await rt.execute("builtin.workspace_delete_file", {"workspace_id": "ws-1", "path": "a.txt"})
     assert res == {"deleted": True, "path": "a.txt"}
     assert len(side_effect_calls) == 1
-    assert "workspace_delete_file:delete:a.txt" in observed_native_approvals[0]
+    assert "workspace_delete_file:a.txt" in observed_native_approvals[0]
 
 
 # =============================================================================
