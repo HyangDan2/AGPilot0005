@@ -1732,14 +1732,18 @@ class WorkspaceManager:
         expected_revision: Optional[int] = None,
         move_parent: bool = False,
     ) -> FileIdentity:
-        record = self._file_record(workspace_id, file_id, scope)
-        if name is not None and name.strip() != record["name"]:
-            updated = self.rename_file(workspace_id, file_id, scope, name, expected_revision)
-        else:
-            updated = self.file_identity(record)
-        if move_parent and (parent_id != record["parent_id"]):
-            updated = self.move_file(workspace_id, file_id, scope, parent_id, expected_revision)
-        return updated
+        with self.sync_service.workspace_lock(workspace_id):
+            record = self._file_record(workspace_id, file_id, scope)
+            next_expected = expected_revision
+            if name is not None and name.strip() != record["name"]:
+                updated = self.rename_file(workspace_id, file_id, scope, name, next_expected)
+                if next_expected is not None:
+                    next_expected = updated.revision
+            else:
+                updated = self.file_identity(record)
+            if move_parent and (parent_id != record["parent_id"]):
+                updated = self.move_file(workspace_id, file_id, scope, parent_id, next_expected)
+            return updated
 
     def delete_file(self, workspace_id: str, file_id: str, scope: ScopeView) -> Dict[str, Any]:
         workspace = self._workspace_record(workspace_id, scope)
@@ -1825,6 +1829,69 @@ class WorkspaceManager:
             existing = self.store.get_file_by_rel_path(workspace_id, rel)
         else:
             existing = self._lookup_managed_by_rel_path(workspace_id, rel)
+
+        # WO-B01-S01 §5 / Final Amendment §2: Pre-write Expected Revision check BEFORE any disk/blob write
+        if request.expected_revision is not None:
+            current_rev = int(existing["revision"]) if existing is not None else 0
+            if existing is None or current_rev != int(request.expected_revision):
+                raise WorkspaceFailure(
+                    WorkspaceErrorCode.REVISION_CONFLICT,
+                    file_id=existing["file_id"] if existing is not None else None,
+                    expected_revision=int(request.expected_revision),
+                    current_revision=current_rev,
+                )
+
+        # WO-B01-S01 Final Amendment §2: Folder-backed Pre-write External File Validation
+        # Verify Allowed Root, Identity/Path, live disk stat + SHA-256 content_hash against DB before overwrite.
+        # If externally modified: refuse overwrite, reconcile DB metadata, and return CONTENT_CONFLICT (409).
+        if self._is_folder_backed(workspace) and existing is not None and request.overwrite:
+            root = self._root_path(workspace)
+            try:
+                live_bytes, live_digest = folderfs.read_relative(root, rel)
+                live_stat = (root / rel).stat()
+            except folderfs.FolderError as exc:
+                if exc.code == "file_not_found":
+                    live_bytes, live_digest, live_stat = None, None, None
+                else:
+                    raise self._folder_failure(exc) from exc
+            db_hash = existing.get("content_hash")
+            if live_digest is not None and db_hash is not None and live_digest != db_hash:
+                stamp = self.clock()
+                reconciled_rev = int(existing["revision"]) + 1
+                self.store.update_file(
+                    workspace_id,
+                    existing["file_id"],
+                    {
+                        "content_hash": live_digest,
+                        "size_bytes": len(live_bytes or b""),
+                        "revision": reconciled_rev,
+                        "ext_mtime": float(live_stat.st_mtime) if live_stat is not None else existing.get("ext_mtime"),
+                        "synced_at": stamp,
+                        "updated_at": stamp,
+                    },
+                )
+                self.store.add_revision(
+                    {
+                        "file_id": existing["file_id"],
+                        "workspace_id": workspace_id,
+                        "revision": reconciled_rev,
+                        "content_hash": live_digest,
+                        "size_bytes": len(live_bytes or b""),
+                        "blob_key": "external",
+                        "parser_version": None,
+                        "created_at": stamp,
+                    }
+                )
+                raise WorkspaceFailure(
+                    WorkspaceErrorCode.CONTENT_CONFLICT,
+                    "external file modification detected before write; metadata reconciled",
+                    file_id=existing["file_id"],
+                    expected_content_hash=db_hash,
+                    current_content_hash=live_digest,
+                    current_revision=reconciled_rev,
+                    external_modification=True,
+                )
+
         if request.expected_content_hash is not None:
             current_hash: Optional[str] = existing.get("content_hash") if existing else None
             # CP-02 #5: For folder-backed workspaces, hash the LIVE file on disk so external edits
@@ -1867,6 +1934,7 @@ class WorkspaceManager:
                 rel.rsplit("/", 1)[-1],
                 data,
                 parent_id=parent_id,
+                expected_revision=request.expected_revision,
                 overwrite=request.overwrite,
             )
         origin = ContentOrigin.EXTERNAL if self._is_folder_backed(workspace) else ContentOrigin.BLOB

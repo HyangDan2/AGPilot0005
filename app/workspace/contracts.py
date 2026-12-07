@@ -465,6 +465,7 @@ class WorkspaceWriteRequest(BaseModel):
     content_base64: Optional[str] = None
     mime_type: Optional[str] = Field(default=None, max_length=200)
     expected_content_hash: Optional[str] = Field(default=None, max_length=80)
+    expected_revision: Optional[int] = Field(default=None, ge=1)
     create_parents: bool = True
     overwrite: bool = True
 
