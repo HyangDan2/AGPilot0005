@@ -107,6 +107,9 @@ class UnifiedToolSpec(BaseModel):
     approval_required: bool = False
     source: ToolSource = "builtin"
     tags: Tuple[str, ...] = ()
+    allowed_services: Optional[Tuple[str, ...]] = None
+    requires_workspace_context: bool = False
+    context_inputs: Tuple[str, ...] = ()
 
     @property
     def parameters(self) -> Dict[str, Any]:
@@ -340,6 +343,10 @@ class UnifiedToolRegistry:
             namespace, name = "builtin", qualified
         read_only = bool(getattr(registration, "is_read_only", True))
         side_effect: SideEffect = "read" if read_only else "write"
+        raw_allowed = getattr(registration, "allowed_services", None)
+        allowed_services = tuple(str(s) for s in raw_allowed) if raw_allowed else None
+        raw_ctx_inputs = getattr(registration, "context_inputs", ()) or ()
+        context_inputs = tuple(str(k) for k in raw_ctx_inputs)
         return UnifiedToolSpec(
             name=name,
             namespace=namespace,
@@ -357,6 +364,9 @@ class UnifiedToolRegistry:
             },
             approval_required=not read_only,
             source="builtin",
+            allowed_services=allowed_services,
+            requires_workspace_context=bool(getattr(registration, "requires_workspace_context", False)),
+            context_inputs=context_inputs,
         )
 
     # -- lookup ------------------------------------------------------------------------

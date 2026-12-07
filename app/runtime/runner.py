@@ -181,6 +181,12 @@ def _context_report(
 class DocumentReferenceError(ValueError):
     pass
 
+
+class HarnessInitializationError(RuntimeError):
+    """Fail-closed error raised when the Autonomous Harness / OmniToolRuntime cannot be initialized."""
+
+    code: str = "harness_initialization_failed"
+
 class AgentRunSession:
     def __init__(self, state: AgentState, *, shared_services: Optional[Any] = None):
         self.state = state
@@ -449,9 +455,9 @@ class AgentRunner:
 
             from app.runtime.autonomous_harness import build_harness_system_prompt
 
-            # WO-R36-PRE STEP 1 (FIX-04): Unify Product API & Autonomous Harness initialization.
-            # Every run MUST have an OmniToolRuntime with exclusive_definitions=True and build
-            # its base system prompt via build_harness_system_prompt().
+            # WO-R36-PRE STEP 1 (FIX-04 + Closure): Fail-closed Autonomous Harness initialization.
+            # Every run MUST initialize OmniToolRuntime(exclusive_definitions=True); initialization
+            # failures are NEVER swallowed and NEVER fall back to legacy or report normal autonomous run.
             effective_shared_services = shared_services
             if shared_runtime_override is None and getattr(effective_shared_services, "tool_runtime", None) is None:
                 try:
@@ -469,18 +475,34 @@ class AgentRunner:
                     _bridge = get_omni_bridge(create=True)
                     if _bridge is not None:
                         effective_shared_services = _bridge.shared_services(req, _init_scope)
-                except Exception:  # noqa: BLE001
-                    effective_shared_services = shared_services
+                        if effective_shared_services is None or getattr(effective_shared_services, "tool_runtime", None) is None:
+                            raise HarnessInitializationError("omni_tool_runtime_unavailable")
+                    else:
+                        from app.workflow.omni_tools import OmniToolRuntime as _OmniToolRuntime
+                        from app.workflow.registry import UnifiedToolRegistry as _UnifiedToolRegistry
+
+                        shared_runtime_override = _OmniToolRuntime(
+                            registry=_UnifiedToolRegistry(bridge_legacy=False),
+                            service_id=service_id,
+                            workspace_id=(req.workspace_id or "").strip() or None,
+                            execution_id=run_id,
+                            exclusive_definitions=True,
+                        )
+                except HarnessInitializationError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    raise HarnessInitializationError(f"harness_init_error: {exc}") from exc
 
             effective_shared_runtime = (
                 shared_runtime_override
                 if shared_runtime_override is not None
                 else getattr(effective_shared_services, "tool_runtime", None)
             )
-            if effective_shared_runtime is not None:
-                effective_shared_runtime.exclusive_definitions = True
-                if not getattr(effective_shared_runtime, "execution_id", ""):
-                    effective_shared_runtime.execution_id = run_id
+            if effective_shared_runtime is None:
+                raise HarnessInitializationError("omni_tool_runtime_unavailable")
+            effective_shared_runtime.exclusive_definitions = True
+            if not getattr(effective_shared_runtime, "execution_id", ""):
+                effective_shared_runtime.execution_id = run_id
 
             shared_context = dict(getattr(effective_shared_services, "context", {}) or {})
             workspace_id: Optional[str] = (req.workspace_id or "").strip() or None
@@ -886,17 +908,18 @@ class AgentRunner:
             else:
                 effective_context_budget = confirmed_input_budget
 
+            shared_runtime = getattr(state, "shared_runtime", None)
+            if shared_runtime is None or not getattr(shared_runtime, "exclusive_definitions", False):
+                raise HarnessInitializationError("shared_runtime_missing_or_non_exclusive")
             state.context_report = {
                 **(state.context_report or {}),
                 "provider_contract": provider_budget,
                 "effective_input_budget_tokens": effective_context_budget,
                 "entrypoint": "AgentRunner._run_loop",
                 "harness": "autonomous",
-                "exclusive_definitions": bool(getattr(getattr(state, "shared_runtime", None), "exclusive_definitions", False)),
+                "exclusive_definitions": True,
             }
-
-            shared_runtime = getattr(state, "shared_runtime", None)
-            if shared_runtime is not None and not getattr(shared_runtime, "last_definitions", None):
+            if not getattr(shared_runtime, "last_definitions", None):
                 try:
                     await shared_runtime.ensure_catalogue()
                 except Exception:  # noqa: BLE001
@@ -1114,6 +1137,12 @@ class AgentRunner:
             if session.fence.try_finalize("failed"):
                 state.status = "failed"
                 state.error = {"code": "run_timeout", "message": f"전체 실행 제한 시간({timeout_seconds}초)을 초과했습니다."}
+                session.finished_at = time.time()
+                await session.emit("run.failed", state.error)
+        except HarnessInitializationError as exc:
+            if session.fence.try_finalize("failed"):
+                state.status = "failed"
+                state.error = {"code": exc.code, "message": str(exc)}
                 session.finished_at = time.time()
                 await session.emit("run.failed", state.error)
         except ProviderContractUnavailableError as exc:
@@ -1522,6 +1551,12 @@ class AgentRunner:
                 required_artifacts=list(required_artifacts or ()),
                 skip_workspace_open=True,
             )
+        except HarnessInitializationError as exc:
+            if session.fence.try_finalize("failed"):
+                state.status = "failed"
+                state.error = {"code": exc.code, "message": str(exc)}
+                session.finished_at = time.time()
+                await session.emit("run.failed", state.error)
         except ProviderContractUnavailableError as exc:
             elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
             return AutonomousRunResult(

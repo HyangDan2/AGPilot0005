@@ -254,21 +254,34 @@ async def create_agent_run(req: AgentRunRequest, request: Request):
     # Hooks, ApprovalAuthority, ExecutionLedger, and AGTools/MCP discovery.
     from app.workflow.omni import get_omni_bridge
 
-    bridge = get_omni_bridge(create=True)
-    shared_services = None
-    if bridge is not None:
-        await bridge.dispatch_session_start(req, scope)
-        shared_services = bridge.shared_services(req, scope)
-        if shared_services is not None:
-            await shared_services.prepare()
     from app.core.runtime_config import ProviderContractUnavailableError
+    from app.runtime.runner import HarnessInitializationError
 
     try:
+        try:
+            bridge = get_omni_bridge(create=True)
+        except Exception as exc:  # noqa: BLE001
+            raise HarnessInitializationError(f"omni_bridge_error: {exc}") from exc
+        shared_services = None
+        if bridge is not None:
+            await bridge.dispatch_session_start(req, scope)
+            try:
+                shared_services = bridge.shared_services(req, scope)
+            except Exception as exc:  # noqa: BLE001
+                raise HarnessInitializationError(f"shared_services_error: {exc}") from exc
+            if shared_services is None or getattr(shared_services, "tool_runtime", None) is None:
+                raise HarnessInitializationError("omni_tool_runtime_unavailable")
+            await shared_services.prepare()
         session = await runner.create_run(
             req, service_id=service_id, owner_id=owner, caller_scope=scope,
             shared_services=shared_services,
             required_artifacts=[item.model_dump() for item in req.required_artifacts],
         )
+    except HarnessInitializationError as exc:
+        raise HTTPException(
+            503,
+            detail={"code": "harness_initialization_failed", "message": str(exc)},
+        ) from exc
     except DocumentReferenceError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except PermissionError as exc:

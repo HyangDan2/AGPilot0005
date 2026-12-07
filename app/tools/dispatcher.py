@@ -308,7 +308,18 @@ class ToolDispatcher:
                 trace, is_error=True,
             )
         duration_ms = int((time.monotonic() - start_time) * 1000)
+        from app.workflow.omni_tools import extract_tool_failure
+
+        failure = extract_tool_failure(value)
         res_str = json.dumps(value, ensure_ascii=False) if not isinstance(value, str) else value
+        if failure is not None:
+            err_code, err_msg = failure
+            trace.status = "failed"
+            trace.duration_ms = duration_ms
+            trace.error_code = err_code
+            trace.error_message = err_msg
+            trace.result_size_bytes = len(res_str.encode("utf-8"))
+            return DispatchResult(call_id, func_name, res_str, trace, is_error=True)
         trace.status = "completed"
         trace.duration_ms = duration_ms
         trace.result_size_bytes = len(res_str.encode("utf-8"))

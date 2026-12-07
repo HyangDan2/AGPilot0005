@@ -42,9 +42,32 @@ __all__ = [
     "SKILL_LOAD_TOOL",
     "OmniToolPolicyDecision",
     "ApprovalPause",
+    "extract_tool_failure",
 ]
 
 SKILL_LOAD_TOOL = "skill.load"
+
+
+def extract_tool_failure(value: Any) -> Optional[Tuple[str, str]]:
+    """Detect structured failure payloads returned by native/adapter handlers (Result Integrity)."""
+    if not isinstance(value, Mapping):
+        return None
+    status = value.get("status")
+    err_obj = value.get("error")
+    if status in ("error", "approval_required") and isinstance(err_obj, Mapping):
+        ctx = err_obj.get("context") if isinstance(err_obj.get("context"), Mapping) else {}
+        code = str(ctx.get("reason") or err_obj.get("code") or status)
+        msg = str(ctx.get("message") or err_obj.get("message") or code)[:500]
+        return code, msg
+    if value.get("error") is True:
+        code = str(value.get("code") or "tool_error")
+        msg = str(value.get("message") or code)[:500]
+        return code, msg
+    if value.get("ok") is False:
+        code = str(value.get("code") or (err_obj.get("code") if isinstance(err_obj, Mapping) else "tool_error"))
+        msg = str(value.get("message") or (err_obj.get("message") if isinstance(err_obj, Mapping) else err_obj) or code)[:500]
+        return code, msg
+    return None
 
 #: The parameters an approval is bound to (same set the workflow gate records).
 _APPROVAL_TARGET_PARAMS = ("path", "target_path", "id", "uri", "url", "name", "key", "recipient")
@@ -158,7 +181,7 @@ class OmniToolRuntime:
         self.allowed_capabilities: Optional[Tuple[str, ...]] = (
             tuple(dict.fromkeys(allowed_capabilities)) if allowed_capabilities is not None else None
         )
-        self.execution_ledger = execution_ledger or ExecutionLedger()
+        self.execution_ledger = execution_ledger if execution_ledger is not None else ExecutionLedger()
         self.approval_required_tools = frozenset(approval_required_tools)
         self.caller_permission = caller_permission if caller_permission in ("read", "write", "admin") else "read"
         self.is_cancelled = is_cancelled or (lambda: False)
@@ -234,7 +257,32 @@ class OmniToolRuntime:
         except Exception:  # noqa: BLE001 - an unreadable ACL is fail-closed below
             return set()
 
+    def _authoritative_scope_values(self) -> Dict[str, Optional[str]]:
+        """Resolve server-verified scope identifiers (never from LLM arguments)."""
+        binding = None
+        try:
+            from app.core.auth import current_run_workspace_binding
+
+            binding = current_run_workspace_binding.get()
+        except Exception:  # noqa: BLE001
+            binding = None
+        ws_id = (
+            (getattr(binding, "workspace_id", None) if binding is not None else None)
+            or self.workspace_id
+            or (getattr(self.context, "workspace_id", None) if self.context is not None else None)
+        )
+        conv_id = (
+            (getattr(binding, "conversation_id", None) if binding is not None else None)
+            or (getattr(self.context, "conversation_id", None) if self.context is not None else None)
+        )
+        return {
+            "workspace_id": str(ws_id) if ws_id else None,
+            "conversation_id": str(conv_id) if conv_id else None,
+        }
+
     def _policy_allows(self, spec: UnifiedToolSpec) -> bool:
+        if spec.allowed_services and (not self.service_id or self.service_id not in spec.allowed_services):
+            return False
         if self.tool_policy is None:
             return True
         policy = self.tool_policy._resolve() if hasattr(self.tool_policy, "_resolve") else self.tool_policy
@@ -256,10 +304,11 @@ class OmniToolRuntime:
         return False
 
     def exposed_specs(self) -> List[UnifiedToolSpec]:
-        """Tools this caller may see and run (capability/permission filtered)."""
+        """Tools this caller may see and run (capability/permission/scope filtered)."""
         if self.registry is None:
             return []
         servers = self._accessible_servers()
+        scope_vals = self._authoritative_scope_values()
         chosen: List[UnifiedToolSpec] = []
         allow_set = set(self.allowed_capabilities) if self.allowed_capabilities is not None else None
         for spec in self.registry.list_specs():
@@ -267,6 +316,9 @@ class OmniToolRuntime:
                 continue
             if spec.qualified_name in self.legacy_names:
                 continue  # already exposed natively by the legacy catalogue
+            if spec.requires_workspace_context and not scope_vals.get("workspace_id"):
+                self.denied[spec.qualified_name] = "workspace_context_required"
+                continue
             if spec.source == "mcp":
                 server = self._server_of(spec)
                 if server is None or (servers is not None and server not in servers):
@@ -377,6 +429,12 @@ class OmniToolRuntime:
             approval = True
             reasons.append("explicit_approval_required")
         if self.side_effects_require_approval and side_effect in SIDE_EFFECT_STEPS and not approval:
+            approval = True
+            reasons.append(f"side_effect:{side_effect}")
+        if not approval and (
+            side_effect == "destructive"
+            or (resolved.source == "mcp" and side_effect in SIDE_EFFECT_STEPS)
+        ):
             approval = True
             reasons.append(f"side_effect:{side_effect}")
         if self.rules.needs_approval(name, capability) and not approval:
@@ -577,23 +635,45 @@ class OmniToolRuntime:
         if spec is None:
             raise OmniToolError("capability_unavailable", f"{name} is disabled or not registered", retryable=False)
 
+        # Native Capability Contract & Scope Binding Integrity (WO-R36-PRE Step 1 Closure):
+        # Enforce requires_workspace_context and server-verified context_inputs BEFORE schema
+        # validation so LLM arguments can NEVER override or widen server-verified scope.
+        scope_vals = self._authoritative_scope_values()
+        ws_id = scope_vals.get("workspace_id")
+        if spec.requires_workspace_context and not ws_id:
+            raise OmniToolError(
+                "workspace_context_required",
+                f"{name} requires an active workspace context",
+                retryable=False,
+            )
+        schema_props = (spec.input_schema or {}).get("properties") or {}
+        bound_keys = list(dict.fromkeys([
+            *tuple(getattr(spec, "context_inputs", ()) or ()),
+            *(("workspace_id",) if "workspace_id" in schema_props else ()),
+        ]))
+        for key in bound_keys:
+            auth_val = scope_vals.get(key)
+            if auth_val is not None:
+                if args.get(key) not in (None, "") and str(args[key]) != str(auth_val):
+                    raise OmniToolError(
+                        "scope_mismatch",
+                        f"{key} {args[key]!r} outside authorized scope",
+                        retryable=False,
+                    )
+                args[key] = auth_val
+            elif key in (getattr(spec, "context_inputs", ()) or ()):
+                if args.get(key) not in (None, ""):
+                    raise OmniToolError(
+                        "scope_mismatch",
+                        f"{key} {args[key]!r} supplied without server-verified scope",
+                        retryable=False,
+                    )
+                args.pop(key, None)
+
         # Schema validation derived strictly from UnifiedToolSpec.input_schema
         schema_err = _validate_args_against_schema(args, spec.input_schema)
         if schema_err:
             raise OmniToolError("invalid_arguments", schema_err, retryable=False)
-
-        # Schema-driven workspace scope binding (zero hardcoded tool names!)
-        ws_id = self.workspace_id or (getattr(self.context, "workspace_id", None) if self.context is not None else None)
-        schema_props = (spec.input_schema or {}).get("properties") or {}
-        if ws_id and "workspace_id" in schema_props:
-            if not args.get("workspace_id"):
-                args["workspace_id"] = ws_id
-            elif str(args["workspace_id"]) != str(ws_id):
-                raise OmniToolError(
-                    "scope_mismatch",
-                    f"workspace_id {args['workspace_id']!r} outside authorized scope",
-                    retryable=False,
-                )
 
         self.check_tool(name, args)
         await self.before_tool_call(name, args)
@@ -631,6 +711,11 @@ class OmniToolRuntime:
                 value = await self._call_mcp(spec, args)
             else:
                 value = await self._call_registry(spec, args)
+            # Result Integrity: structured tool error payloads MUST fail ledger & trace (never succeed).
+            failure = extract_tool_failure(value)
+            if failure is not None:
+                err_code, err_msg = failure
+                raise OmniToolError(err_code, err_msg, context={"raw_result": dict(value)}, retryable=False)
         except OfficeAdapterError as exc:
             retryable = (
                 side_effect in ("none", "read")
@@ -694,10 +779,33 @@ class OmniToolRuntime:
     async def _call_registry(self, spec: UnifiedToolSpec, args: Mapping[str, Any]) -> Any:
         if self.registry is None:
             raise OmniToolError("tool_not_found", spec.qualified_name)
-        # A-06: Pass caller_permission capped to caller authority — never escalate
-        return await self.registry.execute(
-            spec.qualified_name, dict(args), context=self.context, granted_permission=self.caller_permission,
-        )
+        # Bridge cryptographically verified Omni Approval into native builtin handlers so
+        # verified human approval is honored consistently across Omni and native handlers.
+        approval_token = None
+        if spec.source == "builtin" and spec.qualified_name in self.approved_calls:
+            try:
+                from app.core.auth import current_run_approvals
+
+                existing = current_run_approvals.get() or frozenset()
+                grant_entries = {spec.qualified_name, spec.capability}
+                target_path = args.get("path") or args.get("target_path") or args.get("file_id")
+                for action in ("write", "delete", "overwrite", "move_overwrite"):
+                    grant_entries.add(f"{spec.capability}:{action}")
+                    if target_path:
+                        grant_entries.add(f"{spec.capability}:{action}:{target_path}")
+                approval_token = current_run_approvals.set(frozenset(existing) | frozenset(grant_entries))
+            except Exception:  # noqa: BLE001
+                approval_token = None
+        try:
+            # A-06: Pass caller_permission capped to caller authority — never escalate
+            return await self.registry.execute(
+                spec.qualified_name, dict(args), context=self.context, granted_permission=self.caller_permission,
+            )
+        finally:
+            if approval_token is not None:
+                from app.core.auth import current_run_approvals
+
+                current_run_approvals.reset(approval_token)
 
     # -- skills ------------------------------------------------------------------------
     def skill_catalog(self) -> List[Dict[str, Any]]:
