@@ -874,10 +874,11 @@ class WorkspaceManager:
         record = self._workspace_record(workspace_id, scope)
         tenant, owner, _service = self._scope_ids(scope)
         provider = WorkspaceStorageProvider(record.get("storage_provider") or "server_managed")
-        if provider is not WorkspaceStorageProvider.LOCAL_BROWSER:
+        if provider is WorkspaceStorageProvider.SERVER_MOUNTED_FOLDER or (
+            provider is WorkspaceStorageProvider.SERVER_MANAGED and bool(record.get("root_path"))
+        ):
             root_path = record.get("root_path") or ""
             if not root_path:
-                # a v1 blob workspace has nothing to re-attach
                 raise WorkspaceFailure(WorkspaceErrorCode.PROVIDER_MISMATCH, workspace_id=workspace_id)
             try:
                 self.allowed_root_policy.resolve(
@@ -913,8 +914,16 @@ class WorkspaceManager:
         """Release the workspace. The real folder is never touched unless explicitly allowed."""
 
         record = self._workspace_record(workspace_id, scope)
+        provider = WorkspaceStorageProvider(record.get("storage_provider") or WorkspaceStorageProvider.SERVER_MANAGED.value)
         source_files_deleted = 0
         if delete_source_files:
+            # WO-B01-S01 §4: External (server_mounted_folder) disconnect MUST NEVER alter or delete host files.
+            if provider is WorkspaceStorageProvider.SERVER_MOUNTED_FOLDER:
+                raise WorkspaceFailure(
+                    WorkspaceErrorCode.SOURCE_DELETE_NOT_PERMITTED,
+                    "external workspace disconnect never deletes host source files",
+                    workspace_id=workspace_id,
+                )
             if not self.settings.allow_source_delete or not confirm:
                 raise WorkspaceFailure(
                     WorkspaceErrorCode.SOURCE_DELETE_NOT_PERMITTED,
