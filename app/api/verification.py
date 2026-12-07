@@ -111,15 +111,15 @@ def register_artifact_verify(registry: Any) -> None:
     )
 
     async def handler(workspace_id: str, file_id: str, requirements: str = "", **_: Any) -> Dict[str, Any]:
-        from app.workflow.runtime import CURRENT_WORKFLOW_CONTEXT
+        from app.core.auth import current_execution_scope
 
-        context = CURRENT_WORKFLOW_CONTEXT.get()
-        if context is None:
-            raise PermissionError("artifact.verify requires a workflow execution context")
+        scope = current_execution_scope.get()
+        if scope is None or not getattr(scope, "authenticated", False):
+            raise PermissionError("artifact.verify requires an authenticated execution scope")
         service = get_verification_service()
-        record = service.create(context, workspace_id=workspace_id, file_id=file_id, requirements=requirements,
+        record = service.create(scope, workspace_id=workspace_id, file_id=file_id, requirements=requirements,
                                 auto_correct=False)
-        record = await service.run(record, context)
+        record = await service.run(record, scope)
         last = record["iterations"][-1] if record["iterations"] else {}
         return {"verification_id": record["run_id"], "verdict": record["verdict"], "stop_reason": record["stop_reason"],
                 "criteria": [{k: c.get(k) for k in ("id", "status", "required", "evidence")} for c in last.get("criteria", [])],

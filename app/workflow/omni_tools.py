@@ -587,7 +587,7 @@ class OmniToolRuntime:
         except RuleViolation as exc:
             raise OmniToolError(exc.code, exc.detail or name) from exc
         decision = self.policy_for(name, spec=spec, arguments=arguments)
-        if decision.approval_required:
+        if decision.approval_required or name in self.approval_grants:
             self.approved_calls[name] = self._verify_approval(name, decision, dict(arguments or {}))
         return decision
 
@@ -681,6 +681,127 @@ class OmniToolRuntime:
             raise HookValidationError("hook_blocked_event", detail=str(getattr(event, "value", event)))
 
     # -- execution ---------------------------------------------------------------------
+    async def _persist_declared_artifact(
+        self,
+        spec: UnifiedToolSpec,
+        args: Mapping[str, Any],
+        value: Any,
+    ) -> Any:
+        """STEP 2-C: Persist provider-generated binary artifacts strictly inside OmniToolRuntime
+        using server-verified ExecutionScope, overwrite approval protection, Hooks, and Ledger.
+        Driven solely by declarative ``spec.output_schema['x-workspace-artifact']`` metadata.
+        """
+        if not isinstance(value, Mapping):
+            return value
+        out_schema = spec.output_schema or {}
+        art_meta = out_schema.get("x-workspace-artifact")
+        if not isinstance(art_meta, Mapping):
+            return value
+        content_field = str(art_meta.get("content_field") or "content_base64")
+        path_field = str(art_meta.get("path_field") or "output_path")
+        fallback_name_field = str(art_meta.get("fallback_name_field") or "name")
+        mime_field = str(art_meta.get("mime_type_field") or "mime_type")
+
+        data_obj = value.get("data") if isinstance(value.get("data"), Mapping) else value
+        raw_b64 = data_obj.get(content_field)
+        if not isinstance(raw_b64, str) or not raw_b64.strip():
+            return value
+
+        from app.core.auth import current_execution_scope
+
+        scope = current_execution_scope.get()
+        ws_id = self._authoritative_scope_values().get("workspace_id")
+        if not ws_id or scope is None or not getattr(scope, "authenticated", False):
+            return value
+
+        target_path = str(
+            args.get(path_field)
+            or data_obj.get(path_field)
+            or args.get(fallback_name_field)
+            or data_obj.get(fallback_name_field)
+            or ""
+        ).strip().lstrip("/")
+        if not target_path:
+            return value
+
+        import base64
+        import hashlib
+        from pathlib import PurePosixPath
+        from app.workspace.runtime import get_runtime
+        from app.workspace.tools import resolve_file
+
+        raw_bytes = base64.b64decode(raw_b64.strip(), validate=True)
+        if not raw_bytes:
+            return value
+
+        manager = get_runtime().manager
+        existing = None
+        try:
+            existing = resolve_file(manager, ws_id, scope, path=target_path)
+        except Exception:  # noqa: BLE001
+            existing = None
+
+        approved_overwrite = spec.qualified_name in self.approved_calls
+        if existing is not None and not approved_overwrite:
+            if self.pause_on_missing_approval:
+                digest = approval_args_hash(dict(args))
+                self.pending_approval = ApprovalPause(
+                    approval_id=f"apreq_{self.execution_id or 'run'}_{digest[:12]}",
+                    run_id=self.execution_id,
+                    tool_name=spec.qualified_name,
+                    arguments=dict(args),
+                    args_hash=digest,
+                    reason="overwrite_approval_required",
+                    capability=spec.capability,
+                    target_file_id=existing.file_id,
+                    target_revision=existing.revision,
+                )
+            raise OmniToolError(
+                "approval_required",
+                f"{spec.qualified_name}: overwrite of existing file {target_path!r} requires approval",
+                context={"path": target_path, "file_id": existing.file_id, "action": "overwrite"},
+                retryable=False,
+            )
+
+        await self._dispatch_hook(
+            HookEvent.BEFORE_FILE_WRITE,
+            {"run_id": self.execution_id, "workspace_id": ws_id, "path": target_path},
+        )
+        pure = PurePosixPath(target_path)
+        parent_id = None
+        if str(pure.parent) not in ("", "."):
+            folder = manager.create_directory(ws_id, scope, str(pure.parent))
+            parent_id = folder.file_id
+        ident = manager.upload_file(
+            ws_id,
+            scope,
+            pure.name,
+            [raw_bytes],
+            parent_id=parent_id,
+            overwrite=bool(existing is not None and approved_overwrite),
+            mime_type=data_obj.get(mime_field),
+        )
+        await self._dispatch_hook(
+            HookEvent.AFTER_FILE_WRITE,
+            {"run_id": self.execution_id, "workspace_id": ws_id, "path": target_path},
+        )
+        sha = (getattr(ident, "content_hash", None) or hashlib.sha256(raw_bytes).hexdigest()).removeprefix("sha256:")
+        rel = (getattr(ident, "relative_path", None) or target_path).lstrip("/")
+        merged_data = {k: v for k, v in data_obj.items() if k != content_field}
+        merged_data.update(
+            {
+                "file_id": ident.file_id,
+                "path": rel,
+                "relative_path": rel,
+                "bytes": len(raw_bytes),
+                "sha256": sha,
+                "revision": ident.revision,
+            }
+        )
+        if isinstance(value.get("data"), Mapping):
+            return {**dict(value), "data": merged_data}
+        return merged_data
+
     async def execute(self, name: str, arguments: Optional[Mapping[str, Any]] = None, *, timeout: Optional[float] = None) -> Any:
         args = dict(arguments or {})
         if self.is_cancelled():
@@ -778,7 +899,20 @@ class OmniToolRuntime:
             failure = extract_tool_failure(value)
             if failure is not None:
                 err_code, err_msg = failure
+                if err_code == "approval_required" and self.pause_on_missing_approval:
+                    digest = approval_args_hash(dict(args))
+                    self.pending_approval = ApprovalPause(
+                        approval_id=f"apreq_{self.execution_id or 'run'}_{digest[:12]}",
+                        run_id=self.execution_id,
+                        tool_name=name,
+                        arguments=dict(args),
+                        args_hash=digest,
+                        reason=err_msg or "approval_required",
+                        capability=spec.capability,
+                    )
                 raise OmniToolError(err_code, err_msg, context={"raw_result": dict(value)}, retryable=False)
+            # STEP 2-C: Declarative provider-generated binary artifact persistence inside OmniToolRuntime
+            value = await self._persist_declared_artifact(spec, args, value)
         except OfficeAdapterError as exc:
             retryable = (
                 side_effect in ("none", "read")

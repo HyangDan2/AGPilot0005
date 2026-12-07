@@ -110,7 +110,16 @@ async def test_gap01_agtools_scope_headers_and_workspace_office_bridge(
                         "side_effect": "read",
                         "permission": "read",
                         "approval_required": False,
-                        "input_schema": {"type": "object", "properties": {"file_ref": {"type": "string"}}, "required": ["file_ref"]},
+                        "input_schema": {
+                            "type": "object",
+                            "properties": {
+                                "file_ref": {
+                                    "type": "string",
+                                    "x-workspace-ref": {"content_field": "file_content_base64"},
+                                }
+                            },
+                            "required": ["file_ref"],
+                        },
                         "endpoint": {"method": "POST", "path": "/api/v1/xlsx/analyze"},
                     },
                     {
@@ -123,6 +132,15 @@ async def test_gap01_agtools_scope_headers_and_workspace_office_bridge(
                             "type": "object",
                             "properties": {"title": {"type": "string"}, "output_path": {"type": "string"}},
                             "required": ["title"],
+                        },
+                        "output_schema": {
+                            "type": "object",
+                            "x-workspace-artifact": {
+                                "content_field": "content_base64",
+                                "path_field": "output_path",
+                                "fallback_name_field": "name",
+                                "mime_type_field": "mime_type",
+                            },
                         },
                         "endpoint": {"method": "POST", "path": "/api/v1/pptx/generate"},
                     },
@@ -392,3 +410,64 @@ async def test_canvas_dev_gen_and_edit_adapter_blocked_inside_product_run() -> N
         assert exc_edit.value.context.get("product_run_bypass_blocked") is True
     finally:
         current_run_workspace_binding.reset(tok)
+
+
+@pytest.mark.asyncio
+async def test_step2c_existing_file_overwrite_pauses_for_approval_and_resumes() -> None:
+    """STEP 2-C: Overwriting an existing workspace file MUST pause with ApprovalPause (never
+    silently overwrite), and succeeds only after verified ApprovalAuthority token grant.
+    """
+    ws_rt = get_workspace_runtime()
+    scope = _scope(owner="step2c-overwrite", tenant="step2c-overwrite")
+    ws = ws_rt.manager.create_workspace(scope, name="step2c-overwrite")
+    ws_rt.manager.upload_file(ws.workspace_id, scope, "report.md", [b"v1"], overwrite=True)
+
+    unified = UnifiedToolRegistry(bridge_legacy=False)
+    install_workspace_tools(unified)
+
+    auth = ApprovalAuthority(secret=b"step2c-overwrite-secret-32bytes!")
+    ctx = ExecutionContext(
+        tenant_id=scope.tenant_id,
+        owner_id=scope.owner_id,
+        service_id=scope.service_id,
+        workspace_id=ws.workspace_id,
+    )
+    rt = OmniToolRuntime(
+        registry=unified,
+        context=ctx,
+        service_id=scope.service_id,
+        workspace_id=ws.workspace_id,
+        execution_id="run-step2c-overwrite",
+        approvals=auth,
+        exclusive_definitions=True,
+        pause_on_missing_approval=True,
+        side_effects_require_approval=False,
+    )
+
+    t1 = current_run_workspace_binding.set(ConversationWorkspace(workspace_id=ws.workspace_id, conversation_id="conv-ov"))
+    t2 = current_execution_scope.set(scope)
+    args = {"workspace_id": ws.workspace_id, "path": "report.md", "content": "v2 updated"}
+    try:
+        # 1. Overwrite without approval -> pauses with ApprovalPause
+        with pytest.raises(OmniToolError) as exc_info:
+            await rt.execute("builtin.workspace_create_file", args)
+        assert exc_info.value.code == "approval_required"
+        assert rt.pending_approval is not None
+        assert rt.pending_approval.tool_name == "builtin.workspace_create_file"
+
+        # 2. Grant verified approval token -> resumes & overwrites cleanly
+        grant = auth.issue_user_approval(
+            ctx,
+            run_id="run-step2c-overwrite",
+            capability="workspace_create_file",
+            args_hash=approval_args_hash(args),
+            approved_by=scope.owner_id,
+        )
+        rt.approval_grants["builtin.workspace_create_file"] = grant
+        rt.pending_approval = None
+        out = await rt.execute("builtin.workspace_create_file", args)
+        assert out.get("status") == "ok"
+        assert any(a["path"] == "report.md" for a in rt.written_artifacts)
+    finally:
+        current_execution_scope.reset(t2)
+        current_run_workspace_binding.reset(t1)

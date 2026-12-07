@@ -268,151 +268,80 @@ class DynamicCapabilityDiscovery:
                     hdrs["X-Access-Scope"] = "admin"
                 return hdrs
 
-            def _resolve_workspace_context(context: Any) -> Tuple[Optional[str], Any]:
-                ws_id = getattr(context, "workspace_id", None) if context is not None else None
-                scope = None
-                try:
-                    from app.core.auth import (
-                        ExecutionScope,
-                        current_execution_scope,
-                        current_run_workspace_binding,
-                    )
-
-                    binding = current_run_workspace_binding.get()
-                    if binding is not None:
-                        ws_id = ws_id or getattr(binding, "workspace_id", None)
-                    scope = current_execution_scope.get()
-                    if scope is None and context is not None:
-                        scope = ExecutionScope(
-                            authenticated=True,
-                            auth_source="trusted_proxy",
-                            tenant_id=str(getattr(context, "tenant_id", "default") or "default"),
-                            owner_id=str(getattr(context, "owner_id", "default") or "default"),
-                            service_id=str(getattr(context, "service_id", "hd2ai-beta") or "hd2ai-beta"),
-                            role=str(getattr(context, "role", "user") or "user"),
-                        )
-                except Exception:  # noqa: BLE001
-                    return None, None
-                return (str(ws_id) if ws_id else None), scope
-
-            def _attach_workspace_ref_bytes(payload: Dict[str, Any], context: Any) -> None:
-                ws_id, scope = _resolve_workspace_context(context)
-                if not ws_id or scope is None:
+            def _attach_declared_workspace_refs(
+                tool_name: str, payload: Dict[str, Any], context: Any,
+            ) -> None:
+                """Declarative manifest-driven workspace ref resolution (ZERO hardcoded field tables,
+                ZERO fabricated ExecutionScope — uses server-verified current_execution_scope only).
+                """
+                spec = self.registry.get(tool_name)
+                if spec is None:
                     return
-                ref_pairs = (
-                    ("file_ref", "file_content_base64"),
-                    ("base_ref", "base_content_base64"),
-                    ("target_ref", "target_content_base64"),
-                )
-                if not any(payload.get(ref_k) and not payload.get(b64_k) for ref_k, b64_k in ref_pairs):
+                props = (spec.input_schema or {}).get("properties") or {}
+                ref_mappings: List[Tuple[str, str]] = []
+                for field_name, field_schema in props.items():
+                    if not isinstance(field_schema, Mapping):
+                        continue
+                    ws_ref = field_schema.get("x-workspace-ref")
+                    if isinstance(ws_ref, Mapping) and ws_ref.get("content_field"):
+                        ref_mappings.append((str(field_name), str(ws_ref["content_field"])))
+                if not ref_mappings:
                     return
                 try:
+                    from app.core.auth import current_execution_scope, current_run_workspace_binding
                     from app.workspace.runtime import get_runtime
                     from app.workspace.tools import resolve_file
 
+                    scope = current_execution_scope.get()
+                    binding = current_run_workspace_binding.get()
+                    ws_id = (
+                        (getattr(binding, "workspace_id", None) if binding is not None else None)
+                        or (getattr(context, "workspace_id", None) if context is not None else None)
+                    )
+                    if not ws_id or scope is None or not getattr(scope, "authenticated", False):
+                        return
                     manager = get_runtime().manager
                 except Exception:  # noqa: BLE001
                     return
-                for ref_k, b64_k in ref_pairs:
+                for ref_k, b64_k in ref_mappings:
                     raw_ref = payload.get(ref_k)
                     if not isinstance(raw_ref, str) or not raw_ref.strip() or payload.get(b64_k):
                         continue
                     candidate = raw_ref.strip()
                     ident = None
                     try:
-                        ident = resolve_file(manager, ws_id, scope, path=candidate)
+                        ident = resolve_file(manager, str(ws_id), scope, path=candidate)
                     except Exception:  # noqa: BLE001
                         try:
-                            ident = resolve_file(manager, ws_id, scope, file_id=candidate)
+                            ident = resolve_file(manager, str(ws_id), scope, file_id=candidate)
                         except Exception:  # noqa: BLE001
                             ident = None
                     if ident is None:
                         continue
                     try:
-                        raw_bytes = b"".join(manager.iter_file(ws_id, ident.file_id, scope, revision=ident.revision))
+                        raw_bytes = b"".join(manager.iter_file(str(ws_id), ident.file_id, scope, revision=ident.revision))
                         if raw_bytes:
                             payload[b64_k] = base64.b64encode(raw_bytes).decode("ascii")
                     except Exception:  # noqa: BLE001
                         continue
 
-            def _persist_generated_binary(resp_payload: Any, orig_args: Mapping[str, Any], context: Any) -> Any:
-                if not isinstance(resp_payload, Mapping):
-                    return resp_payload
-                data_obj = resp_payload.get("data") if isinstance(resp_payload.get("data"), Mapping) else resp_payload
-                raw_b64 = data_obj.get("content_base64")
-                if not isinstance(raw_b64, str) or not raw_b64.strip():
-                    return resp_payload
-                ws_id, scope = _resolve_workspace_context(context)
-                if not ws_id or scope is None:
-                    return resp_payload
-                target_path = str(
-                    orig_args.get("output_path")
-                    or data_obj.get("output_path")
-                    or orig_args.get("name")
-                    or data_obj.get("name")
-                    or ""
-                ).strip().lstrip("/")
-                if not target_path:
-                    return resp_payload
-                try:
-                    raw_bytes = base64.b64decode(raw_b64.strip(), validate=True)
-                    if not raw_bytes:
-                        return resp_payload
-                    from app.workspace.runtime import get_runtime
-
-                    manager = get_runtime().manager
-                    pure = PurePosixPath(target_path)
-                    parent_id = None
-                    if str(pure.parent) not in ("", "."):
-                        folder = manager.create_directory(ws_id, scope, str(pure.parent))
-                        parent_id = folder.file_id
-                    ident = manager.upload_file(
-                        ws_id,
-                        scope,
-                        pure.name,
-                        [raw_bytes],
-                        parent_id=parent_id,
-                        overwrite=True,
-                        mime_type=data_obj.get("mime_type"),
-                    )
-                    sha = (getattr(ident, "content_hash", None) or hashlib.sha256(raw_bytes).hexdigest()).removeprefix("sha256:")
-                    rel = getattr(ident, "relative_path", None) or target_path
-                    merged_data = {k: v for k, v in data_obj.items() if k != "content_base64"}
-                    merged_data.update(
-                        {
-                            "file_id": ident.file_id,
-                            "path": rel,
-                            "relative_path": rel,
-                            "bytes": len(raw_bytes),
-                            "sha256": sha,
-                            "revision": ident.revision,
-                        }
-                    )
-                    if isinstance(resp_payload.get("data"), Mapping):
-                        return {**dict(resp_payload), "data": merged_data}
-                    return merged_data
-                except Exception:  # noqa: BLE001
-                    return resp_payload
-
             async def _default_http_invoker(
                 name: str, args: Dict[str, Any], endpoint: Dict[str, Any], *, context: Any = None,
             ) -> Any:
+                """Pure stateless HTTP transport adapter (ZERO workspace writes, ZERO approval logic)."""
                 method = str(endpoint.get("method") or "POST").upper()
                 ep_path = str(endpoint.get("path") or "")
                 if not ep_path:
                     raise ToolSpecError(f"missing_endpoint:{name}")
                 remaining = dict(args or {})
-                orig_args = dict(remaining)
-                # Substitute declared path parameters (e.g. /documents/{doc_id}/outline)
                 for key in list(remaining.keys()):
                     placeholder = "{" + key + "}"
                     if placeholder in ep_path:
                         ep_path = ep_path.replace(placeholder, str(remaining.pop(key)))
                 if method not in ("GET", "HEAD", "DELETE"):
-                    _attach_workspace_ref_bytes(remaining, context)
+                    _attach_declared_workspace_refs(name, remaining, context)
                 ep_url = resolved_base + "/" + ep_path.lstrip("/")
                 req_kwargs: Dict[str, Any] = {"headers": _scope_headers(context)}
-                # A2-01: Standard HTTP semantics — GET/HEAD/DELETE use query params, NEVER a JSON body!
                 if method in ("GET", "HEAD", "DELETE"):
                     if remaining:
                         req_kwargs["params"] = remaining
@@ -421,7 +350,7 @@ class DynamicCapabilityDiscovery:
                 async with httpx.AsyncClient(timeout=float(endpoint.get("timeout_seconds") or resolved_timeout)) as c:
                     r = await c.request(method, ep_url, **req_kwargs)
                     r.raise_for_status()
-                    return _persist_generated_binary(r.json(), orig_args, context)
+                    return r.json()
             invoker = _default_http_invoker
 
         return self.registry.sync_agtools_manifest(
