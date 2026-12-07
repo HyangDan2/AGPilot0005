@@ -460,6 +460,58 @@ def test_canvas_tools_are_registered_only_with_the_opt_in_flag(monkeypatch):
     assert canvas_tools_enabled() is False
 
 
+async def _omni_dispatch(call: ToolCall, service=None):
+    """WO-R36-PRE STEP 2-D: Execute Canvas tools through the sole OmniToolRuntime authority."""
+    from types import SimpleNamespace
+    from app.workflow.omni_tools import OmniToolError, OmniToolRuntime
+    from app.workflow.registry import UnifiedToolRegistry, UnifiedToolSpec
+    from app.workflow.safety import ExecutionContext
+
+    unified = UnifiedToolRegistry(bridge_legacy=False)
+    for reg in registry.list_tools():
+        handler = registry.get_handler(reg.name)
+        ns, short = reg.name.split(".", 1) if "." in reg.name else ("builtin", reg.name)
+        unified.register(
+            UnifiedToolSpec(
+                name=short,
+                namespace=ns,
+                version="1.0.0",
+                description=reg.description,
+                input_schema=reg.parameters,
+                output_schema={"type": "object"},
+                capability=reg.name,
+                permission="read" if reg.is_read_only else "write",
+                side_effect="read" if reg.is_read_only else "write",
+                approval_required=False,
+                source="builtin",
+            ),
+            handler=handler,
+            supersede=True,
+        )
+    sc = current_execution_scope.get()
+    ctx = ExecutionContext(
+        tenant_id=getattr(sc, "tenant_id", "t") or "t",
+        owner_id=getattr(sc, "owner_id", "u") or "u",
+        service_id=getattr(sc, "service_id", "hd2ai-beta") or "hd2ai-beta",
+    ) if sc is not None else None
+    rt = OmniToolRuntime(
+        registry=unified,
+        context=ctx,
+        service_id=getattr(sc, "service_id", None) if sc is not None else None,
+        exclusive_definitions=True,
+        pause_on_missing_approval=False,
+        side_effects_require_approval=False,
+    )
+    args = json.loads(call.function.arguments or "{}")
+    try:
+        out = await rt.execute(call.function.name, args)
+        return SimpleNamespace(is_error=False, content=json.dumps(out, ensure_ascii=False))
+    except OmniToolError as exc:
+        raw = exc.context.get("raw_result")
+        payload = raw if isinstance(raw, dict) else {"error": True, "code": exc.code, "message": exc.detail}
+        return SimpleNamespace(is_error=True, content=json.dumps(payload, ensure_ascii=False))
+
+
 @pytest.mark.asyncio
 async def test_tool_dispatch_executes_real_artifact_operations(canvas):
     install_canvas_tools(registry)
@@ -475,7 +527,7 @@ async def test_tool_dispatch_executes_real_artifact_operations(canvas):
                 ),
             ),
         )
-        result = await dispatcher.execute_tool_call(create, service=None)
+        result = await _omni_dispatch(create, service=None)
         assert result.is_error is False, result.content
         payload = json.loads(result.content)
         assert payload["artifact"]["creation_source"] == "tool"
@@ -485,14 +537,14 @@ async def test_tool_dispatch_executes_real_artifact_operations(canvas):
             id="call-2",
             function=FunctionCall(name="canvas.read_artifact", arguments=json.dumps({"artifact_id": aid})),
         )
-        result = await dispatcher.execute_tool_call(read, service=None)
+        result = await _omni_dispatch(read, service=None)
         assert json.loads(result.content)["content"] == "툴로 만든 본문"
 
         listed = ToolCall(
             id="call-3",
             function=FunctionCall(name="canvas.list_artifacts", arguments="{}"),
         )
-        result = await dispatcher.execute_tool_call(listed, service=None)
+        result = await _omni_dispatch(listed, service=None)
         assert json.loads(result.content)["total"] == 1
 
         exported = ToolCall(
@@ -501,7 +553,7 @@ async def test_tool_dispatch_executes_real_artifact_operations(canvas):
                 name="canvas.export_artifact", arguments=json.dumps({"artifact_id": aid, "format": "md"})
             ),
         )
-        result = await dispatcher.execute_tool_call(exported, service=None)
+        result = await _omni_dispatch(exported, service=None)
         assert json.loads(result.content)["content"] == "툴로 만든 본문"
 
         restore_without_revision = ToolCall(
@@ -510,7 +562,7 @@ async def test_tool_dispatch_executes_real_artifact_operations(canvas):
                 name="canvas.restore_revision", arguments=json.dumps({"artifact_id": aid, "revision": 1})
             ),
         )
-        result = await dispatcher.execute_tool_call(restore_without_revision, service=None)
+        result = await _omni_dispatch(restore_without_revision, service=None)
         assert result.is_error is True
         assert json.loads(result.content)["code"] == "invalid_request"
     finally:
@@ -529,7 +581,7 @@ async def test_tool_call_without_scope_or_with_injected_identity_fails(canvas):
                 arguments=json.dumps({"title": "t", "artifact_type": "markdown", "content": "c"}),
             ),
         )
-        result = await dispatcher.execute_tool_call(call, service=None)
+        result = await _omni_dispatch(call, service=None)
         assert result.is_error is True
         assert json.loads(result.content)["code"] == "unauthenticated"
     finally:
@@ -551,7 +603,7 @@ async def test_tool_call_without_scope_or_with_injected_identity_fails(canvas):
                 ),
             ),
         )
-        result = await dispatcher.execute_tool_call(injected, service=None)
+        result = await _omni_dispatch(injected, service=None)
         assert result.is_error is True
         assert json.loads(result.content)["code"] == "invalid_arguments"
         # the rejected call created nothing
@@ -559,7 +611,7 @@ async def test_tool_call_without_scope_or_with_injected_identity_fails(canvas):
             id="call-z",
             function=FunctionCall(name="canvas.list_artifacts", arguments="{}"),
         )
-        result = await dispatcher.execute_tool_call(listed, service=None)
+        result = await _omni_dispatch(listed, service=None)
         assert json.loads(result.content)["total"] == 0
     finally:
         current_execution_scope.reset(token)
@@ -589,7 +641,7 @@ async def test_tool_propose_and_apply_edit(canvas):
                 ),
             ),
         )
-        result = await dispatcher.execute_tool_call(propose, service=None)
+        result = await _omni_dispatch(propose, service=None)
         assert result.is_error is False, result.content
         payload = json.loads(result.content)
         assert payload["ai_integration_verified"] is False
@@ -602,7 +654,7 @@ async def test_tool_propose_and_apply_edit(canvas):
                 arguments=json.dumps({"proposal_id": payload["proposal"]["proposal_id"]}),
             ),
         )
-        result = await dispatcher.execute_tool_call(apply_call, service=None)
+        result = await _omni_dispatch(apply_call, service=None)
         assert result.is_error is True, result.content
         assert json.loads(result.content)["code"] == "user_approval_required"
         assert json.loads(result.content)["context"]["tool_call_is_approval"] is False
@@ -614,7 +666,7 @@ async def test_tool_propose_and_apply_edit(canvas):
                 name="canvas.list_revisions", arguments=json.dumps({"artifact_id": artifact.artifact_id})
             ),
         )
-        result = await dispatcher.execute_tool_call(revisions, service=None)
+        result = await _omni_dispatch(revisions, service=None)
         assert json.loads(result.content)["total"] == 1
     finally:
         current_execution_scope.reset(token)

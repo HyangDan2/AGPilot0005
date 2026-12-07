@@ -254,17 +254,16 @@ class RuntimeEditAdapter:
         ]
 
     async def propose_async(self, envelope: EditEnvelope, *, request: Dict[str, Any]) -> EditProposalDraft:
+        """WO-R36-PRE STEP 2-D: Route Canvas AI edit proposals strictly through common AgentRunner
+        (zero direct gateway_client.execute() bypass).
+        """
         import asyncio
-        import inspect
-        from app.gateway.client import gateway_client, gateway_for_service
-        from app.schemas.gateway import ModelReply
-
         from app.config import settings as app_settings
-        from app.core.auth import current_run_workspace_binding
+        from app.core.auth import current_execution_scope, current_run_workspace_binding
+        from app.gateway.client import gateway_client, gateway_for_service
+        from app.runtime.runner import runner
+        from app.schemas.agent import AgentRunRequest
 
-        # WO-R36-PRE STEP 2 (FIX-03 isolation): Canvas edit adapter is strictly isolated to
-        # pure text-selection edit proposals and MUST NOT be invoked as a bypass inside an active
-        # Product Agent Run (which must use POST /api/v1/agent/runs + OmniToolRuntime).
         if current_run_workspace_binding.get() is not None:
             raise CanvasError(
                 CanvasErrorCode.AI_ADAPTER_UNAVAILABLE,
@@ -275,7 +274,6 @@ class RuntimeEditAdapter:
 
         service_id = request.get("service_id") or app_settings.DEFAULT_SERVICE
         client = gateway_for_service(service_id, gateway_client)
-        # Never allow mock fallback for Canvas AI edit proposals
         if getattr(client, "mock_mode", False):
             raise CanvasError(
                 CanvasErrorCode.AI_ADAPTER_UNAVAILABLE,
@@ -284,19 +282,28 @@ class RuntimeEditAdapter:
                 context={"adapter": self.mode, "service_id": service_id},
             )
         messages = self._build_messages(envelope)
+        sys_msg = messages[0].content if messages else ""
+        user_msg = messages[1].content if len(messages) > 1 else envelope.selected_text
+        scope = current_execution_scope.get()
+        agent_req = AgentRunRequest(
+            agent_id="canvas-edit",
+            message=user_msg,
+            stream=False,
+            options={"max_steps": 1, "max_tool_calls": 0},
+        )
         try:
-            params = inspect.signature(client.execute).parameters
-            kw: Dict[str, Any] = {}
-            if "_structured" in params:
-                kw["_structured"] = True
             async with asyncio.timeout(60.0):
-                raw = await client.execute(
-                    messages=messages,
-                    tools=None,
-                    tool_choice="none",
-                    stream=False,
-                    **kw,
+                session = await runner.create_run(
+                    agent_req,
+                    service_id=service_id,
+                    custom_client=client,
+                    caller_scope=scope,
+                    system_prompt_override=sys_msg,
+                    require_provider_contract=False,
                 )
+                await runner.start_run(session)
+                if session.task is not None:
+                    await session.task
         except CanvasError:
             raise
         except TimeoutError as exc:
@@ -309,19 +316,13 @@ class RuntimeEditAdapter:
         except Exception as exc:
             raise CanvasError(
                 CanvasErrorCode.AI_ADAPTER_UNAVAILABLE,
-                f"AI Gateway edit proposal failed: {exc.__class__.__name__}",
+                f"Common AgentRunner edit proposal failed: {exc.__class__.__name__}",
                 retryable=True,
                 context={"adapter": self.mode, "reason": exc.__class__.__name__, "service_id": service_id},
             ) from exc
 
-        model_label: Optional[str] = None
-        if isinstance(raw, ModelReply):
-            content = raw.content
-            model_label = raw.model_label
-        elif isinstance(raw, tuple) and len(raw) >= 1:
-            content = raw[0]
-        else:
-            content = str(raw) if raw is not None else ""
+        content = session.state.final_answer or ""
+        model_label: Optional[str] = getattr(session.state, "model_label", None)
 
         clean_content, summary = _parse_runtime_edit_output(
             content if isinstance(content, str) else "",
@@ -331,12 +332,12 @@ class RuntimeEditAdapter:
         if not clean_content.strip():
             raise CanvasError(
                 CanvasErrorCode.AI_ADAPTER_UNAVAILABLE,
-                "AI Gateway returned an empty edit proposal",
+                "Common AgentRunner returned an empty edit proposal",
                 retryable=True,
                 context={"adapter": self.mode, "reason": "empty_response", "service_id": service_id},
             )
 
-        notes = ["generated via AI Gateway runtime edit adapter"]
+        notes = ["generated via common AgentRunner edit adapter"]
         if summary:
             notes.append(summary)
         return EditProposalDraft(

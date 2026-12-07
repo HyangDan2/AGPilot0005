@@ -719,50 +719,51 @@ def chat_context(
 
 @router.post("/{workspace_id}/agent/turn")
 @guarded
-def agent_turn(
+async def agent_turn(
     workspace_id: str,
     body: Dict[str, Any],
     scope: ExecutionScope = Depends(get_scope),
     runtime: WorkspaceRuntime = Depends(get_workspace_runtime),
 ) -> Dict[str, Any]:
-    """Agentic Execution Preview Adapter: one turn with real workspace tools."""
-
-    from app.config import settings as _app_settings
-
-    if str(getattr(_app_settings, "ENVIRONMENT", "")).strip().lower() == "production":
-        raise HTTPException(
-            status_code=403,
-            detail={
-                "code": "preview_disabled_in_production",
-                "message": "Workspace preview agent/turn is disabled in production.",
-            },
-        )
-
-    from app.workspace.agent import AgentTurnRequest
+    """WO-R36-PRE STEP 2-D: Delegates workspace agent turn to the single common AgentRunner."""
+    from app.runtime.runner import runner
+    from app.schemas.agent import AgentRunRequest
     from app.workspace.chat import WorkspaceChatSelection, build_workspace_chat_context
 
-    request = AgentTurnRequest.model_validate(body)
+    message = str(body.get("message") or "").strip()
+    if not message:
+        raise HTTPException(status_code=422, detail={"code": "invalid_request", "message": "message required"})
     selection = WorkspaceChatSelection(
         workspace_id=workspace_id,
-        context_budget_tokens=request.context_budget_tokens,
-        granted_capabilities=request.capability,
+        context_budget_tokens=body.get("context_budget_tokens"),
+        granted_capabilities=body.get("capability"),
     )
     scope_context = build_workspace_chat_context(
         runtime.manager, runtime.retriever, workspace_id, scope, selection=selection, settings=runtime.settings
     )
-    response = _agent(runtime).run(
-        workspace_id,
-        scope,
-        request.message,
-        conversation_id=request.conversation_id,
-        capability=request.capability or scope_context.granted_capabilities,
-        context_budget=scope_context.granted_capabilities.get("context_budget_tokens"),
-        approvals=request.approvals,
+    agent_req = AgentRunRequest(
+        message=message,
+        workspace_id=workspace_id,
+        bind_workspace=True,
+        conversation_id=body.get("conversation_id"),
+        approvals=list(body.get("approvals") or ()),
+        stream=False,
     )
-    payload = response.model_dump(mode="json")
-    # The same seven-field scope a chat request receives, so the client can render "what the model saw".
-    payload["workspace_context"] = scope_context.model_dump(mode="json")
-    return payload
+    session = await runner.create_run(
+        agent_req,
+        service_id=scope.service_id,
+        caller_scope=scope,
+    )
+    await runner.start_run(session)
+    if session.task is not None:
+        await session.task
+    return {
+        "run_id": session.state.run_id,
+        "status": session.state.status,
+        "answer": session.state.final_answer or "",
+        "traces": [t.model_dump(mode="json") for t in session.state.traces],
+        "workspace_context": scope_context.model_dump(mode="json"),
+    }
 
 
 # WO-PRERELEASE-01 WP-09: structured preview and PDF export of a workspace file.

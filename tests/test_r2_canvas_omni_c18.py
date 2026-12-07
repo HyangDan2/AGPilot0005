@@ -552,6 +552,58 @@ async def test_c18_workspace_tools_need_their_own_opt_in_gate(canvas, monkeypatc
     assert set(omni_exposed_tool_names()) == set(AI_EXPOSED_TOOL_NAMES) | set(WORKSPACE_TOOL_NAMES)
 
 
+async def _omni_dispatch(call: ToolCall, service=None):
+    """WO-R36-PRE STEP 2-D: Execute Canvas workspace tools through the sole OmniToolRuntime authority."""
+    from types import SimpleNamespace
+    from app.workflow.omni_tools import OmniToolError, OmniToolRuntime
+    from app.workflow.registry import UnifiedToolRegistry, UnifiedToolSpec
+    from app.workflow.safety import ExecutionContext
+
+    unified = UnifiedToolRegistry(bridge_legacy=False)
+    for reg in registry.list_tools():
+        handler = registry.get_handler(reg.name)
+        ns, short = reg.name.split(".", 1) if "." in reg.name else ("builtin", reg.name)
+        unified.register(
+            UnifiedToolSpec(
+                name=short,
+                namespace=ns,
+                version="1.0.0",
+                description=reg.description,
+                input_schema=reg.parameters,
+                output_schema={"type": "object"},
+                capability=reg.name,
+                permission="read" if reg.is_read_only else "write",
+                side_effect="read" if reg.is_read_only else "write",
+                approval_required=False,
+                source="builtin",
+            ),
+            handler=handler,
+            supersede=True,
+        )
+    sc = current_execution_scope.get()
+    ctx = ExecutionContext(
+        tenant_id=getattr(sc, "tenant_id", "t") or "t",
+        owner_id=getattr(sc, "owner_id", "u") or "u",
+        service_id=getattr(sc, "service_id", "hd2ai-beta") or "hd2ai-beta",
+    ) if sc is not None else None
+    rt = OmniToolRuntime(
+        registry=unified,
+        context=ctx,
+        service_id=getattr(sc, "service_id", None) if sc is not None else None,
+        exclusive_definitions=True,
+        pause_on_missing_approval=False,
+        side_effects_require_approval=False,
+    )
+    args = json.loads(call.function.arguments or "{}")
+    try:
+        out = await rt.execute(call.function.name, args)
+        return SimpleNamespace(is_error=False, content=json.dumps(out, ensure_ascii=False))
+    except OmniToolError as exc:
+        raw = exc.context.get("raw_result")
+        payload = raw if isinstance(raw, dict) else {"error": True, "code": exc.code, "message": exc.detail}
+        return SimpleNamespace(is_error=True, content=json.dumps(payload, ensure_ascii=False))
+
+
 @pytest.mark.asyncio
 async def test_c18_tool_dispatch_loads_and_saves_end_to_end(canvas, monkeypatch):
     workspace = _lab(canvas)
@@ -568,7 +620,7 @@ async def test_c18_tool_dispatch_loads_and_saves_end_to_end(canvas, monkeypatch)
                 arguments=json.dumps({"workspace_id": WS, "path": PATH}, ensure_ascii=False),
             ),
         )
-        result = await dispatcher.execute_tool_call(load, service=None)
+        result = await _omni_dispatch(load, service=None)
         assert result.is_error is False, result.content
         payload = json.loads(result.content)
         aid = payload["artifact"]["artifact_id"]
@@ -581,7 +633,7 @@ async def test_c18_tool_dispatch_loads_and_saves_end_to_end(canvas, monkeypatch)
                 arguments=json.dumps({"artifact_id": aid}, ensure_ascii=False),
             ),
         )
-        result = await dispatcher.execute_tool_call(save, service=None)
+        result = await _omni_dispatch(save, service=None)
         assert result.is_error is False, result.content
         saved = json.loads(result.content)
         assert saved["save_state"] == "saved"
@@ -596,7 +648,7 @@ async def test_c18_tool_dispatch_loads_and_saves_end_to_end(canvas, monkeypatch)
                 arguments=json.dumps({"artifact_id": aid}, ensure_ascii=False),
             ),
         )
-        result = await dispatcher.execute_tool_call(closed, service=None)
+        result = await _omni_dispatch(closed, service=None)
         assert result.is_error is True
         assert json.loads(result.content)["code"] == "workspace_closed"
         workspace.set_lifecycle_state(WS, "open")
@@ -611,7 +663,7 @@ async def test_c18_tool_dispatch_loads_and_saves_end_to_end(canvas, monkeypatch)
                     arguments=json.dumps({"workspace_id": WS, "path": PATH}),
                 ),
             )
-            result = await dispatcher.execute_tool_call(anon, service=None)
+            result = await _omni_dispatch(anon, service=None)
             assert result.is_error is True
             assert json.loads(result.content)["code"] == "unauthenticated"
         finally:
@@ -625,7 +677,7 @@ async def test_c18_tool_dispatch_loads_and_saves_end_to_end(canvas, monkeypatch)
                 arguments=json.dumps({"artifact_id": aid, "owner_id": "u2"}),
             ),
         )
-        result = await dispatcher.execute_tool_call(injected, service=None)
+        result = await _omni_dispatch(injected, service=None)
         assert result.is_error is True
         assert "owner_id" in result.content
     finally:
@@ -653,7 +705,7 @@ async def test_c18_apply_edit_boundary_and_r1_3_surface_are_unchanged(canvas, mo
                 name="canvas.apply_edit", arguments=json.dumps({"proposal_id": "prp_x"})
             ),
         )
-        result = await dispatcher.execute_tool_call(refused, service=None)
+        result = await _omni_dispatch(refused, service=None)
         assert result.is_error is True
         payload = json.loads(result.content)
         assert payload["code"] == CanvasErrorCode.USER_APPROVAL_REQUIRED.value
