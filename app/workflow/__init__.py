@@ -278,8 +278,12 @@ def build_workflow_stack(
     """
     import secrets
 
+    # WO-R36-PRE STEP 1 (FIX-02): Strict Capability Ownership — AGCore native registry bridges
+    # ONLY AGCore-owned capabilities (system.*, math.*, workspace*, canvas.*). AGTools-owned
+    # capabilities (document.*, office.*, web.*, docx.*) are discovered dynamically via AGTools
+    # manifests and NEVER redefined as AGCore native builtins.
     registry = UnifiedToolRegistry()
-    registry.bridge_legacy()
+    registry.bridge_legacy(exclude_namespaces=("document", "office", "web", "docx"))
     skills = SkillsEngine()
     rules = RulesEngine(workspace_root=workspace_root)
     hooks = HookRegistry()

@@ -422,22 +422,18 @@ class OmniRuntimeBridge:
             context["hooks"] = len((runtime.hooks.describe() if runtime.hooks is not None else {}).get("events", {}))
         except Exception:  # noqa: BLE001
             context["hooks"] = 0
-        if not any(context.get(key) for key in ("capabilities", "skills", "rules", "mcp")):
-            return None
+        # WO-R36-PRE STEP 1 (FIX-04): Always construct OmniToolRuntime for every Product run so
+        # Product API and Autonomous Harness initialization are 100% identical (exclusive_definitions=True).
         tool_runtime = self.build_tool_runtime(agent_request, scope, context, skills=skills_engine)
         return OmniSharedServices(context=context, hooks=runtime.hooks, tool_runtime=tool_runtime)
 
     def build_tool_runtime(self, agent_request: Any, scope: Any, shared_context: Mapping[str, Any],
                            *, skills: Any = None) -> Any:
-        """FIX-05: the shared stack as an executable tool runtime for the Omni path."""
+        """WO-R36-PRE STEP 1 (FIX-04): Single authoritative OmniToolRuntime for all Product runs."""
         from app.workflow.authorization import RuleEnforcer
         from app.workflow.omni_tools import OmniToolRuntime
 
         runtime = self.runtime
-        try:
-            legacy_names = {tool.name for tool in registry.list_tools(service=getattr(scope, "service_id", None))}
-        except Exception:  # noqa: BLE001
-            legacy_names = set()
         execution_context = self._execution_context(agent_request, scope)
         return OmniToolRuntime(
             registry=runtime.registry,
@@ -448,15 +444,16 @@ class OmniRuntimeBridge:
             context=execution_context,
             service_id=getattr(scope, "service_id", None),
             workspace_id=(str(getattr(agent_request, "workspace_id", "") or "") or None),
-            legacy_names=legacy_names,
+            legacy_names=set(),
             tool_policy=getattr(self.service, "tool_policy", None),
-            # FIX-01: the shared Approval Authority verifies any approval a caller holds.
-            # A plain chat holds none, so a side-effecting tool fails closed with
-            # ``approval_required`` and is deferred to the approval gate.
             approvals=getattr(runtime, "approvals", None),
             approval_grants={},
             execution_ledger=getattr(runtime, "execution_ledger", None),
+            office=getattr(self.service, "office", None),
             caller_permission=("admin" if getattr(scope, "is_admin", False) else "write"),
+            exclusive_definitions=True,
+            pause_on_missing_approval=True,
+            side_effects_require_approval=False,
         )
 
     @staticmethod

@@ -206,223 +206,55 @@ class ToolDispatcher:
             status="running",
         )
 
-        # FIX-05: MCP tools, unified-registry-only tools and the lazy ``skill.load`` are
-        # executed through the shared workflow stack - same rules, hooks and scope filter as
-        # a workflow step - instead of the legacy catalogue lookup below.
-        if shared is not None and getattr(shared, "handles", lambda _n: False)(func_name):
-            # The run's constraint set must also admit the shared tool (it is built from the
-            # same exposed catalogue, so a mismatch means the model saw more than it may run).
-            if constraints is not None:
-                allowed, deny_reason = constraints.check_tool_permission(func_name)
-                if not allowed:
-                    trace.status = "failed"
-                    trace.error_code = "permission_denied"
-                    trace.error_message = f"'{func_name}' denied ({deny_reason or 'constraint'})."
-                    return DispatchResult(
-                        call_id, func_name,
-                        json.dumps({"error": True, "code": "permission_denied"}, ensure_ascii=False),
-                        trace, is_error=True,
-                    )
-            return await self._execute_shared(shared, call_id, func_name, args, trace, timeout_sec)
-
+        # WO-R36-PRE STEP 1 (FIX-02 / FIX-04): Enforce document access restriction before
+        # dispatching to OmniToolRuntime, and permanently disable legacy direct handler fallback.
         if func_name.startswith("document.") and allowed_document_ids is not None and args.get("doc_id") not in allowed_document_ids:
             trace.status = "failed"
             trace.error_code = "document_not_referenced"
             trace.error_message = "Document is not in this run's authorized references."
             return DispatchResult(call_id, func_name, json.dumps({"error": True, "code": trace.error_code}), trace, is_error=True)
 
-        # 2. Check registration and ACL
-        reg = self.registry.get_registration(func_name)
-        handler = self.registry.get_handler(func_name)
-        if not reg or not handler:
+        if shared is None:
             trace.status = "failed"
-            trace.error_code = "tool_not_found"
-            trace.error_message = f"도구 '{func_name}'을(를) 찾을 수 없습니다."
-            error_json = json.dumps({"error": True, "code": "tool_not_found", "message": trace.error_message}, ensure_ascii=False)
-            return DispatchResult(call_id, func_name, error_json, trace, is_error=True)
-
-        if constraints is not None:
-            allowed, deny_reason = constraints.check_tool_permission(func_name)
-        else:
-            allowed, deny_reason = tool_policy.is_tool_allowed(func_name, service)
-        if not allowed or (service and reg.allowed_services and service not in reg.allowed_services):
-            trace.status = "failed"
-            trace.error_code = "permission_denied"
-            trace.error_message = f"서비스 '{service}'는 도구 '{func_name}'에 대한 권한이 없습니다 ({deny_reason or 'acl'})."
-            error_json = json.dumps({"error": True, "code": "permission_denied", "message": trace.error_message}, ensure_ascii=False)
-            return DispatchResult(call_id, func_name, error_json, trace, is_error=True)
-
-        # FIX-03: a legacy tool runs the same common Rules, tool budget and (rule-forced)
-        # approval as a unified tool.  The legacy approval channel itself stays R2's
-        # server-side ``AgentRunRequest.approvals`` grant, never a model-supplied flag.
-        if shared is not None and hasattr(shared, "check_legacy_tool"):
-            try:
-                shared.check_legacy_tool(
-                    func_name, read_only=bool(getattr(reg, "is_read_only", True)), arguments=args,
-                )
-            except Exception as exc:  # noqa: BLE001 - every policy refusal is a tool error
-                trace.status = "failed"
-                trace.error_code = str(getattr(exc, "code", "tool_denied"))
-                trace.error_message = str(exc)
-                return DispatchResult(
-                    call_id, func_name,
-                    json.dumps(
-                        {"error": True, "code": trace.error_code, "message": trace.error_message},
-                        ensure_ascii=False,
-                    ),
-                    trace, is_error=True,
-                )
-
-        # 2.2 Validate arguments against JSON Schema (R1-FIX-12 B)
-        from app.core.auth import current_run_workspace_binding
-
-        binding = current_run_workspace_binding.get()
-        if binding is not None:
-            if binding.workspace_id is None and reg.requires_workspace_context:
-                trace.status = "failed"
-                trace.error_code = "workspace_context_required"
-                return DispatchResult(call_id, func_name, json.dumps({"error": True, "code": trace.error_code}), trace, is_error=True)
-            for key, value in reg.context_arguments(binding).items():
-                if key in args and args[key] != value:
-                    trace.status = "failed"
-                    trace.error_code = "conversation_workspace_conflict"
-                    return DispatchResult(call_id, func_name, json.dumps({"error": True, "code": trace.error_code}), trace, is_error=True)
-                if value is not None:
-                    args[key] = value
-                else:
-                    args.pop(key, None)
-        schema_err = _validate_args_against_schema(args, getattr(reg, "parameters", None))
-        if schema_err:
-            trace.status = "failed"
-            trace.error_code = "invalid_arguments"
-            trace.error_message = schema_err
-            error_json = json.dumps({"error": True, "code": "invalid_arguments", "message": schema_err}, ensure_ascii=False)
-            return DispatchResult(call_id, func_name, error_json, trace, is_error=True)
-
-        # 2.5 Apply schema-driven dynamic I/O budget & NG-04 pre-handler zero-budget gate
-        args, dynamic_max_bytes = _apply_dynamic_tool_budget(
-            reg, args, input_budget_tokens, remaining_input_tokens, batch_size
-        )
-        if input_budget_tokens is not None and dynamic_max_bytes <= 0:
-            trace.status = "failed"
-            trace.error_code = "tool_budget_exhausted"
-            trace.error_message = "잔여 컨텍스트 예산이 부족하여 도구 실행이 차단되었습니다."
+            trace.error_code = "legacy_execution_disabled"
+            trace.error_message = (
+                f"Legacy direct tool execution is disabled for '{func_name}'; "
+                "all tool invocations must pass through OmniToolRuntime."
+            )
             error_json = json.dumps(
-                {"error": True, "code": "tool_budget_exhausted", "message": trace.error_message},
+                {"error": True, "code": "legacy_execution_disabled", "message": trace.error_message},
                 ensure_ascii=False,
             )
             return DispatchResult(call_id, func_name, error_json, trace, is_error=True)
 
-        # NG-04.10: Re-validate adjusted arguments against JSON Schema before invoking handler
-        post_schema_err = _validate_args_against_schema(args, getattr(reg, "parameters", None))
-        if post_schema_err:
+        if not getattr(shared, "handles", lambda _n: False)(func_name):
+            legacy_exists = self.registry.get_registration(func_name) is not None
+            err_code = "legacy_execution_disabled" if legacy_exists else "tool_not_found"
             trace.status = "failed"
-            trace.error_code = "invalid_arguments"
-            trace.error_message = post_schema_err
-            error_json = json.dumps({"error": True, "code": "invalid_arguments", "message": post_schema_err}, ensure_ascii=False)
+            trace.error_code = err_code
+            trace.error_message = (
+                f"Legacy tool '{func_name}' cannot bypass OmniToolRuntime."
+                if legacy_exists
+                else f"도구 '{func_name}'을(를) 찾을 수 없습니다."
+            )
+            error_json = json.dumps(
+                {"error": True, "code": err_code, "message": trace.error_message},
+                ensure_ascii=False,
+            )
             return DispatchResult(call_id, func_name, error_json, trace, is_error=True)
-        trace.arguments = args
 
-        # 3. Execute with Timeout
-        start_time = time.monotonic()
-        if shared is not None and hasattr(shared, "before_tool_call"):
-            # FIX-03: the common ``before_tool_call`` hook guards a legacy tool too; a hook
-            # that fails closed stops the call before the handler is reached.
-            try:
-                await shared.before_tool_call(func_name, args, executor="legacy")
-            except Exception as exc:  # noqa: BLE001
+        if constraints is not None:
+            allowed, deny_reason = constraints.check_tool_permission(func_name)
+            if not allowed:
                 trace.status = "failed"
-                trace.error_code = str(getattr(exc, "code", "hook_blocked_event"))
-                trace.error_message = str(exc)
+                trace.error_code = "permission_denied"
+                trace.error_message = f"'{func_name}' denied ({deny_reason or 'constraint'})."
                 return DispatchResult(
                     call_id, func_name,
-                    json.dumps({"error": True, "code": trace.error_code}, ensure_ascii=False),
+                    json.dumps({"error": True, "code": "permission_denied"}, ensure_ascii=False),
                     trace, is_error=True,
                 )
-        if shared is not None and hasattr(shared, "note_tool_call"):
-            shared.note_tool_call(func_name)
-        try:
-            async with asyncio.timeout(timeout_sec):
-                if reg.is_async:
-                    result = await handler(**args)
-                else:
-                    loop = asyncio.get_running_loop()
-                    result = await loop.run_in_executor(None, lambda: handler(**args))
-
-            duration_ms = int((time.monotonic() - start_time) * 1000)
-            # WO-R3.1 WO-03: the workspace adapter reports failure as {"status": "error"|"approval_required",
-            # "error": {...}}; that is a failed call, not a completed one (live traces said "completed").
-            if isinstance(result, dict) and result.get("status") in ("error", "approval_required") and isinstance(result.get("error"), dict):
-                trace.status = "failed"
-                err = result["error"]
-                context = err.get("context") or {}
-                trace.error_code = str(context.get("reason") or err.get("code") or result["status"])
-                trace.error_message = str(context.get("message") or err.get("message") or "")[:500]
-                return DispatchResult(call_id, func_name, json.dumps(result, ensure_ascii=False), trace, is_error=True)
-            if isinstance(result, dict) and result.get("error") is True:
-                trace.status = "failed"
-                trace.duration_ms = duration_ms
-                trace.error_code = str(result.get("code") or "document_error")
-                trace.error_message = str(result.get("message") or "Document tool failed")
-                return DispatchResult(call_id, func_name, json.dumps(result, ensure_ascii=False), trace, is_error=True)
-            res_str = json.dumps(result, ensure_ascii=False) if not isinstance(result, str) else result
-            
-            # Check result size (dynamic per-tool budget ceiling) — preserve valid JSON structure (FIX-206)
-            raw_bytes = len(res_str.encode("utf-8"))
-            if dynamic_max_bytes <= 0:
-                res_str = json.dumps(
-                    {
-                        "truncated": True,
-                        "budget_exhausted": True,
-                        "original_bytes": raw_bytes,
-                    },
-                    ensure_ascii=False,
-                )
-            elif raw_bytes > dynamic_max_bytes:
-                preview_limit = max(64, dynamic_max_bytes - 180)
-                res_str = json.dumps(
-                    {
-                        "truncated": True,
-                        "original_bytes": raw_bytes,
-                        "content_preview": _truncate_utf8_bytes(res_str, preview_limit),
-                    },
-                    ensure_ascii=False,
-                )
-
-            trace.status = "completed"
-            trace.duration_ms = duration_ms
-            trace.result_size_bytes = len(res_str.encode("utf-8"))
-            if shared is not None and hasattr(shared, "after_tool_call"):
-                try:
-                    await shared.after_tool_call(func_name, status="ok", executor="legacy")
-                except Exception as exc:  # noqa: BLE001 - a blocked post-hook fails the call
-                    trace.status = "failed"
-                    trace.error_code = str(getattr(exc, "code", "hook_blocked_event"))
-                    trace.error_message = str(exc)
-                    return DispatchResult(
-                        call_id, func_name,
-                        json.dumps({"error": True, "code": trace.error_code}, ensure_ascii=False),
-                        trace, is_error=True,
-                    )
-            return DispatchResult(call_id, func_name, res_str, trace, is_error=False)
-
-        except TimeoutError:
-            duration_ms = int((time.monotonic() - start_time) * 1000)
-            trace.status = "failed"
-            trace.duration_ms = duration_ms
-            trace.error_code = "tool_timeout"
-            trace.error_message = f"도구 실행 제한 시간({timeout_sec}초)을 초과했습니다."
-            error_json = json.dumps({"error": True, "code": "tool_timeout", "message": trace.error_message}, ensure_ascii=False)
-            return DispatchResult(call_id, func_name, error_json, trace, is_error=True)
-
-        except Exception as e:
-            duration_ms = int((time.monotonic() - start_time) * 1000)
-            trace.status = "failed"
-            trace.duration_ms = duration_ms
-            trace.error_code = "execution_error"
-            trace.error_message = str(e)
-            error_json = json.dumps({"error": True, "code": "execution_error", "message": str(e)}, ensure_ascii=False)
-            return DispatchResult(call_id, func_name, error_json, trace, is_error=True)
+        return await self._execute_shared(shared, call_id, func_name, args, trace, timeout_sec)
 
     async def _execute_shared(
         self,

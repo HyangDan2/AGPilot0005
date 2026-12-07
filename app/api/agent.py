@@ -228,52 +228,11 @@ async def create_agent_run(req: AgentRunRequest, request: Request):
         raise HTTPException(422, "workspace_id_required")
     if workspace_active and mode not in (None, "workspace", "workflow"):
         raise HTTPException(422, "workspace_execution_mode_required")
-    if mode == "workflow":
-        # FIX-04 / WO-R35-FIX001 FIX-001: explicit workflow mode uses the preserved R3 DAG
-        # capability on the same Sole R1 LangGraph; general-purpose requests (mode is None)
-        # are NEVER auto-switched via regex and always enter the unified AgentRunner path.
-        return await _create_workflow_run(req, scope)
-    if mode == "document_analysis":
-        if not has_document_refs:
-            raise HTTPException(422, "document_references_required")
-        if not analysis_enabled:
-            raise HTTPException(403, "document_analysis_disabled_for_service")
-
-    use_analysis = mode == "document_analysis" or (
-        mode is None and not req.source_refs and not workspace_active and analysis_enabled and has_document_refs
-    )
-    if use_analysis:
-        tok = current_execution_scope.set(scope)
-        conversation_token = current_run_conversation_id.set(req.conversation_id)
-        try:
-            for ref in managed_attachments:
-                outline = await document_adapter.get_outline(ref)
-                if outline.get("error") or outline.get("status") != "completed":
-                    raise HTTPException(422, "attachment_unavailable_or_pending")
-            job = await services(request.app).create(
-                owner,
-                service_id,
-                req.message,
-                req.context_refs,
-                req.history,
-                req.analysis_refs,
-                session_id=req.session_id,
-                reasoning_effort=(req.options.reasoning_effort if req.options else None) or 'off',
-                tenant_id=scope.tenant_id,
-            )
-        except ValueError as exc:
-            raise HTTPException(422, str(exc)) from exc
-        finally:
-            current_run_conversation_id.reset(conversation_token)
-            current_execution_scope.reset(tok)
-        run_id = 'run-' + job['job_id'][4:]
-        await _bind_conversation_execution(req, run_id)
-        if req.stream:
-            async def deferred():
-                yield 'event: run.started\ndata: ' + json.dumps({'run_id': run_id, 'executor': 'document'}) + '\n\n'
-                yield 'event: run.deferred\ndata: ' + json.dumps({'run_id': run_id, 'job_id': job['job_id'], 'status': job['status']}) + '\n\n'
-            return StreamingResponse(deferred(), media_type='text/event-stream', headers={'Cache-Control':'no-store','X-Accel-Buffering':'no'})
-        return JSONResponse({'run_id': run_id, **job}, status_code=202)
+    if mode == "document_analysis" and not has_document_refs:
+        raise HTTPException(422, "document_references_required")
+    # WO-R36-PRE STEP 1 (FIX-01 / FIX-03): ALL Product runs (including execution_mode="workflow"
+    # and document references) enter the single unified AgentRunner + Autonomous Harness path.
+    # Independent WorkflowRuntime and document_analysis execution routing is permanently disabled.
     if workspace_active:
         # Keep the Workspace executor and admit only conversation-scoped attachments and the
         # Workspace files the client selected for this turn (WO-R21-ADD-01).
@@ -290,20 +249,16 @@ async def create_agent_run(req: AgentRunRequest, request: Request):
     if req.source_refs:
         declared = [ref.id for ref in req.source_refs if getattr(ref, "id", None)]
         req = req.model_copy(update={"context_refs": list(dict.fromkeys([*req.context_refs, *declared]))})
-    # FIX-04: the ordinary Omni path shares the R3 hook registry, so an installation's
-    # session_start hook (audit/redaction/kill switch) applies to chat as well.  Fail-open:
-    # a chat must never fail because a hook did, and nothing is constructed when R3 is not
-    # wired into this process.
+    # WO-R36-PRE STEP 1 (FIX-04): Always construct the shared OmniRuntimeBridge so Product API
+    # runs receive the identical OmniToolRuntime (exclusive_definitions=True), Skills, Rules,
+    # Hooks, ApprovalAuthority, ExecutionLedger, and AGTools/MCP discovery.
     from app.workflow.omni import get_omni_bridge
 
-    bridge = get_omni_bridge()
+    bridge = get_omni_bridge(create=True)
     shared_services = None
     if bridge is not None:
         await bridge.dispatch_session_start(req, scope)
-        # FIX-02 P1: a chat run gets the shared Skills / Rules / Tool Registry / MCP
-        # catalogue too.  Reading it constructs nothing when R3 is not wired.
         shared_services = bridge.shared_services(req, scope)
-        # FIX-05: expose the MCP tools the caller may use (bounded, best-effort discovery).
         if shared_services is not None:
             await shared_services.prepare()
     from app.core.runtime_config import ProviderContractUnavailableError

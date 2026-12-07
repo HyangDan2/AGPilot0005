@@ -142,34 +142,9 @@ async def model_node(
 ) -> Dict[str, Any]:
     """Invokes AI Gateway with current messages and tools."""
     state.step_count += 1
-
-    if state.service_id == "hd2ai-public" and state.context_refs and state.tool_call_count == 0:
-        calls = public_outline_calls(state)
-        return {
-            "messages": list(state.messages) + [GatewayMessage(role="assistant", content=None, tool_calls=calls)],
-            "step_count": state.step_count,
-            "pending_tool_calls": calls,
-            "status": "running",
-        }
-    if state.service_id == "hd2ai-public" and state.context_refs and not any(
-        message.role == "tool" and message.name in ("document.read_section", "document.search") for message in state.messages
-    ):
-        calls = public_section_calls(state)
-        if calls:
-            return {
-                "messages": list(state.messages) + [GatewayMessage(role="assistant", content=None, tool_calls=calls)],
-                "step_count": state.step_count,
-                "pending_tool_calls": calls,
-                "status": "running",
-            }
-    
-    if (state.service_id == 'hd2ai-public' and state.context_refs
-            and any(m.role == 'tool' and m.name == 'document.search' for m in state.messages)
-            and not any(m.role == 'tool' and m.name == 'document.read_chunk' for m in state.messages)):
-        calls = public_chunk_calls(state)
-        if calls:
-            return {'messages':list(state.messages)+[GatewayMessage(role='assistant',content=None,tool_calls=calls)],
-                    'step_count':state.step_count,'pending_tool_calls':calls,'status':'running'}
+    # WO-R36-PRE STEP 1 (FIX-03): Forced document tool selection (public_outline_calls /
+    # public_section_calls / public_chunk_calls) is removed; the Autonomous Harness decides
+    # tool calls autonomously from the exposed OmniToolRuntime catalogue.
 
     # 1. Dynamic budget resolution and 3-stage compaction
     from app.core.runtime_config import gateway_contract_for, get_effective_route_budget
@@ -251,27 +226,22 @@ async def model_node(
             'retained_sources': len(packet.passages),
         }
     
-    # 2. Get tool definitions for this service
+    # 2. Get tool definitions strictly from OmniToolRuntime (WO-R36-PRE STEP 1: FIX-04).
+    # Legacy ToolRegistry definitions are NEVER exposed to the LLM (exclusive_definitions=True).
     shared_runtime = getattr(state, "shared_runtime", None)
-    if shared_runtime is not None and getattr(shared_runtime, "exclusive_definitions", False):
-        tools = []
-    else:
-        tools = registry.get_definitions(service=state.service_id, binding=state.workspace_binding)
-    # FIX-05: the same run may also call the shared stack (MCP servers, unified tools, lazy
-    # skills).  Only the capabilities exposed for this caller's scope are added, and they are
-    # converted to ToolDefinition objects because the wire codec serialises that type.
+    tools: List[ToolDefinition] = []
     if shared_runtime is not None:
         try:
             shared_definitions = shared_runtime.definitions()
         except Exception:  # noqa: BLE001 - a broken catalogue must not break chat
             shared_definitions = []
-        known = {tool.function.name for tool in tools}
+        known: set[str] = set()
         for item in shared_definitions:
             function = item.get("function") if isinstance(item, dict) else None
             name = (function or {}).get("name")
             if not name or name in known:
                 continue
-            tools = list(tools) + [
+            tools.append(
                 ToolDefinition(
                     function=ToolFunctionDefinition(
                         name=str(name),
@@ -279,12 +249,11 @@ async def model_node(
                         parameters=function.get("parameters") or {"type": "object", "properties": {}},
                     )
                 )
-            ]
+            )
             known.add(str(name))
     attachment_ids = attachment_refs(state)
-    first_document_step = bool(document_tool_refs(state)) and state.tool_call_count == 0
-    if first_document_step:
-        tools = [tool for tool in tools if tool.function.name == "document.get_outline"]
+    # WO-R36-PRE STEP 1 (FIX-03): Do not force document.get_outline or tool_choice="required"
+    # based on document references; let the Autonomous Harness choose tools freely.
     if allowed_tools_override is not None:
         tools = [tool for tool in tools if tool.function.name in allowed_tools_override]
     attachment_arguments: dict[str, frozenset[str]] = {}
@@ -321,7 +290,7 @@ async def model_node(
     # A continuation the user accepted is answered from a fresh read, never from memory: a live model
     # otherwise wrote the "next page" from its earlier answers (WO-UAT-01 live UAT-02).
     first_continuation_step = bool(state.continuation_required) and state.tool_call_count == 0
-    call_choice = ("required" if first_document_step or first_continuation_step else "auto") if allow_tools else "none"
+    call_choice = ("required" if first_continuation_step else "auto") if allow_tools else "none"
     effective_effort = reasoning_effort_override if reasoning_effort_override is not None else state.reasoning_effort
 
     import inspect

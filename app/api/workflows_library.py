@@ -199,57 +199,9 @@ def _register_workspace_file(workspace_id: str, file_id: str, scope: ExecutionSc
 @router.post("/{workflow_id}/runs")
 async def run(workflow_id: str, body: RunBody,
               scope: ExecutionScope = Depends(require_authenticated_caller)) -> JSONResponse:
-    from app.api.workflow import _service
-    from app.workflow.runtime import WorkflowRunRequest, WorkflowRuntimeError
-    from app.workflow.safety import ScopeViolation
-
-    item = _find(workflow_id, body.workspace_id, scope, body.source)
-    definition = item["definition"]
-    if item["validation"]["errors"]:
-        raise _err(422, "workflow_definition_invalid", "; ".join(item["validation"]["errors"][:5]))
-    unavailable = [w for w in item["validation"]["warnings"] if w.startswith("capability_unavailable")]
-    if unavailable:
-        raise _err(409, "capability_unavailable", "; ".join(unavailable))
-    try:
-        inputs = resolve_inputs(definition, body.inputs)
-    except WorkflowInputError as exc:
-        raise _err(422, exc.code, str(exc)) from exc
-    inputs = await _resolve_document_inputs(definition, inputs, body.workspace_id, scope)
-    context: Dict[str, Any] = {
-        "inputs": inputs,
-        "workflow_definition": {"id": item["id"], "version": definition.get("version"), "source": item["source"],
-                                "checksum": item["checksum"]},
-        "verification": definition.get("verification") or {},
-    }
-    if body.workspace_id:
-        context["workspace_id"] = body.workspace_id
-    if body.conversation_id:
-        context["conversation_id"] = body.conversation_id
-    if item["source"] == "project" and body.workspace_id:
-        from app.library.project import get_project_customizations
-        from app.library.scoped import project_rules
-
-        rules = project_rules(get_project_customizations(), body.workspace_id, scope)
-        if rules:
-            context["rules"] = rules
-    service = _service()
-    request = WorkflowRunRequest(
-        query=str(definition.get("name") or workflow_id), execution_mode="workflow",
-        capabilities=list(definition.get("required_capabilities") or []),
-        plan_steps=plan_steps_for(definition), context=context,
-        max_retries=int((definition.get("recovery") or {}).get("max_retries", 0) or 0),
-        replan_on_failure=bool((definition.get("recovery") or {}).get("replan_on_failure", False)),
+    """WO-R36-PRE STEP 1 (FIX-03): Direct Workflow Library execution is retired."""
+    raise _err(
+        410,
+        "legacy_workflow_library_execution_disabled",
+        "Direct workflow library execution is retired; use POST /api/v1/agent/runs.",
     )
-    execution = service.execution_context(scope, request)
-    request = request.model_copy(update={"capabilities": tuple(
-        service.filter_capabilities(scope, list(request.capabilities), context=execution))})
-    try:
-        result = await service.runtime.start(request, execution)
-    except WorkflowRuntimeError as exc:
-        raise _err(exc.http_status, exc.code, exc.detail) from exc
-    except ScopeViolation as exc:
-        raise _err(403, exc.code, str(exc)) from exc
-    status_code = 202 if result.status in ("awaiting_approval", "recovery_required") else 200
-    payload = result.model_dump(mode="json")
-    payload["workflow_definition"] = context["workflow_definition"]
-    return JSONResponse(status_code=status_code, content=payload)

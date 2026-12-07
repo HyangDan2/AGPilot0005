@@ -47,22 +47,19 @@ def require_analysis_session(manager, job_id: str, request: Request) -> None:
         raise HTTPException(404, "Analysis not found")
 
 
-@router.post("", status_code=202)
+@router.post("", status_code=410)
 async def create_analysis(body: AnalysisRequest, request: Request):
-    scope, owner, service = _identity(request)
-    if any(is_session_attachment(ref) for ref in body.context_refs):
-        raise HTTPException(422, "attachment_conversation_required")
-    tok = current_execution_scope.set(scope)
-    try:
-        mgr = services(request.app)
-        kwargs = {"reasoning_effort": body.reasoning_effort}
-        if _accepts_tenant(mgr.create):
-            kwargs["tenant_id"] = scope.tenant_id
-        return await mgr.create(owner, service, body.message, body.context_refs, **kwargs)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    finally:
-        current_execution_scope.reset(tok)
+    """WO-R36-PRE STEP 1 (FIX-03): Independent document analysis execution is retired."""
+    _identity(request)
+    raise HTTPException(
+        410,
+        {
+            "error": {
+                "code": "legacy_document_analysis_disabled",
+                "message": "Independent document analysis execution is retired; use POST /api/v1/agent/runs.",
+            }
+        },
+    )
 
 
 @router.get("/{job_id}")
@@ -101,24 +98,19 @@ async def get_analysis(job_id: str, request: Request):
                              headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no", "Vary": "Accept"})
 
 
-@router.post("/{job_id}/resume")
+@router.post("/{job_id}/resume", status_code=410)
 async def resume_analysis(job_id: str, request: Request):
-    scope, owner, service = _identity(request)
-    tok = current_execution_scope.set(scope)
-    try:
-        mgr = services(request.app)
-        require_analysis_session(mgr, job_id, request)
-        kwargs = {"tenant_id": scope.tenant_id} if _accepts_tenant(mgr.resume) else {}
-        result = mgr.resume(job_id, owner, service, **kwargs)
-    except BudgetExceeded as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except ValueError:
-        result = None
-    finally:
-        current_execution_scope.reset(tok)
-    if result is None:
-        raise HTTPException(status_code=404, detail="Analysis not found")
-    return result
+    """WO-R36-PRE STEP 1 (FIX-03): Legacy document analysis resume is retired."""
+    _identity(request)
+    raise HTTPException(
+        410,
+        {
+            "error": {
+                "code": "legacy_document_analysis_disabled",
+                "message": "Legacy document analysis resume is retired; use POST /api/v1/agent/runs.",
+            }
+        },
+    )
 
 
 @router.post("/{job_id}/cancel")

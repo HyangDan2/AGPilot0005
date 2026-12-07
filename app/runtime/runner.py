@@ -447,34 +447,73 @@ class AgentRunner:
                     current_execution_scope.reset(scope_token)
                 document_owner_id.reset(owner_token)
 
-            from app.runtime.delivery_gate import DELIVERY_CONTRACT_HARNESS_INSTRUCTION
+            from app.runtime.autonomous_harness import build_harness_system_prompt
 
-            active_tool_names = [t.name for t in registry.list_tools(service=service_id)]
+            # WO-R36-PRE STEP 1 (FIX-04): Unify Product API & Autonomous Harness initialization.
+            # Every run MUST have an OmniToolRuntime with exclusive_definitions=True and build
+            # its base system prompt via build_harness_system_prompt().
+            effective_shared_services = shared_services
+            if shared_runtime_override is None and getattr(effective_shared_services, "tool_runtime", None) is None:
+                try:
+                    from app.core.auth import ExecutionScope as _ExecScope
+                    from app.workflow.omni import get_omni_bridge
+
+                    _init_scope = caller_scope or _ExecScope(
+                        authenticated=is_authenticated,
+                        auth_source="dev_local",
+                        tenant_id=tenant_id,
+                        owner_id=owner_id,
+                        service_id=service_id,
+                        role="user",
+                    )
+                    _bridge = get_omni_bridge(create=True)
+                    if _bridge is not None:
+                        effective_shared_services = _bridge.shared_services(req, _init_scope)
+                except Exception:  # noqa: BLE001
+                    effective_shared_services = shared_services
+
+            effective_shared_runtime = (
+                shared_runtime_override
+                if shared_runtime_override is not None
+                else getattr(effective_shared_services, "tool_runtime", None)
+            )
+            if effective_shared_runtime is not None:
+                effective_shared_runtime.exclusive_definitions = True
+                if not getattr(effective_shared_runtime, "execution_id", ""):
+                    effective_shared_runtime.execution_id = run_id
+
+            shared_context = dict(getattr(effective_shared_services, "context", {}) or {})
+            workspace_id: Optional[str] = (req.workspace_id or "").strip() or None
+            active_tool_names = (
+                list(effective_shared_runtime.tool_names())
+                if effective_shared_runtime is not None
+                else []
+            )
             if system_prompt_override is not None:
                 base_sys = system_prompt_override
             else:
-                base_sys = (
-                    ContextAdapter.build_system_message(active_tool_names)
-                    + "\n\n"
-                    + DELIVERY_CONTRACT_HARNESS_INSTRUCTION
+                base_sys = build_harness_system_prompt(
+                    workspace_id=workspace_id,
+                    skills=shared_context.get("skills") or None,
+                    rules_effective=shared_context.get("rules") or None,
+                    tool_contracts=(
+                        effective_shared_runtime.contract_hints()
+                        if effective_shared_runtime is not None and hasattr(effective_shared_runtime, "contract_hints")
+                        else None
+                    ),
                 )
             messages = [GatewayMessage(role="system", content=base_sys)]
-            # FIX-02 P1: the ordinary Omni path sees the same Skills / Rules / Tool Registry /
-            # MCP catalogue as the workflow path.  Pure context (no tool execution, no model
-            # call), so a plain chat remains one turn; absent wiring adds nothing at all.
-            shared_context = dict(getattr(shared_services, "context", {}) or {})
-            if shared_services is not None:
-                guidance = getattr(shared_services, "guidance_lines", None)
+            if effective_shared_services is not None:
+                guidance = getattr(effective_shared_services, "guidance_lines", None)
                 for line in (guidance() if callable(guidance) else []):
                     messages.append(GatewayMessage(role="system", content=line))
             reference_scope = ReferenceScope(
-                workspace_id=(req.workspace_id or "").strip() or None,
+                workspace_id=workspace_id,
                 conversation_id=(req.conversation_id or "").strip() or None,
                 session_id=req.session_id,
             )
             workspace_inventory: List[DocumentReference] = []
             workspace_missing: List[tuple] = []
-            workspace_id: Optional[str] = (req.workspace_id or "").strip() or None
             if workspace_id is not None and not skip_workspace_open:
                 from app.config import is_workspace_enabled, is_workspace_enabled_for_service
 
@@ -681,14 +720,6 @@ class AgentRunner:
             if memory_used:
                 shared_context["memory"] = memory_used
 
-            effective_shared_runtime = (
-                shared_runtime_override
-                if shared_runtime_override is not None
-                else getattr(shared_services, "tool_runtime", None)
-            )
-            if effective_shared_runtime is not None and not getattr(effective_shared_runtime, "execution_id", ""):
-                effective_shared_runtime.execution_id = run_id
-
             merged_required_artifacts = list(required_artifacts or ())
             if not merged_required_artifacts and getattr(req, "required_artifacts", None):
                 merged_required_artifacts = [
@@ -745,9 +776,11 @@ class AgentRunner:
                     "provider_contract_ms": provider_contract_ms,
                     "effective_input_budget_tokens": effective_context_budget,
                     "entrypoint": "AgentRunner._run_loop",
+                    "harness": "autonomous",
+                    "exclusive_definitions": bool(getattr(effective_shared_runtime, "exclusive_definitions", False)),
                 },
             )
-            session = AgentRunSession(initial_state, shared_services=shared_services)
+            session = AgentRunSession(initial_state, shared_services=effective_shared_services)
             async with self._lock:
                 self.sessions[run_id] = session
                 self._reserved_run_ids.discard(run_id)
@@ -858,19 +891,25 @@ class AgentRunner:
                 "provider_contract": provider_budget,
                 "effective_input_budget_tokens": effective_context_budget,
                 "entrypoint": "AgentRunner._run_loop",
+                "harness": "autonomous",
+                "exclusive_definitions": bool(getattr(getattr(state, "shared_runtime", None), "exclusive_definitions", False)),
             }
 
             shared_runtime = getattr(state, "shared_runtime", None)
+            if shared_runtime is not None and not getattr(shared_runtime, "last_definitions", None):
+                try:
+                    await shared_runtime.ensure_catalogue()
+                except Exception:  # noqa: BLE001
+                    pass
             shared_names: set[str] = set()
             if shared_runtime is not None:
                 try:
                     shared_names = set(shared_runtime.tool_names())
                 except Exception:  # noqa: BLE001 - a broken catalogue cannot widen authority
                     shared_names = set()
-            if shared_runtime is not None and getattr(shared_runtime, "exclusive_definitions", False):
-                allowed_tool_set = set(shared_names)
-            else:
-                allowed_tool_set = {t.name for t in registry.list_tools(service=state.service_id)} | shared_names
+            # WO-R36-PRE STEP 1 (FIX-04): Zero legacy ToolRegistry exposure; allowed_tool_set
+            # comes strictly from OmniToolRuntime (exclusive_definitions=True).
+            allowed_tool_set = set(shared_names)
 
             constraints = ConstraintSpec(
                 service_id=state.service_id,

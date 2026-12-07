@@ -536,41 +536,11 @@ async def plan_workflow(
     body: PlanRequestBody,
     scope: ExecutionScope = Depends(require_authenticated_caller),
 ) -> JSONResponse:
-    """Route decision + plan without executing anything (fast path lives here)."""
-    service = _service()
-    context = None
-    try:
-        context = service.execution_context(scope, WorkflowRunRequest(context=dict(body.context or {})))
-    except HTTPException:
-        context = None
-    # FIX-04: the planner prompt may only list capabilities this scope can execute.
-    available = service.filter_capabilities(
-        scope, list(body.available_capabilities or ()), context=context,
-    ) if body.available_capabilities else []
-    request = PlannerRequest(
-        query=body.query,
-        context=body.context,
-        budget=body.budget,
-        execution_mode=body.execution_mode,
-        available_capabilities=tuple(available),
-    )
-    try:
-        decision = await service.runtime.planner.aplan(request)
-    except PlannerError as exc:
-        raise _http(422, exc.code, str(exc)) from exc
-    planner = service.runtime.planner
-    return JSONResponse(
-        status_code=200,
-        content={
-            **decision.explain(),
-            "planner_source": planner.last_plan_source,
-            "planner_error": planner.last_llm_error,
-            "fast_path": {
-                "model_calls": planner.model_calls,
-                "skill_loads": planner.skill_loads,
-                "graph_runs": service.runtime.graph_runs,
-            },
-        },
+    """WO-R36-PRE STEP 1 (FIX-03): Independent workflow planning endpoint is retired."""
+    raise _http(
+        410,
+        "legacy_workflow_execution_disabled",
+        "Independent workflow planning is retired; use POST /api/v1/agent/runs.",
     )
 
 
@@ -579,62 +549,11 @@ async def create_run(
     body: RunRequestBody,
     scope: ExecutionScope = Depends(require_authenticated_caller),
 ):
-    """Start a run; ``stream=true`` returns the nine ``workflow.*`` events as SSE."""
-    service = _service()
-    request = WorkflowRunRequest(**body.model_dump(exclude={"stream"}))
-    context = service.execution_context(scope, request)
-    # FIX-04: a run may only execute capabilities its scope holds; the request is filtered
-    # (and refused when it names one it does not) before the planner ever sees it.
-    if request.capabilities:
-        request = request.model_copy(
-            update={"capabilities": tuple(service.filter_capabilities(
-                scope, list(request.capabilities), context=context,
-            ))}
-        )
-    if not body.stream:
-        try:
-            result = await service.runtime.start(request, context)
-        except WorkflowRuntimeError as exc:
-            raise _http(exc.http_status, exc.code, exc.detail) from exc
-        except ScopeViolation as exc:
-            raise _http(403, exc.code, str(exc)) from exc
-        status_code = 202 if result.status in ("awaiting_approval", "recovery_required") else 200
-        return JSONResponse(status_code=status_code, content=result.model_dump(mode="json"))
-
-    async def event_stream():
-        queue: asyncio.Queue = asyncio.Queue()
-
-        async def sink(event: Dict[str, Any]) -> None:
-            await queue.put(event)
-
-        async def runner() -> None:
-            try:
-                await service.runtime.start(request, context, emit=sink)
-            except Exception as exc:  # noqa: BLE001 - report, never break the stream
-                await queue.put(
-                    {
-                        "event": "workflow.failed", "run_id": request.run_id or "-",
-                        "status": "failed", "error": {"code": type(exc).__name__, "message": str(exc)[:500]},
-                    }
-                )
-            finally:
-                await queue.put(None)
-
-        task = asyncio.create_task(runner())
-        try:
-            while True:
-                item = await queue.get()
-                if item is None:
-                    break
-                yield _sse(item)
-        finally:
-            with contextlib.suppress(Exception):
-                await task
-
-    return StreamingResponse(
-        event_stream(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+    """WO-R36-PRE STEP 1 (FIX-03): Independent workflow execution endpoint is retired."""
+    raise _http(
+        410,
+        "legacy_workflow_execution_disabled",
+        "Independent workflow execution is retired; use POST /api/v1/agent/runs.",
     )
 
 
@@ -659,18 +578,12 @@ async def resume_run(
     body: ResumeBody,
     scope: ExecutionScope = Depends(require_authenticated_caller),
 ) -> JSONResponse:
-    service = _service()
-    checkpoint = service.authorize_run(run_id, scope)
-    context = service.run_context(scope, checkpoint)
-    try:
-        result = await service.runtime.resume(run_id, context, approval=body.approval)
-    except ApprovalError as exc:
-        raise _http(403, exc.code, str(exc)) from exc
-    except ScopeViolation as exc:
-        raise _http(404, "workflow_run_not_found", str(exc)) from exc
-    except WorkflowRuntimeError as exc:
-        raise _http(exc.http_status, exc.code, exc.detail) from exc
-    return JSONResponse(status_code=200, content=result.model_dump(mode="json"))
+    """WO-R36-PRE STEP 1 (FIX-03): Legacy workflow resume endpoint is retired."""
+    raise _http(
+        410,
+        "legacy_workflow_execution_disabled",
+        "Legacy workflow resume is retired; use POST /api/v1/agent/runs/{run_id}/resume.",
+    )
 
 
 @router.post("/runs/{run_id}/recovery")
@@ -679,37 +592,11 @@ async def resolve_recovery(
     body: RecoveryBody,
     scope: ExecutionScope = Depends(require_authenticated_caller),
 ) -> JSONResponse:
-    """FIX-02: explicitly leave a ``recovery_required`` hold (an uncertain side effect).
-
-    ``retry`` re-arms a side effect that may already have happened, so the decision is a
-    **human** one (FIX-02 P1): a machine credential / API key / bot is refused even with an
-    admin role.  ``abandon`` is equally human-only - both close an ambiguity a person owns.
-    """
-    service = _service()
-    try:
-        ensure_human_approver(scope)
-    except ApprovalError as exc:
-        raise _http(403, exc.code, str(exc)) from exc
-    checkpoint = service.authorize_run(run_id, scope)
-    context = service.run_context(scope, checkpoint)
-    try:
-        updated = await service.runtime.resolve_recovery(
-            run_id, context, action=body.action, resolved_by=scope.owner_id,
-        )
-    except ScopeViolation as exc:
-        raise _http(404, "workflow_run_not_found", str(exc)) from exc
-    except WorkflowRuntimeError as exc:
-        raise _http(exc.http_status, exc.code, exc.detail) from exc
-    return JSONResponse(
-        status_code=200,
-        content={
-            "run_id": run_id,
-            "checkpoint": updated.public_view(),
-            "next": (
-                "POST /agent/workflows/runs/{run_id}/resume"
-                if body.action == "retry" else "run is failed; no side effect was repeated"
-            ),
-        },
+    """WO-R36-PRE STEP 1 (FIX-03): Legacy workflow recovery endpoint is retired."""
+    raise _http(
+        410,
+        "legacy_workflow_execution_disabled",
+        "Legacy workflow recovery is retired; use POST /api/v1/agent/runs.",
     )
 
 

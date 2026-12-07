@@ -295,7 +295,13 @@ class UnifiedToolRegistry:
             self._capability_owner.pop(spec.capability, None)
 
     # -- legacy bridge -----------------------------------------------------------------
-    def bridge_legacy(self, legacy_registry: Any = None, *, force: bool = False) -> List[UnifiedToolSpec]:
+    def bridge_legacy(
+        self,
+        legacy_registry: Any = None,
+        *,
+        force: bool = False,
+        exclude_namespaces: Optional[Iterable[str]] = None,
+    ) -> List[UnifiedToolSpec]:
         """Import AGCore's existing ``ToolRegistry`` tools as ``source="builtin"``."""
         if self._bridged and not force:
             return []
@@ -309,9 +315,12 @@ class UnifiedToolRegistry:
             registry = legacy_module.registry
         self._legacy = registry
 
+        excluded = {str(ns).strip().lower() for ns in (exclude_namespaces or ()) if str(ns).strip()}
         bridged: List[UnifiedToolSpec] = []
         for registration in registry.list_tools():
             spec = self._spec_from_registration(registration)
+            if spec.namespace.lower() in excluded:
+                continue
             if spec.qualified_name in self._specs:
                 continue
             self.register(spec)
