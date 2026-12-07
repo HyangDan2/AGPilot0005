@@ -591,53 +591,6 @@ class OmniToolRuntime:
             self.approved_calls[name] = self._verify_approval(name, decision, dict(arguments or {}))
         return decision
 
-    # -- FIX-03: the legacy tool path runs the same rules/hooks/budget ------------------
-    def check_legacy_tool(
-        self, name: str, *, read_only: bool = True, arguments: Optional[Mapping[str, Any]] = None,
-    ) -> None:
-        """Common policy for a legacy-registry tool (rules, budget, rule-forced approval).
-
-        A legacy tool keeps its own R2 server-side approval channel (R2-INT-FIX-03-BE, the
-        ``AgentRunRequest.approvals`` grant).  This adds what the legacy path lacked: the
-        shared rules are enforced, the shared tool budget is charged, and when a rule forces
-        approval the tool only runs if that R2 grant was actually given.
-        """
-        try:
-            self.rules.check_tool(name)
-        except RuleViolation:
-            raise
-        if self.max_tool_calls is not None and self.tool_calls >= int(self.max_tool_calls):
-            raise OmniToolError("tool_budget_exceeded", f"{self.tool_calls}/{self.max_tool_calls}")
-        try:
-            self.rules.check_budget(self.tool_calls + 1)
-        except RuleViolation as exc:
-            raise OmniToolError(exc.code, exc.detail or name) from exc
-        if not self.rules.needs_approval(name):
-            return
-        if self._legacy_run_approved(name):
-            return
-        raise OmniToolError(
-            "approval_required",
-            f"{name}: rule_approval_required",
-            context={"channel": "run_approvals", "read_only": bool(read_only)},
-        )
-
-    @staticmethod
-    def _legacy_run_approved(name: str) -> bool:
-        """The R2 approval grant for this run (never a model-supplied ``confirm`` flag)."""
-        try:
-            from app.core.auth import current_run_approvals, has_user_approval
-
-            approvals = current_run_approvals.get() or frozenset()
-        except Exception:  # noqa: BLE001 - an unreadable grant is no grant
-            return False
-        if name in approvals:
-            return True
-        try:
-            return bool(has_user_approval(approvals, tool_name=name, action="write"))
-        except Exception:  # noqa: BLE001
-            return False
-
     def note_tool_call(self, name: str = "") -> None:
         """Charge one tool call to the shared budget (legacy and unified alike)."""
         self.tool_calls += 1

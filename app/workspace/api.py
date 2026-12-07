@@ -687,16 +687,6 @@ def list_conversation_references(
 
 
 # ----------------------------------------------------------------------------- Amendment 02
-def _agent(runtime: WorkspaceRuntime):
-    from app.workspace.agent import WorkspaceAgentAdapter
-
-    if runtime.agent is None:
-        runtime.agent = WorkspaceAgentAdapter(
-            runtime.manager, runtime.retriever, runtime.assembler, runtime.tools, settings=runtime.settings
-        )
-    return runtime.agent
-
-
 @router.post("/{workspace_id}/chat/context")
 @guarded
 def chat_context(
