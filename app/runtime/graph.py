@@ -120,10 +120,14 @@ def _enrichment_tool_calls(state: AgentState) -> tuple[list[ToolCall], list[str]
     calls: list[ToolCall] = []
     keys: list[str] = []
     for index, item in enumerate(plan):
+        tool_name = item.tool_name
+        shared_rt = getattr(state, "shared_runtime", None)
+        if shared_rt is not None and not shared_rt.handles(tool_name) and shared_rt.handles(f"builtin.{tool_name}"):
+            tool_name = f"builtin.{tool_name}"
         calls.append(
             ToolCall(
                 id=f"enrich-{state.step_count}-{index}",
-                function={"name": item.tool_name, "arguments": json.dumps(item.arguments, ensure_ascii=False)},
+                function={"name": tool_name, "arguments": json.dumps(item.arguments, ensure_ascii=False)},
             )
         )
         keys.append(item.reference_key)
@@ -594,8 +598,9 @@ async def tool_node(
         new_traces.append(res.trace)
         if tracker is not None:
             try:
+                evidence_name = res.name[len("builtin."):] if res.name.startswith("builtin.") else res.name
                 tracker.record_tool_result(
-                    res.name, dict(res.trace.arguments or {}), res.content, is_error=res.is_error
+                    evidence_name, dict(res.trace.arguments or {}), res.content, is_error=res.is_error
                 )
             except (ValueError, TypeError, AttributeError):
                 pass
