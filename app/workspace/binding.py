@@ -30,9 +30,19 @@ def find_conversation_workspace(
     return ConversationWorkspace(**row) if row is not None else None
 
 
-def check_workspace_binding(scope: ExecutionScope, binding: ConversationWorkspace) -> None:
-    if not scope.authenticated:
+def _require_verified_scope(scope: ExecutionScope) -> None:
+    if not getattr(scope, "authenticated", False):
         raise ConversationWorkspaceError("workspace_disabled_for_service", 403)
+    if (
+        not (getattr(scope, "tenant_id", "") or "").strip()
+        or not (getattr(scope, "owner_id", "") or "").strip()
+        or not (getattr(scope, "service_id", "") or "").strip()
+    ):
+        raise ConversationWorkspaceError("invalid_execution_scope", 403)
+
+
+def check_workspace_binding(scope: ExecutionScope, binding: ConversationWorkspace) -> None:
+    _require_verified_scope(scope)
     if binding.workspace_id is None:
         return
     if not is_workspace_enabled_for_service(scope.service_id):
@@ -48,6 +58,7 @@ def check_workspace_binding(scope: ExecutionScope, binding: ConversationWorkspac
 def bind_conversation_workspace(
     scope: ExecutionScope, conversation_id: str, workspace_id: Optional[str],
 ) -> ConversationWorkspace:
+    _require_verified_scope(scope)
     conversation_id = (conversation_id or "").strip()
     if not re.fullmatch(r"[A-Za-z0-9._:-]{1,64}", conversation_id):
         raise ConversationWorkspaceError("invalid_conversation_id", 422)
