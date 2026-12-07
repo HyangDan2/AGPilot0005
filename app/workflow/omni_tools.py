@@ -411,8 +411,25 @@ class OmniToolRuntime:
     def definitions(self) -> List[Dict[str, Any]]:
         """OpenAI-compatible function schemas for the model (lazy: it gets names + schema)."""
         definitions = []
+        scope_vals = self._authoritative_scope_values()
         for spec in self.exposed_specs():
             payload = spec.schema_payload()
+            # Hide server-bound context_inputs (e.g., workspace_id, conversation_id) from the
+            # model schema when server-verified scope already supplies them, so the model never
+            # guesses placeholders that trip scope_mismatch.
+            bound_keys = [
+                k for k in tuple(getattr(spec, "context_inputs", ()) or ())
+                if scope_vals.get(k) is not None
+            ]
+            if bound_keys:
+                fn = dict(payload.get("function") or {})
+                params = dict(fn.get("parameters") or {})
+                props = {k: v for k, v in (params.get("properties") or {}).items() if k not in bound_keys}
+                req_fields = [k for k in (params.get("required") or []) if k not in bound_keys]
+                params["properties"] = props
+                params["required"] = req_fields
+                fn["parameters"] = params
+                payload = {**payload, "function": fn}
             decision = self.policy_for(spec.qualified_name, spec=spec)
             if decision.approval_required:
                 # The model is told what it cannot do on this path, so it does not keep asking.

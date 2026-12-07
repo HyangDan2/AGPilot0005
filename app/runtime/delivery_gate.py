@@ -372,15 +372,21 @@ def verify_actual_delivery(
 
     missing_required: List[str] = []
     for req in effective_required:
+        _FMT_ALIASES = {"markdown": "md", "text": "txt", "yaml": "yml"}
         raw_req_path = req.get("path")
         req_path = str(raw_req_path).strip().lstrip("/") if raw_req_path else None
         req_fmt = (req.get("format") or "").strip().lower().lstrip(".")
+        req_fmt = _FMT_ALIASES.get(req_fmt, req_fmt)
         if not req_fmt and req_path and "." in req_path:
             req_fmt = req_path.rsplit(".", 1)[-1].lower()
+            req_fmt = _FMT_ALIASES.get(req_fmt, req_fmt)
         matched = any(
             str(v.get("run_id") or state.run_id) == str(state.run_id)
             and (not req_path or str(v.get("path") or "").strip().lstrip("/") == req_path)
-            and (not req_fmt or (v.get("format") or "").strip().lower().lstrip(".") == req_fmt)
+            and (
+                not req_fmt
+                or _FMT_ALIASES.get((v.get("format") or "").strip().lower().lstrip("."), (v.get("format") or "").strip().lower().lstrip(".")) == req_fmt
+            )
             for v in verified_artifacts
         )
         if not matched:
