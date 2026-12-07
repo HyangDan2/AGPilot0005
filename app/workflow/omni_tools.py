@@ -239,6 +239,8 @@ class OmniToolRuntime:
             return True
         try:
             allowed, reason = self.tool_policy.is_tool_allowed(spec.qualified_name, self.service_id)
+            if not allowed and spec.source == "builtin" and spec.capability and spec.capability != spec.qualified_name:
+                allowed, reason = self.tool_policy.is_tool_allowed(spec.capability, self.service_id)
         except Exception:  # noqa: BLE001 - a broken policy is a refusal
             return False
         if allowed:
