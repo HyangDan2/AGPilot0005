@@ -48,6 +48,73 @@ __all__ = [
 SKILL_LOAD_TOOL = "skill.load"
 
 
+def extract_written_artifact(value: Any, *, run_id: str = "") -> Optional[Dict[str, Any]]:
+    """Normalize top-level or nested (`file`/`artifact`/`data`) write results into CT-02 contract."""
+    if not isinstance(value, Mapping):
+        return None
+    sources: List[Mapping[str, Any]] = [value]
+    for nested_key in ("file", "artifact", "data", "result"):
+        nested = value.get(nested_key)
+        if isinstance(nested, Mapping):
+            sources.append(nested)
+            for inner_key in ("file", "artifact", "data"):
+                inner = nested.get(inner_key)
+                if isinstance(inner, Mapping):
+                    sources.append(inner)
+
+    def _first(*keys: str) -> Any:
+        for src in sources:
+            for k in keys:
+                val = src.get(k)
+                if val not in (None, ""):
+                    return val
+        return None
+
+    raw_rel = _first("relative_path", "path", "output_path")
+    file_id = _first("file_id")
+    artifact_id = _first("artifact_id")
+    document_id = _first("document_id")
+    if not (raw_rel or file_id or artifact_id or document_id):
+        return None
+
+    norm_path = str(raw_rel).strip().lstrip("/") if raw_rel else None
+    raw_bytes = _first("bytes", "size_bytes", "size")
+    raw_hash = _first("sha256", "content_hash", "checksum")
+    norm_hash = str(raw_hash).strip().removeprefix("sha256:") if raw_hash else None
+    raw_rev = _first("revision")
+    raw_fmt = _first("format")
+    if not raw_fmt and norm_path and "." in norm_path:
+        raw_fmt = norm_path.rsplit(".", 1)[-1].lower()
+
+    entry: Dict[str, Any] = {}
+    if norm_path:
+        entry["path"] = norm_path
+    if file_id:
+        entry["file_id"] = str(file_id)
+    if artifact_id:
+        entry["artifact_id"] = str(artifact_id)
+    if document_id:
+        entry["document_id"] = str(document_id)
+    if raw_bytes is not None:
+        try:
+            entry["bytes"] = int(raw_bytes)
+        except (TypeError, ValueError):
+            pass
+    if norm_hash:
+        entry["sha256"] = norm_hash
+    if raw_rev is not None:
+        try:
+            entry["revision"] = int(raw_rev)
+        except (TypeError, ValueError):
+            pass
+    if raw_fmt:
+        entry["format"] = str(raw_fmt).strip().lower().lstrip(".")
+    effective_run_id = _first("run_id") or run_id
+    if effective_run_id:
+        entry["run_id"] = str(effective_run_id)
+    return entry
+
+
 def extract_tool_failure(value: Any) -> Optional[Tuple[str, str]]:
     """Detect structured failure payloads returned by native/adapter handlers (Result Integrity)."""
     if not isinstance(value, Mapping):
@@ -365,7 +432,7 @@ class OmniToolRuntime:
                 description = str(function.get("description") or "")
                 function["description"] = (
                     description + (" " if description else "")
-                    + "[requires human approval: use a workflow run for this tool]"
+                    + "[requires human approval: run will pause for user approval]"
                 )
                 payload = {**payload, "function": function}
             definitions.append(payload)
@@ -742,11 +809,9 @@ class OmniToolRuntime:
 
         if side_effect in SIDE_EFFECT_STEPS:
             self.execution_ledger.succeed(run_key, step_key, value, idempotency_key=idem_key, scope_key=scope_key)
-            if isinstance(value, Mapping) and (value.get("path") or value.get("artifact_id") or value.get("document_id") or value.get("file_id")):
-                entry = dict(value)
-                if self.execution_id and not entry.get("run_id"):
-                    entry["run_id"] = self.execution_id
-                self.written_artifacts.append(entry)
+            normalized_art = extract_written_artifact(value, run_id=self.execution_id)
+            if normalized_art is not None:
+                self.written_artifacts.append(normalized_art)
 
         await self.after_tool_call(name)
         if spec.side_effect == "write" and "path" in args:

@@ -27,12 +27,16 @@ __all__ = [
 ]
 
 DELIVERY_CONTRACT_HARNESS_INSTRUCTION = (
-    "Structured deliverable contract: When the user explicitly asks to create or save a deliverable file "
-    "(e.g. report, document, spreadsheet, JSON/CSV, or slide deck), declare the required deliverable in "
-    "structured JSON as `<delivery_contract>{\"required_artifacts\":[{\"path\":\"...\",\"format\":\"...\"}]}</delivery_contract>` "
-    "and actually create and verify that exact file before finishing. "
-    "Never drop or weaken user-declared required_artifacts. "
-    "For general Q&A or read-only requests, do NOT emit a delivery_contract and do NOT create unnecessary files."
+    "Structured deliverable contract: Whenever the user asks (in any wording or language) to create, generate, "
+    "write, export, or save a deliverable file (such as a report, markdown/text note, JSON/CSV data file, "
+    "document, spreadsheet, or slide deck), you MUST: "
+    "(1) declare the exact target file in structured JSON as "
+    "`<delivery_contract>{\"required_artifacts\":[{\"path\":\"<relative_path>\",\"format\":\"<ext>\"}]}</delivery_contract>`, "
+    "(2) actually invoke the appropriate write/generate tool to persist that file in the active workspace, and "
+    "(3) confirm the saved path from the tool observation before finishing. "
+    "Never claim a file was created without calling a tool and observing its success, and never drop or weaken "
+    "user-declared required_artifacts. "
+    "For read-only Q&A or inspection requests that do not ask for a file, do NOT emit a delivery_contract and do NOT create files."
 )
 
 
@@ -155,25 +159,29 @@ def _read_backing_artifact(
 
     # 2. Live WorkspaceManager backing store (official permission-checked iter_file byte read-back)
     file_id = art.get("file_id")
-    if file_id and workspace_id and execution_scope is not None:
+    if (file_id or path) and workspace_id and execution_scope is not None:
         try:
             from app.workspace.runtime import get_runtime
+            from app.workspace.tools import resolve_file
 
             manager = get_runtime().manager
-            ident = manager.get_file_metadata(workspace_id, str(file_id), execution_scope)
+            if file_id:
+                ident = manager.get_file_metadata(workspace_id, str(file_id), execution_scope)
+            else:
+                ident = resolve_file(manager, workspace_id, execution_scope, path=str(path).lstrip("/"))
             expected_rev = art.get("revision")
             if expected_rev is not None and int(ident.revision) != int(expected_rev):
-                return None, f"artifact_revision_mismatch:{file_id}"
+                return None, f"artifact_revision_mismatch:{ident.file_id}"
             chunks = list(
                 manager.iter_file(
                     workspace_id,
-                    str(file_id),
+                    str(ident.file_id),
                     execution_scope,
                     revision=ident.revision,
                 )
             )
             raw_bytes = b"".join(chunks)
-            rel_path = ident.relative_path or ident.path.lstrip("/")
+            rel_path = (ident.relative_path or ident.path).lstrip("/")
             fmt = str(art.get("format") or (rel_path.rsplit(".", 1)[-1].lower() if "." in rel_path else "txt"))
             fmt_err = validate_artifact_format(raw_bytes, fmt)
             if fmt_err:
@@ -181,9 +189,9 @@ def _read_backing_artifact(
             actual_hash = hashlib.sha256(raw_bytes).hexdigest()
             stored_hash = getattr(ident, "content_hash", None)
             if stored_hash and str(stored_hash).removeprefix("sha256:") != actual_hash:
-                return None, f"artifact_hash_mismatch:{file_id}"
+                return None, f"artifact_hash_mismatch:{ident.file_id}"
             if expected_hash and str(expected_hash).removeprefix("sha256:") != actual_hash:
-                return None, f"artifact_hash_mismatch:{file_id}"
+                return None, f"artifact_hash_mismatch:{ident.file_id}"
             return {
                 **dict(art),
                 "file_id": ident.file_id,
@@ -195,7 +203,7 @@ def _read_backing_artifact(
                 "verified": True,
             }, None
         except Exception as exc:  # noqa: BLE001
-            return None, f"artifact_storage_error:{file_id}:{type(exc).__name__}"
+            return None, f"artifact_storage_error:{file_id or path}:{type(exc).__name__}"
 
     # 3. Bare artifact_id / unverified path with NO backing-store byte read-back -> FAIL CLOSED
     target = path or art.get("artifact_id") or art.get("document_id") or "unknown"
@@ -364,12 +372,15 @@ def verify_actual_delivery(
 
     missing_required: List[str] = []
     for req in effective_required:
-        req_path = req.get("path")
+        raw_req_path = req.get("path")
+        req_path = str(raw_req_path).strip().lstrip("/") if raw_req_path else None
         req_fmt = (req.get("format") or "").strip().lower().lstrip(".")
+        if not req_fmt and req_path and "." in req_path:
+            req_fmt = req_path.rsplit(".", 1)[-1].lower()
         matched = any(
             str(v.get("run_id") or state.run_id) == str(state.run_id)
-            and (not req_path or v.get("path") == req_path)
-            and (not req_fmt or (v.get("format") or "").lower() == req_fmt)
+            and (not req_path or str(v.get("path") or "").strip().lstrip("/") == req_path)
+            and (not req_fmt or (v.get("format") or "").strip().lower().lstrip(".") == req_fmt)
             for v in verified_artifacts
         )
         if not matched:

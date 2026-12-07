@@ -260,6 +260,18 @@ class RuntimeEditAdapter:
         from app.schemas.gateway import ModelReply
 
         from app.config import settings as app_settings
+        from app.core.auth import current_run_workspace_binding
+
+        # WO-R36-PRE STEP 2 (FIX-03 isolation): Canvas edit adapter is strictly isolated to
+        # pure text-selection edit proposals and MUST NOT be invoked as a bypass inside an active
+        # Product Agent Run (which must use POST /api/v1/agent/runs + OmniToolRuntime).
+        if current_run_workspace_binding.get() is not None:
+            raise CanvasError(
+                CanvasErrorCode.AI_ADAPTER_UNAVAILABLE,
+                "Canvas runtime edit adapter cannot bypass an active Product Agent Run",
+                retryable=False,
+                context={"adapter": self.mode, "isolated_canvas_edit": True, "product_run_bypass_blocked": True},
+            )
 
         service_id = request.get("service_id") or app_settings.DEFAULT_SERVICE
         client = gateway_for_service(service_id, gateway_client)

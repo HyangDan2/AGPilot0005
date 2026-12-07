@@ -1091,6 +1091,12 @@ class WorkspaceToolAdapter:
             raise WorkspaceFailure(WorkspaceErrorCode.CONTENT_CONFLICT, path=rel)
         confirmed = bool(arguments.get("overwrite") and arguments.get("confirm_overwrite"))
         if existing is not None and not confirmed:
+            from app.core.auth import current_run_approvals, has_user_approval
+
+            grants = current_run_approvals.get() or frozenset()
+            if has_user_approval(grants, tool_name="workspace_create_file", action="overwrite", target_path=rel):
+                confirmed = True
+        if existing is not None and not confirmed:
             raise WorkspaceFailure(
                 WorkspaceErrorCode.APPROVAL_REQUIRED,
                 path=rel,
@@ -1375,17 +1381,27 @@ class WorkspaceToolAdapter:
             file_id=arguments.get("file_id"),
             path=arguments.get("path"),
         )
+        rel_target = relative_path_of(identity)
         if not arguments.get("confirm"):
-            raise WorkspaceFailure(
-                WorkspaceErrorCode.APPROVAL_REQUIRED,
-                path=relative_path_of(identity),
-                file_id=identity.file_id,
-                kind=identity.kind.value,
-                action="delete",
-                required=["confirm"],
+            from app.core.auth import current_run_approvals, has_user_approval
+
+            grants = current_run_approvals.get() or frozenset()
+            server_approved = has_user_approval(
+                grants, tool_name="workspace_delete_file", action="delete", target_path=rel_target,
+            ) or has_user_approval(
+                grants, tool_name="workspace_delete_file", action="delete", target_path=identity.file_id,
             )
+            if not server_approved:
+                raise WorkspaceFailure(
+                    WorkspaceErrorCode.APPROVAL_REQUIRED,
+                    path=rel_target,
+                    file_id=identity.file_id,
+                    kind=identity.kind.value,
+                    action="delete",
+                    required=["confirm"],
+                )
         result = self.manager.delete_file(workspace_id, identity.file_id, context.scope)
-        result["path"] = relative_path_of(identity)
+        result["path"] = rel_target
         return result
 
     def _workspace_create_directory(self, arguments: Dict[str, Any], context: ToolInvocationContext) -> Dict[str, Any]:
@@ -1695,12 +1711,17 @@ def install_workspace_tools(tool_registry: Any) -> List[str]:
             _handler.__name__ = tname
             return _handler
 
+        raw_se = str(spec.get("side_effects") or "none").lower()
+        is_destructive = ("delete" in raw_se) or ("irreversible" in raw_se)
+        mapped_se = "read" if (tool_name in READ_TOOLS) else ("destructive" if is_destructive else "write")
         tool_registry.register(
             name=tool_name,
             description=spec["description"],
             parameters=spec["input_schema"],
             handler=_make_handler(tool_name, spec.get("side_effects", "none")),
             is_read_only=(tool_name in READ_TOOLS),
+            side_effect=mapped_se,
+            approval_required=is_destructive,
             requires_workspace_context=True,
             context_inputs=("workspace_id",),
             evidence=evidence.get(tool_name),

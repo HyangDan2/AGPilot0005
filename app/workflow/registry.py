@@ -343,7 +343,13 @@ class UnifiedToolRegistry:
         else:
             namespace, name = "builtin", qualified
         read_only = bool(getattr(registration, "is_read_only", True))
-        side_effect: SideEffect = "read" if read_only else "write"
+        raw_se = getattr(registration, "side_effect", None)
+        side_effect: SideEffect = (
+            raw_se if raw_se in ("none", "read", "write", "external", "destructive")
+            else ("read" if read_only else "write")
+        )
+        raw_appr = getattr(registration, "approval_required", None)
+        approval_req = bool(raw_appr) if raw_appr is not None else (not read_only)
         raw_allowed = getattr(registration, "allowed_services", None)
         allowed_services = tuple(str(s) for s in raw_allowed) if raw_allowed else None
         raw_ctx_inputs = getattr(registration, "context_inputs", ()) or ()
@@ -369,7 +375,7 @@ class UnifiedToolRegistry:
                 "type": "object",
                 "error_codes": ["tool_error", "tool_timeout", "tool_denied"],
             },
-            approval_required=not read_only,
+            approval_required=approval_req,
             source="builtin",
             allowed_services=allowed_services,
             requires_workspace_context=bool(getattr(registration, "requires_workspace_context", False)),
@@ -624,13 +630,30 @@ class UnifiedToolRegistry:
                 if callable(invoker):
                     _qname = qualified
                     _ep = dict(endpoint)
+                    try:
+                        _sig = inspect.signature(invoker)
+                        _accepts_ctx = "context" in _sig.parameters or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in _sig.parameters.values()
+                        )
+                    except (TypeError, ValueError):
+                        _accepts_ctx = False
 
-                    async def _bound_invoker(_name=_qname, _endpoint=_ep, **kwargs):
-                        res = invoker(_name, kwargs, _endpoint)
+                    async def _bound_invoker(
+                        _name=_qname,
+                        _endpoint=_ep,
+                        _with_ctx=_accepts_ctx,
+                        _execution_context=None,
+                        **kwargs,
+                    ):
+                        if _with_ctx:
+                            res = invoker(_name, kwargs, _endpoint, context=_execution_context)
+                        else:
+                            res = invoker(_name, kwargs, _endpoint)
                         if inspect.isawaitable(res):
                             return await res
                         return res
 
+                    setattr(_bound_invoker, "_accepts_execution_context", True)
                     handler = _bound_invoker
                 staged_specs.append((qualified, spec, handler, endpoint))
         except (ToolSpecError, ToolCollisionError, ValueError) as exc:
@@ -730,7 +753,10 @@ class UnifiedToolRegistry:
         if handler is None:
             raise ToolNotFound(f"{qualified_name} (no handler bound)")
         kwargs = dict(arguments or {})
-        result = handler(**kwargs)
+        if getattr(handler, "_accepts_execution_context", False):
+            result = handler(_execution_context=context, **kwargs)
+        else:
+            result = handler(**kwargs)
         if inspect.isawaitable(result):
             result = await result
         return result

@@ -41,6 +41,8 @@ class ToolRegistration(BaseModel):
     is_async: bool = True
     allowed_services: Optional[List[str]] = None
     is_read_only: bool = True  # Can be executed in parallel
+    side_effect: Optional[str] = None
+    approval_required: Optional[bool] = None
     requires_workspace_context: bool = False
     context_inputs: tuple[ContextInput, ...] = ()
     evidence: Optional[EvidenceContract] = None
@@ -73,6 +75,8 @@ class ToolRegistry:
         handler: Callable[..., Any],
         allowed_services: Optional[List[str]] = None,
         is_read_only: bool = True,
+        side_effect: Optional[str] = None,
+        approval_required: Optional[bool] = None,
         requires_workspace_context: bool = False,
         context_inputs: tuple[ContextInput, ...] = (),
         evidence: Optional[EvidenceContract] = None,
@@ -84,6 +88,8 @@ class ToolRegistry:
             is_async=inspect.iscoroutinefunction(handler),
             allowed_services=allowed_services,
             is_read_only=is_read_only,
+            side_effect=side_effect,
+            approval_required=approval_required,
             requires_workspace_context=requires_workspace_context,
             context_inputs=context_inputs,
             evidence=evidence,

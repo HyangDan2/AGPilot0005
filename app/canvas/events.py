@@ -282,7 +282,16 @@ class GenerationService:
         self.last_sessions: Dict[str, ArtifactStreamSession] = {}
 
     def ensure_dev_preview(self) -> None:
-        """WO-C17 / C-FIX-05: the simulated stream is a development surface, not a feature."""
+        """WO-C17 / C-FIX-05 + WO-R36-PRE STEP 2: dev preview surface is isolated and cannot bypass Product runs."""
+        from app.core.auth import current_run_workspace_binding
+
+        if current_run_workspace_binding.get() is not None:
+            raise CanvasError(
+                CanvasErrorCode.AI_ADAPTER_UNAVAILABLE,
+                "Canvas dev preview generation cannot bypass an active Product Agent Run",
+                retryable=False,
+                context={"dev_preview": self.dev_preview, "product_run_bypass_blocked": True, "persisted": False},
+            )
         if not self.dev_preview:
             raise CanvasError(
                 CanvasErrorCode.AI_ADAPTER_UNAVAILABLE,

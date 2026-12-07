@@ -151,6 +151,10 @@ DEFAULT_POLICY: Dict[str, Any] = {
                 "canvas.save_to_workspace",
                 "canvas.load_from_workspace",
                 "artifact.verify",
+                # R3 Office capabilities (AGTools unified manifest)
+                "office.xlsx.analyze",
+                "office.docx.compare",
+                "office.pptx.generate",
             ],
             "max_tool_calls": 16,
         },

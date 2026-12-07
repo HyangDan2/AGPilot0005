@@ -1008,8 +1008,15 @@ async def test_rc01_actual_agtools_r3_office_manifest_and_group_stale_isolation(
 
     _install_trusted_proxy(monkeypatch)
 
-    # Load actual PROVIDED dict directly from AGPilot0006 (231197a) source if available in workspace
-    agtools_r3_path = Path("A:/HD2Lab/Server-HQ/AGPilot0006/app/api/v1/r3_office.py")
+    # Load actual PROVIDED dict directly from AGPilot0006 source if available in workspace
+    import os
+
+    env_agtools = os.environ.get("AGTOOLS_REPO_ROOT")
+    agtools_r3_path = (
+        Path(env_agtools) / "app" / "api" / "v1" / "r3_office.py"
+        if env_agtools
+        else Path(__file__).resolve().parents[2] / "AGPilot0006" / "app" / "api" / "v1" / "r3_office.py"
+    )
     assert agtools_r3_path.exists(), f"AGPilot0006 r3_office.py not found at {agtools_r3_path}"
     # Parse PROVIDED literal safely via AST (zero side effects or cross-repo runtime import coupling)
     import ast
