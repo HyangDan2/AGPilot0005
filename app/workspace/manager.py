@@ -2218,7 +2218,8 @@ class WorkspaceManager:
             if not self._is_folder_backed(workspace):
                 continue
             try:
-                self._root_path(workspace)
+                root_dir = self._root_path(workspace)
+                temp_removed += folderfs.sweep_owned_temp_files(root_dir)
                 continue
             except WorkspaceFailure as exc:
                 reason = exc.error.code.value

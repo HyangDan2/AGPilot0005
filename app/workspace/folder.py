@@ -246,6 +246,26 @@ def ensure_directory(root: Path, relative: str) -> Path:
     return current
 
 
+AGCORE_FOLDER_TEMP_PREFIX = ".agcore-tmp."
+AGCORE_FOLDER_TEMP_SUFFIX = ".part"
+
+
+def sweep_owned_temp_files(root: Path) -> int:
+    """Remove only AGCore-owned temp files (.agcore-tmp.*.part) inside `root`; never touch user files."""
+    if not root.exists() or not root.is_dir():
+        return 0
+    removed = 0
+    for candidate in root.rglob(f"{AGCORE_FOLDER_TEMP_PREFIX}*{AGCORE_FOLDER_TEMP_SUFFIX}"):
+        if not candidate.is_file() or candidate.is_symlink():
+            continue
+        try:
+            candidate.unlink()
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
+
 def write_relative(
     root: Path,
     relative: str,
@@ -274,7 +294,7 @@ def write_relative(
         else:
             ensure_directory(root, parent_rel)
     directory = target.parent
-    tmp = directory / f".{target.name}.{secrets.token_hex(6)}.part"
+    tmp = directory / f"{AGCORE_FOLDER_TEMP_PREFIX}{target.name}.{secrets.token_hex(6)}{AGCORE_FOLDER_TEMP_SUFFIX}"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     digest = hashlib.sha256(data)
     fd = os.open(tmp, flags, mode)
