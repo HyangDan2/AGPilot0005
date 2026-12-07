@@ -237,10 +237,14 @@ class OmniToolRuntime:
     def _policy_allows(self, spec: UnifiedToolSpec) -> bool:
         if self.tool_policy is None:
             return True
+        policy = self.tool_policy._resolve() if hasattr(self.tool_policy, "_resolve") else self.tool_policy
+        checker = getattr(policy, "is_tool_allowed", None)
+        if not callable(checker):
+            return False
         try:
-            allowed, reason = self.tool_policy.is_tool_allowed(spec.qualified_name, self.service_id)
+            allowed, reason = checker(spec.qualified_name, self.service_id)
             if not allowed and spec.source == "builtin" and spec.capability and spec.capability != spec.qualified_name:
-                allowed, reason = self.tool_policy.is_tool_allowed(spec.capability, self.service_id)
+                allowed, reason = checker(spec.capability, self.service_id)
         except Exception:  # noqa: BLE001 - a broken policy is a refusal
             return False
         if allowed:
