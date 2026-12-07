@@ -1072,18 +1072,24 @@ _LLM_SYSTEM_PROMPT = (
 )
 
 
-_OFFICE_METHODS = {
-    "workspace.rag.search": "workspace_rag_search",
-    "office.xlsx.analyze": "xlsx_analyze",
-    "office.docx.compare": "docx_compare",
-    "office.pptx.generate": "pptx_generate",
-    "workspace.file.write": "workspace_file_write",
-}
-
-
-def _office_parameters(capability: str) -> Dict[str, Any]:
-    """Parameter names of a capability, read from UnifiedToolRegistry if available."""
-    return {}
+def _registry_parameters(capability: str, registry: Optional[Any] = None) -> Dict[str, Any]:
+    """Extract required/optional parameter names from UnifiedToolRegistry input_schema."""
+    if registry is None:
+        return {}
+    try:
+        specs = {spec.capability: spec for spec in registry.list_specs()}
+    except Exception:  # noqa: BLE001
+        return {}
+    spec = specs.get(capability)
+    if spec is None:
+        return {}
+    schema = getattr(spec, "input_schema", None) or getattr(spec, "parameters", None) or {}
+    props = schema.get("properties") if isinstance(schema, Mapping) else {}
+    if not isinstance(props, Mapping):
+        props = {}
+    required = [str(k) for k in (schema.get("required") or []) if isinstance(k, str)]
+    optional = [str(k) for k in props.keys() if str(k) not in required]
+    return {"required_parameters": required, "optional_parameters": optional}
 
 
 # Step-level PlanStep fields a model sometimes writes inside input_bindings.
@@ -1091,9 +1097,15 @@ _STEP_FIELDS = ("output_key", "depends_on", "parallel_group", "approval_required
                 "timeout_seconds", "condition", "tool_name", "skill_name", "name", "step_id")
 
 
-def _conform_office_bindings(raw: Mapping[str, Any], capability: str, index: int) -> Tuple[Mapping[str, Any], List[str]]:
+def _conform_office_bindings(
+    raw: Mapping[str, Any],
+    capability: str,
+    index: int,
+    *,
+    registry: Optional[Any] = None,
+) -> Tuple[Mapping[str, Any], List[str]]:
     """Conform step input_bindings against UnifiedToolRegistry contracts."""
-    params = _office_parameters(capability)
+    params = _registry_parameters(capability, registry)
     bindings = raw.get("input_bindings")
     if not params or not isinstance(bindings, Mapping):
         return raw, []
@@ -1173,12 +1185,8 @@ class LLMPlannerAdapter:
         for capability in capabilities:
             spec = specs.get(capability)
             entry: Dict[str, Any] = {"capability": capability}
-            if spec is None:
-                # WO-R3.2: the five Office/workspace capabilities run through the office adapter,
-                # not the tool registry, so the model got bare names and invented parameters
-                # (document_filter) on the real stack. Their contract is the adapter signature.
-                entry.update(_office_parameters(capability))
             if spec is not None:
+                entry.update(_registry_parameters(capability, self.registry))
                 entry.update({
                     "tool": spec.qualified_name,
                     "description": spec.description[:300],
@@ -1329,7 +1337,7 @@ class LLMPlannerAdapter:
                 raise LLMPlannerError(
                     "llm_plan_capability_denied", f"{capability or '<none>'} not granted",
                 )
-            raw, notes = _conform_office_bindings(raw, capability, index)
+            raw, notes = _conform_office_bindings(raw, capability, index, registry=self.registry)
             conformed.extend(notes)
             try:
                 steps.append(PlanStep(

@@ -313,10 +313,9 @@ async def test_existing_chat_surface_is_unchanged_by_canvas(canvas):
         assert r.status_code == 200
         agents = r.json()["agents"]
         tools = agents[0]["allowed_tools"]
-        # The pre-existing chat surface still serves its document tools. Whether canvas.* appears
-        # in this unfiltered list depends on registry opt-in (asserted in test_r2_canvas_ai.py);
-        # no service profile exposes canvas.* yet.
-        assert any(name.startswith("document.") for name in tools)
+        # The pre-existing chat surface serves its unified native tools (legacy document.* builtins removed in R3.6).
+        assert "math.calculate" in tools
+        assert not any(name.startswith("document.") for name in tools)
         r = await c.get("/api/v1/health", headers=headers())
         assert r.status_code == 200
 
@@ -332,9 +331,7 @@ async def test_existing_chat_surface_is_unchanged_by_canvas(canvas):
         for forbidden in ("authorization", "bearer", "password", "secret", "api_key", "x-hd2lab"):
             assert forbidden not in text
 
+        # Canvas no longer exposes a standalone /tools/manifest endpoint; Canvas tools are registered only in UnifiedToolRegistry.
         r = await c.get(f"{BASE}/tools/manifest", headers=headers())
-        manifest = r.json()
-        assert len(manifest["tools"]) == 8
-        assert manifest["integration"]["runtime_tool_calling"].startswith("not connected")
-        assert all(set(tool["parameters"].get("properties", {})) & {"tenant_id", "owner_id"} == set() for tool in manifest["tools"])
+        assert r.status_code == 404
         assert "pdf" in OFFICE_EXPORT_CONTRACT and "docx" in OFFICE_EXPORT_CONTRACT

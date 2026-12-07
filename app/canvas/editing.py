@@ -223,143 +223,19 @@ def _parse_runtime_edit_output(
     return _strip_single_outer_fence(text, original_text=original_text), None
 
 
-class RuntimeEditAdapter:
-    """R2-BETA-HOTFIX-03 / 04: AI Gateway-backed edit adapter with strict JSON output sanitation."""
+class _DisabledEditAdapter:
+    """Fail-closed placeholder when dev scripted adapter is not active.
 
-    mode = "runtime"
+    All AI-driven Canvas edits must enter through the single POST /api/v1/agent/runs endpoint.
+    """
 
-    @staticmethod
-    def _build_messages(envelope: EditEnvelope) -> List[Any]:
-        from app.schemas.gateway import GatewayMessage
-
-        sys_prompt = (
-            "You are a precise document and code editor. "
-            "Apply the user's editing instruction to the provided target text and respond ONLY with a valid JSON object "
-            'matching this exact schema: {"content": "<revised text only>", "summary": "<one-line summary of changes>"}. '
-            "Rules: Put ONLY the revised target text inside `content`. "
-            "NEVER wrap `content` in outer markdown code fences (```), and NEVER include conversational preambles, "
-            "explanations, or '수정 내역' notes inside `content`."
-        )
-        parts = [
-            f"Artifact type: {envelope.artifact_type}" + (f" ({envelope.language})" if envelope.language else ""),
-            f"Edit scope: {'full document' if envelope.operation == 'replace_content' else 'selected range'}",
-            f"Instruction: {envelope.instruction}",
-        ]
-        if envelope.context_text:
-            parts.append(f"Surrounding context (read-only reference):\n{envelope.context_text}")
-        parts.append(f"Target text to revise:\n{envelope.selected_text}")
-        return [
-            GatewayMessage(role="system", content=sys_prompt),
-            GatewayMessage(role="user", content="\n\n".join(parts)),
-        ]
-
-    async def propose_async(self, envelope: EditEnvelope, *, request: Dict[str, Any]) -> EditProposalDraft:
-        """WO-R36-PRE STEP 2-D: Route Canvas AI edit proposals strictly through common AgentRunner
-        (zero direct gateway_client.execute() bypass).
-        """
-        import asyncio
-        from app.config import settings as app_settings
-        from app.core.auth import current_execution_scope, current_run_workspace_binding
-        from app.gateway.client import gateway_client, gateway_for_service
-        from app.runtime.runner import runner
-        from app.schemas.agent import AgentRunRequest
-
-        if current_run_workspace_binding.get() is not None:
-            raise CanvasError(
-                CanvasErrorCode.AI_ADAPTER_UNAVAILABLE,
-                "Canvas runtime edit adapter cannot bypass an active Product Agent Run",
-                retryable=False,
-                context={"adapter": self.mode, "isolated_canvas_edit": True, "product_run_bypass_blocked": True},
-            )
-
-        service_id = request.get("service_id") or app_settings.DEFAULT_SERVICE
-        client = gateway_for_service(service_id, gateway_client)
-        if getattr(client, "mock_mode", False):
-            raise CanvasError(
-                CanvasErrorCode.AI_ADAPTER_UNAVAILABLE,
-                "AI Gateway is in mock mode; real model gateway is required for AI edit proposals",
-                retryable=True,
-                context={"adapter": self.mode, "service_id": service_id},
-            )
-        messages = self._build_messages(envelope)
-        sys_msg = messages[0].content if messages else ""
-        user_msg = messages[1].content if len(messages) > 1 else envelope.selected_text
-        scope = current_execution_scope.get()
-        agent_req = AgentRunRequest(
-            agent_id="canvas-edit",
-            message=user_msg,
-            stream=False,
-            options={"max_steps": 1, "max_tool_calls": 0},
-        )
-        try:
-            async with asyncio.timeout(60.0):
-                session = await runner.create_run(
-                    agent_req,
-                    service_id=service_id,
-                    custom_client=client,
-                    caller_scope=scope,
-                    system_prompt_override=sys_msg,
-                    require_provider_contract=False,
-                )
-                await runner.start_run(session)
-                if session.task is not None:
-                    await session.task
-        except CanvasError:
-            raise
-        except TimeoutError as exc:
-            raise CanvasError(
-                CanvasErrorCode.AI_ADAPTER_UNAVAILABLE,
-                "AI Gateway timed out while generating edit proposal",
-                retryable=True,
-                context={"adapter": self.mode, "reason": "timeout", "service_id": service_id},
-            ) from exc
-        except Exception as exc:
-            raise CanvasError(
-                CanvasErrorCode.AI_ADAPTER_UNAVAILABLE,
-                f"Common AgentRunner edit proposal failed: {exc.__class__.__name__}",
-                retryable=True,
-                context={"adapter": self.mode, "reason": exc.__class__.__name__, "service_id": service_id},
-            ) from exc
-
-        content = session.state.final_answer or ""
-        model_label: Optional[str] = getattr(session.state, "model_label", None)
-
-        clean_content, summary = _parse_runtime_edit_output(
-            content if isinstance(content, str) else "",
-            artifact_type=envelope.artifact_type,
-            original_text=envelope.selected_text,
-        )
-        if not clean_content.strip():
-            raise CanvasError(
-                CanvasErrorCode.AI_ADAPTER_UNAVAILABLE,
-                "Common AgentRunner returned an empty edit proposal",
-                retryable=True,
-                context={"adapter": self.mode, "reason": "empty_response", "service_id": service_id},
-            )
-
-        notes = ["generated via common AgentRunner edit adapter"]
-        if summary:
-            notes.append(summary)
-        return EditProposalDraft(
-            replacement_text=clean_content,
-            operation=envelope.operation,
-            change_reason=summary or f"AI edit: {envelope.instruction[:120]}",
-            adapter=self.mode,
-            model_label=model_label,
-            notes=notes,
-        )
+    mode = "disabled"
 
     def propose(self, envelope: EditEnvelope, *, request: Dict[str, Any]) -> EditProposalDraft:
-        import asyncio
-
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            return asyncio.run(self.propose_async(envelope, request=request))
         raise CanvasError(
             CanvasErrorCode.AI_ADAPTER_UNAVAILABLE,
-            "RuntimeEditAdapter requires async invocation (use ProposalService.create_async)",
-            retryable=True,
+            "Independent Canvas AI edit execution is retired; use POST /api/v1/agent/runs.",
+            retryable=False,
             context={"adapter": self.mode},
         )
 
@@ -367,7 +243,7 @@ class RuntimeEditAdapter:
 def build_edit_adapter(settings: CanvasSettings) -> EditAdapter:
     if settings.ai_edit_adapter == "dev" and settings.dev_adapters_enabled and not settings.production:
         return DevScriptedEditAdapter()
-    return RuntimeEditAdapter()
+    return _DisabledEditAdapter()
 
 
 def build_edit_envelope(

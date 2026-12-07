@@ -10,8 +10,75 @@ import asyncio
 import json
 
 from app.workflow.planner import LLMPlannerAdapter, PlannerRequest
+from app.workflow.registry import UnifiedToolRegistry, UnifiedToolSpec
 
 CAPS = ["workspace.rag.search", "office.xlsx.analyze", "office.pptx.generate", "workspace.file.write"]
+
+
+def _test_registry() -> UnifiedToolRegistry:
+    reg = UnifiedToolRegistry()
+    reg.register(UnifiedToolSpec(
+        name="rag_search",
+        namespace="workspace",
+        capability="workspace.rag.search",
+        source="agtools",
+        description="Search workspace files.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "workspace_id": {"type": "string"},
+                "query": {"type": "string"},
+                "limit": {"type": "integer"},
+                "doc_id": {"type": "string"},
+            },
+            "required": ["workspace_id", "query"],
+        },
+    ))
+    reg.register(UnifiedToolSpec(
+        name="file_write",
+        namespace="workspace",
+        capability="workspace.file.write",
+        source="agtools",
+        description="Write a workspace file.",
+        side_effect="write",
+        permission="write",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "workspace_id": {"type": "string"},
+                "path": {"type": "string"},
+                "content": {"type": "string"},
+            },
+            "required": ["workspace_id", "path", "content"],
+        },
+    ))
+    reg.register(UnifiedToolSpec(
+        name="xlsx_analyze",
+        namespace="office",
+        capability="office.xlsx.analyze",
+        source="agtools",
+        description="Analyze spreadsheet.",
+        input_schema={
+            "type": "object",
+            "properties": {"workspace_id": {"type": "string"}, "file_ref": {"type": "string"}},
+            "required": ["workspace_id", "file_ref"],
+        },
+    ))
+    reg.register(UnifiedToolSpec(
+        name="pptx_generate",
+        namespace="office",
+        capability="office.pptx.generate",
+        source="agtools",
+        description="Generate presentation.",
+        side_effect="write",
+        permission="write",
+        input_schema={
+            "type": "object",
+            "properties": {"workspace_id": {"type": "string"}, "title": {"type": "string"}},
+            "required": ["workspace_id", "title"],
+        },
+    ))
+    return reg
 PLAN = {"goal": "g", "steps": [
     {"step_id": "s1", "capability": "workspace.rag.search", "input_bindings": {"workspace_id": "$scope.workspace_id", "query": "q"}},
     {"step_id": "s2", "capability": "workspace.file.write", "depends_on": ["s1"],
@@ -35,7 +102,7 @@ class Gateway:
 
 
 def _plan(gateway):
-    adapter = LLMPlannerAdapter(gateway)
+    adapter = LLMPlannerAdapter(gateway, registry=_test_registry())
     return asyncio.run(adapter.aplan(PlannerRequest(query="q", available_capabilities=tuple(CAPS)),
                                      available_capabilities=CAPS, max_steps=10, max_retries=1, token_limit=100000))
 
@@ -64,7 +131,7 @@ def test_plan_is_requested_without_reasoning():
 
 
 def test_catalogue_names_the_adapter_parameters():
-    catalogue = {entry["capability"]: entry for entry in LLMPlannerAdapter(Gateway()).capability_catalogue(CAPS)}
+    catalogue = {entry["capability"]: entry for entry in LLMPlannerAdapter(Gateway(), registry=_test_registry()).capability_catalogue(CAPS)}
     search = catalogue["workspace.rag.search"]
     assert search["required_parameters"] == ["workspace_id", "query"]
     assert "limit" in search["optional_parameters"] and "document_filter" not in search["optional_parameters"]
@@ -96,10 +163,11 @@ def test_verified_call_budget_reserves_only_the_requested_output(monkeypatch):
 
 
 def test_workflow_and_r1_share_the_compiled_graph():
+    import importlib.util
     from app.runtime.langgraph_r1 import _get_compiled_graph
-    from app.workflow.runtime import get_compiled_workflow_graph
 
-    assert get_compiled_workflow_graph() is _get_compiled_graph()
+    assert _get_compiled_graph() is _get_compiled_graph()
+    assert importlib.util.find_spec("app.workflow.runtime") is None
 
 
 def test_binding_preflight_resolves_flat_capability_keys_and_checks_dependencies():

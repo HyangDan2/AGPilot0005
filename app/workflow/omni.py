@@ -13,7 +13,7 @@ import secrets
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from app.workflow.hooks import HookEvent, HookRegistry
-from app.workflow.ledger import ExecutionLedger
+from app.workflow.ledger import ExecutionLedger, default_ledger_path
 from app.workflow.mcp import MCPClientManager
 from app.workflow.registry import UnifiedToolRegistry
 from app.workflow.rules import RuleDefinition, RuleLayer, RulesEngine
@@ -143,7 +143,11 @@ class _SharedComponentHolder:
         self.mcp = MCPClientManager(self.registry)
         secret_raw = (os.environ.get("AGCORE_APPROVAL_SECRET") or "").encode("utf-8")
         self.approvals = ApprovalAuthority(secret=secret_raw or secrets.token_bytes(32))
-        self.execution_ledger = ExecutionLedger()
+        ledger_backend = (os.environ.get("AGCORE_R3_LEDGER_BACKEND") or "sqlite").strip().lower()
+        self.execution_ledger = ExecutionLedger(
+            path=default_ledger_path() if ledger_backend == "sqlite" else None,
+            backend="memory" if ledger_backend == "memory" else "sqlite",
+        )
         self.rules = RulesEngine()
         self.tool_policy = ToolAccessPolicy()
         self.library: Any = None

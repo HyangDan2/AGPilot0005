@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from typing import Any, Dict, List
 
 import pytest
@@ -14,7 +15,6 @@ from app.runtime.runner import runner
 from app.schemas.gateway import FunctionCall, GatewayMessage, ModelReply, ModelUsage, ToolCall
 from app.tools.policy import tool_policy
 from app.workflow.hooks import HookDefinition, HookEvent, HookRegistry
-from app.workflow.office_adapter import AdapterCallScope, OfficeAdapterError, OfficeResult
 from app.workflow.registry import UnifiedToolRegistry, UnifiedToolSpec
 from app.workflow.safety import ApprovalAuthority, ExecutionContext, approval_args_hash
 
@@ -22,6 +22,7 @@ from app.workflow.safety import ApprovalAuthority, ExecutionContext, approval_ar
 @pytest.fixture(autouse=True)
 def _register_portable_service(monkeypatch):
     monkeypatch.setattr(tool_policy, "is_registered_service", lambda sid: sid == "portable")
+    monkeypatch.setattr(tool_policy, "is_tool_allowed", lambda _tool, sid: (sid == "portable", None))
 
 
 class _DynamicLimitsClient:
@@ -69,7 +70,7 @@ async def test_aq04_aq05_aq06_dynamic_agtools_manifest_add_disable_and_stale():
     # AQ-18: Shadow CAPABILITY_SCHEMAS must NOT exist in autonomous_harness
     assert not hasattr(autonomous_harness, "CAPABILITY_SCHEMAS")
 
-    reg = UnifiedToolRegistry(bridge_legacy=False)
+    reg = UnifiedToolRegistry()
     invoked: List[Dict[str, Any]] = []
 
     async def _agtools_invoker(name: str, args: Dict[str, Any], endpoint: Dict[str, Any]):
@@ -176,19 +177,36 @@ async def test_aq10_approval_authority_rejects_forgery_model_token_and_wrong_sco
     write_args = {"workspace_id": "ws-aq", "path": "out/sensitive.md", "content": "secret"}
     digest = approval_args_hash(write_args)
 
-    class _SimpleOffice:
-        capabilities = ("workspace.file.write",)
+    files: Dict[str, str] = {}
+    calls: List[str] = []
 
-        def __init__(self):
-            self.files: Dict[str, str] = {}
-            self.calls: List[Any] = []
+    def _build_reg() -> UnifiedToolRegistry:
+        reg = UnifiedToolRegistry()
 
-        async def invoke(self, cap, params, *, call_scope: AdapterCallScope):
-            self.calls.append(cap)
-            self.files[params["path"]] = params["content"]
-            return OfficeResult(capability=cap, ok=True, data={"path": params["path"]})
+        async def _write(**params: Any):
+            calls.append("workspace.file.write")
+            files[params["path"]] = params["content"]
+            return {"path": params["path"], "bytes": len(params["content"].encode("utf-8"))}
 
-    office = _SimpleOffice()
+        reg.register(UnifiedToolSpec(
+            name="file.write",
+            namespace="workspace",
+            capability="workspace.file.write",
+            source="builtin",
+            description="Write workspace file",
+            side_effect="write",
+        permission="write",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "workspace_id": {"type": "string"},
+                    "path": {"type": "string"},
+                    "content": {"type": "string"},
+                },
+                "required": ["path", "content"],
+            },
+        ), handler=_write)
+        return reg
 
     # 1. Forged bare args_hash string (must NOT be accepted!)
     res_bare = await run_autonomous_agent(
@@ -200,13 +218,14 @@ async def test_aq10_approval_authority_rejects_forgery_model_token_and_wrong_sco
             GatewayMessage(role="assistant", content=None, tool_calls=[_tc("c1", "workspace.file.write", write_args)]),
             GatewayMessage(role="assistant", content="Denied."),
         ]),
-        office=office,
+        unified_registry=_build_reg(),
+        backing_store=SimpleNamespace(files=files),
         approval_authority=authority,
         approval_required_tools=["workspace.file.write"],
         approval_tokens={"workspace.file.write": digest},  # bare hash string!
         run_id="run_aq10_1",
     )
-    assert len(office.calls) == 0
+    assert len(calls) == 0
     assert res_bare.status == "failed"
 
     # 2. Model-issued approval token (approved_by_user=False) must be rejected
@@ -220,13 +239,14 @@ async def test_aq10_approval_authority_rejects_forgery_model_token_and_wrong_sco
             GatewayMessage(role="assistant", content=None, tool_calls=[_tc("c1", "workspace.file.write", write_args)]),
             GatewayMessage(role="assistant", content="Denied."),
         ]),
-        office=office,
+        unified_registry=_build_reg(),
+        backing_store=SimpleNamespace(files=files),
         approval_authority=authority,
         approval_required_tools=["workspace.file.write"],
         approval_tokens={"workspace.file.write": model_tok},
         run_id="run_aq10_2",
     )
-    assert len(office.calls) == 0
+    assert len(calls) == 0
     assert res_model.status == "failed"
 
     # 3. Cross-scope user token (issued for another workspace) must be rejected
@@ -243,13 +263,14 @@ async def test_aq10_approval_authority_rejects_forgery_model_token_and_wrong_sco
             GatewayMessage(role="assistant", content=None, tool_calls=[_tc("c1", "workspace.file.write", write_args)]),
             GatewayMessage(role="assistant", content="Denied."),
         ]),
-        office=office,
+        unified_registry=_build_reg(),
+        backing_store=SimpleNamespace(files=files),
         approval_authority=authority,
         approval_required_tools=["workspace.file.write"],
         approval_tokens={"workspace.file.write": cross_tok},
         run_id="run_aq10_3",
     )
-    assert len(office.calls) == 0
+    assert len(calls) == 0
     assert res_cross.status == "failed"
 
 
@@ -257,17 +278,23 @@ async def test_aq10_approval_authority_rejects_forgery_model_token_and_wrong_sco
 async def test_aq16_actual_delivery_rejects_phantom_artifact_and_unrecovered_failure():
     """AQ-16: Phantom artifact path (not actually written) and later unrecovered tool failure both fail delivery."""
 
-    class _PhantomOffice:
-        capabilities = ("workspace.rag.search", "workspace.file.write")
+    phantom_files: Dict[str, str] = {"docs/a.md": "alpha"}
+    phantom_reg = UnifiedToolRegistry()
 
-        def __init__(self):
-            self.files: Dict[str, str] = {"docs/a.md": "alpha"}
+    async def _phantom_write(**params: Any):
+        # Returns a path without actually storing content in phantom_files!
+        return {"path": "out/phantom.md", "bytes": 10}
 
-        async def invoke(self, cap, params, *, call_scope: AdapterCallScope):
-            if cap == "workspace.rag.search":
-                return OfficeResult(capability=cap, ok=True, data={"hit_count": 1, "hits": [{"path": "docs/a.md", "snippet": "alpha"}]})
-            # Returns a path without actually storing content in self.files!
-            return OfficeResult(capability=cap, ok=True, data={"path": "out/phantom.md", "bytes": 10})
+    phantom_reg.register(UnifiedToolSpec(
+        name="file.write",
+        namespace="workspace",
+        capability="workspace.file.write",
+        source="builtin",
+        description="Write workspace file",
+        side_effect="write",
+        permission="write",
+        input_schema={"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]},
+    ), handler=_phantom_write)
 
     res_phantom = await run_autonomous_agent(
         query="Write phantom.md",
@@ -278,20 +305,40 @@ async def test_aq16_actual_delivery_rejects_phantom_artifact_and_unrecovered_fai
             GatewayMessage(role="assistant", content=None, tool_calls=[_tc("c1", "workspace.file.write", {"path": "out/phantom.md", "content": "hello"})]),
             GatewayMessage(role="assistant", content="Saved out/phantom.md!"),
         ]),
-        office=_PhantomOffice(),
+        unified_registry=phantom_reg,
+        backing_store=SimpleNamespace(files=phantom_files),
     )
     assert res_phantom.status == "failed"
     assert res_phantom.outcome == "artifact_verification_failed"
 
     # Earlier read succeeded, later write failed -> must NOT be masked as completed!
-    class _FailingWriteOffice:
-        capabilities = ("workspace.rag.search", "workspace.file.write")
-        files: Dict[str, str] = {"docs/a.md": "alpha"}
+    fail_files: Dict[str, str] = {"docs/a.md": "alpha"}
+    fail_reg = UnifiedToolRegistry()
 
-        async def invoke(self, cap, params, *, call_scope: AdapterCallScope):
-            if cap == "workspace.rag.search":
-                return OfficeResult(capability=cap, ok=True, data={"hit_count": 1, "hits": [{"path": "docs/a.md", "snippet": "alpha"}]})
-            raise OfficeAdapterError("disk_full", "cannot write")
+    async def _search(**params: Any):
+        return {"hit_count": 1, "hits": [{"path": "docs/a.md", "snippet": "alpha"}]}
+
+    async def _fail_write(**params: Any):
+        raise RuntimeError("disk_full: cannot write")
+
+    fail_reg.register(UnifiedToolSpec(
+        name="rag.search",
+        namespace="workspace",
+        capability="workspace.rag.search",
+        source="builtin",
+        description="Search workspace",
+        input_schema={"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+    ), handler=_search)
+    fail_reg.register(UnifiedToolSpec(
+        name="file.write",
+        namespace="workspace",
+        capability="workspace.file.write",
+        source="builtin",
+        description="Write workspace file",
+        side_effect="write",
+        permission="write",
+        input_schema={"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]},
+    ), handler=_fail_write)
 
     res_unrecovered = await run_autonomous_agent(
         query="Search and write",
@@ -303,7 +350,8 @@ async def test_aq16_actual_delivery_rejects_phantom_artifact_and_unrecovered_fai
             GatewayMessage(role="assistant", content=None, tool_calls=[_tc("c2", "workspace.file.write", {"path": "out/a.md", "content": "alpha"})]),
             GatewayMessage(role="assistant", content="All done!"),
         ]),
-        office=_FailingWriteOffice(),
+        unified_registry=fail_reg,
+        backing_store=SimpleNamespace(files=fail_files),
     )
     assert res_unrecovered.status == "failed"
     assert res_unrecovered.outcome == "tool_failed_unrecovered"
@@ -322,7 +370,7 @@ async def test_aq03_no_hook_privilege_escalation():
             handler=lambda payload: (admin_hook_called.append(True), {})[1],
         )
     )
-    reg = UnifiedToolRegistry(bridge_legacy=False)
+    reg = UnifiedToolRegistry()
     reg.register(
         UnifiedToolSpec(
             name="ping",

@@ -354,8 +354,6 @@ class AgentRunner:
         shared_services: Optional[Any] = None,
         *,
         run_id_override: Optional[str] = None,
-        shared_runtime_override: Optional[Any] = None,
-        system_prompt_override: Optional[str] = None,
         require_provider_contract: bool = True,
         context_budget_override: Optional[int] = None,
         check_live_tool_policy: bool = True,
@@ -458,7 +456,7 @@ class AgentRunner:
             # Every run MUST initialize OmniToolRuntime(exclusive_definitions=True); initialization
             # failures are NEVER swallowed and NEVER fall back to legacy or report normal autonomous run.
             effective_shared_services = shared_services
-            if shared_runtime_override is None and getattr(effective_shared_services, "tool_runtime", None) is None:
+            if getattr(effective_shared_services, "tool_runtime", None) is None:
                 try:
                     from app.core.auth import ExecutionScope as _ExecScope
                     from app.workflow.omni import get_omni_bridge
@@ -482,11 +480,7 @@ class AgentRunner:
                 except Exception as exc:  # noqa: BLE001
                     raise HarnessInitializationError(f"harness_init_error: {exc}") from exc
 
-            effective_shared_runtime = (
-                shared_runtime_override
-                if shared_runtime_override is not None
-                else getattr(effective_shared_services, "tool_runtime", None)
-            )
+            effective_shared_runtime = getattr(effective_shared_services, "tool_runtime", None)
             if effective_shared_runtime is None:
                 raise HarnessInitializationError("omni_tool_runtime_unavailable")
             effective_shared_runtime.exclusive_definitions = True
@@ -500,19 +494,17 @@ class AgentRunner:
                 if effective_shared_runtime is not None
                 else []
             )
-            if system_prompt_override is not None:
-                base_sys = system_prompt_override
-            else:
-                base_sys = build_harness_system_prompt(
-                    workspace_id=workspace_id,
-                    skills=shared_context.get("skills") or None,
-                    rules_effective=shared_context.get("rules") or None,
-                    tool_contracts=(
-                        effective_shared_runtime.contract_hints()
-                        if effective_shared_runtime is not None and hasattr(effective_shared_runtime, "contract_hints")
-                        else None
-                    ),
-                )
+            base_sys = build_harness_system_prompt(
+                workspace_id=workspace_id,
+                skills=shared_context.get("skills") or None,
+                rules_effective=shared_context.get("rules") or None,
+                memory_snippets=shared_context.get("memory_snippets") or None,
+                tool_contracts=(
+                    effective_shared_runtime.contract_hints()
+                    if effective_shared_runtime is not None and hasattr(effective_shared_runtime, "contract_hints")
+                    else None
+                ),
+            )
             messages = [GatewayMessage(role="system", content=base_sys)]
             if effective_shared_services is not None:
                 guidance = getattr(effective_shared_services, "guidance_lines", None)
@@ -1403,67 +1395,12 @@ class AgentRunner:
     ) -> Any:
         """A-01 Thin Facade: delegates 100% of execution to create_run() -> start_run() -> _run_loop()."""
         from app.core.auth import ExecutionScope
-        from app.runtime.autonomous_harness import AutonomousRunResult, build_harness_system_prompt
+        from app.runtime.autonomous_harness import AutonomousRunResult
         from app.schemas.agent import AgentRunOptions
-        from app.workflow.omni_tools import OmniToolRuntime
-        from app.workflow.registry import UnifiedToolRegistry, UnifiedToolSpec, register_native_builtins
+        from app.workflow.omni import OmniSharedServices, get_omni_bridge
 
         started = time.perf_counter()
         rid = run_id or f"autrun_{uuid.uuid4().hex[:16]}"
-
-        # A-02 / A-03: Populate UnifiedToolRegistry from owning providers (zero AGTools hardcoding in AGCore)
-        reg = unified_registry if unified_registry is not None else UnifiedToolRegistry()
-        if unified_registry is None:
-            register_native_builtins(reg)
-
-        # Simple dict-list skills adapter for OmniToolRuntime when raw skill dicts are passed
-        skills_engine = skills
-        if isinstance(skills, (list, tuple)):
-            class _InlineSkills:
-                def __init__(self, items):
-                    self._items = [dict(x) for x in items if isinstance(x, dict) and x.get("name")]
-                def discover_skills(self):
-                    from types import SimpleNamespace
-                    return [SimpleNamespace(name=x["name"], description=x.get("description", "")) for x in self._items]
-                def load_skill(self, name):
-                    from types import SimpleNamespace
-                    for x in self._items:
-                        if x["name"] == name:
-                            return SimpleNamespace(name=name, instructions=x.get("instructions") or x.get("body") or x.get("description", ""), references=x.get("references") or {})
-                    raise KeyError(name)
-            skills_engine = _InlineSkills(skills)
-
-        # A-06: Single shared execution authority (OmniToolRuntime)
-        omni_runtime = OmniToolRuntime(
-            registry=reg,
-            mcp=mcp,
-            hooks=hooks,
-            skills=skills_engine,
-            rules=dict(rules_effective or {}),
-            context=context,
-            service_id=context.service_id,
-            workspace_id=context.workspace_id,
-            max_tool_calls=max_tool_calls,
-            approvals=approval_authority,
-            approval_grants=approval_tokens,
-            execution_id=rid,
-            allowed_capabilities=list(allowed_capabilities),
-            execution_ledger=execution_ledger,
-            approval_required_tools=list(approval_required_tools),
-            caller_permission=caller_permission,
-            is_cancelled=is_cancelled,
-            exclusive_definitions=True,
-            pause_on_missing_approval=True,
-            side_effects_require_approval=False,
-        )
-
-        system_prompt = build_harness_system_prompt(
-            workspace_id=context.workspace_id,
-            skills=skills if isinstance(skills, (list, tuple)) else None,
-            rules_effective=rules_effective,
-            memory_snippets=memory_snippets,
-            tool_contracts=omni_runtime.contract_hints(),
-        )
 
         if not authenticated:
             elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
@@ -1502,6 +1439,69 @@ class AgentRunner:
             ),
         )
 
+        # Single shared initialization via OmniRuntimeBridge (no separate Registry/Runtime init)
+        bridge = get_omni_bridge(create=True)
+        if bridge is None:
+            raise HarnessInitializationError("omni_bridge_unavailable")
+        shared_svcs = bridge.shared_services(req, scope)
+        omni_runtime = shared_svcs.tool_runtime
+        if unified_registry is not None:
+            omni_runtime.registry = unified_registry
+        if mcp is not None:
+            omni_runtime.mcp = mcp
+        if hooks is not None:
+            omni_runtime.hooks = hooks
+        if skills is not None:
+            if isinstance(skills, (list, tuple)):
+                class _InlineSkills:
+                    def __init__(self, items):
+                        self._items = [dict(x) for x in items if isinstance(x, dict) and x.get("name")]
+                    def discover_skills(self):
+                        from types import SimpleNamespace
+                        return [SimpleNamespace(name=x["name"], description=x.get("description", "")) for x in self._items]
+                    def load_skill(self, name):
+                        from types import SimpleNamespace
+                        for x in self._items:
+                            if x["name"] == name:
+                                return SimpleNamespace(name=name, instructions=x.get("instructions") or x.get("body") or x.get("description", ""), references=x.get("references") or {})
+                        raise KeyError(name)
+                omni_runtime.skills = _InlineSkills(skills)
+            else:
+                omni_runtime.skills = skills
+        if rules_effective:
+            from app.workflow.authorization import RuleEnforcer
+            omni_runtime.rules = RuleEnforcer(dict(rules_effective))
+        if approval_authority is not None:
+            omni_runtime.approvals = approval_authority
+        if approval_tokens:
+            omni_runtime.approval_grants = dict(approval_tokens)
+        if execution_ledger is not None:
+            omni_runtime.execution_ledger = execution_ledger
+        if allowed_capabilities:
+            omni_runtime.allowed_capabilities = tuple(dict.fromkeys(allowed_capabilities))
+        if approval_required_tools:
+            omni_runtime.approval_required_tools = frozenset(approval_required_tools)
+        if is_cancelled is not None:
+            omni_runtime.is_cancelled = is_cancelled
+        omni_runtime.max_tool_calls = max_tool_calls
+        omni_runtime.caller_permission = caller_permission if caller_permission in ("read", "write", "admin") else "read"
+        omni_runtime.execution_id = rid
+        omni_runtime.context = context
+        omni_runtime.service_id = context.service_id
+        omni_runtime.workspace_id = context.workspace_id
+        omni_runtime.exclusive_definitions = True
+        omni_runtime.pause_on_missing_approval = True
+        omni_runtime.side_effects_require_approval = False
+
+        merged_ctx = dict(shared_svcs.context or {})
+        if isinstance(skills, (list, tuple)):
+            merged_ctx["skills"] = list(skills)
+        if rules_effective:
+            merged_ctx["rules"] = dict(rules_effective)
+        if memory_snippets:
+            merged_ctx["memory_snippets"] = list(memory_snippets)
+        shared_svcs = OmniSharedServices(context=merged_ctx, hooks=omni_runtime.hooks, tool_runtime=omni_runtime)
+
         # A-01: Execute strictly through the single product body: create_run() -> start_run() -> _run_loop()
         from app.core.runtime_config import ProviderContractUnavailableError
 
@@ -1512,9 +1512,8 @@ class AgentRunner:
                 custom_client=client,
                 owner_id=context.owner_id,
                 caller_scope=scope,
+                shared_services=shared_svcs,
                 run_id_override=rid,
-                shared_runtime_override=omni_runtime,
-                system_prompt_override=system_prompt,
                 require_provider_contract=require_provider_contract,
                 context_budget_override=context_budget_tokens,
                 check_live_tool_policy=check_live_tool_policy,

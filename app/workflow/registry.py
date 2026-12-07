@@ -552,6 +552,7 @@ class UnifiedToolRegistry:
                     error_contract=dict(error_contract),
                     approval_required=approval_req,
                     source="agtools",
+                    evidence=dict(entry["evidence"]) if isinstance(entry.get("evidence"), dict) else None,
                 )
                 handler = None
                 if callable(invoker):

@@ -957,13 +957,138 @@ class EvidenceTracker:
         content: Any,
         *,
         is_error: bool = False,
+        evidence_contract: Optional[Dict[str, Any]] = None,
+        side_effect: Optional[str] = None,
     ) -> bool:
         args = arguments or {}
+        if side_effect == "destructive":
+            return self._record_destructive_result(args, content, is_error=is_error)
         if tool_name.startswith("document."):
             return self.record_document_result(tool_name, args, content, is_error=is_error)
         if tool_name.startswith("workspace_"):
             return self.record_workspace_result(tool_name, args, content, is_error=is_error)
+        if isinstance(evidence_contract, dict):
+            return self._record_contract_evidence(args, content, evidence_contract, is_error=is_error)
         return False
+
+    def _record_destructive_result(
+        self,
+        arguments: Dict[str, Any],
+        content: Any,
+        *,
+        is_error: bool = False,
+    ) -> bool:
+        """A succeeded destructive tool targeting a tracked reference satisfies that reference (no read-back)."""
+        payload = _parse_payload(content)
+        candidates = {
+            str(v).strip()
+            for k in ("file_id", "path", "relative_path", "target", "name", "doc_id", "document_id")
+            for v in (arguments.get(k), payload.get(k))
+            if v
+        }
+        if not candidates:
+            return False
+        norm_candidates = {c.lstrip("/") for c in candidates}
+        matched_any = False
+        for entry in list(self._entries):
+            ref = entry.reference
+            entry_ids = {
+                str(x).lstrip("/")
+                for x in (
+                    ref.file_id,
+                    ref.document_id,
+                    getattr(ref, "relative_path", None),
+                    getattr(ref, "name", None),
+                    (ref.metadata or {}).get("path") if isinstance(getattr(ref, "metadata", None), dict) else None,
+                )
+                if x
+            }
+            if not (entry_ids & norm_candidates):
+                continue
+            matched_any = True
+            key = entry.key
+            base = {"tool_calls": entry.tool_calls + 1}
+            if is_error or payload.get("error"):
+                code = payload.get("code")
+                self._set(key, **base)
+                self._mark(key, CoverageStatus.FAILED, failure_reason(str(code) if code else None), str(code) if code else None)
+            else:
+                self._set(key, **base, status=CoverageStatus.COVERED, missing_reason=None, last_error_code=None)
+        return matched_any
+
+    def _record_contract_evidence(
+        self,
+        arguments: Dict[str, Any],
+        content: Any,
+        contract: Dict[str, Any],
+        *,
+        is_error: bool = False,
+    ) -> bool:
+        """Declarative EvidenceContract consumer for provider-declared tools (zero tool-name hardcoding)."""
+        payload = _parse_payload(content)
+        arg_fields = list(contract.get("argument_fields") or ())
+        if contract.get("argument_field"):
+            arg_fields.append(str(contract["argument_field"]))
+        arg_sources = [arguments]
+        if isinstance(arguments.get("params"), dict):
+            arg_sources.append(arguments["params"])
+        raw_refs = [
+            str(src.get(f) or "").strip()
+            for src in arg_sources
+            for f in arg_fields
+            if src.get(f)
+        ]
+        if not raw_refs:
+            return False
+        text_fields = tuple(str(f) for f in (contract.get("text_fields") or ()))
+        matched_any = False
+        for ref_val in raw_refs:
+            norm_ref = ref_val.lstrip("/")
+            entry = next(
+                (
+                    item
+                    for item in self._entries
+                    if item.reference.file_id == ref_val
+                    or item.reference.document_id == ref_val
+                    or (getattr(item.reference, "relative_path", None) or "").lstrip("/") == norm_ref
+                    or (getattr(item.reference, "name", None) or "").lstrip("/") == norm_ref
+                ),
+                None,
+            )
+            if entry is None:
+                continue
+            matched_any = True
+            key = entry.key
+            base = {"tool_calls": entry.tool_calls + 1, "reads": entry.reads + 1}
+            if is_error or payload.get("error"):
+                code = payload.get("code")
+                self._set(key, **base)
+                self._mark(key, CoverageStatus.FAILED, failure_reason(str(code) if code else None), str(code) if code else None)
+                continue
+            has_content = False
+            containers = [payload]
+            if isinstance(payload.get("data"), dict):
+                containers.append(payload["data"])
+            for container in containers:
+                for tf in text_fields:
+                    val = container.get(tf)
+                    if isinstance(val, str) and val.strip():
+                        has_content = True
+                        break
+                    if isinstance(val, (list, dict)) and len(val) > 0:
+                        has_content = True
+                        break
+                    if isinstance(val, (int, float)) and not isinstance(val, bool):
+                        has_content = True
+                        break
+                if has_content:
+                    break
+            if has_content:
+                self._set(key, **base, status=CoverageStatus.COVERED, missing_reason=None, last_error_code=None)
+            else:
+                self._set(key, **base)
+                self._mark(key, CoverageStatus.MISSING, "empty_result", "empty_result")
+        return matched_any
 
     def mark_execution_failure(self, code: Optional[str]) -> None:
         """A run that ended before a reference was read leaves that reference explicitly failed."""

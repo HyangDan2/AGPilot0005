@@ -880,16 +880,22 @@ class OmniToolRuntime:
         except Exception as exc:  # noqa: BLE001 - classified by the dispatcher
             if side_effect in SIDE_EFFECT_STEPS:
                 self.execution_ledger.fail(run_key, step_key, str(exc), idempotency_key=idem_key, scope_key=scope_key)
-            code = "agtools_contract_stale" if "agtools_contract_stale" in str(exc) else "tool_execution_failed"
-            raise OmniToolError(code, f"{name}: {exc}", retryable=False) from exc
+            exc_code = getattr(exc, "code", None)
+            if isinstance(exc_code, str) and exc_code.strip():
+                code = exc_code.strip()
+            else:
+                code = "agtools_contract_stale" if "agtools_contract_stale" in str(exc) else "tool_execution_failed"
+            retryable = bool(getattr(exc, "retryable", False)) or code in ("transient_backend", "timeout", "upstream_unavailable")
+            raise OmniToolError(code, f"{name}: {exc}", retryable=retryable) from exc
         finally:
             self.note_tool_call(name)
 
         if side_effect in SIDE_EFFECT_STEPS:
             self.execution_ledger.succeed(run_key, step_key, value, idempotency_key=idem_key, scope_key=scope_key)
-            normalized_art = extract_written_artifact(value, run_id=self.execution_id)
-            if normalized_art is not None:
-                self.written_artifacts.append(normalized_art)
+            if side_effect != "destructive":
+                normalized_art = extract_written_artifact(value, run_id=self.execution_id)
+                if normalized_art is not None:
+                    self.written_artifacts.append(normalized_art)
 
         await self.after_tool_call(name)
         if spec.side_effect == "write" and "path" in args:

@@ -132,12 +132,6 @@ from app.workflow.planner import (
     resolve_bindings,
     validate_plan_dag,
 )
-from app.workflow.checkpoint import (
-    CheckpointError,
-    WorkflowCheckpoint,
-    WorkflowCheckpointStore,
-    default_checkpoint_path,
-)
 from app.workflow.trajectory import (
     ArtifactRecord,
     FailureRecord,
@@ -202,9 +196,6 @@ __all__ = [
     "LLMPlannerAdapter", "LLMPlannerError", "build_llm_planner",
     "ExecutionPlan", "PlanStep", "BindingResolver", "BindingResolutionError",
     "resolve_bindings", "validate_plan_dag",
-    # checkpoint
-    "WorkflowCheckpoint", "WorkflowCheckpointStore", "CheckpointError",
-    "default_checkpoint_path",
     # trajectory
     "WorkflowTrajectory", "StepRecord", "ToolCallRecord", "SkillSelectionRecord",
     "RetryRecord", "ReplanRecord", "FailureRecord", "ArtifactRecord",

@@ -16,7 +16,7 @@ from app.schemas.gateway import FunctionCall, GatewayMessage, ModelReply, ModelU
 from app.tools.policy import tool_policy
 from app.workflow.hooks import HookDefinition, HookEvent, HookRegistry
 from app.workflow.ledger import ExecutionLedger
-from app.workflow.office_adapter import AdapterCallScope, MockOfficeAdapter, OfficeAdapterError, OfficeResult
+from app.workflow.registry import UnifiedToolRegistry, UnifiedToolSpec
 from app.workflow.safety import ApprovalAuthority, ExecutionContext, approval_args_hash
 
 
@@ -24,6 +24,7 @@ from app.workflow.safety import ApprovalAuthority, ExecutionContext, approval_ar
 def _register_portable_service(monkeypatch):
     """Register only 'portable' as an active service binding; leave other service IDs unregistered."""
     monkeypatch.setattr(tool_policy, "is_registered_service", lambda sid: sid == "portable")
+    monkeypatch.setattr(tool_policy, "is_tool_allowed", lambda _tool, sid: (sid == "portable", None))
 
 
 class _ScriptedClient:
@@ -78,29 +79,77 @@ class _MockOffice:
         self._transient_fail_once = transient_fail_once
         self._failed_once = False
 
-    def capability_specs(self):
-        return MockOfficeAdapter().capability_specs()
+    def to_registry(self, base: Optional[UnifiedToolRegistry] = None) -> UnifiedToolRegistry:
+        reg = base if base is not None else UnifiedToolRegistry()
 
-    async def invoke(self, capability: str, params: Dict[str, Any], *, call_scope: AdapterCallScope) -> OfficeResult:
-        self.calls.append({"capability": capability, "params": dict(params), "scope": call_scope.workspace_id})
-        if capability == "workspace.rag.search":
+        async def _rag_search(**params: Any):
+            self.calls.append({"capability": "workspace.rag.search", "params": dict(params)})
             q = str(params.get("query") or "").lower()
             hits = [
                 {"path": p, "snippet": txt}
                 for p, txt in self.files.items()
                 if q and q in txt.lower()
             ]
-            return OfficeResult(capability=capability, ok=True, data={"hit_count": len(hits), "hits": hits})
-        if capability == "workspace.file.write":
+            return {"hit_count": len(hits), "hits": hits}
+
+        async def _file_write(**params: Any):
+            self.calls.append({"capability": "workspace.file.write", "params": dict(params)})
             path = str(params["path"])
             self.files[path] = str(params["content"])
-            return OfficeResult(capability=capability, ok=True, data={"path": path, "bytes": len(self.files[path].encode("utf-8"))})
-        if capability == "office.docx.compare":
+            return {"path": path, "bytes": len(self.files[path].encode("utf-8"))}
+
+        async def _docx_compare(**params: Any):
+            self.calls.append({"capability": "office.docx.compare", "params": dict(params)})
             if self._transient_fail_once and not self._failed_once:
                 self._failed_once = True
-                raise OfficeAdapterError("transient_backend", "temporary upstream glitch")
-            return OfficeResult(capability=capability, ok=True, data={"added": ["Clause 9"], "removed": ["Clause 2"]})
-        raise OfficeAdapterError("unsupported", capability)
+                err = RuntimeError("temporary upstream glitch")
+                err.code = "transient_backend"  # type: ignore[attr-defined]
+                raise err
+            return {"added": ["Clause 9"], "removed": ["Clause 2"]}
+
+        reg.register(UnifiedToolSpec(
+            name="rag.search",
+            namespace="workspace",
+            capability="workspace.rag.search",
+            source="builtin",
+            description="Search workspace files.",
+            input_schema={
+                "type": "object",
+                "properties": {"workspace_id": {"type": "string"}, "query": {"type": "string"}},
+                "required": ["query"],
+            },
+        ), handler=_rag_search)
+        reg.register(UnifiedToolSpec(
+            name="file.write",
+            namespace="workspace",
+            capability="workspace.file.write",
+            source="builtin",
+            permission="write",
+            side_effect="write",
+            description="Write a file into the workspace.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "workspace_id": {"type": "string"},
+                    "path": {"type": "string"},
+                    "content": {"type": "string"},
+                },
+                "required": ["path", "content"],
+            },
+        ), handler=_file_write)
+        reg.register(UnifiedToolSpec(
+            name="docx.compare",
+            namespace="office",
+            capability="office.docx.compare",
+            source="builtin",
+            description="Compare two DOCX files.",
+            input_schema={
+                "type": "object",
+                "properties": {"base_ref": {"type": "string"}, "target_ref": {"type": "string"}},
+                "required": ["base_ref", "target_ref"],
+            },
+        ), handler=_docx_compare)
+        return reg
 
 
 @dataclass
@@ -123,7 +172,7 @@ class _FakeMCPClient:
 def _make_mcp_registry():
     from app.workflow.registry import UnifiedToolRegistry, UnifiedToolSpec
 
-    reg = UnifiedToolRegistry(bridge_legacy=False)
+    reg = UnifiedToolRegistry()
     reg.register(
         UnifiedToolSpec(
             name="echo",
@@ -180,7 +229,8 @@ async def test_r35_autonomous_multi_step_and_sole_langgraph():
         authenticated=True,
         allowed_capabilities=["workspace.rag.search", "workspace.file.write"],
         client=client,
-        office=office,
+        unified_registry=office.to_registry(),
+        backing_store=office,
         skills=[{"name": "finance-brief", "description": "Summarize targets", "instructions": "Always quote KRW.", "allowed_capabilities": ["workspace.rag.search"]}],
         memory_snippets=["User prefers concise KRW figures."],
     )
@@ -224,7 +274,8 @@ async def test_r35_rule_enforcer_hard_blocks_denied_tool():
         authenticated=True,
         allowed_capabilities=["workspace.rag.search", "workspace.file.write"],
         client=client,
-        office=office,
+        unified_registry=office.to_registry(),
+        backing_store=office,
         rules_effective={"tools.deny": ["workspace.file.write"]},
     )
 
@@ -264,7 +315,8 @@ async def test_r35_hooks_execute_and_fail_closed_block():
         authenticated=True,
         allowed_capabilities=["workspace.file.write"],
         client=client,
-        office=office,
+        unified_registry=office.to_registry(),
+        backing_store=office,
         hooks=hooks,
     )
 
@@ -297,7 +349,8 @@ async def test_r35_approval_pause_and_resume_with_args_hash():
         authenticated=True,
         allowed_capabilities=["workspace.file.write"],
         client=client1,
-        office=office,
+        unified_registry=office.to_registry(),
+        backing_store=office,
         approval_authority=authority,
         approval_required_tools=["workspace.file.write"],
     )
@@ -334,10 +387,12 @@ async def test_r35_approval_pause_and_resume_with_args_hash():
         authenticated=True,
         allowed_capabilities=["workspace.file.write"],
         client=client2,
-        office=office,
+        unified_registry=office.to_registry(),
+        backing_store=office,
         approval_authority=authority,
         approval_required_tools=["workspace.file.write"],
         approval_tokens={"workspace.file.write": signed_token},
+        execution_ledger=ExecutionLedger(),
         run_id=resume_run_id,
     )
 
@@ -368,7 +423,8 @@ async def test_r35_idempotency_prevents_duplicate_side_effects():
         authenticated=True,
         allowed_capabilities=["workspace.file.write"],
         client=client,
-        office=office,
+        unified_registry=office.to_registry(),
+        backing_store=office,
         execution_ledger=ledger,
     )
 
@@ -392,7 +448,8 @@ async def test_r35_cancellation_and_scope_violation_block_dispatch():
         authenticated=True,
         allowed_capabilities=["workspace.rag.search"],
         client=client_cancel,
-        office=office,
+        unified_registry=office.to_registry(),
+        backing_store=office,
         is_cancelled=lambda: True,
     )
     assert len(office.calls) == 0
@@ -414,7 +471,8 @@ async def test_r35_cancellation_and_scope_violation_block_dispatch():
         authenticated=True,
         allowed_capabilities=["workspace.rag.search"],
         client=client_scope,
-        office=office,
+        unified_registry=office.to_registry(),
+        backing_store=office,
     )
     assert len(office.calls) == 0
     assert res_scope.traces[0].error_code == "scope_mismatch"
@@ -439,7 +497,8 @@ async def test_r35_transient_error_autonomous_retry_recovery():
         authenticated=True,
         allowed_capabilities=["office.docx.compare"],
         client=client,
-        office=office,
+        unified_registry=office.to_registry(),
+        backing_store=office,
     )
 
     assert res.status == "completed"
@@ -487,7 +546,8 @@ async def test_r35_mcp_tool_execution_and_actual_delivery_zero_hits():
         authenticated=True,
         allowed_capabilities=["workspace.rag.search"],
         client=client_empty,
-        office=office,
+        unified_registry=office.to_registry(),
+        backing_store=office,
     )
     assert res_empty.partial is True
     assert res_empty.outcome == "no_results"
@@ -509,7 +569,8 @@ async def test_r35_fail_closed_unauthenticated_and_unregistered_service():
         context=_ctx(),
         allowed_capabilities=["workspace.rag.search"],
         client=client_unauth,
-        office=office,
+        unified_registry=office.to_registry(),
+        backing_store=office,
     )
     assert res_unauth.status == "failed"
     assert (res_unauth.error or {}).get("code") == "auth_failure"
@@ -534,7 +595,8 @@ async def test_r35_fail_closed_unauthenticated_and_unregistered_service():
         authenticated=True,
         allowed_capabilities=["workspace.rag.search"],
         client=client_unreg,
-        office=office,
+        unified_registry=office.to_registry(),
+        backing_store=office,
     )
     assert res_unreg.status == "failed"
     assert (res_unreg.error or {}).get("code") == "permission_violation"
@@ -560,7 +622,8 @@ async def test_r35_lazy_skill_load_and_schema_validation_via_dispatcher():
         authenticated=True,
         allowed_capabilities=["workspace.rag.search"],
         client=client,
-        office=office,
+        unified_registry=office.to_registry(),
+        backing_store=office,
         skills=[{"name": "audit-checklist", "description": "Audit rules", "instructions": "Check exact KRW figure."}],
     )
     assert res.status == "completed"

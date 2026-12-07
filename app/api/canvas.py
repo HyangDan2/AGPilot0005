@@ -574,27 +574,6 @@ async def artifact_workspace_link(artifact_id: str, request: Request) -> Dict[st
 # --------------------------------------------------------------------------- AI edit proposals
 
 
-@router.post("/artifacts/{artifact_id}/edit-proposals", status_code=201)
-async def create_edit_proposal(artifact_id: str, body: EditProposalBody, request: Request) -> Dict[str, Any]:
-    scope = _scope(request)
-    try:
-        return await _service(request).proposals.create_async(
-            scope,
-            artifact_id,
-            instruction=body.instruction,
-            base_revision=body.base_revision,
-            selection=body.selection,
-            offset_unit=body.offset_unit,
-            instruction_kind=body.instruction_kind,
-            budget_tokens=body.budget_tokens,
-            scripted_replacement=body.scripted_replacement,
-            dev_rule=body.dev_rule,
-            change_reason=body.change_reason,
-        )
-    except CanvasError as exc:
-        raise _http(exc) from exc
-
-
 @router.get("/artifacts/{artifact_id}/edit-proposals")
 async def list_edit_proposals(
     artifact_id: str,

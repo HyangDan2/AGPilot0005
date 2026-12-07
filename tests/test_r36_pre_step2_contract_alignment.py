@@ -10,7 +10,7 @@ from typing import Any, Dict, List
 import httpx
 import pytest
 
-from app.canvas.editing import EditEnvelope, RuntimeEditAdapter
+from app.canvas.editing import EditEnvelope, build_edit_adapter
 from app.canvas.errors import CanvasError
 from app.canvas.events import GenerationService
 from app.core.auth import (
@@ -374,9 +374,12 @@ def test_gap04_delivery_gate_normalizes_leading_slash_and_nl_contract() -> None:
 
 
 @pytest.mark.asyncio
-async def test_canvas_dev_gen_and_edit_adapter_blocked_inside_product_run() -> None:
-    """FIX-03 Step 2 isolation: Canvas dev preview & runtime edit adapter cannot bypass an active Product run."""
-    scope = _scope(owner="step2-canvas", tenant="step2-canvas")
+async def test_canvas_dev_gen_and_edit_adapter_disabled() -> None:
+    """FINAL CLEAN SWEEP: Canvas RuntimeEditAdapter & POST /edit-proposals are physically removed."""
+    from fastapi.testclient import TestClient
+    from app.canvas.config import load_canvas_settings
+    from app.main import app as agcore_app
+
     binding = ConversationWorkspace(workspace_id="ws-canvas", conversation_id="conv-canvas")
     tok = current_run_workspace_binding.set(binding)
     try:
@@ -385,7 +388,7 @@ async def test_canvas_dev_gen_and_edit_adapter_blocked_inside_product_run() -> N
             gen.ensure_dev_preview()
         assert exc_gen.value.context.get("product_run_bypass_blocked") is True
 
-        adapter = RuntimeEditAdapter()
+        adapter = build_edit_adapter(load_canvas_settings().model_copy(update={"enabled": True, "ai_edit_adapter": "runtime"}))
         env = EditEnvelope(
             artifact_id="art-1",
             artifact_type="markdown",
@@ -394,11 +397,65 @@ async def test_canvas_dev_gen_and_edit_adapter_blocked_inside_product_run() -> N
             selected_text="Hello",
             base_revision=1,
         )
-        with pytest.raises(CanvasError) as exc_edit:
-            await adapter.propose_async(env, request={"service_id": "hd2ai-beta"})
-        assert exc_edit.value.context.get("product_run_bypass_blocked") is True
+        with pytest.raises(CanvasError):
+            adapter.propose(env, request={"service_id": "hd2ai-beta"})
     finally:
         current_run_workspace_binding.reset(tok)
+
+    client = TestClient(agcore_app)
+    resp = client.post("/api/v1/canvas/artifacts/art-1/edit-proposals", json={"instruction": "rewrite"})
+    assert resp.status_code in (404, 405)
+
+
+def test_clean_sweep_sqlite_execution_ledger_and_office_evidence_contract() -> None:
+    """FINAL CLEAN SWEEP: OmniRuntimeBridge uses persistent SQLite ExecutionLedger and
+    AGTools Office tool evidence contracts credit EvidenceTracker declaratively.
+    """
+    from app.knowledge.references import CoverageStatus, DocumentReference, EvidenceTracker, ReferenceSourceType
+    from app.workflow.omni import get_omni_bridge, reset_omni_bridge
+
+    reset_omni_bridge()
+    bridge = get_omni_bridge(create=True)
+    assert bridge is not None
+    assert bridge.execution_ledger.backend == "sqlite"
+
+    # Declarative Office Evidence Contract (B-02 / B-03)
+    ref_xlsx = DocumentReference(
+        source_type=ReferenceSourceType.WORKSPACE_FILE,
+        document_id="wf_xlsx_1",
+        file_id="wf_xlsx_1",
+        name="q4_sales.xlsx",
+    )
+    ref_v1 = DocumentReference(
+        source_type=ReferenceSourceType.WORKSPACE_FILE,
+        document_id="wf_v1",
+        file_id="wf_v1",
+        name="contract_v1.docx",
+    )
+    ref_v2 = DocumentReference(
+        source_type=ReferenceSourceType.WORKSPACE_FILE,
+        document_id="wf_v2",
+        file_id="wf_v2",
+        name="contract_v2.docx",
+    )
+    tracker = EvidenceTracker([ref_xlsx, ref_v1, ref_v2])
+    xlsx_contract = {"kind": "workspace_file", "id_field": "file_ref", "argument_fields": ["file_ref"], "text_fields": ["summary", "sheets"]}
+    docx_contract = {"kind": "workspace_file", "id_field": "base_ref", "argument_fields": ["base_ref", "target_ref"], "text_fields": ["summary", "diffs"]}
+
+    assert tracker.record_tool_result(
+        "office.xlsx.analyze",
+        {"file_ref": "q4_sales.xlsx"},
+        json.dumps({"summary": "Q4_Sales total 2500", "sheets": [{"name": "Q4_Sales"}]}),
+        evidence_contract=xlsx_contract,
+    ) is True
+    assert tracker.record_tool_result(
+        "office.docx.compare",
+        {"base_ref": "contract_v1.docx", "target_ref": "contract_v2.docx"},
+        json.dumps({"summary": "2 clauses changed", "diffs": [{"clause": 1}]}),
+        evidence_contract=docx_contract,
+    ) is True
+    cov = tracker.coverage()
+    assert all(e.status is CoverageStatus.COVERED for e in cov.entries)
 
 
 @pytest.mark.asyncio

@@ -6,7 +6,6 @@ from typing import Any, Dict, Optional
 from app.gateway.client import AIGatewayClient, gateway_client, gateway_for_service
 from app.runtime.context import BudgetFocus, context_manager, is_context_overflow_error
 from app.runtime.state import AgentState
-from app.runtime.public_grounding import public_outline_calls, public_section_calls, public_chunk_calls, public_grounded_messages
 from app.schemas.gateway import GatewayMessage, ToolCall, ToolDefinition, ToolFunctionDefinition
 from app.tools.dispatcher import dispatcher
 from app.schemas.agent import ToolExecutionTrace
@@ -162,14 +161,13 @@ async def model_node(
             if effective_input_budget is not None
             else int(context_budget_override)
         )
-    public_grounding = state.service_id == "hd2ai-public" and bool(state.context_refs)
     from app.runtime.grounded_synthesis import RESPONSE_FORMAT, deduplicate_grounding, packet_for, policy_evidence_features, verify_draft
     from app.runtime.policy.ag_policy import EvidenceStrategy, adaptive_evidence_policy_enabled
 
     selected = evidence_strategy_override
     dedup_config = os.environ.get("AGCORE_CONTEXT_DEDUP_ENABLED")
     dedup = str(dedup_config).lower() in {"1", "true", "yes"}
-    protected = bool(public_grounding or (state.evidence and state.evidence.incomplete))
+    protected = bool(state.evidence and state.evidence.incomplete)
     if not protected and selected is None and adaptive_evidence_policy_enabled() and policy_evidence_features(state)["verification_required"]:
         selected = EvidenceStrategy.SELECTIVE_VERIFICATION
     packet = None if protected else packet_for(state.messages, state.request_message, inspect_only=selected is not None or dedup)
@@ -185,7 +183,7 @@ async def model_node(
                                                                                        EvidenceStrategy.SELECTIVE_VERIFICATION)))
     if selected == EvidenceStrategy.ABSTAIN and packet and packet.retrieval_complete and not packet.passages:
         strict = True
-    focus = None if public_grounding else _budget_focus(state)
+    focus = _budget_focus(state)
     prompt_history = state.messages
     if packet and dedup:
         prompt_history = deduplicate_grounding(prompt_history, packet)
@@ -209,10 +207,7 @@ async def model_node(
         focus=focus,
         preserve_mandatory=True,
     )
-    if public_grounding:
-        max_body_chars = max(1200, int((route_budget.input_budget_tokens if has_contract else context_manager.budget_tokens) * 2))
-        pruned_msgs = public_grounded_messages(state, max_body_chars=max_body_chars)
-    elif focus and state.context_report is not None:
+    if focus and state.context_report is not None:
         budget = state.context_report.setdefault("adaptive_context_budget", [])
         budget.append({"focus": focus, "before_tokens": _report.before_tokens, "after_tokens": _report.after_tokens,
                        "input_budget": _report.input_budget, "compaction_stage": _report.stage_reached})
@@ -266,7 +261,6 @@ async def model_node(
     pending_enrichment = False
     if (
         not disable_tools
-        and not public_grounding
         and state.references is not None
         and state.references.has_requested
         and state.evidence is not None
@@ -285,7 +279,7 @@ async def model_node(
 
     label_options = {'on_model_label': capture_label} if isinstance(client, AIGatewayClient) else {}
     minimal_synthesis = projected and selected == EvidenceStrategy.MINIMAL_EVIDENCE
-    allow_tools = (not disable_tools and not public_grounding and not minimal_synthesis
+    allow_tools = (not disable_tools and not minimal_synthesis
                    and state.tool_call_count < state.max_tool_calls)
     call_tools = tools if allow_tools else None
     # A continuation the user accepted is answered from a fresh read, never from memory: a live model
@@ -431,17 +425,6 @@ async def model_node(
             if state.context_report is not None:
                 state.context_report['context_retry_count'] = context_attempt + 1
             model_label = None
-    if public_grounding and not content and not tool_calls:
-        model_label = None
-        retry_delta_cb = None if streamed_any_delta else (_guarded_on_delta if on_delta is not None else None)
-        content, tool_calls, finish_reason = await _invoke_client(
-            pruned_msgs,
-            tools_arg=None,
-            choice_arg="none",
-            delta_cb=retry_delta_cb,
-        )
-    if public_grounding and not content and not tool_calls:
-        raise RuntimeError("Public document answer was empty")
 
     enrichment_keys: list[str] = []
     if allow_tools and not tool_calls and state.references is not None and state.references.has_requested:
@@ -596,8 +579,19 @@ async def tool_node(
         if tracker is not None:
             try:
                 evidence_name = res.name[len("builtin."):] if res.name.startswith("builtin.") else res.name
+                spec_obj = (
+                    state.shared_runtime.registry.get(res.name)
+                    if getattr(state, "shared_runtime", None) is not None
+                    and getattr(state.shared_runtime, "registry", None) is not None
+                    else None
+                )
                 tracker.record_tool_result(
-                    evidence_name, dict(res.trace.arguments or {}), res.content, is_error=res.is_error
+                    evidence_name,
+                    dict(res.trace.arguments or {}),
+                    res.content,
+                    is_error=res.is_error,
+                    evidence_contract=getattr(spec_obj, "evidence", None) if spec_obj is not None else None,
+                    side_effect=getattr(spec_obj, "side_effect", None) if spec_obj is not None else None,
                 )
             except (ValueError, TypeError, AttributeError):
                 pass
