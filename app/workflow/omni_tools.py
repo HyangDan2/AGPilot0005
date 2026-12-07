@@ -281,20 +281,16 @@ class OmniToolRuntime:
         if agtools_url and getattr(_settings, "AGTOOLS_ENABLED", True):
             eff_timeout = float(getattr(_settings, "AGTOOLS_TIMEOUT_SECONDS", 0) or timeout)
             discovery = DynamicCapabilityDiscovery(self.registry, timeout_seconds=eff_timeout)
-            for mpath, mgroup in (
-                ("/api/v1/tools/manifest", "tools_manifest"),
-                ("/api/v1/r3/office/capabilities", "r3_office"),
-            ):
-                try:
-                    await asyncio.wait_for(
-                        discovery.sync_agtools_from_http(
-                            manifest_path=mpath,
-                            manifest_group=mgroup,
-                        ),
-                        timeout=eff_timeout,
-                    )
-                except Exception:  # noqa: BLE001 - registry already marked stale fail-closed
-                    continue
+            try:
+                await asyncio.wait_for(
+                    discovery.sync_agtools_from_http(
+                        manifest_path="/api/v1/tools/manifest",
+                        manifest_group="agtools_canonical",
+                    ),
+                    timeout=eff_timeout,
+                )
+            except Exception:  # noqa: BLE001 - registry already marked stale fail-closed
+                pass
 
         if self.mcp is None:
             return

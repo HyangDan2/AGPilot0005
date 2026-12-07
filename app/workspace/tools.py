@@ -1714,17 +1714,44 @@ def install_workspace_tools(tool_registry: Any) -> List[str]:
         raw_se = str(spec.get("side_effects") or "none").lower()
         is_destructive = ("delete" in raw_se) or ("irreversible" in raw_se)
         mapped_se = "read" if (tool_name in READ_TOOLS) else ("destructive" if is_destructive else "write")
-        tool_registry.register(
-            name=tool_name,
-            description=spec["description"],
-            parameters=spec["input_schema"],
-            handler=_make_handler(tool_name, spec.get("side_effects", "none")),
-            is_read_only=(tool_name in READ_TOOLS),
-            side_effect=mapped_se,
-            approval_required=is_destructive,
-            requires_workspace_context=True,
-            context_inputs=("workspace_id",),
-            evidence=evidence.get(tool_name),
-        )
+        handler_fn = _make_handler(tool_name, spec.get("side_effects", "none"))
+        ev_obj = evidence.get(tool_name)
+        if hasattr(tool_registry, "list_specs"):
+            # Direct registration into UnifiedToolRegistry (Sole Registry — zero legacy bridge)
+            from app.workflow.registry import UnifiedToolSpec
+
+            ev_payload = ev_obj.model_dump() if hasattr(ev_obj, "model_dump") else (dict(ev_obj) if isinstance(ev_obj, dict) else None)
+            u_spec = UnifiedToolSpec(
+                name=tool_name,
+                namespace="builtin",
+                version="1.0.0",
+                description=spec["description"],
+                input_schema=spec["input_schema"],
+                output_schema={"type": "object"},
+                capability=tool_name,
+                permission="read" if (tool_name in READ_TOOLS) else "write",
+                side_effect=mapped_se,
+                timeout_seconds=30.0,
+                error_contract={"type": "object", "error_codes": ["tool_error", "tool_timeout", "tool_denied"]},
+                approval_required=is_destructive,
+                source="builtin",
+                requires_workspace_context=True,
+                context_inputs=("workspace_id",),
+                evidence=ev_payload,
+            )
+            tool_registry.register(u_spec, handler=handler_fn, supersede=True)
+        else:
+            tool_registry.register(
+                name=tool_name,
+                description=spec["description"],
+                parameters=spec["input_schema"],
+                handler=handler_fn,
+                is_read_only=(tool_name in READ_TOOLS),
+                side_effect=mapped_se,
+                approval_required=is_destructive,
+                requires_workspace_context=True,
+                context_inputs=("workspace_id",),
+                evidence=ev_obj,
+            )
         installed.append(tool_name)
     return installed

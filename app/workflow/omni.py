@@ -117,8 +117,16 @@ class _SharedComponentHolder:
     def __init__(self) -> None:
         from app.workflow.scope import ToolAccessPolicy
         from app.api.verification import register_artifact_verify
+        from app.tools.dynamic_discovery import DynamicCapabilityDiscovery
 
-        self.registry = UnifiedToolRegistry(bridge_legacy=True)
+        self.registry = UnifiedToolRegistry(bridge_legacy=False)
+        DynamicCapabilityDiscovery(self.registry).sync_native()
+        try:
+            from app.workspace.tools import install_workspace_tools
+
+            install_workspace_tools(self.registry)
+        except Exception:  # noqa: BLE001
+            pass
         try:
             register_artifact_verify(self.registry)
         except Exception:  # noqa: BLE001

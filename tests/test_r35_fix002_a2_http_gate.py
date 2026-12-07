@@ -1008,42 +1008,29 @@ async def test_rc01_actual_agtools_r3_office_manifest_and_group_stale_isolation(
 
     _install_trusted_proxy(monkeypatch)
 
-    # Load actual PROVIDED dict directly from AGPilot0006 source if available in workspace
+    # Load actual office capabilities directly from AGPilot0006 Sole Manifest (_CATALOG)
     import os
+    import sys
 
     env_agtools = os.environ.get("AGTOOLS_REPO_ROOT")
-    agtools_r3_path = (
-        Path(env_agtools) / "app" / "api" / "v1" / "r3_office.py"
-        if env_agtools
-        else Path(__file__).resolve().parents[2] / "AGPilot0006" / "app" / "api" / "v1" / "r3_office.py"
-    )
-    assert agtools_r3_path.exists(), f"AGPilot0006 r3_office.py not found at {agtools_r3_path}"
-    # Parse PROVIDED literal safely via AST (zero side effects or cross-repo runtime import coupling)
-    import ast
-
-    tree = ast.parse(agtools_r3_path.read_text(encoding="utf-8"))
-    provided_dict: Optional[Dict[str, Any]] = None
+    agtools_root = Path(env_agtools) if env_agtools else (Path(__file__).resolve().parents[2] / "AGPilot0006")
+    r3_caps_path = agtools_root / "app" / "r3_capabilities.py"
+    assert r3_caps_path.exists(), f"AGPilot0006 r3_capabilities.py not found at {r3_caps_path}"
+    spec_mod = importlib.util.spec_from_file_location("_agtools_r3_caps_sole", str(r3_caps_path))
+    assert spec_mod and spec_mod.loader
+    mod = importlib.util.module_from_spec(spec_mod)
+    sys.modules["_agtools_r3_caps_sole"] = mod
+    spec_mod.loader.exec_module(mod)
+    caps_list = mod.project_r3_office_capabilities("r3-office/v1")
+    provided_dict = {item["capability"]: item for item in caps_list}
     contract_val = "r3-office/v1"
-    for node in tree.body:
-        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "PROVIDED":
-            # Evaluate constant dict with R3_OFFICE_CONTRACT substituted
-            src = ast.unparse(node.value).replace("R3_OFFICE_CONTRACT", repr(contract_val))
-            provided_dict = ast.literal_eval(src)
-            break
     assert isinstance(provided_dict, dict) and "office.xlsx.analyze" in provided_dict
 
-    actual_r3_office_payload = {
-        "contract": contract_val,
-        "service": "agtools",
-        "capabilities": [{"capability": name, **detail} for name, detail in provided_dict.items()],
-        "elsewhere": [
-            {"capability": "workspace.rag.search", "service": "agcore"},
-            {"capability": "workspace.file.write", "service": "agcore"},
-        ],
-    }
+    canonical_tools = mod.project_canonical_manifest_tools()
+    assert any(t["name"] == "office.xlsx.analyze" for t in canonical_tools)
 
     recorded: List[Dict[str, Any]] = []
-    manifest_mode = {"tools_status": 500}
+    manifest_mode = {"tools_status": 200}
 
     class _ActualAGToolsHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -1055,9 +1042,7 @@ async def test_rc01_actual_agtools_r3_office_manifest_and_group_stale_isolation(
                     self.send_response(manifest_mode["tools_status"])
                     self.end_headers()
                     return
-                body = json.dumps({"version": "1.0.0", "tools": []}).encode("utf-8")
-            elif self.path == "/api/v1/r3/office/capabilities":
-                body = json.dumps(actual_r3_office_payload).encode("utf-8")
+                body = json.dumps({"schema": 1, "provider": "agtools", "version": "2.0.0", "tools": canonical_tools}).encode("utf-8")
             else:
                 self.send_response(404)
                 self.end_headers()
@@ -1151,9 +1136,10 @@ async def test_rc01_actual_agtools_r3_office_manifest_and_group_stale_isolation(
             "path": "/api/v1/xlsx/analyze",
             "timeout_seconds": 30.0,
         }
-        # Per-group stale isolation: tools_manifest (HTTP 500) stayed stale even after r3_office succeeded!
-        assert reg.group_stale_reason("tools_manifest") is not None
-        assert reg.group_stale_reason("r3_office") is None
+        # Per-group stale isolation: unrelated stale group never taints agtools_canonical
+        reg.mark_agtools_stale("http_500", manifest_group="other_group")
+        assert reg.group_stale_reason("other_group") is not None
+        assert reg.group_stale_reason("agtools_canonical") is None
         assert reg.tool_stale_reason("office.xlsx.analyze") is None
         assert len(recorded) == 1 and recorded[0]["path"] == "/api/v1/xlsx/analyze"
     finally:
