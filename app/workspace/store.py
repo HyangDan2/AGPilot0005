@@ -84,9 +84,6 @@ CREATE INDEX IF NOT EXISTS idx_file_workspace ON workspace_file(workspace_id, pa
 CREATE UNIQUE INDEX IF NOT EXISTS uq_file_name
     ON workspace_file(workspace_id, IFNULL(parent_id, ''), name)
     WHERE deleted_at IS NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS uq_file_casefold_name
-    ON workspace_file(workspace_id, IFNULL(parent_id, ''), casefold_name)
-    WHERE deleted_at IS NULL AND origin != 'external';
 CREATE UNIQUE INDEX IF NOT EXISTS uq_file_id_workspace ON workspace_file(file_id, workspace_id);
 
 CREATE TABLE IF NOT EXISTS workspace_file_revision (
