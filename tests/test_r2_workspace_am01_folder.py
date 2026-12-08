@@ -294,21 +294,36 @@ def test_disconnect_never_deletes_the_real_folder(env):
 
 
 def test_source_deletion_requires_operator_opt_in(env, monkeypatch):
-    folder = _make_folder(env["allowed"], "delete-me", {"a.txt": "alpha"})
+    """WO-B01-S01 §4 (HF02 R-01): the R2 operator opt-in no longer reaches external sources.
+
+    Even with ``allow_source_delete=True`` and an explicit ``confirm=True`` an external
+    (server_mounted_folder) workspace refuses source deletion with SOURCE_DELETE_NOT_PERMITTED,
+    the refusal leaves the workspace connected, and a normal disconnect keeps every host file.
+    """
+    folder = _make_folder(env["allowed"], "delete-me", {"a.txt": "alpha", "sub/b.txt": "beta"})
     workspace = _open(env, folder)
+    workspace_id = workspace.workspace_id
     env["settings"].allow_source_delete = True
 
-    with pytest.raises(WorkspaceFailure) as no_confirm:
-        env["manager"].disconnect_workspace(workspace.workspace_id, env["scope"], delete_source_files=True)
-    assert no_confirm.value.error.code is WorkspaceErrorCode.SOURCE_DELETE_NOT_PERMITTED
-    assert (folder / "a.txt").exists()
+    for confirm in (False, True):
+        with pytest.raises(WorkspaceFailure) as refused:
+            env["manager"].disconnect_workspace(
+                workspace_id, env["scope"], delete_source_files=True, confirm=confirm
+            )
+        assert refused.value.error.code is WorkspaceErrorCode.SOURCE_DELETE_NOT_PERMITTED
+        assert (folder / "a.txt").read_text(encoding="utf-8") == "alpha"
+        assert (folder / "sub" / "b.txt").read_text(encoding="utf-8") == "beta"
+        # A refused request is not a disconnect: the workspace stays connected.
+        assert env["manager"].get_workspace(workspace_id, env["scope"]).workspace_id == workspace_id
 
-    result = env["manager"].disconnect_workspace(
-        workspace.workspace_id, env["scope"], delete_source_files=True, confirm=True
-    )
-    assert result["source_files_deleted"] == 1
-    assert not (folder / "a.txt").exists()
-    assert folder.exists()  # the folder itself is not blindly removed
+    result = env["manager"].disconnect_workspace(workspace_id, env["scope"])
+    assert result["source_files_deleted"] == 0
+    assert (folder / "a.txt").read_text(encoding="utf-8") == "alpha"
+    assert (folder / "sub" / "b.txt").read_text(encoding="utf-8") == "beta"
+    assert folder.exists()
+    with pytest.raises(WorkspaceFailure) as gone:
+        env["manager"].get_workspace(workspace_id, env["scope"])
+    assert gone.value.error.code is WorkspaceErrorCode.WORKSPACE_NOT_FOUND
 
 
 # --------------------------------------------------------------------- watcher → index
