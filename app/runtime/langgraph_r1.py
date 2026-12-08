@@ -175,7 +175,13 @@ def _written_files(st, tool_messages):
     if not workspace_id or scope is None:
         return events
     for message in tool_messages:
-        name = (message.name or "").rsplit(".", 1)[-1]
+        raw_name = message.name or ""
+        # HF02 FIX-03: ``workspace.<op>`` is the canonical name of capability ``workspace_<op>``;
+        # ``builtin.workspace_<op>`` (pre-HF02) still resolves through the last segment.
+        if raw_name.startswith("workspace."):
+            name = "workspace_" + raw_name[len("workspace."):]
+        else:
+            name = raw_name.rsplit(".", 1)[-1]
         if name not in _FILE_WRITE_TOOLS:
             continue
         try:

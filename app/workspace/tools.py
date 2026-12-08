@@ -1475,6 +1475,9 @@ class WorkspaceToolAdapter:
 
 
 WORKSPACE_TOOL_NAMES: Tuple[str, ...] = READ_TOOLS + WRITE_TOOLS
+#: Registry namespace of the workspace agent tools (HF02 FIX-03): ``workspace_<op>`` -> ``workspace.<op>``.
+WORKSPACE_TOOL_NAMESPACE = "workspace"
+WORKSPACE_TOOL_PREFIX = WORKSPACE_TOOL_NAMESPACE + "_"
 
 
 def install_workspace_tools(tool_registry: Any) -> List[str]:
@@ -1719,9 +1722,14 @@ def install_workspace_tools(tool_registry: Any) -> List[str]:
         from app.workflow.registry import UnifiedToolSpec
 
         ev_payload = ev_obj.model_dump() if hasattr(ev_obj, "model_dump") else (dict(ev_obj) if isinstance(ev_obj, dict) else None)
+        # WO-B01-S01-HF02 FIX-03: canonical namespace is the functional area. The qualified name is
+        # ``workspace.<operation>`` (wire ``workspace_<operation>``); the source stays ``builtin`` and
+        # the capability keeps the historical identity ``workspace_<operation>``.
+        if not tool_name.startswith(WORKSPACE_TOOL_PREFIX):
+            raise ValueError(f"workspace tool outside the workspace_ family: {tool_name}")
         u_spec = UnifiedToolSpec(
-            name=tool_name,
-            namespace="builtin",
+            name=tool_name[len(WORKSPACE_TOOL_PREFIX):],
+            namespace=WORKSPACE_TOOL_NAMESPACE,
             version="1.0.0",
             description=spec["description"],
             input_schema=spec["input_schema"],

@@ -118,8 +118,15 @@ def _enrichment_tool_calls(state: AgentState) -> tuple[list[ToolCall], list[str]
     for index, item in enumerate(plan):
         tool_name = item.tool_name
         shared_rt = getattr(state, "shared_runtime", None)
-        if shared_rt is not None and not shared_rt.handles(tool_name) and shared_rt.handles(f"builtin.{tool_name}"):
-            tool_name = f"builtin.{tool_name}"
+        if shared_rt is not None and not shared_rt.handles(tool_name):
+            # HF02 FIX-03: a plan names a builtin tool by its capability; call it by the qualified
+            # name the shared runtime exposes for that capability (no alias, registry lookup only).
+            registry = getattr(shared_rt, "registry", None)
+            by_capability = getattr(registry, "by_capability", None)
+            for spec in (by_capability(tool_name) if callable(by_capability) else ()):
+                if spec.source == "builtin" and shared_rt.handles(spec.qualified_name):
+                    tool_name = spec.qualified_name
+                    break
         calls.append(
             ToolCall(
                 id=f"enrich-{state.step_count}-{index}",
@@ -578,13 +585,17 @@ async def tool_node(
         new_traces.append(res.trace)
         if tracker is not None:
             try:
-                evidence_name = res.name[len("builtin."):] if res.name.startswith("builtin.") else res.name
                 spec_obj = (
                     state.shared_runtime.registry.get(res.name)
                     if getattr(state, "shared_runtime", None) is not None
                     and getattr(state.shared_runtime, "registry", None) is not None
                     else None
                 )
+                # HF02 FIX-03: evidence is keyed by the builtin capability, not the qualified name.
+                if spec_obj is not None and spec_obj.source == "builtin" and spec_obj.capability:
+                    evidence_name = spec_obj.capability
+                else:
+                    evidence_name = res.name[len("builtin."):] if res.name.startswith("builtin.") else res.name
                 tracker.record_tool_result(
                     evidence_name,
                     dict(res.trace.arguments or {}),

@@ -22,7 +22,7 @@ def test_written_files_come_from_the_workspace_not_the_payload(env, monkeypatch)
     st = SimpleNamespace(workspace_id=workspace.workspace_id, execution_scope=env["scope"])
     events = langgraph_r1._written_files(st, [
         _tool("workspace_create_document", {"saved": True, "file_id": real.file_id, "path": "fake/other.docx"}),
-        _tool("builtin.workspace_patch_file", {"result": {"file_id": real.file_id}}, "c2"),
+        _tool("workspace.patch_file", {"result": {"file_id": real.file_id}}, "c2"),
         _tool("workspace_create_document", {"saved": False, "file_id": real.file_id}, "c3"),
         _tool("workspace_create_document", {"pending_client_write": True, "path": "x.docx"}, "c4"),
         _tool("workspace_create_file", {"saved": True, "file_id": "wf_does_not_exist"}, "c5"),

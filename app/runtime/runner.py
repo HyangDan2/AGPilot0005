@@ -1290,7 +1290,10 @@ class AgentRunner:
                 raise PermissionError(f"capability_not_permitted:{pending.tool_name}")
         if hasattr(shared, "rules") and shared.rules is not None:
             try:
-                shared.rules.check_tool(pending.tool_name)
+                from app.workflow.omni_tools import _rule_names
+
+                rule_spec = reg.get(pending.tool_name) if reg is not None else None
+                shared.rules.check_tool(*_rule_names(pending.tool_name, rule_spec))
             except Exception as exc:  # noqa: BLE001
                 raise PermissionError(f"rule_denied:{pending.tool_name}:{exc}") from exc
 

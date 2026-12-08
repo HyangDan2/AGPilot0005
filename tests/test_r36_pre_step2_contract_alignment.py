@@ -210,7 +210,7 @@ async def test_gap02_nested_workspace_create_file_normalized_into_written_artifa
     unified = UnifiedToolRegistry()
     install_workspace_tools(unified)
 
-    spec = unified.get("builtin.workspace_create_file")
+    spec = unified.get("workspace.create_file")
     assert spec is not None
     assert spec.side_effect == "write"
     assert spec.approval_required is False
@@ -235,7 +235,7 @@ async def test_gap02_nested_workspace_create_file_normalized_into_written_artifa
     scope_tok = current_execution_scope.set(scope)
     try:
         out = await rt.execute(
-            "builtin.workspace_create_file",
+            "workspace.create_file",
             {
                 "workspace_id": ws.workspace_id,
                 "path": "deliverables/audit_summary.json",
@@ -270,7 +270,7 @@ async def test_gap02_nested_workspace_create_file_normalized_into_written_artifa
 
 @pytest.mark.asyncio
 async def test_gap03_workspace_delete_file_pauses_for_approval_and_resumes_cleanly() -> None:
-    """GAP-03 (CT-03): Native destructive builtin.workspace_delete_file pauses with awaiting_approval
+    """GAP-03 (CT-03): Native destructive workspace.delete_file pauses with awaiting_approval
     before touching storage, and executes cleanly after verified human approval without model confirm flag.
     """
     ws_rt = get_workspace_runtime()
@@ -281,7 +281,7 @@ async def test_gap03_workspace_delete_file_pauses_for_approval_and_resumes_clean
     unified = UnifiedToolRegistry()
     install_workspace_tools(unified)
 
-    spec = unified.get("builtin.workspace_delete_file")
+    spec = unified.get("workspace.delete_file")
     assert spec is not None
     assert spec.side_effect == "destructive"
     assert spec.approval_required is True
@@ -311,10 +311,10 @@ async def test_gap03_workspace_delete_file_pauses_for_approval_and_resumes_clean
     try:
         # 1. Without approval -> pauses with ApprovalPause, file untouched
         with pytest.raises(OmniToolError) as exc_info:
-            await rt.execute("builtin.workspace_delete_file", {"workspace_id": ws.workspace_id, "path": "obsolete.txt"})
+            await rt.execute("workspace.delete_file", {"workspace_id": ws.workspace_id, "path": "obsolete.txt"})
         assert exc_info.value.code == "approval_required"
         assert rt.pending_approval is not None
-        assert rt.pending_approval.tool_name == "builtin.workspace_delete_file"
+        assert rt.pending_approval.tool_name == "workspace.delete_file"
 
         # 2. Issue verified human approval token for exact args_hash -> resumes & deletes without confirm=True
         args = {"workspace_id": ws.workspace_id, "path": "obsolete.txt"}
@@ -325,9 +325,9 @@ async def test_gap03_workspace_delete_file_pauses_for_approval_and_resumes_clean
             args_hash=approval_args_hash(args),
             approved_by=scope.owner_id,
         )
-        rt.approval_grants["builtin.workspace_delete_file"] = grant
+        rt.approval_grants["workspace.delete_file"] = grant
         rt.pending_approval = None
-        res = await rt.execute("builtin.workspace_delete_file", args)
+        res = await rt.execute("workspace.delete_file", args)
         res_data = res.get("result") or res.get("data") or res
         assert res_data.get("path") == "obsolete.txt"
     finally:
@@ -496,10 +496,10 @@ async def test_step2c_existing_file_overwrite_pauses_for_approval_and_resumes() 
     try:
         # 1. Overwrite without approval -> pauses with ApprovalPause
         with pytest.raises(OmniToolError) as exc_info:
-            await rt.execute("builtin.workspace_create_file", args)
+            await rt.execute("workspace.create_file", args)
         assert exc_info.value.code == "approval_required"
         assert rt.pending_approval is not None
-        assert rt.pending_approval.tool_name == "builtin.workspace_create_file"
+        assert rt.pending_approval.tool_name == "workspace.create_file"
 
         # 2. Grant verified approval token -> resumes & overwrites cleanly
         grant = auth.issue_user_approval(
@@ -509,9 +509,9 @@ async def test_step2c_existing_file_overwrite_pauses_for_approval_and_resumes() 
             args_hash=approval_args_hash(args),
             approved_by=scope.owner_id,
         )
-        rt.approval_grants["builtin.workspace_create_file"] = grant
+        rt.approval_grants["workspace.create_file"] = grant
         rt.pending_approval = None
-        out = await rt.execute("builtin.workspace_create_file", args)
+        out = await rt.execute("workspace.create_file", args)
         assert out.get("status") == "ok"
         assert any(a["path"] == "report.md" for a in rt.written_artifacts)
     finally:

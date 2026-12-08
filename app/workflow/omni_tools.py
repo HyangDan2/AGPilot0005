@@ -193,6 +193,14 @@ class ApprovalPause:
     target_revision: Optional[int] = None
 
 
+def _rule_names(name: str, spec: Optional[UnifiedToolSpec]) -> Tuple[str, ...]:
+    """Names a rule is matched against: the called name, plus a builtin tool's capability."""
+    capability = getattr(spec, "capability", None) if spec is not None else None
+    if spec is not None and spec.source == "builtin" and capability and capability != name:
+        return (name, str(capability))
+    return (name,)
+
+
 class OmniToolRuntime:
     """The single shared execution authority for ordinary agent runs and autonomous runs (A-06)."""
 
@@ -580,11 +588,14 @@ class OmniToolRuntime:
 
     def check_tool(self, name: str, arguments: Optional[Mapping[str, Any]] = None) -> OmniToolPolicyDecision:
         """Rules + capability filter + budget + approval, applied on every call."""
+        spec = self._spec_for(name)
         try:
-            self.rules.check_tool(name)
+            # HF02 FIX-03: a builtin tool is also matched by its capability, so a rule naming
+            # ``workspace_<op>`` keeps applying to ``workspace.<op>`` exactly as it did to
+            # ``builtin.workspace_<op>``.
+            self.rules.check_tool(*_rule_names(name, spec))
         except RuleViolation:
             raise
-        spec = self._spec_for(name)
         if spec is None and name != SKILL_LOAD_TOOL:
             raise OmniToolError("tool_not_exposed", name)
         if spec is not None and not self._policy_allows(spec):
