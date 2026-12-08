@@ -100,6 +100,22 @@ def validate_name(name: str, *, field: str = "name", max_length: int = 255) -> s
     return cleaned
 
 
+def validate_display_name(name: str, *, field: str = "workspace name", max_length: int = 120) -> str:
+    """Workspace display name: surrounding whitespace is trimmed, then :func:`validate_name` applies.
+
+    A display name is a label, not a path component, so leading/trailing spaces typed by a user
+    are removed (pre-S01 behaviour, HF02 R-02) instead of rejected. Control characters are refused
+    before trimming so a trailing tab/newline cannot be silently dropped. Every filesystem rule of
+    :func:`validate_name` (NFC, length, empty, cross-OS characters, trailing dot, reserved names)
+    still applies to the trimmed value. Names that become directories use :func:`validate_name`.
+    """
+
+    raw = name or ""
+    if _CONTROL_CHARS.search(raw):
+        raise WorkspaceFailure(WorkspaceErrorCode.INVALID_PATH, f"invalid characters in {field}")
+    return validate_name(raw.strip(), field=field, max_length=max_length)
+
+
 def _new_id(prefix: str) -> str:
     return f"{prefix}_{secrets.token_hex(6)}"
 
@@ -299,7 +315,7 @@ class WorkspaceManager:
     # ------------------------------------------------------------------ workspace CRUD
     def create_workspace(self, scope: ScopeView, name: str, description: str = "") -> WorkspaceIdentity:
         tenant, owner, service = self._scope_ids(scope)
-        clean_name = validate_name(name, field="workspace name", max_length=120)
+        clean_name = validate_display_name(name, field="workspace name", max_length=120)
         if self.store.count_workspaces(tenant, owner) >= self.settings.max_workspaces_per_owner:
             raise WorkspaceFailure(WorkspaceErrorCode.QUOTA_EXCEEDED, "workspace limit reached")
         stamp = self.clock()
@@ -365,7 +381,7 @@ class WorkspaceManager:
             )
         fields: Dict[str, Any] = {"updated_at": self.clock(), "revision": int(record["revision"]) + 1}
         if name is not None:
-            fields["name"] = validate_name(name, field="workspace name", max_length=120)
+            fields["name"] = validate_display_name(name, field="workspace name", max_length=120)
         if description is not None:
             fields["description"] = (description or "").strip()[:2000]
         self.store.update_workspace(workspace_id, fields)
@@ -488,7 +504,7 @@ class WorkspaceManager:
         if self.store.count_workspaces(tenant, owner) >= self.settings.max_workspaces_per_owner:
             raise WorkspaceFailure(WorkspaceErrorCode.QUOTA_EXCEEDED, "workspace limit reached")
 
-        clean_name = validate_name(
+        clean_name = validate_display_name(
             name or Path(resolved.path).name or resolved.root.root_id,
             field="workspace name",
             max_length=120,
@@ -620,7 +636,7 @@ class WorkspaceManager:
         """Register a browser-picked folder. The server never learns a server-side path (§A1.8)."""
 
         tenant, owner, service = self._scope_ids(scope)
-        clean_name = validate_name(name, field="workspace name", max_length=120)
+        clean_name = validate_display_name(name, field="workspace name", max_length=120)
         handle = (client_handle_id or "").strip()
         if not handle or len(handle) > 128 or _CONTROL_CHARS.search(handle):
             raise WorkspaceFailure(WorkspaceErrorCode.INVALID_REQUEST, "invalid client_handle_id")
