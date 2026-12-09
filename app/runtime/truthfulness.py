@@ -31,6 +31,20 @@ WORKSPACE_WRITES = {
 DOWNLOAD_ONLY = {"docx.from_markdown"}
 
 
+def _capability_name(name: Any) -> Any:
+    """Tool messages carry the qualified name; the write set is keyed by capability (INT02 / HF02-B1).
+
+    ``workspace.<op>`` (HF02) and ``builtin.workspace_<op>`` (pre-HF02) both mean ``workspace_<op>``.
+    """
+    if not isinstance(name, str):
+        return name
+    if name.startswith("workspace."):
+        return "workspace_" + name[len("workspace."):]
+    if name.startswith("builtin.workspace_"):
+        return name[len("builtin."):]
+    return name
+
+
 def _tool_results(messages: Iterable[Any]) -> List[Dict[str, Any]]:
     out = []
     for message in messages or ():
@@ -40,7 +54,7 @@ def _tool_results(messages: Iterable[Any]) -> List[Dict[str, Any]]:
             payload = json.loads(getattr(message, "content", "") or "")
         except (TypeError, ValueError):
             payload = None
-        out.append({"name": getattr(message, "name", None), "payload": payload if isinstance(payload, dict) else {}})
+        out.append({"name": _capability_name(getattr(message, "name", None)), "payload": payload if isinstance(payload, dict) else {}})
     return out
 
 
