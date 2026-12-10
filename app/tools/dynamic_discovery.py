@@ -16,6 +16,7 @@ from pathlib import PurePosixPath
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 import httpx
+from urllib.parse import quote
 
 from app.workflow.registry import ToolSpecError, UnifiedToolRegistry, UnifiedToolSpec
 
@@ -254,14 +255,34 @@ class DynamicCapabilityDiscovery:
                 if not ep_path:
                     raise ToolSpecError(f"missing_endpoint:{name}")
                 remaining = dict(args or {})
+                attachment_headers: Optional[Dict[str, str]] = None
+                # WO-B01-S02 U2.3: honour the manifest's declared path parameters (``doc_id`` -> ``{id}``).
+                # A session attachment id takes the document adapter's guard, upstream id and tenant.
+                # AGTools' /tools/manifest does not project its catalogue's ``path_params``; its document
+                # routes address ``/documents/{id}`` by the ``doc_id`` argument (the adapter's own rule).
+                path_params = dict(endpoint.get("path_params") or {})
+                if not path_params and "/documents/{id}" in ep_path:
+                    path_params = {"doc_id": "id"}
+                for arg_name, placeholder in path_params.items():
+                    token = "{" + str(placeholder) + "}"
+                    if arg_name not in remaining or token not in ep_path:
+                        continue
+                    value = str(remaining.pop(arg_name))
+                    from app.core.session_attachments import is_session_attachment
+
+                    if is_session_attachment(value):
+                        from app.adapters.document import attachment_tool_target
+
+                        value, attachment_headers = attachment_tool_target(value)
+                    ep_path = ep_path.replace(token, quote(value, safe=""))
                 for key in list(remaining.keys()):
                     placeholder = "{" + key + "}"
                     if placeholder in ep_path:
-                        ep_path = ep_path.replace(placeholder, str(remaining.pop(key)))
+                        ep_path = ep_path.replace(placeholder, quote(str(remaining.pop(key)), safe=""))
                 if method not in ("GET", "HEAD", "DELETE"):
                     _attach_declared_workspace_refs(name, remaining, context)
                 ep_url = resolved_base + "/" + ep_path.lstrip("/")
-                req_kwargs: Dict[str, Any] = {"headers": _scope_headers(context)}
+                req_kwargs: Dict[str, Any] = {"headers": attachment_headers or _scope_headers(context)}
                 if method in ("GET", "HEAD", "DELETE"):
                     if remaining:
                         req_kwargs["params"] = remaining

@@ -68,6 +68,51 @@ def _workspace_inventory(runtime, workspace_id: str, scope, reference_scope: Ref
     return inventory
 
 
+ATTACHMENT_INVENTORY_LIMIT = 50
+
+
+def _attachment_inventory(scope, conversation_id: Optional[str], reference_scope: ReferenceScope) -> List[DocumentReference]:
+    """WO-B01-S02 U2.3: this conversation's active attachments, from the registry (metadata only).
+
+    The client does not resend attachment ids each turn: a registry row that is active and stored
+    is available to the run. Detached, deleted, rejected and interrupted rows are never listed.
+    Different ids with the same display name stay distinct entries.
+    """
+
+    from app.core.attachment_registry import registry
+    from app.core.session_attachments import attachments_enabled
+
+    if scope is None or not conversation_id or not attachments_enabled(getattr(scope, "service_id", "")):
+        return []
+    inventory: List[DocumentReference] = []
+    for row in registry().list(scope, conversation_id):
+        if row["lifecycle"] != "active" or row["upload_state"] != "stored":
+            continue
+        reference = attachment_reference(
+            document_id=row["attachment_id"],
+            name=row.get("display_name") or "",
+            mime_type=row.get("detected_type") or "application/octet-stream",
+            scope=reference_scope,
+            matched_by=[],
+        )
+        metadata = {**reference.metadata, "parse_status": row.get("parse_status") or "",
+                    "size_bytes": int(row.get("size_bytes") or 0), "source": "registry"}
+        inventory.append(reference.model_copy(update={"metadata": metadata, "matched_by": []}))
+    return inventory[-ATTACHMENT_INVENTORY_LIMIT:]
+
+
+def _attachment_inventory_message(inventory: List[DocumentReference], total: int) -> str:
+    lines = ["이 대화에 첨부된 자료 목록입니다(메타데이터만, 본문 아님). 필요하다고 판단할 때만 document.* 도구에 해당 id로 읽으세요."]
+    for ref in inventory:
+        meta = ref.metadata or {}
+        lines.append(f"- id={ref.document_id}, 이름={ref.name or '(이름 없음)'}, 형식={ref.mime_type}, "
+                     f"크기={meta.get('size_bytes', 0)}B, 처리상태={meta.get('parse_status') or 'unknown'}")
+    if total > len(inventory):
+        lines.append(f"(가장 최근 {len(inventory)}개만 표시, 전체 {total}개)")
+    lines.append("같은 이름이라도 id가 다르면 다른 자료입니다. 처리상태가 completed가 아닌 자료는 아직 읽을 수 없습니다.")
+    return "\n".join(lines)
+
+
 def _reference_system_message(resolution: ReferenceResolution) -> str:
     lines = [
         "이번 요청에서 사용자가 지정한 자료입니다. 답변 전에 각 자료를 해당 도구로 실제로 읽으세요.",
@@ -618,6 +663,21 @@ class AgentRunner:
                 scope=reference_scope,
                 missing_explicit=workspace_missing,
             )
+            # WO-B01-S02 U2.3: registry attachments are available without resent ids. They join the
+            # inventory after resolution, so a file name in the message never makes one requested.
+            registry_attachments = _attachment_inventory(
+                caller_scope, (req.conversation_id or "").strip() or None, reference_scope)
+            known_available = {ref.document_id for ref in resolution.available_refs}
+            extra_available = [ref for ref in registry_attachments if ref.document_id not in known_available]
+            if extra_available:
+                resolution = resolution.model_copy(
+                    update={"available_refs": [*resolution.available_refs, *extra_available]})
+            available_attachment_ids = [ref.document_id for ref in registry_attachments]
+            if registry_attachments:
+                messages.append(GatewayMessage(
+                    role="system",
+                    content=_attachment_inventory_message(registry_attachments, len(registry_attachments)),
+                ))
             synthesis_reserve = (
                 max(256, int(effective_context_budget * float(settings.SYNTHESIS_RESERVE_RATIO)))
                 if resolution.has_requested else 0
@@ -760,6 +820,7 @@ class AgentRunner:
                 required_artifacts=merged_required_artifacts,
                 approvals=list(req.approvals or ()),
                 document_titles=titles,
+                available_attachment_ids=available_attachment_ids,
                 messages=messages,
                 references=resolution,
                 reference_pins={file_id: pin.as_dict() for file_id, pin in run_pins.items()},

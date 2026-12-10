@@ -200,10 +200,21 @@ def context_message(state: Dict[str, Any], notes: List[str], user_message: str) 
 
 
 # ----------------------------------------------------------------------------- update
+def _capability(name: Optional[str]) -> str:
+    from app.gateway.wire import to_wire_name
+
+    try:
+        return to_wire_name(str(name or ""))
+    except Exception:  # noqa: BLE001 - an unknown name is simply not a read
+        return ""
+
+
 def _tool_results(messages) -> List[Dict[str, Any]]:
     out = []
     for message in messages or ():
-        if getattr(message, "role", None) != "tool" or getattr(message, "name", None) != "workspace_read_file":
+        # HF02-B4 (WO-B01-S02 U2.3): compare by canonical capability, so a read recorded under the
+        # canonical name ``workspace.read_file`` (wire ``workspace_read_file``) is a read.
+        if getattr(message, "role", None) != "tool" or _capability(getattr(message, "name", None)) != "workspace_read_file":
             continue
         try:
             payload = json.loads(message.content or "")

@@ -246,6 +246,19 @@ def _require_readable_attachment(doc_id: str) -> None:
     registry().require_readable(scope, conversation_id, doc_id)
 
 
+def attachment_tool_target(doc_id: str) -> tuple[str, Dict[str, str]]:
+    """WO-B01-S02 U2.3: the adapter's rules for a manifest ``document.*`` tool call on an attachment.
+
+    Autonomous runs execute ``document.*`` through the AGTools manifest invoker, not through this
+    adapter's methods. That invoker asks here for the upstream id and headers, so every such call
+    passes the same registry guard (§3.3) and uses the same conversation attachment tenant.
+    """
+    from app.core.session_attachments import raw_attachment_id
+
+    _require_readable_attachment(doc_id)
+    return raw_attachment_id(doc_id), AGToolsHttpAdapter()._headers(attachment=True)
+
+
 class AGToolsHttpAdapter(DocumentAdapter):
     """Direct HTTP REST client adapter connecting to AGPilot0006 Document Intelligence Service."""
     def __init__(self, base_url: Optional[str] = None, token: Optional[str] = None, timeout: Optional[float] = None):

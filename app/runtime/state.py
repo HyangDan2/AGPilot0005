@@ -26,6 +26,8 @@ class AgentState(BaseModel):
     workspace_bound: bool = False
     approvals: List[str] = Field(default_factory=list)
     document_titles: Dict[str,str] = Field(default_factory=dict)
+    # WO-B01-S02 U2.3: active registry attachments of the conversation (not resent by the client).
+    available_attachment_ids: List[str] = Field(default_factory=list)
     citations: List[Dict[str,Any]] = Field(default_factory=list)
 
     # WO-R21-ADD-01: unified document references + evidence coverage (None when nothing was requested)

@@ -31,9 +31,10 @@ def _budget_focus(state: AgentState) -> Optional[BudgetFocus]:
 
 
 def attachment_refs(state: AgentState) -> list[str]:
-    """Only the conversation-scoped attachment ids (``att-...``)."""
+    """Conversation-scoped attachment ids (``att-...``): explicit ones, then the registry inventory."""
 
-    return [ref for ref in (state.context_refs or []) if is_session_attachment(ref)]
+    explicit = [ref for ref in (state.context_refs or []) if is_session_attachment(ref)]
+    return list(dict.fromkeys([*explicit, *(state.available_attachment_ids or [])]))
 
 
 def document_tool_refs(state: AgentState) -> list[str]:
@@ -42,6 +43,13 @@ def document_tool_refs(state: AgentState) -> list[str]:
     A Workspace file id is a different namespace — its bytes are read with ``workspace_*`` tools,
     so it never becomes a ``document.*`` argument.
     """
+
+    explicit = [ref for ref in (state.context_refs or []) if not is_workspace_reference_id(ref)]
+    return list(dict.fromkeys([*explicit, *(state.available_attachment_ids or [])]))
+
+
+def explicit_document_refs(state: AgentState) -> list[str]:
+    """Only the ids the client selected for this turn (never the registry inventory)."""
 
     return [ref for ref in (state.context_refs or []) if not is_workspace_reference_id(ref)]
 
@@ -496,10 +504,12 @@ async def tool_node(
     citations = list(state.citations)
     attachment_ids = attachment_refs(state)
     document_ids = document_tool_refs(state)
-    if validated_calls is None and document_ids and state.tool_call_count == 0:
+    # U2.3: the legacy step-0 overwrite (removed in U2.4, F01) never extends to the registry inventory.
+    explicit_ids = explicit_document_refs(state)
+    if validated_calls is None and explicit_ids and state.tool_call_count == 0:
         for index, call in enumerate(calls):
             if call.function.name == "document.get_outline":
-                call.function.arguments = json.dumps({"doc_id": document_ids[min(index, len(document_ids) - 1)]})
+                call.function.arguments = json.dumps({"doc_id": explicit_ids[min(index, len(explicit_ids) - 1)]})
         if new_messages and new_messages[-1].role == "assistant":
             new_messages[-1].tool_calls = calls
     new_tool_count = state.tool_call_count + len(calls)
