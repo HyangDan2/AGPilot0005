@@ -415,11 +415,13 @@ class AIGatewayClient:
         if not target:
             return {"ok": False, "status_code": 400, "route": "", "error": "라우트가 지정되지 않았습니다."}
         if self.mock_mode:
+            # HF02-R1 FIX-01: mock mode has no model runtime behind it, so it is never reported
+            # as a ready provider.
             return {
                 "ok": True,
                 "status_code": 200,
                 "route": target,
-                "data": {"ready": True, "model_label": "mock-gateway"},
+                "data": {"ready": False, "reason": "mock_mode", "readiness_source": "mock", "model_label": None},
             }
         url = f"{self.base_url}/internal/{target}/status"
         transport = self._get_transport()
@@ -436,9 +438,9 @@ class AIGatewayClient:
                             "route": target,
                             "error": f"Desktop Provider Adapter health 오류 (HTTP {health_resp.status_code})",
                         }
-                    # WO-B01-INT04-HF02-R1 C2: model readiness is the adapter's own verdict
-                    # (``/ready`` routes.chat). ``/limits`` supplies the execution contract. An adapter
-                    # without ``/ready`` falls back to the ``/limits`` answer alone.
+                    # WO-B01-INT04-HF02-R1: fail closed. Ready only when the adapter's own ``/ready``
+                    # verdict (routes.chat.ready) is true AND ``/limits`` returns a valid execution
+                    # contract. A missing, malformed or mismatched ``/ready`` is Not Ready.
                     chat_readiness = _adapter_chat_readiness(await client.get(f"{self.base_url}/ready"))
                     limits_resp = await client.get(
                         f"{self.base_url}/internal/{target}/limits",
@@ -447,12 +449,14 @@ class AIGatewayClient:
                     limits_data = limits_resp.json() if limits_resp.status_code == 200 else {}
                     if not isinstance(limits_data, dict):
                         limits_data = {}
-                    has_limits = (
-                        limits_resp.status_code == 200
-                        and "context_tokens" in limits_data
-                        and "max_output_tokens" in limits_data
+                    has_limits = limits_resp.status_code == 200 and all(
+                        isinstance(limits_data.get(key), int) and not isinstance(limits_data.get(key), bool)
+                        and limits_data[key] > 0
+                        for key in ("context_tokens", "max_output_tokens")
                     )
-                    if chat_readiness is not None and not chat_readiness["ready"]:
+                    if chat_readiness is None:
+                        ready, reason = False, "model_readiness_unavailable"
+                    elif not chat_readiness["ready"]:
                         ready, reason = False, chat_readiness["reason"] or "model_not_ready"
                     elif not has_limits:
                         ready, reason = False, _reason_code(_response_detail(limits_resp)) or "model_contract_unavailable"
@@ -466,7 +470,7 @@ class AIGatewayClient:
                         "data": {
                             "ready": ready,
                             "reason": reason,
-                            "readiness_source": "adapter_ready" if chat_readiness is not None else "adapter_limits",
+                            "readiness_source": "adapter_ready",
                             "reasoning_available": reasoning_available if isinstance(reasoning_available, bool) else None,
                             "health": "ok",
                             "model_label": safe_model_label(limits_data.get("model_label"))
@@ -576,7 +580,9 @@ def _adapter_chat_readiness(resp: httpx.Response) -> Optional[Dict[str, Any]]:
         return None
     routes = body.get("routes") if isinstance(body, dict) else None
     chat = routes.get("chat") if isinstance(routes, dict) else None
-    if not isinstance(chat, dict) or not isinstance(chat.get("ready"), bool):
+    if not isinstance(chat, dict) or not isinstance(chat.get("ready"), bool) or not isinstance(chat.get("assigned"), bool):
+        return None
+    if chat["ready"] and not chat["assigned"]:  # contradicts the DTA contract: treat as schema mismatch
         return None
     return {"ready": chat["ready"], "reason": _reason_code(chat.get("reason"))}
 

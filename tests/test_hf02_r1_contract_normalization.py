@@ -60,8 +60,12 @@ def test_chat_body_carries_no_model_identifier(route, monkeypatch):
 
 
 # -- C2: Desktop adapter readiness comes from the adapter's own /ready verdict --------------------
+# The double follows the DTA d3838bb contract (provider_adapter/api.py ``/ready``): top-level ``ready``
+# is every route's verdict (so an unassigned embedding route makes it 503), ``routes.<fn>`` is
+# ``{assigned, ready, reason}``. ``/limits`` 409s with the reason when chat is unusable.
 
-def _adapter(chat_route: dict | None, *, limits_status: int = 200, ready_status: int | None = None):
+def _adapter(chat_route: dict | None, *, limits_status: int = 200, ready_status: int | None = None,
+             ready_body=None, limits_body: dict | None = None):
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         if path == "/internal/provider-adapter/status":
@@ -70,18 +74,23 @@ def _adapter(chat_route: dict | None, *, limits_status: int = 200, ready_status:
             return httpx.Response(200, json={"ok": True})
         if path == "/ready":
             if chat_route is None:
-                return httpx.Response(404)
-            ok = chat_route.get("ready", False)
-            return httpx.Response(ready_status or (200 if ok else 503),
-                                  json={"ready": ok, "routes": {"chat": chat_route,
-                                                                "embedding": {"assigned": False, "ready": False,
-                                                                              "reason": "model_not_assigned"}}})
+                return httpx.Response(404, json={"detail": "Not Found"})
+            if ready_body is not None:
+                return httpx.Response(ready_status or 200, content=ready_body if isinstance(ready_body, bytes)
+                                      else json.dumps(ready_body).encode())
+            routes = {"chat": {"assigned": True, "reason": None, **chat_route},
+                      "embedding": {"assigned": False, "ready": False, "reason": "model_not_assigned"}}
+            every = all(route["ready"] for route in routes.values())
+            return httpx.Response(ready_status or (200 if every else 503),
+                                  json={"ready": every, "status": "running", "registered_models": 1,
+                                        "configured_routes": 1, "routes": routes})
         if path == "/internal/provider-adapter/limits":
             if limits_status != 200:
                 return httpx.Response(limits_status, json={"detail": "model_not_assigned"})
-            return httpx.Response(200, json={"model": "up-model", "model_label": "chat-a",
-                                             "context_tokens": 32768, "max_output_tokens": 4096,
-                                             "reasoning_effort": "off", "reasoning_available": True})
+            return httpx.Response(200, json=limits_body or {
+                "model_config_id": "m1", "model": "up-model", "model_label": "chat-a", "type": "chat",
+                "protocol": "openai", "context_tokens": 32768, "max_output_tokens": 4096,
+                "reasoning_effort": "off", "reasoning_available": True})
         return httpx.Response(404)
     return handler
 
@@ -118,9 +127,52 @@ def test_adapter_label_with_spaces_uses_model_id(monkeypatch):
     assert data["model_label"] == "nv/llama-3"
 
 
-def test_adapter_without_ready_falls_back_to_limits(monkeypatch):
-    data = asyncio.run(_client("provider-adapter", _adapter(None), monkeypatch).get_route_status())["data"]
-    assert data["ready"] is True and data["readiness_source"] == "adapter_limits"
+# -- HF02-R1 Final: fail closed. /limits alone never makes the adapter Ready ----------------------
+
+@pytest.mark.parametrize("variant", [
+    {"chat_route": None},                                                     # /ready 404
+    {"chat_route": {}, "ready_status": 500, "ready_body": {"detail": "boom"}},  # server error
+    {"chat_route": {}, "ready_body": b"<html>not json</html>"},               # not JSON
+    {"chat_route": {}, "ready_body": ["ready"]},                              # not an object
+    {"chat_route": {}, "ready_body": {"ready": True}},                        # no routes
+    {"chat_route": {}, "ready_body": {"ready": True, "routes": {"embedding": {"assigned": True, "ready": True}}}},
+    {"chat_route": {}, "ready_body": {"ready": True, "routes": {"chat": {"assigned": True, "ready": "yes"}}}},
+    {"chat_route": {}, "ready_body": {"ready": True, "routes": {"chat": {"ready": True}}}},  # no assigned
+    {"chat_route": {}, "ready_body": {"ready": True, "routes": {"chat": {"assigned": False, "ready": True}}}},
+])
+def test_invalid_ready_with_valid_limits_is_not_ready(variant, monkeypatch):
+    data = asyncio.run(_client("provider-adapter", _adapter(**variant), monkeypatch).get_route_status())["data"]
+    assert data["ready"] is False and data["reason"] == "model_readiness_unavailable"
+
+
+@pytest.mark.parametrize("limits_body", [
+    {"model": "m", "context_tokens": 32768},                                  # missing max_output_tokens
+    {"model": "m", "context_tokens": "32768", "max_output_tokens": 4096},     # wrong type
+    {"model": "m", "context_tokens": 0, "max_output_tokens": 4096},           # not positive
+    {"model": "m", "context_tokens": True, "max_output_tokens": 4096},        # bool is not a token count
+])
+def test_valid_ready_with_invalid_limits_is_not_ready(limits_body, monkeypatch):
+    handler = _adapter({"ready": True}, limits_body=limits_body)
+    data = asyncio.run(_client("provider-adapter", handler, monkeypatch).get_route_status())["data"]
+    assert data["ready"] is False and data["reason"] == "model_contract_unavailable"
+
+
+def test_missing_credential_is_not_ready_even_if_limits_answers(monkeypatch):
+    handler = _adapter({"ready": False, "reason": "credential_not_configured"})  # /limits still 200
+    data = asyncio.run(_client("provider-adapter", handler, monkeypatch).get_route_status())["data"]
+    assert data["ready"] is False and data["reason"] == "credential_not_configured"
+
+
+def test_mock_mode_is_never_reported_as_a_ready_provider(status_app, monkeypatch):
+    def forbidden(request):
+        raise AssertionError("mock mode must not call a model runtime")
+
+    holder, http = status_app
+    holder["client"] = _client("provider-adapter", forbidden, monkeypatch, mock_mode=True)
+    body = http.get("/api/v1/agent/status", headers=HEADERS).json()
+    assert body["ready"] is False and body["reason"] == "mock_mode"
+    assert body["checks"]["model"] == {"ready": False, "reason": "mock_mode", "source": "mock"}
+    assert body["checks"]["health"]["gateway_connected"] is False and body["model_label"] is None
 
 
 # -- C2: GET /api/v1/agent/status -------------------------------------------------------------------

@@ -22,6 +22,12 @@ def test_desktop_client_status_separates_health_and_limits(monkeypatch):
             return httpx.Response(404, json={"detail": "Not Found"})
         if request.url.path == "/health":
             return httpx.Response(200, json={"status": "ok"})
+        if request.url.path == "/ready":  # DTA d3838bb contract: per-route verdict, 503 while any route is unassigned
+            return httpx.Response(503, json={"ready": False, "status": "running", "registered_models": 1,
+                                             "configured_routes": 1, "routes": {
+                                                 "chat": {"assigned": True, "ready": True, "reason": None},
+                                                 "embedding": {"assigned": False, "ready": False,
+                                                               "reason": "model_not_assigned"}}})
         if request.url.path == "/internal/provider-adapter/limits":
             assert request.headers.get("Authorization") == "Bearer desk-tok"
             return httpx.Response(
@@ -45,6 +51,7 @@ def test_desktop_client_status_separates_health_and_limits(monkeypatch):
     assert result["data"]["model_label"] == "test-model"
     assert result["data"]["context_tokens"] == 32768
     assert "/health" in seen_paths
+    assert "/ready" in seen_paths  # model readiness is the adapter's own verdict (HF02-R1, fail closed)
     assert "/internal/provider-adapter/limits" in seen_paths
 
 
