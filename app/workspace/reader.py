@@ -314,10 +314,13 @@ class DocumentReader:
         except Exception as exc:  # AGTools down, damaged file, contract mismatch
             code = getattr(getattr(getattr(exc, "body", None), "code", None), "value", "") or type(exc).__name__
             if code in ("corrupt_content", "encrypted_document"):
-                raise ReaderError(WorkspaceErrorCode.PARSER_FAILED, f"the original file cannot be parsed ({code})", parser_code=code) from None
+                # §10: an input fault, never retryable; the reason names it
+                raise ReaderError(WorkspaceErrorCode.PARSER_FAILED, f"the original file cannot be parsed ({code})",
+                                  parser_code=code, reason="encrypted" if code == "encrypted_document" else "damaged") from None
             if code == "invalid_request":
                 raise ReaderError(WorkspaceErrorCode.INVALID_REQUEST, str(exc)[:200]) from None
-            raise ReaderError(WorkspaceErrorCode.PARSER_FAILED, f"parser unavailable ({code})", parser_code=code, retryable=True) from None
+            raise ReaderError(WorkspaceErrorCode.PARSER_FAILED, f"parser unavailable ({code})", parser_code=code,
+                              reason="parser_timeout" if "timeout" in code.lower() else "parser_unavailable", retryable=True) from None
 
         page_items: Dict[int, Dict[str, Any]] = {}
         blocks: List[str] = []

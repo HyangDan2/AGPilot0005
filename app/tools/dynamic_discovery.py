@@ -25,6 +25,33 @@ __all__ = [
 ]
 
 
+def _refuse_image_without_vision(body: Any, document_id: str) -> None:
+    """WO-B01-S02 U2.5 (§4.4): an image read whose vision description is empty is ``vision_unavailable``.
+
+    AGTools completes an image upload without vision and leaves the section text empty (audited in
+    U2.5: no vision status on status/outline, figure ``analysis_status=failed``). Empty content is
+    never passed on as if the image had been read, and no description is invented.
+    """
+    if not isinstance(body, dict):
+        return
+    source = body.get("source") if isinstance(body.get("source"), dict) else {}
+    chunks = body.get("chunks") if isinstance(body.get("chunks"), list) else None
+    is_image = source.get("type") == "image" or (chunks is not None and chunks and all(
+        isinstance(c, dict) and (c.get("source") or {}).get("type") == "image" for c in chunks))
+    if not is_image:
+        return
+    text = body.get("content") if "content" in body else body.get("text")
+    if chunks is not None and "content" not in body:
+        text = "".join(str(c.get("content") or "") for c in chunks if isinstance(c, dict))
+    if not str(text or "").strip():
+        from app.workflow.omni_tools import OmniToolError
+
+        raise OmniToolError(
+            "vision_unavailable", "this image has no vision description; its content cannot be read",
+            context={"document_id": document_id, "reason": "no_vision_description"}, retryable=False,
+        )
+
+
 def _with_evidence_fields(body: Any, document_id: str) -> Any:
     """WO-B01-S02 U2.4 (§8.1): common read fields on a ``document.*`` result.
 
@@ -50,9 +77,42 @@ def _with_evidence_fields(body: Any, document_id: str) -> Any:
         "truncated": truncated,
         "error_code": None,
     }
-    if pages:
+    sources = [s for s in [body.get("source")] + [(item or {}).get("source") for item in body.get("chunks") or []
+                                                  if isinstance(item, dict)] if isinstance(s, dict)]
+    lines = [(s["line_start"], s["line_end"]) for s in sources if isinstance(s.get("line_start"), int)]
+    rows = [(s["row_start"], s["row_end"]) for s in sources if s.get("type") == "csv" and isinstance(s.get("row_start"), int)]
+    sheets = [s for s in sources if s.get("type") == "xlsx" and s.get("sheet") and isinstance(s.get("row_start"), int)]
+    slides = sorted({int(s["slide"]) for s in sources if s.get("type") == "pptx" and isinstance(s.get("slide"), int)})
+    if sheets and len({s["sheet"] for s in sheets}) == 1:
+        fields["locator"] = {"unit": "sheet_rows", "sheet": sheets[0]["sheet"],
+                             "row_start": min(s["row_start"] for s in sheets),
+                             "row_end": max(s.get("row_end") or s["row_start"] for s in sheets), "gaps": ["cell_range"]}
+    elif slides:
+        fields["locator"] = {"unit": "slides", "slide_start": slides[0], "slide_end": slides[-1]}
+    elif rows:
+        fields["locator"] = {"unit": "rows", "row_start": min(r[0] for r in rows), "row_end": max(r[1] for r in rows),
+                             "gaps": ["column_range"]}
+    elif lines:
+        fields["locator"] = {"unit": "lines", "line_start": min(r[0] for r in lines), "line_end": max(r[1] for r in lines)}
+    elif pages:
         fields["locator"] = {"unit": "pages", "page_start": pages[0], "page_end": pages[-1]}
     return {**body, **{key: value for key, value in fields.items() if key not in body or key == "document_id"}}
+
+
+def _is_image_attachment(document_id: str) -> bool:
+    """Whether a session attachment was registered as an image (registry ``detected_type``)."""
+    from app.core.session_attachments import is_session_attachment
+
+    if not is_session_attachment(document_id):
+        return False
+    try:
+        from app.core.attachment_registry import registry
+        from app.core.auth import current_execution_scope, current_run_conversation_id
+
+        row = registry().get(current_execution_scope.get(), current_run_conversation_id.get(), document_id)
+    except Exception:  # noqa: BLE001 - no scope or registry: not known to be an image
+        return False
+    return bool(row) and str(row.get("detected_type") or "").startswith("image/")
 
 
 async def _document_tool_error(document_id: str, exc: Exception):
@@ -82,23 +142,39 @@ async def _document_tool_error(document_id: str, exc: Exception):
         return OmniToolError("parser_failed", "document service failed",
                              context={**context, "reason": "parser_unavailable", "upstream_status": status}, retryable=True)
     if status in (404, 409):
-        try:
-            found = await AGToolsHttpAdapter().document_status(document_id)
-        except Exception:  # noqa: BLE001 - e.g. revoked meanwhile: report not found, never guess content
-            found = {"code": "file_not_found"}
-        found = dict(found)
-        code = found.pop("code")
-        retryable = bool(found.pop("retryable", False))
-        if code == "text_not_available" and status == 404:
-            code = "file_not_found"  # the document is parsed but the requested part is absent
-            found["reason"] = "part_not_found"
-        return OmniToolError(code, "document is not readable", context={**context, **found}, retryable=retryable)
+        return await _status_error(document_id, missing_part=status == 404)
     if status == 413:
         return OmniToolError("file_too_large", "document exceeds the service limit", context=context)
     if status == 415:
         return OmniToolError("unsupported_media_type", "document format is not supported", context=context)
     return OmniToolError("invalid_request", "document service refused the request",
                          context={**context, "reason": "upstream_rejected", "upstream_status": status})
+
+
+_UNREADABLE_STATES = ("failed", "queued", "processing", "deleting", "deleted")
+
+
+async def _status_error(document_id: str, *, missing_part: bool = False):
+    """The canonical error for a document that could not be read, decided by its actual status."""
+    from app.adapters.document import AGToolsHttpAdapter
+    from app.workflow.omni_tools import OmniToolError
+
+    context = {"document_id": document_id}
+    try:
+        found = await AGToolsHttpAdapter().document_status(document_id)
+    except Exception:  # noqa: BLE001 - e.g. revoked meanwhile: report not found, never guess content
+        found = {"code": "file_not_found"}
+    found = dict(found)
+    code = found.pop("code")
+    retryable = bool(found.pop("retryable", False))
+    if code == "text_not_available" and missing_part:
+        if _is_image_attachment(document_id):
+            # §4.4 (U2.5 audit): a parsed image without a vision description has no text part
+            return OmniToolError("vision_unavailable", "this image has no vision description; its content cannot be read",
+                                 context={**context, "reason": "no_vision_description"}, retryable=False)
+        code = "file_not_found"  # the document is parsed but the requested part is absent
+        found["reason"] = "part_not_found"
+    return OmniToolError(code, "document is not readable", context={**context, **found}, retryable=retryable)
 
 
 class DynamicCapabilityDiscovery:
@@ -380,7 +456,14 @@ class DynamicCapabilityDiscovery:
                         r = await c.request(method, ep_url, **req_kwargs)
                         r.raise_for_status()
                         body = r.json()
-                        return _with_evidence_fields(body, document_id) if document_id else body
+                        if document_id is None:
+                            return body
+                        if isinstance(body, dict) and str(body.get("status") or "") in _UNREADABLE_STATES:
+                            # AGTools answers 200 {"status": "failed", "sections": []} for an outline of a
+                            # failed parse (U2.5 E2E): that is not a read, it is the document's failure.
+                            raise await _status_error(document_id)
+                        _refuse_image_without_vision(body, document_id)
+                        return _with_evidence_fields(body, document_id)
                 except httpx.HTTPError as exc:
                     if document_id is None:
                         raise

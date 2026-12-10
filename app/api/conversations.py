@@ -57,6 +57,22 @@ async def _attachment_scope(request: Request, conversation_id: str) -> Execution
     return scope
 
 
+_UPSTREAM_TEXT_REASONS = ("binary_content", "decode_failed")
+
+
+def _upstream_reason(response: httpx.Response) -> Optional[str]:
+    """The FIX-03 reason AGTools puts in front of its detail (``binary_content: ...``), if any."""
+    try:
+        detail = response.json().get("detail")
+    except (ValueError, AttributeError):
+        return None
+    if isinstance(detail, str):
+        head = detail.split(":", 1)[0].strip()
+        if head in _UPSTREAM_TEXT_REASONS:
+            return head
+    return None
+
+
 def _upstream_error(response: Optional[httpx.Response], exc: Optional[Exception] = None) -> HTTPException:
     """Map an AGTools outcome to the error contract (Contract Lock §16.7)."""
     if exc is not None:
@@ -67,9 +83,14 @@ def _upstream_error(response: Optional[httpx.Response], exc: Optional[Exception]
         return _not_found()
     if status == 413:
         return _error(WorkspaceErrorCode.FILE_TOO_LARGE, "file exceeds the document service limit")
+    reason = _upstream_reason(response)
     if status == 415:
         return _error(WorkspaceErrorCode.UNSUPPORTED_MEDIA_TYPE, "the document service does not support this file",
-                      reason="upstream_rejected", upstream_status=status)
+                      reason=reason or "upstream_rejected", upstream_status=status)
+    if status == 422 and reason == "decode_failed":
+        # §4.3 / FIX-03: a text attachment that is not UTF-8, UTF-16 (BOM) or CP949
+        return _error(WorkspaceErrorCode.TEXT_NOT_AVAILABLE, "the file is not readable text",
+                      reason="decode_failed", upstream_status=status)
     if status in (400, 422):
         # §7.3: by AGTools status — a 400/422 input refusal is invalid_request, not a media type verdict.
         return _error(WorkspaceErrorCode.INVALID_REQUEST, "the document service refused this file",

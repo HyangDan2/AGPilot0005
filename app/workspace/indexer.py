@@ -282,7 +282,11 @@ class WorkspaceIndexer:
                     if self._mark_status(job, IndexState.SKIPPED, error=exc.code, at=skipped_at):
                         self.manager._emit(workspace_id, file_id, "index.status_changed", revision, {"state": "SKIPPED", "code": exc.code})
                 return
-            self._fail(job, exc.code, exc.detail or exc.code, retryable=exc.code in _RETRYABLE_CODES)
+            detail = exc.detail or exc.code
+            if getattr(exc, "reason", None):
+                detail = f"{exc.reason}: {detail}"[:500]
+            retryable = exc.retryable if getattr(exc, "retryable", None) is not None else exc.code in _RETRYABLE_CODES
+            self._fail(job, exc.code, detail, retryable=retryable)
         except Exception as exc:  # pragma: no cover - defensive
             self._fail(job, "internal_error", str(exc)[:500], retryable=True)
 

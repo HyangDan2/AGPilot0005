@@ -122,7 +122,8 @@ def extract_tool_failure(value: Any) -> Optional[Tuple[str, str]]:
     err_obj = value.get("error")
     if status in ("error", "approval_required") and isinstance(err_obj, Mapping):
         ctx = err_obj.get("context") if isinstance(err_obj.get("context"), Mapping) else {}
-        code = str(ctx.get("reason") or err_obj.get("code") or status)
+        # WO-B01-S02 U2.5 (§7.2): the canonical code wins; a reason stays a reason (in context).
+        code = str(err_obj.get("code") or ctx.get("reason") or status)
         msg = str(ctx.get("message") or err_obj.get("message") or code)[:500]
         return code, msg
     if value.get("error") is True:
@@ -877,7 +878,13 @@ class OmniToolRuntime:
                         reason=err_msg or "approval_required",
                         capability=spec.capability,
                     )
-                raise OmniToolError(err_code, err_msg, context={"raw_result": dict(value)}, retryable=False)
+                # WO-B01-S02 U2.5 (§7.2): a structured WorkspaceError keeps retryable and its context
+                # (reason, document_id, reader_status, ...) on its way to the model.
+                err_obj = value.get("error") if isinstance(value, Mapping) else None
+                structured = isinstance(err_obj, Mapping) and value.get("status") in ("error", "approval_required")
+                err_ctx = dict(err_obj.get("context") or {}) if structured and isinstance(err_obj.get("context"), Mapping) else {}
+                raise OmniToolError(err_code, err_msg, context={**err_ctx, "raw_result": dict(value)},
+                                    retryable=bool(structured and err_obj.get("retryable")))
             # STEP 2-C: Declarative provider-generated binary artifact persistence inside OmniToolRuntime
             value = await self._persist_declared_artifact(spec, args, value)
         except (HookValidationError, RuleViolation, OmniToolError):

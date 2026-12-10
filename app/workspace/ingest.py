@@ -52,17 +52,65 @@ TEXT_MIME_EXACT = {"application/json", "application/xml", "application/x-yaml", 
 
 
 class ExtractionError(Exception):
-    """Document extraction failure carrying a stable code."""
+    """Document extraction failure carrying a stable code.
 
-    def __init__(self, code: str, detail: str = "") -> None:
+    WO-B01-S02 U2.5 (§10, §16.7): parser outcomes use the canonical codes with ``reason`` and
+    ``retryable``; an input fault is never retryable, a transport fault always is.
+    """
+
+    def __init__(self, code: str, detail: str = "", *, reason: Optional[str] = None,
+                 retryable: Optional[bool] = None, upstream_status: Optional[int] = None) -> None:
         self.code = code
         self.detail = detail[:500]
+        self.reason = reason
+        self.retryable = retryable
+        self.upstream_status = upstream_status
         super().__init__(code)
 
 
 class ParserUnavailable(ExtractionError):
-    def __init__(self, detail: str = "parser service unreachable") -> None:
-        super().__init__("parser_unavailable", detail)
+    def __init__(self, detail: str = "parser service unreachable", *, reason: str = "parser_unavailable") -> None:
+        super().__init__("parser_failed", detail, reason=reason, retryable=True)
+
+
+#: AGTools job ``error_message`` → input-fault reason (§10). Matched case-insensitively.
+_FAILURE_REASONS = (
+    ("encrypted", ("encrypt", "password")),
+    ("damaged", ("damaged", "corrupt", "xref", "broken", "cannot open", "failed to open", "syntax error", "eof")),
+    ("no_text_layer", ("no text layer", "no_text_layer", "no extractable text", "scanned")),
+)
+
+
+def parse_failure_reason(message: str) -> str:
+    lowered = (message or "").lower()
+    for reason, needles in _FAILURE_REASONS:
+        if any(needle in lowered for needle in needles):
+            return reason
+    return "upstream_failed"
+
+
+def upload_refusal(response: "httpx.Response") -> ExtractionError:
+    """An AGTools upload refusal by status (§10 / §16.7)."""
+    status = response.status_code
+    try:
+        detail = str(response.json().get("detail") or "")
+    except (ValueError, AttributeError):
+        detail = ""
+    head = detail.split(":", 1)[0].strip()
+    if status == 413:
+        return ExtractionError("file_too_large", detail or f"HTTP {status}", retryable=False, upstream_status=status)
+    if status == 415:
+        return ExtractionError("unsupported_media_type", detail or f"HTTP {status}", retryable=False,
+                               reason=head if head == "binary_content" else "upstream_rejected", upstream_status=status)
+    if status == 422 and head == "decode_failed":
+        return ExtractionError("text_not_available", detail, reason="decode_failed", retryable=False, upstream_status=status)
+    if status in (400, 422):
+        return ExtractionError("invalid_request", detail or f"HTTP {status}", reason="upstream_rejected",
+                               retryable=False, upstream_status=status)
+    if status == 429:
+        return ExtractionError("parser_failed", f"HTTP {status}", reason="upstream_busy", retryable=True, upstream_status=status)
+    return ExtractionError("parser_failed", f"HTTP {status}", reason="parser_unavailable", retryable=True,
+                           upstream_status=status)
 
 
 @dataclass
@@ -185,16 +233,21 @@ class AGToolsIngestor:
         while True:
             response = client.get(f"/documents/{document_id}/status", headers=self._headers())
             if response.status_code == 404:
-                raise ExtractionError("parser_rejected", "document disappeared during parsing")
+                raise ExtractionError("parser_failed", "document disappeared during parsing",
+                                      reason="upstream_missing", retryable=True, upstream_status=404)
             response.raise_for_status()
             status = response.json()
             state = (status.get("status") or "").lower()
             if state in {"completed", "ready"}:
                 return status
             if state in {"failed", "error", "cancelled"}:
-                raise ExtractionError("parser_failed", str(status.get("error_message") or state))
+                message = str(status.get("error_message") or state)
+                # only the exception type is kept: AGTools messages can carry server paths (§7)
+                raise ExtractionError("parser_failed", message.split(":", 1)[0][:80],
+                                      reason=parse_failure_reason(message), retryable=False)
             if time.monotonic() >= deadline:
-                raise ExtractionError("parser_timeout", "document parsing exceeded the wait budget")
+                raise ExtractionError("parser_failed", "document parsing exceeded the wait budget",
+                                      reason="parser_timeout", retryable=True)
             time.sleep(max(0.01, self.settings.parser_poll_interval_seconds))
 
     def _section_titles(self, client: httpx.Client, document_id: str) -> Dict[str, str]:
@@ -251,13 +304,15 @@ class AGToolsIngestor:
             }
             try:
                 upload = client.post("/documents", files=files, headers=self._headers())
-            except (httpx.ConnectError, httpx.ReadError, httpx.TimeoutException) as exc:
+            except httpx.TimeoutException as exc:
+                raise ParserUnavailable(str(exc), reason="parser_timeout") from exc
+            except (httpx.ConnectError, httpx.ReadError) as exc:
                 raise ParserUnavailable(str(exc)) from exc
             if upload.status_code not in (200, 201, 202):
-                raise ExtractionError("parser_rejected", f"HTTP {upload.status_code}")
+                raise upload_refusal(upload)
             document_id = str(upload.json().get("document_id") or "")
             if not document_id:
-                raise ExtractionError("parser_rejected", "missing document_id")
+                raise ExtractionError("parser_failed", "missing document_id", reason="upstream_contract", retryable=False)
 
             status = self._wait_for_parse(client, document_id)
             parser_version = str(status.get("parser_version") or "agtools")
@@ -326,9 +381,15 @@ class AGToolsIngestor:
                 metadata={"document_id": document_id, "chunks_from_parser": True},
             )
         except (httpx.ConnectError, httpx.ReadError, httpx.TimeoutException, httpx.HTTPStatusError) as exc:
-            if isinstance(exc, httpx.ConnectError):
+            if isinstance(exc, httpx.TimeoutException):
+                raise ParserUnavailable(str(exc), reason="parser_timeout") from exc
+            if isinstance(exc, (httpx.ConnectError, httpx.ReadError)):
                 raise ParserUnavailable(str(exc)) from exc
-            raise ExtractionError("parser_failed", str(exc)) from exc
+            status = exc.response.status_code
+            if status == 429 or status >= 500:
+                raise upload_refusal(exc.response) from exc
+            raise ExtractionError("parser_failed", str(exc), reason="upstream_failed", retryable=False,
+                                  upstream_status=status) from exc
         finally:
             if owned:
                 client.close()

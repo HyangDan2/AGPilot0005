@@ -213,7 +213,8 @@ def test_agtools_unavailable_is_reported_not_crashed(tmp_path):
     ingestor = AGToolsIngestor(settings, client=client)
     with pytest.raises(ExtractionError) as failure:
         ingestor.extract("spec.pdf", "application/pdf", b"data")
-    assert failure.value.code == "parser_unavailable"
+    # WO-B01-S02 U2.5 (§10): canonical code; the transport fault is the reason and is retryable
+    assert (failure.value.code, failure.value.reason, failure.value.retryable) == ("parser_failed", "parser_unavailable", True)
 
 
 # --------------------------------------------------------------------------- index lifecycle

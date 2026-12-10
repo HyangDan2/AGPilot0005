@@ -355,11 +355,16 @@ class AGToolsHttpAdapter(DocumentAdapter):
                     "upstream_status": resp.status_code}
         if resp.status_code != 200:
             return {"code": "parser_failed", "reason": "upstream_rejected", "upstream_status": resp.status_code}
-        status = str((resp.json() or {}).get("status") or "")
+        body = resp.json() or {}
+        status = str(body.get("status") or "")
         if status in ("queued", "processing"):
             return {"code": "index_not_ready", "retryable": True, "parse_status": status}
         if status == "failed":
-            return {"code": "parser_failed", "parse_status": status}
+            # §10: the input fault named by AGTools' error_message (never the message itself: it can hold paths)
+            from app.workspace.ingest import parse_failure_reason
+
+            return {"code": "parser_failed", "parse_status": status,
+                    "reason": parse_failure_reason(str(body.get("error_message") or ""))}
         if status in ("deleting", "deleted"):
             return {"code": "file_not_found"}
         return {"code": "text_not_available", "parse_status": status}

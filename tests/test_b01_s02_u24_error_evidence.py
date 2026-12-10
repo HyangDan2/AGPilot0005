@@ -44,7 +44,7 @@ def test_run_reference_errors_map_to_the_canonical_contract(legacy, code, status
     ((404, None), ("file_not_found", False, None)),
     ((200, "queued"), ("index_not_ready", True, None)),
     ((200, "processing"), ("index_not_ready", True, None)),
-    ((200, "failed"), ("parser_failed", False, None)),
+    ((200, "failed"), ("parser_failed", False, "upstream_failed")),   # U2.5: reason from error_message
     ((200, "deleted"), ("file_not_found", False, None)),
     ((429, None), ("parser_failed", True, "upstream_busy")),
     ((503, None), ("parser_failed", True, "parser_unavailable")),
