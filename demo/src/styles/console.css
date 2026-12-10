@@ -23,8 +23,8 @@
   --danger-bg: #FEE2E2;
   --success: #15803D;
   --success-bg: #DCFCE7;
-  --font-family: Arial, 'Noto Sans KR', -apple-system, sans-serif;
-  --mono-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --font-family: system-ui, -apple-system, BlinkMacSystemFont, "Pretendard", "Segoe UI", Roboto, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif;
+  --mono-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace;
 }
 
 /* Navy & Lavender — the HD2Lab dark pair of Soft Iris Light. */
