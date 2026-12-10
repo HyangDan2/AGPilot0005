@@ -1238,6 +1238,8 @@ class AgentRunner:
                 state.error = {
                     "code": err_info.get("code") or "terminated",
                     "message": err_info.get("message") or "에이전트 실행이 중단되었습니다.",
+                    # U2.6 PRE-GATE: the canonical error keys survive (stop / budget reports name their cause)
+                    **{k: err_info[k] for k in ("retryable", "context") if k in err_info},
                 }
                 archived = _archive_assistant(state, "failed", "")
                 await session.emit("run.failed", {

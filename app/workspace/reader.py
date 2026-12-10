@@ -121,6 +121,17 @@ def _csv_record_of(text: str, offset: int) -> int:
     return record
 
 
+def csv_width(text: str, delimiter: str = ",") -> int:
+    """Columns in the widest logical record of ``text`` (FIX-03: the column range actually returned)."""
+    import csv
+    import io
+
+    try:
+        return max((len(row) for row in csv.reader(io.StringIO(text), delimiter=delimiter)), default=0)
+    except csv.Error:
+        return 0
+
+
 def _locator(effective: str, identity, content, result: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """§8.2 / FIX-04: built only from what the read returned; a missing locator part is a GAP."""
     rng = result.get("range") or {}
@@ -131,8 +142,12 @@ def _locator(effective: str, identity, content, result: Dict[str, Any]) -> Optio
         locator: Dict[str, Any] = {"unit": "lines", "line_start": _line_of(text, start), "line_end": _line_of(text, last)}
         suffix = PurePosixPath(identity.name).suffix.lower()
         if suffix in (".csv", ".tsv"):
-            locator.update({"unit": "rows", "row_start": _csv_record_of(text, start), "row_end": _csv_record_of(text, last),
-                            "gaps": ["column_range"]})
+            locator.update({"unit": "rows", "row_start": _csv_record_of(text, start), "row_end": _csv_record_of(text, last)})
+            width = csv_width(text[start:end], "\t" if suffix == ".tsv" else ",")
+            if width:
+                locator.update({"col_start": 1, "col_end": width})
+            else:
+                locator["gaps"] = ["column_range"]
         elif suffix == ".json":
             locator["gaps"] = ["json_path"]
         return locator

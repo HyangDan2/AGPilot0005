@@ -172,13 +172,26 @@ class AIGatewayClient:
             if tool_choice:
                 req_body["tool_choice"] = tool_choice
 
+        from app.gateway import dispatch_budget
+
+        # U2.6 PRE-GATE FIX-05: checked and charged before the request leaves AGCore (no-op unless configured)
+        reservation = dispatch_budget.reserve(req_body) if dispatch_budget.active() else None
         try:
             async with httpx.AsyncClient(transport=transport, timeout=httpx.Timeout(timeout_seconds or settings.RUN_TIMEOUT_SECONDS, connect=5)) as client:
                 if stream:
-                    return await self._stream_request(client, url, req_body, on_content_delta, codec, on_reasoning_delta, _structured, on_model_label)
+                    result = await self._stream_request(client, url, req_body, on_content_delta, codec, on_reasoning_delta, _structured, on_model_label)
                 else:
-                    return await self._unary_request(client, url, req_body, codec, structured=_structured, on_reasoning_delta=on_reasoning_delta, on_model_label=on_model_label)
-        except (httpx.HTTPError, OSError) as exc:
+                    result = await self._unary_request(client, url, req_body, codec, structured=_structured, on_reasoning_delta=on_reasoning_delta, on_model_label=on_model_label)
+            if reservation is not None:
+                dispatch_budget.settle(reservation, result if isinstance(result, ModelReply) else None)
+            return result
+        except BaseException as exc:
+            if reservation is not None and not isinstance(exc, dispatch_budget.DispatchBudgetExceeded):
+                dispatch_budget.settle(reservation, None, failed=True)
+                if isinstance(exc, (httpx.HTTPError, OSError)):
+                    raise  # with a metered budget there is no simulated fallback
+            if not isinstance(exc, (httpx.HTTPError, OSError)):
+                raise
             if self.require_real or not settings.ALLOW_MOCK_FALLBACK or isinstance(exc, httpx.HTTPStatusError):
                 raise
             # Fallback to simulated execution if mock mode or explicitly allowed in local dev/test environment

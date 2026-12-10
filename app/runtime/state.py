@@ -57,7 +57,7 @@ class AgentState(BaseModel):
     paused_tool_calls: List[ToolCall] = Field(default_factory=list)
     final_answer: Optional[str] = None
     model_label: Optional[str] = None
-    error: Optional[Dict[str, str]] = None
+    error: Optional[Dict[str, Any]] = None  # U2.6 PRE-GATE: canonical {code, message, retryable?, context?}
     
     # Traces & Events
     traces: List[ToolExecutionTrace] = Field(default_factory=list)

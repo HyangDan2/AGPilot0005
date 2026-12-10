@@ -9,7 +9,7 @@ from app.runtime.conversation_archive import ConversationArchive
 from app.runtime.grounded_synthesis import deduplicate_grounding, packet_for
 from app.runtime.langgraph_r1 import LangGraphR1Runtime
 from app.runtime.policy.constraints import ConstraintSpec
-from app.runtime.recovery import recovery_read
+from app.runtime.recovery import recovery_suggestion
 from app.runtime.semantic_memory import claim, commit, enqueue, identity_context, read_context, validated_records
 from app.runtime.state import AgentState
 from app.schemas.agent import ToolExecutionTrace
@@ -173,9 +173,10 @@ async def test_actual_graph_abstention_uses_no_model_and_reports_validated_actio
     assert trace['decision_records'][0]['chosen_action']=='ABSTAIN'
 
 
-def test_recovery_shapes_read_only_followup_without_changing_target():
+def test_recovery_suggests_a_read_only_followup_without_building_a_call():
+    # WO-B01-S02 U2.6 PRE-GATE FIX-02: the follow-up is a suggestion for the model, never a system call
     bad=ToolExecutionTrace(step=1,tool_name='workspace_read_file',tool_call_id='x',
                            arguments={'workspace_id':'w','file_id':'f','mode':'indexed_chunks','cursor':'old'},
                            status='failed',error_code='index_not_ready')
-    assert recovery_read(bad)==('workspace_read_file',{'workspace_id':'w','file_id':'f','mode':'auto'})
-    assert recovery_read(bad.model_copy(update={'error_code':'permission_denied'})) is None
+    assert recovery_suggestion(bad)=={'tool':'workspace_read_file','change':'read the original with mode=auto'}
+    assert recovery_suggestion(bad.model_copy(update={'error_code':'permission_denied'})) is None

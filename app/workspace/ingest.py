@@ -161,7 +161,9 @@ class LocalTextIngestor:
         return _is_textual(name, mime_type)
 
     def extract(self, name: str, mime_type: Optional[str], data: bytes) -> ExtractionResult:
-        text = data.decode("utf-8", errors="replace")
+        from app.workspace.textutil import decode_text  # U2.6 PRE-GATE FIX-03
+
+        text = decode_text(data)[0] or data.decode("utf-8", errors="replace")
         if text.startswith("\ufeff"):
             text = text.lstrip("\ufeff")
         chunks = chunk_text(

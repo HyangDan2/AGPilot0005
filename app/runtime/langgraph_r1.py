@@ -102,16 +102,12 @@ def _ctx_from_config(config: RunnableConfig) -> _RunContext:
 
 
 def _planned_reads(state: AgentState, constraints: ConstraintSpec):
-    if state.recovery_planned or state.tool_call_count >= constraints.max_tool_calls:
-        return [], []
-    from app.runtime.recovery import recovery_read
+    """WO-B01-S02 U2.6 PRE-GATE FIX-02: the system builds no tool call, recovery included.
 
-    proposal = recovery_read(state.traces[-1] if state.traces else None)
-    if proposal and constraints.check_tool_permission(proposal[0])[0]:
-        name, arguments = proposal
-        return [ToolCall(id=f'recover-{state.step_count}',function={'name':name,'arguments':json.dumps(arguments,ensure_ascii=False)})], []
-    # WO-B01-S02 U2.4 (F01, P-4): no read of a reference is built by the system; unread explicit
-    # references get a model-facing note in the model node, and coverage reports them.
+    A failed read reaches the model with its cause and a recovery hint (``recovery.recovery_block``);
+    whether to recover, and with which tool, target and arguments, is the model's decision.
+    PREPARE_READ therefore never has a call to run.
+    """
     return [], []
 
 
@@ -631,6 +627,24 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
                     )
             st.pending_tool_calls = []
 
+            stop = next((tr for tr in st.traces[-len(validated_tc_objs):] if tr.error_code == "recovery_limit_exceeded"), None)
+            if stop is not None and run_fence.try_finalize("failed"):
+                # FIX-02 §2.3: Stop & Report - no further dispatch or hint, never reported as completed.
+                from app.runtime.recovery import failure_counts, fingerprint
+
+                count, cause = failure_counts(st.traces[:-len(validated_tc_objs)]).get(
+                    fingerprint(stop.tool_name, stop.arguments or {}),
+                    (0, None))
+                st.status = "failed"
+                st.final_answer = None
+                st.error = {
+                    "code": "recovery_limit_exceeded",
+                    "message": "같은 요청이 반복해서 실패하여 실행을 중단했습니다.",
+                    "retryable": False,
+                    "context": {"tool": stop.tool_name, "previous_code": cause, "attempts": count + 1},
+                }
+                terminal_status = "failed"
+
             recent_traces = st.traces[-len(validated_tc_objs):]
             any_tool_err = False
             any_tool_unknown = False
@@ -879,7 +893,16 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
     except Exception as exc:
         outcome = "failed"
         terminal_status = "failed"
-        if run_fence.try_finalize("failed"):
+        from app.gateway.dispatch_budget import DispatchBudgetExceeded
+
+        if isinstance(exc, DispatchBudgetExceeded):
+            # U2.6 PRE-GATE FIX-05: no dispatch over budget; the run ends and is never reported as completed
+            if run_fence.try_finalize("failed"):
+                st.status = "failed"
+                st.final_answer = None
+                st.error = {"code": "dispatch_budget_exceeded", "message": "승인된 호출·토큰 예산을 초과하여 실행을 중단했습니다.",
+                            "retryable": False, "context": {"reason": exc.reason, **exc.context}}
+        elif run_fence.try_finalize("failed"):
             st.status = "failed"
             from app.runtime.public_errors import public_error
 

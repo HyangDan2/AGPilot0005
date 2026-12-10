@@ -213,14 +213,15 @@ def test_text_read_has_common_fields_and_a_line_locator(env):
     assert result["locator"] == {"unit": "lines", "line_start": 1, "line_end": 3}
 
 
-def test_csv_rows_respect_quoted_newlines_and_column_range_is_a_gap(env):
+def test_csv_rows_respect_quoted_newlines_and_give_the_column_range(env):
     saved = _write(env, "data.csv", 'id,note\n1,"first\nstill first"\n2,second\n')
     result = _invoke(env, "workspace_read_file", {"file_id": saved.file.file_id})["result"]
     locator = result["locator"]
     # header + one record spanning two physical lines + one record = 3 rows over 4 lines
     assert locator["unit"] == "rows" and (locator["row_start"], locator["row_end"]) == (1, 3)
     assert (locator["line_start"], locator["line_end"]) == (1, 4)        # physical lines are not rows
-    assert locator["gaps"] == ["column_range"]
+    # U2.6 PRE-GATE FIX-03: the column range of the returned records (was a GAP)
+    assert (locator["col_start"], locator["col_end"]) == (1, 2) and "gaps" not in locator
 
 
 def test_json_read_gives_a_line_range_and_records_the_json_path_gap(env):
@@ -350,16 +351,18 @@ async def test_a_named_but_unselected_file_is_not_read_by_the_system(monkeypatch
 # ------------------------------------------------------------------ HF02-B2
 
 @pytest.mark.parametrize("name", ["workspace.read_file", "workspace_read_file"])
-def test_b2_recovery_fires_for_canonical_and_wire_names(name):
-    from app.runtime.recovery import recovery_read
+def test_b2_recovery_is_a_suggestion_for_canonical_and_wire_names(name):
+    """U2.6 PRE-GATE FIX-02 replaces HF02-B2's system-built recovery read: the suggestion goes to the model,
+    in the caller's naming style, and is never a call."""
+    from app.runtime.recovery import recovery_suggestion
 
     stale = SimpleNamespace(status="failed", error_code="stale_reference", tool_name=name,
                             arguments={"workspace_id": "ws", "file_id": "wf_1", "cursor": "c1"})
-    assert recovery_read(stale) == (name, {"workspace_id": "ws", "file_id": "wf_1"})
+    assert recovery_suggestion(stale) == {"tool": name, "change": "drop the cursor and read from the start"}
     retrieve = "workspace.retrieve" if "." in name else "workspace_retrieve"
     pending = SimpleNamespace(status="failed", error_code="index_not_ready", tool_name=retrieve,
                               arguments={"workspace_id": "ws", "file_id": "wf_1", "query": "q"})
-    assert recovery_read(pending) == (name, {"workspace_id": "ws", "file_id": "wf_1", "mode": "auto"})
+    assert recovery_suggestion(pending)["tool"] == name
 
 
 def test_more_than_ten_references_is_too_many_not_invalid():

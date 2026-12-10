@@ -83,6 +83,9 @@ class DirectLLMClient:
                 "duration_ms": 15,
                 "message": "Mock 테스트 모델 연결 성공 (15ms)",
             }
+        from app.gateway.dispatch_budget import refuse_uncovered
+
+        refuse_uncovered("direct")  # U2.6 PRE-GATE FIX-05: not metered, so refused while the budget is on
         url = f"{self.base_url}/chat/completions"
         payload = {
             "model": self.model,
@@ -137,6 +140,9 @@ class DirectLLMClient:
             from app.gateway.client import gateway_client
             return await gateway_client._mock_completion(messages, tools, on_content_delta)
 
+        from app.gateway.dispatch_budget import refuse_uncovered
+
+        refuse_uncovered("direct")  # U2.6 PRE-GATE FIX-05: not metered, so refused while the budget is on
         url = f"{self.base_url}/chat/completions"
         wire_to_internal: Dict[str, str] = {}
         if tools:

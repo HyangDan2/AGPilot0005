@@ -22,7 +22,9 @@ def test_identical_failed_call_is_not_repeated_and_names_the_recovery():
     execute, refused = screen(traces, [call("workspace_read_file", workspace_id="w", file_id="f", mode="indexed_chunks")])
     assert execute == [] and refused[0]["code"] == "repeated_failure"
     assert refused[0]["payload"]["previous_code"] == "index_not_ready"
-    assert "direct_parse" in refused[0]["payload"]["recovery"]
+    # U2.6 PRE-GATE FIX-02: the recovery is a structured hint (attempt 2 of 2, final)
+    assert "direct_parse" in refused[0]["payload"]["recovery"]["hint"]
+    assert refused[0]["payload"]["recovery"]["final"] is True
 
 
 def test_the_recovery_itself_is_allowed():

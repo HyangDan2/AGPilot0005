@@ -1556,10 +1556,10 @@ class WorkspaceManager:
             raise WorkspaceFailure(WorkspaceErrorCode.FILE_NOT_FOUND, file_id=file_id, revision=target)
         data = self._read_content(workspace, record, target, max_bytes=max_bytes)
         check_bytes(file_id, pin, target, data)
-        try:
-            text: Optional[str] = data.decode("utf-8")
-        except UnicodeDecodeError:
-            text = None
+        # U2.6 PRE-GATE FIX-03: UTF-8 / UTF-16 (BOM) / CP949, binary refused - the attachment contract
+        from app.workspace.textutil import decode_text
+
+        text: Optional[str] = decode_text(data)[0] if data else ""
         status = RevisionStatus.CURRENT if target == current_revision else RevisionStatus.SUPERSEDED
         return FileContent(
             metadata=self.file_identity(

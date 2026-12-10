@@ -572,6 +572,12 @@ async def tool_node(
         calls, refused_calls = await asyncio.to_thread(
             _screen_calls, state.traces, calls, scope=state.execution_scope, identities=identities,
         )
+        if any(item.get("terminal") for item in refused_calls):
+            # FIX-02 §2.3: once a request's recovery limit is spent, nothing else in the batch is dispatched.
+            refused_calls.extend({"call": c, "code": "run_stopped", "payload": {
+                "error": True, "code": "run_stopped",
+                "message": "not executed: the run stopped after a repeated failure"}} for c in calls)
+            calls = []
         results = await dispatcher.execute_batch(
             calls=calls,
             step=state.step_count,
@@ -593,8 +599,21 @@ async def tool_node(
         tool_token_budget.reset(budget_token)
         document_owner_id.reset(owner_token)
     
+    from app.runtime.recovery import failure_counts as _failure_counts, fingerprint as _fingerprint, \
+        recovery_block as _recovery_block, recovery_suggestion as _recovery_suggestion
+    prior_failures = _failure_counts(state.traces)
     for res in results:
         res.trace._workspace_target = identities.get(res.trace.tool_call_id)
+        if res.is_error and res.trace.status == "failed":
+            # FIX-02: a failure reaches the model with its cause and a bounded recovery hint (attempt n of 2).
+            count = prior_failures.get(_fingerprint(res.trace.tool_name, res.trace.arguments or {}), (0, None))[0] + 1
+            try:
+                payload = json.loads(res.content)
+            except (TypeError, ValueError):
+                payload = None
+            if isinstance(payload, dict):
+                payload["recovery"] = _recovery_block(res.trace.error_code, count, _recovery_suggestion(res.trace))
+                res.content = json.dumps(payload, ensure_ascii=False)
         new_traces.append(res.trace)
         if tracker is not None:
             try:

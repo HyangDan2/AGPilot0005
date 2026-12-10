@@ -154,7 +154,7 @@ class AgentRunResponse(BaseModel):
     usage: Dict[str, Any] = Field(default_factory=dict)
     created_at: float
     finished_at: Optional[float] = None
-    error: Optional[Dict[str, str]] = None
+    error: Optional[Dict[str, Any]] = None  # U2.6 PRE-GATE: canonical {code, message, retryable?, context?}
     # WO-R21-ADD-01: unified document references + evidence coverage travel with the run, so a
     # partial answer never arrives without the references it could not read and why.
     requested_refs: List[str] = Field(default_factory=list)

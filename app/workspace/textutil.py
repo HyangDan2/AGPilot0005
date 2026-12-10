@@ -173,3 +173,44 @@ def evidence_coverage(text: str, terms: Sequence[str]) -> float:
         return 0.0
     lowered = text.lower()
     return sum(1 for term in terms if term in lowered) / len(terms)
+
+
+# WO-B01-S02 U2.6 PRE-GATE FIX-03: workspace text uses the confirmed attachment encoding contract
+# (AGTools ``text_engine.decode_attachment_text``, FIX-03 order). AGCore cannot import across the
+# component boundary, so the same order is kept here and pinned by a parity test.
+_BINARY_SIGNATURES = (b"%PDF-", b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08", b"\x89PNG\r\n\x1a\n",
+                      b"\xff\xd8\xff", b"GIF87a", b"GIF89a")
+_ALLOWED_CONTROLS = {"\t", "\n", "\r", "\f"}
+MAX_CONTROL_RATIO = 0.01
+
+
+def decode_text(data: bytes):
+    """``(text, encoding)`` or ``(None, reason)`` with reason ``empty`` / ``binary_content`` / ``decode_failed``."""
+    if not data:
+        return None, "empty"
+    if data.startswith(_BINARY_SIGNATURES) or (data[:4] == b"RIFF" and data[8:12] == b"WEBP"):
+        return None, "binary_content"
+    text = encoding = None
+    for bom, codec, name in ((b"\xef\xbb\xbf", "utf-8", "utf-8-sig"), (b"\xff\xfe", "utf-16-le", "utf-16-le"),
+                             (b"\xfe\xff", "utf-16-be", "utf-16-be")):
+        if data.startswith(bom):
+            try:
+                text, encoding = data[len(bom):].decode(codec), name
+            except UnicodeDecodeError:
+                return None, "decode_failed"
+            break
+    if text is None:
+        if b"\x00" in data:
+            return None, "binary_content"
+        for codec in ("utf-8", "cp949"):
+            try:
+                text, encoding = data.decode(codec), codec
+                break
+            except UnicodeDecodeError:
+                continue
+    if text is None:
+        return None, "decode_failed"
+    controls = sum(1 for ch in text if (ord(ch) < 32 or ord(ch) == 127) and ch not in _ALLOWED_CONTROLS)
+    if "\x00" in text or (text and controls / len(text) > MAX_CONTROL_RATIO):
+        return None, "binary_content"
+    return text, encoding

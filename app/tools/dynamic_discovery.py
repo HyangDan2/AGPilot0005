@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import re
 from pathlib import PurePosixPath
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
@@ -52,6 +53,72 @@ def _refuse_image_without_vision(body: Any, document_id: str) -> None:
         )
 
 
+_PLACEHOLDER_MAX = 200
+
+
+async def _mark_pdf_without_text(client, ep_url: str, headers: Dict[str, str], body: Any, document_id: str) -> Any:
+    """U2.6 PRE-GATE FIX-03 (scanned PDF): AGTools gives a section without text a chunk holding only the
+    section title (its chunking placeholder). Whether a PDF chunk is such a placeholder is decided by the
+    section's own extracted content (``GET /documents/{id}/sections/{section_id}``), never by guessing.
+    All chunks without text -> ``text_not_available`` / ``no_text_layer``; some -> ``pages_without_text``."""
+    if not isinstance(body, dict):
+        return body
+    items = body.get("chunks") if isinstance(body.get("chunks"), list) else [body] if "content" in body else []
+    pdf = [i for i in items if isinstance(i, dict) and (i.get("source") or {}).get("type") == "pdf"]
+    candidates = [i for i in pdf if i.get("parent_section_id") and len(str(i.get("content") or "").strip()) <= _PLACEHOLDER_MAX
+                  and "\n" not in str(i.get("content") or "").strip()]
+    if not candidates:
+        return body
+    match = re.match(r"(.*/documents/[^/]+)/", ep_url)
+    if not match:
+        return body
+    empty, cache = [], {}
+    for item in candidates:
+        section_id = str(item["parent_section_id"])
+        if section_id not in cache:
+            try:
+                r = await client.get(f"{match.group(1)}/sections/{quote(section_id, safe='')}", headers=headers)
+                section = r.json() if r.status_code == 200 else None
+            except (httpx.HTTPError, ValueError):
+                section = None
+            cache[section_id] = isinstance(section, dict) and isinstance(section.get("content"), str) \
+                and not section["content"].strip() and str(item.get("content") or "").strip() in (
+                    str(section.get("title") or "").strip(), "Empty Section")
+        if cache[section_id]:
+            empty.append(item)
+    if not empty:
+        return body
+    pages = sorted({int(p) for p in ((i.get("source") or {}).get("page") for i in empty) if isinstance(p, int)})
+    if len(empty) == len(items):
+        from app.workflow.omni_tools import OmniToolError
+
+        raise OmniToolError("text_not_available", "this PDF part has no extractable text (scanned or image-only); "
+                            "it was not read", context={"document_id": document_id, "reason": "no_text_layer",
+                                                        "pages": pages}, retryable=False)
+    body = dict(body)
+    body["pages_without_text"] = pages
+    if isinstance(body.get("chunks"), list):
+        body["chunks"] = [i for i in body["chunks"] if not any(i is e for e in empty)]
+    return body
+
+
+def _sheet_width(items) -> int:
+    """Columns actually present in the returned xlsx rows (AGTools writes cells tab-separated from column A)."""
+    width = 0
+    for item in items:
+        lines = str(item.get("content") or "").split("\n")[1:]  # line 0 is AGTools' "[sheet] rows a-b" label
+        width = max([width, *[len(line.split("\t")) for line in lines if line.strip()]])
+    return width
+
+
+def _column_letters(number: int) -> str:
+    letters = ""
+    while number > 0:
+        number, rem = divmod(number - 1, 26)
+        letters = chr(65 + rem) + letters
+    return letters
+
+
 def _with_evidence_fields(body: Any, document_id: str) -> Any:
     """WO-B01-S02 U2.4 (§8.1): common read fields on a ``document.*`` result.
 
@@ -83,15 +150,33 @@ def _with_evidence_fields(body: Any, document_id: str) -> Any:
     rows = [(s["row_start"], s["row_end"]) for s in sources if s.get("type") == "csv" and isinstance(s.get("row_start"), int)]
     sheets = [s for s in sources if s.get("type") == "xlsx" and s.get("sheet") and isinstance(s.get("row_start"), int)]
     slides = sorted({int(s["slide"]) for s in sources if s.get("type") == "pptx" and isinstance(s.get("slide"), int)})
+    items = [i for i in ([body] if "content" in body else []) + list(body.get("chunks") or []) if isinstance(i, dict)]
+    docx = [i for i in items if (i.get("source") or {}).get("type") == "docx" and i.get("parent_section_id")]
     if sheets and len({s["sheet"] for s in sheets}) == 1:
-        fields["locator"] = {"unit": "sheet_rows", "sheet": sheets[0]["sheet"],
-                             "row_start": min(s["row_start"] for s in sheets),
-                             "row_end": max(s.get("row_end") or s["row_start"] for s in sheets), "gaps": ["cell_range"]}
+        row_start = min(s["row_start"] for s in sheets)
+        row_end = max(s.get("row_end") or s["row_start"] for s in sheets)
+        fields["locator"] = {"unit": "sheet_rows", "sheet": sheets[0]["sheet"], "row_start": row_start, "row_end": row_end}
+        width = _sheet_width([i for i in items if (i.get("source") or {}).get("type") == "xlsx"])
+        if width:
+            fields["locator"]["cell_range"] = f"A{row_start}:{_column_letters(width)}{row_end}"
+        else:
+            fields["locator"]["gaps"] = ["cell_range"]  # no cell text returned: not derivable, never guessed
     elif slides:
         fields["locator"] = {"unit": "slides", "slide_start": slides[0], "slide_end": slides[-1]}
     elif rows:
-        fields["locator"] = {"unit": "rows", "row_start": min(r[0] for r in rows), "row_end": max(r[1] for r in rows),
-                             "gaps": ["column_range"]}
+        from app.workspace.reader import csv_width
+
+        fields["locator"] = {"unit": "rows", "row_start": min(r[0] for r in rows), "row_end": max(r[1] for r in rows)}
+        width = max([0, *[csv_width(str(i.get("content") or "")) for i in items if (i.get("source") or {}).get("type") == "csv"]])
+        if width:
+            fields["locator"].update({"col_start": 1, "col_end": width})
+        else:
+            fields["locator"]["gaps"] = ["column_range"]
+    elif docx:
+        # DOCX: the section the text came from (AGTools section ids, in reading order). Paragraph indices
+        # are not produced by the frozen AGTools DOCX parser (FIX-03: AGTools change request).
+        fields["locator"] = {"unit": "sections", "section_ids": list(dict.fromkeys(str(i["parent_section_id"]) for i in docx)),
+                             "gaps": ["paragraph"]}
     elif lines:
         fields["locator"] = {"unit": "lines", "line_start": min(r[0] for r in lines), "line_end": max(r[1] for r in lines)}
     elif pages:
@@ -463,6 +548,7 @@ class DynamicCapabilityDiscovery:
                             # failed parse (U2.5 E2E): that is not a read, it is the document's failure.
                             raise await _status_error(document_id)
                         _refuse_image_without_vision(body, document_id)
+                        body = await _mark_pdf_without_text(c, ep_url, req_kwargs["headers"], body, document_id)
                         return _with_evidence_fields(body, document_id)
                 except httpx.HTTPError as exc:
                     if document_id is None:

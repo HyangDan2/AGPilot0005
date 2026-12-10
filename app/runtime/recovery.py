@@ -36,12 +36,39 @@ RECOVERY: Dict[str, str] = {
 }
 
 
+HINT_LIMIT = 2  # WO-B01-S02 U2.6 PRE-GATE FIX-02: recovery hints per identical failing request in one run
+STOP_CODE = "recovery_limit_exceeded"
+# Failures the contract never lets a retry fix: the first one is final (fail-closed, no second hint).
+NONRECOVERABLE_CODES = DENIAL_CODES | {
+    "access_denied_stop", "revision_conflict", "content_conflict", "scope_mismatch", "path_outside_allowed_root",
+    "symlink_escape", "file_not_found", "not_found", "reference_not_found", "attachment_not_found",
+    "attachment_deleted", "attachment_detached", "workspace_not_found", "workspace_closed",
+}
+
+
+def _canonical_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {str(k): _canonical_value(v) for k, v in value.items() if v is not None}
+    if isinstance(value, (list, tuple)):
+        return [_canonical_value(v) for v in value]
+    if isinstance(value, str):
+        return value.strip()
+    return value
+
+
 def fingerprint(name: str, arguments: Any) -> str:
+    """Identity of a request: canonical capability + normalised arguments (key order, namespace spelling,
+    null-valued keys and surrounding whitespace do not make a different request)."""
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except (TypeError, ValueError):
+            pass
     try:
-        canonical = json.dumps(arguments or {}, sort_keys=True, ensure_ascii=False, default=str)
+        canonical = json.dumps(_canonical_value(arguments or {}), sort_keys=True, ensure_ascii=False, default=str)
     except (TypeError, ValueError):
         canonical = repr(arguments)
-    return name + "\x00" + canonical
+    return (_capability(name) or str(name or "")) + "\x00" + canonical
 
 
 def _targets(arguments: Dict[str, Any]) -> Iterable[Tuple[str, str]]:
@@ -93,8 +120,11 @@ def _capability(name: str) -> str:
     """HF02-B2 (WO-B01-S02 U2.4): compare by canonical capability, not by the bare name."""
     from app.gateway.wire import to_wire_name
 
+    name = str(name or "")
+    if name.startswith("builtin."):  # HF02 FIX-03: pre-HF02 spelling of the same capability
+        name = name[len("builtin."):]
     try:
-        return to_wire_name(str(name or ""))
+        return to_wire_name(name)
     except Exception:  # noqa: BLE001 - an unknown name matches nothing
         return ""
 
@@ -104,24 +134,52 @@ def _read_file_name(like: str) -> str:
     return "workspace.read_file" if "." in (like or "") else "workspace_read_file"
 
 
-def recovery_read(trace):
-    """Derive a read-only recovery proposal from a previously validated call's scope."""
-    if trace is None or trace.status != 'failed':
+def recovery_suggestion(trace) -> Optional[Dict[str, Any]]:
+    """A recovery *suggestion* for the model (FIX-02). The system never turns it into a call: the model
+    decides whether to recover, with which tool, target and arguments."""
+    if trace is None or getattr(trace, "status", None) != "failed":
         return None
     code, name, args = trace.error_code, trace.tool_name, dict(trace.arguments or {})
     capability = _capability(name)
-    if code == 'index_not_ready' and capability in {'workspace_read_file','workspace_retrieve'}:
-        lookup = {k:args[k] for k in ('workspace_id','file_id','path') if args.get(k)}
-        return (_read_file_name(name),{**lookup,'mode':'auto'}) if lookup.get('workspace_id') and len(lookup)>1 else None
-    if code in {'stale_reference','cursor_invalid'} and capability == 'workspace_read_file' and args.get('cursor'):
-        args.pop('cursor')
-        return (name,args)
+    if code == "index_not_ready" and capability in {"workspace_read_file", "workspace_retrieve"}:
+        return {"tool": _read_file_name(name), "change": "read the original with mode=auto"}
+    if code in {"stale_reference", "cursor_invalid"} and args.get("cursor"):
+        return {"tool": name, "change": "drop the cursor and read from the start"}
     if code in _AMBIGUOUS and _workspace_write(capability):
-        locator = {k:args[k] for k in ('workspace_id','file_id','path') if args.get(k)}
-        return (_read_file_name(name),{**locator,'mode':'auto'}) if locator.get('workspace_id') and len(locator)>1 else None
-    if code in _IDENTICAL_READ_RETRY and not _workspace_write(capability) and os.environ.get('AGCORE_RESULT_AWARE_RECOVERY_ENABLED','').lower() in {'1','true','yes'}:
-        return name,args
+        return {"tool": _read_file_name(name), "change": "read the latest revision before any other write"}
     return None
+
+
+def failure_counts(traces: Sequence[Any]) -> Dict[str, Tuple[int, Optional[str]]]:
+    """Consecutive failures per request fingerprint in this run (a success resets the count)."""
+    counts: Dict[str, Tuple[int, Optional[str]]] = {}
+    for trace in traces or ():
+        key = fingerprint(trace.tool_name, getattr(trace, "arguments", None) or {})
+        if getattr(trace, "status", None) == "failed":
+            previous = counts.get(key, (0, None))
+            code = getattr(trace, "error_code", None)
+            # a refusal keeps the original cause, so the hint and the stop report name it
+            cause = previous[1] if code in ("repeated_failure", STOP_CODE) and previous[1] else code
+            counts[key] = (previous[0] + 1, cause)
+        else:
+            counts.pop(key, None)
+    return counts
+
+
+def recovery_block(code: Optional[str], count: int, suggestion: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """The model-facing recovery hint for the ``count``-th identical failure (1 or 2)."""
+    final = code in NONRECOVERABLE_CODES or count >= HINT_LIMIT
+    block: Dict[str, Any] = {
+        "hint": ("this failure is not recoverable by retrying; report it to the user"
+                 if code in NONRECOVERABLE_CODES else RECOVERY.get(code or "", "change the arguments or report the failure")),
+        "attempt": count,
+        "hint_limit": HINT_LIMIT,
+        "final": final,
+        "on_repeat": "the run stops without another call" if final else "one more hint, then the run stops",
+    }
+    if suggestion and code not in NONRECOVERABLE_CODES:
+        block["suggestion"] = suggestion
+    return block
 
 
 def workspace_target(arguments: dict, scope) -> tuple[str, str] | None:
@@ -143,8 +201,8 @@ def workspace_target(arguments: dict, scope) -> tuple[str, str] | None:
 
 def screen(traces: Sequence[Any], calls: Sequence[Any], *, scope=None, identities=None) -> Tuple[List[Any], List[Dict[str, Any]]]:
     """Split ``calls`` into (to_execute, refused). ``refused`` items carry call, code, payload."""
-    failed: Dict[str, Optional[str]] = {}
-    attempts: Dict[str, int] = {}
+    counts = failure_counts(traces)
+    retried_in_batch: set = set()
     retry_enabled = os.environ.get("AGCORE_RESULT_AWARE_RECOVERY_ENABLED", "").lower() in {"1", "true", "yes"}
     denied: Dict[Tuple[str, str], str] = {}
     denied_resources = {}
@@ -154,12 +212,9 @@ def screen(traces: Sequence[Any], calls: Sequence[Any], *, scope=None, identitie
     batch_writes = set()
     for trace in traces or ():
         args = getattr(trace, "arguments", None) or {}
-        key = fingerprint(trace.tool_name, args)
-        attempts[key] = attempts.get(key, 0) + 1
         if getattr(trace, "status", None) != "failed":
             continue
         code = getattr(trace, "error_code", None)
-        failed[key] = code
         identity = getattr(trace, '_workspace_target', None)
         if code in _AMBIGUOUS and _workspace_write(trace.tool_name):
             unresolved_writes.update((args.get('workspace_id'), item) for item in _targets(args))
@@ -209,20 +264,34 @@ def screen(traces: Sequence[Any], calls: Sequence[Any], *, scope=None, identitie
                 "error":True, "code":"write_outcome_unconfirmed", "message":"A previous write may have completed. "
                 "Read the latest revision or report the unconfirmed outcome before another write."}})
             continue
-        if key in failed:
-            previous = failed[key]
+        count, previous = counts.get(key, (0, None))
+        if key in retried_in_batch:
+            # the same request is already being retried in this batch: not a new attempt, not dispatched twice
+            refused.append({"call": call, "code": "repeated_failure", "payload": {
+                "error": True, "code": "repeated_failure", "previous_code": previous,
+                "message": "an identical call is already being retried in this batch"}})
+            continue
+        if count >= HINT_LIMIT or (count and previous in NONRECOVERABLE_CODES):
+            # FIX-02 §2.3: the limit is spent; nothing more is dispatched and the run stops.
+            refused.append({"call": call, "code": STOP_CODE, "terminal": True, "payload": {
+                "error": True, "code": STOP_CODE, "previous_code": previous, "attempts": count + 1,
+                "message": "this request already failed and its recovery hints are spent; the run stops",
+            }})
+            continue
+        if count:
             if (
                 (retry_enabled and not write and previous in _IDENTICAL_READ_RETRY)
                 or (not write and previous in {"transient_backend", "rate_limited"})
-            ) and attempts[key] == 1:
-                attempts[key] += 1
-                execute.append(call)
+            ):
+                execute.append(call)  # one transport-level retry; if it fails, its trace counts as attempt 2
+                retried_in_batch.add(key)
                 continue
             refused.append({"call": call, "code": "repeated_failure", "payload": {
                 "error": True, "code": "repeated_failure", "previous_code": previous,
                 "message": "this exact call already failed in this run and was not repeated",
-                "recovery": RECOVERY.get(previous or "", "change the arguments or report the failure"),
+                "recovery": recovery_block(previous, count + 1),
             }})
+            counts[key] = (count + 1, previous)
             continue
         if write and write_identity in batch_writes:
             refused.append({'call': call, 'code': 'duplicate_batch_write', 'payload': {
