@@ -534,8 +534,11 @@ class AgentRunner:
 
             opts = req.options
             refs = list(dict.fromkeys(req.context_refs))
-            if len(refs) > 10 or any(not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", ref) for ref in refs):
+            if any(not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", ref) for ref in refs):
                 raise DocumentReferenceError("Invalid document references")
+            if len(refs) > 10:  # U2.4: a count limit is its own reason, not a malformed reference
+                raise DocumentReferenceError("Too many document references", code="invalid_request",
+                                             reason="too_many_references", limit=10)
             if service_id == "hd2ai-public" and len(refs) > 2:
                 raise DocumentReferenceError("Too many public document references")
 

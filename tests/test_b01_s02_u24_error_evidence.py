@@ -360,3 +360,10 @@ def test_b2_recovery_fires_for_canonical_and_wire_names(name):
     pending = SimpleNamespace(status="failed", error_code="index_not_ready", tool_name=retrieve,
                               arguments={"workspace_id": "ws", "file_id": "wf_1", "query": "q"})
     assert recovery_read(pending) == (name, {"workspace_id": "ws", "file_id": "wf_1", "mode": "auto"})
+
+
+def test_more_than_ten_references_is_too_many_not_invalid():
+    error = canonical_reference_error(DocumentReferenceError(
+        "Too many document references", code="invalid_request", reason="too_many_references", limit=10))
+    assert (error.code.value, error.http_status, error.context) == ("invalid_request", 400,
+                                                                    {"reason": "too_many_references", "limit": 10})
