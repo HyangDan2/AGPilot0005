@@ -207,6 +207,21 @@ async def create_agent_run(req: AgentRunRequest, request: Request):
             raise HTTPException(422, "attachment_conversation_required")
         if req.session_id is not None and req.session_id != req.conversation_id:
             raise HTTPException(409, "attachment_conversation_conflict")
+        # WO-B01-S02 U2.1: a detached or deleted attachment is refused before the run starts, so
+        # no tool of this run can be authorised for it (the dispatcher admits only run refs).
+        from app.core.attachment_registry import registry as attachment_registry
+        from app.workspace.contracts import ERROR_STATUS, WorkspaceError, WorkspaceErrorCode
+
+        refused = await run_in_threadpool(
+            attachment_registry().readable_ids, scope, req.conversation_id, managed_attachments
+        )
+        if refused:
+            error = WorkspaceError(
+                code=WorkspaceErrorCode.STALE_REFERENCE,
+                message="attachment is not readable in this conversation",
+                context={"reason": "attachment_revoked", "attachments": refused},
+            )
+            raise HTTPException(ERROR_STATUS[error.code], error.model_dump(mode="json"))
         req = req.model_copy(update={"session_id": req.conversation_id})
     # WO-R36-PRE-FINAL: Single Entry -> AgentRunner + Autonomous Harness (zero execution_mode authority split).
     if workspace_active:

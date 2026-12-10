@@ -17,6 +17,7 @@ from app.schemas.agent import AgentRunRequest, AgentRunResponse, ToolExecutionTr
 from app.schemas.events import SSEEvent
 from app.schemas.gateway import GatewayMessage
 from app.adapters.document import document_adapter, document_owner_id
+from app.core.attachment_registry import AttachmentUnavailable
 from app.core.session_attachments import ATTACHMENT_RUN_PREFIX, is_session_attachment
 from app.runtime.event_bus import RunEventBus
 from app.runtime.fence import HardDeadline, TerminalStateFence
@@ -440,7 +441,10 @@ class AgentRunner:
             titles = {}
             try:
                 for ref in (item for item in refs if not is_workspace_reference_id(item)):
-                    outline = await document_adapter.get_outline(ref)
+                    try:
+                        outline = await document_adapter.get_outline(ref)
+                    except AttachmentUnavailable as exc:
+                        raise DocumentReferenceError(exc.reason) from exc
                     if outline.get("error") or outline.get("status") != "completed":
                         raise DocumentReferenceError(f"Document '{ref}' is unavailable or not yet parsed")
                     titles[ref] = outline.get('document_name') or '첨부 문서'

@@ -230,6 +230,22 @@ class MockDocumentAdapter(DocumentAdapter):
         }
 
 
+def _require_readable_attachment(doc_id: str) -> None:
+    """Revocation choke point for every agent read of a session attachment (Contract Lock §3.3).
+
+    A detached or deleted attachment is refused here even if a stale ID reaches a tool call.
+    An ID without a registry row is a pre-registry upload; its AGTools tenant still confines it.
+    """
+    from app.core.attachment_registry import registry
+    from app.core.auth import current_execution_scope, current_run_conversation_id
+
+    scope = current_execution_scope.get()
+    conversation_id = current_run_conversation_id.get()
+    if scope is None or not conversation_id:
+        raise ValueError("attachment_scope_required")
+    registry().require_readable(scope, conversation_id, doc_id)
+
+
 class AGToolsHttpAdapter(DocumentAdapter):
     """Direct HTTP REST client adapter connecting to AGPilot0006 Document Intelligence Service."""
     def __init__(self, base_url: Optional[str] = None, token: Optional[str] = None, timeout: Optional[float] = None):
@@ -268,7 +284,21 @@ class AGToolsHttpAdapter(DocumentAdapter):
 
         attachment = is_session_attachment(doc_id)
         upstream_id = raw_attachment_id(doc_id) if attachment else doc_id
-        return f"{self.base_url}/documents/{upstream_id}/{suffix}", self._headers(attachment=attachment)
+        if attachment:
+            _require_readable_attachment(doc_id)
+        path = f"{self.base_url}/documents/{upstream_id}" + (f"/{suffix}" if suffix else "")
+        return path, self._headers(attachment=attachment)
+
+    async def delete_attachment(self, document_id: str) -> httpx.Response:
+        """Physical delete in AGTools (WO-B01-S02 FIX-01). Only AGCore's attachment API calls this,
+        after it revoked the attachment, so the read guard is bypassed on purpose."""
+        from app.core.session_attachments import is_session_attachment, raw_attachment_id
+
+        if not is_session_attachment(document_id):
+            raise ValueError("invalid_attachment_reference")
+        url = f"{self.base_url}/documents/{raw_attachment_id(document_id)}"
+        async with httpx.AsyncClient(timeout=self.timeout) as client:
+            return await client.delete(url, headers=self._headers(attachment=True))
 
     async def upload_attachment(self, filename: str, file: bytes, content_type: str) -> httpx.Response:
         async with httpx.AsyncClient(timeout=self.timeout) as client:
@@ -278,7 +308,12 @@ class AGToolsHttpAdapter(DocumentAdapter):
             )
 
     async def read_attachment(self, document_id: str, view: str) -> httpx.Response:
-        url, headers = self._document_target(document_id, view)
+        # The REST layer applies the registry guard itself (it must also serve status probes for
+        # legacy adoption), so this path builds the target without it.
+        from app.core.session_attachments import raw_attachment_id
+
+        url = f"{self.base_url}/documents/{raw_attachment_id(document_id)}/{view}"
+        headers = self._headers(attachment=True)
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             return await client.get(url, headers=headers)
 

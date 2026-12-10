@@ -2,6 +2,7 @@
 import asyncio
 import logging
 import os
+import re
 import time
 from pathlib import Path
 from contextlib import asynccontextmanager
@@ -83,10 +84,18 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+_ATTACHMENT_UPLOAD_PATH = re.compile(r"/api/v1/conversations/[^/]+/attachments/?")
+
+
 @app.middleware("http")
 async def security_and_limit_middleware(request: Request, call_next):
     # R1-FIX-05 C.2-C.4: Validate Content-Length safely AND enforce actual received body size
     max_bytes = settings.MAX_REQUEST_BODY_BYTES
+    if request.method == "POST" and _ATTACHMENT_UPLOAD_PATH.fullmatch(request.url.path):
+        # WO-B01-S02 §4: session attachments have their own contract cap (20 MiB + multipart framing).
+        from app.api.conversations import MAX_ATTACHMENT_BODY_BYTES
+
+        max_bytes = max(max_bytes, MAX_ATTACHMENT_BODY_BYTES)
     content_length = request.headers.get("content-length")
     if content_length is not None:
         try:
@@ -99,9 +108,14 @@ async def security_and_limit_middleware(request: Request, call_next):
             return JSONResponse(status_code=413, content={"detail": "Request payload too large."})
 
     if request.method in ("POST", "PUT", "PATCH"):
-        body = await request.body()
-        if len(body) > max_bytes:
-            return JSONResponse(status_code=413, content={"detail": "Request payload too large."})
+        # WO-B01-S02 §4: stop reading at the cap instead of buffering an unbounded (chunked) body.
+        chunks, received = [], 0
+        async for chunk in request.stream():
+            received += len(chunk)
+            if received > max_bytes:
+                return JSONResponse(status_code=413, content={"detail": "Request payload too large."})
+            chunks.append(chunk)
+        request._body = b"".join(chunks)  # what Request.body() caches; the endpoint reads it from here
 
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"

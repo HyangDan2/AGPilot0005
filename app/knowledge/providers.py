@@ -606,9 +606,24 @@ class SessionAttachmentProvider(AgtoolsProvider):
         result.hits = [
             hit for hit in result.hits if (hit.document.metadata or {}).get("tenant_id") == tenant
         ]
+        # WO-B01-S02 U2.1: a detached or deleted attachment is never a search hit.
+        refused = _attachment_registry().readable_ids(
+            scope, conversation_id, [_attachment_id(hit.document.document_id) for hit in result.hits]
+        )
+        if refused:
+            result.hits = [hit for hit in result.hits if _attachment_id(hit.document.document_id) not in refused]
         return result
 
     def read_for_conversation(self, scope: ScopeLike, conversation_id: str, request: ReadRequest) -> ReadResponse:
+        from app.core.attachment_registry import AttachmentUnavailable
+
+        try:
+            _attachment_registry().require_readable(scope, conversation_id, _attachment_id(request.document_id))
+        except AttachmentUnavailable as exc:
+            raise KnowledgeError(
+                KnowledgeErrorCode.DOCUMENT_NOT_FOUND, request.document_id,
+                detail={"document_id": request.document_id, "reason": exc.reason},
+            ) from exc
         tenant = self.tenant_for(scope, conversation_id)
         response = self.read(request, tenant=tenant, owner=_scope_owner(scope))
         return response.model_copy(
@@ -623,6 +638,18 @@ class SessionAttachmentProvider(AgtoolsProvider):
 # --------------------------------------------------------------------------------------
 # helpers
 # --------------------------------------------------------------------------------------
+
+
+def _attachment_registry():
+    from app.core.attachment_registry import registry
+
+    return registry()
+
+
+def _attachment_id(document_id: str) -> str:
+    from app.core.session_attachments import ATTACHMENT_PREFIX
+
+    return document_id if document_id.startswith(ATTACHMENT_PREFIX) else ATTACHMENT_PREFIX + document_id
 
 
 def workspace_document_ref(record: Dict[str, Any]) -> DocumentRef:
