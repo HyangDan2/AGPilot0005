@@ -647,7 +647,11 @@ async def tool_node(
                     if not any(c['key']==key for c in citations):
                         citations.append({'key':key,'doc_id':doc_id,'chunk_id':chunk_id,
                                           'title':state.document_titles.get(doc_id,'첨부 문서'),
-                                          'page':(data.get('source') or {}).get('page')})
+                                          # U2.6 FC-04: an XLSX source's page is the sheet index, not a page
+                                          'page':(data.get('source') or {}).get('page')
+                                          if (data.get('source') or {}).get('type') != 'xlsx' else None,
+                                          **({'sheet': data['source']['sheet']} if (data.get('source') or {}).get('type') == 'xlsx'
+                                             and data['source'].get('sheet') else {})})
             except (ValueError,TypeError,AttributeError):
                 pass
         # Append tool message response

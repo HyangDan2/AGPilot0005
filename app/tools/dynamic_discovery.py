@@ -129,11 +129,14 @@ def _with_evidence_fields(body: Any, document_id: str) -> Any:
         return body
     from app.core.session_attachments import is_session_attachment
 
+    # U2.6 FC-04: an XLSX source's ``page`` is the sheet's index, not a page; it is never reported as one
     pages = sorted({
         int(page) for page in (
-            body.get("page"), (body.get("source") or {}).get("page") if isinstance(body.get("source"), dict) else None,
+            body.get("page"),
+            (body.get("source") or {}).get("page") if isinstance(body.get("source"), dict)
+            and body["source"].get("type") != "xlsx" else None,
             *[(item.get("source") or {}).get("page") for item in body.get("chunks") or [] if isinstance(item, dict)
-              and isinstance(item.get("source"), dict)],
+              and isinstance(item.get("source"), dict) and item["source"].get("type") != "xlsx"],
         ) if isinstance(page, int)
     })
     truncated = bool(body.get("truncated") or body.get("has_more") or body.get("next_cursor"))
@@ -161,6 +164,9 @@ def _with_evidence_fields(body: Any, document_id: str) -> Any:
             fields["locator"]["cell_range"] = f"A{row_start}:{_column_letters(width)}{row_end}"
         else:
             fields["locator"]["gaps"] = ["cell_range"]  # no cell text returned: not derivable, never guessed
+    elif len(sheet_only := {s["sheet"] for s in sources if s.get("type") == "xlsx" and s.get("sheet")}) == 1 and not sheets:
+        # a sheet-level read (e.g. document.read_section of a sheet) returns no cells: name the sheet only
+        fields["locator"] = {"unit": "sheet", "sheet": next(iter(sheet_only)), "gaps": ["cell_range"]}
     elif slides:
         fields["locator"] = {"unit": "slides", "slide_start": slides[0], "slide_end": slides[-1]}
     elif rows:
@@ -173,10 +179,22 @@ def _with_evidence_fields(body: Any, document_id: str) -> Any:
         else:
             fields["locator"]["gaps"] = ["column_range"]
     elif docx:
-        # DOCX: the section the text came from (AGTools section ids, in reading order). Paragraph indices
-        # are not produced by the frozen AGTools DOCX parser (FIX-03: AGTools change request).
-        fields["locator"] = {"unit": "sections", "section_ids": list(dict.fromkeys(str(i["parent_section_id"]) for i in docx)),
-                             "gaps": ["paragraph"]}
+        # DOCX: the section the text came from (AGTools section ids, in reading order) plus, since U2.6
+        # FC-03, the AGTools body paragraph range (1-based body-level paragraphs). Text without a range
+        # keeps the ``paragraph`` gap; table / text-box content inside a range is flagged, never guessed.
+        fields["locator"] = {"unit": "sections", "section_ids": list(dict.fromkeys(str(i["parent_section_id"]) for i in docx))}
+        located = [i["source"] for i in docx if isinstance(i["source"].get("paragraph_start"), int)
+                   and isinstance(i["source"].get("paragraph_end"), int)]
+        gaps = []
+        if located:
+            fields["locator"].update(paragraph_start=min(s["paragraph_start"] for s in located),
+                                     paragraph_end=max(s["paragraph_end"] for s in located))
+            if any(s.get("paragraph_partial") for s in located):
+                gaps.append("non_paragraph_content")
+        if len(located) < len(docx):
+            gaps.append("paragraph")
+        if gaps:
+            fields["locator"]["gaps"] = gaps
     elif lines:
         fields["locator"] = {"unit": "lines", "line_start": min(r[0] for r in lines), "line_end": max(r[1] for r in lines)}
     elif pages:
@@ -200,7 +218,7 @@ def _is_image_attachment(document_id: str) -> bool:
     return bool(row) and str(row.get("detected_type") or "").startswith("image/")
 
 
-async def _document_tool_error(document_id: str, exc: Exception):
+async def _document_tool_error(document_id: str, exc: Exception, *, section_id: Optional[str] = None):
     """WO-B01-S02 U2.4 (§7.2, §16.7): a failed ``document.*`` call as a canonical tool error.
 
     AGTools answers 404 both for a missing document and for one not parsed yet, so the code is
@@ -227,7 +245,7 @@ async def _document_tool_error(document_id: str, exc: Exception):
         return OmniToolError("parser_failed", "document service failed",
                              context={**context, "reason": "parser_unavailable", "upstream_status": status}, retryable=True)
     if status in (404, 409):
-        return await _status_error(document_id, missing_part=status == 404)
+        return await _status_error(document_id, missing_part=status == 404, section_id=section_id)
     if status == 413:
         return OmniToolError("file_too_large", "document exceeds the service limit", context=context)
     if status == 415:
@@ -236,10 +254,34 @@ async def _document_tool_error(document_id: str, exc: Exception):
                          context={**context, "reason": "upstream_rejected", "upstream_status": status})
 
 
+def _upstream_refusal(exc: Exception):
+    """U2.6 FC-04: an AGTools 4xx that names a canonical code (e.g. ``invalid_request`` "sheet '2025'") reaches
+    the model as that canonical error with AGTools' own message, not as raw transport text. Only refusals of
+    the request itself (4xx except 401/403/404/429) are mapped; everything else keeps the existing path."""
+    from app.workflow.omni_tools import OmniToolError
+    from app.workspace.contracts import WorkspaceErrorCode
+
+    response = getattr(exc, "response", None)
+    if response is None or not 400 <= response.status_code < 500 or response.status_code in (401, 403, 404, 429):
+        return None
+    try:
+        detail = response.json().get("detail")
+    except (ValueError, AttributeError):
+        return None
+    if not isinstance(detail, dict):
+        return None
+    code = str(detail.get("code") or "")
+    if code not in {c.value for c in WorkspaceErrorCode} | {"invalid_arguments"}:
+        return None
+    message = " ".join(str(detail.get("message") or code).split())[:200]
+    return OmniToolError(code, message, context={"upstream_status": response.status_code, "reason": "upstream_rejected"},
+                         retryable=False)
+
+
 _UNREADABLE_STATES = ("failed", "queued", "processing", "deleting", "deleted")
 
 
-async def _status_error(document_id: str, *, missing_part: bool = False):
+async def _status_error(document_id: str, *, missing_part: bool = False, section_id: Optional[str] = None):
     """The canonical error for a document that could not be read, decided by its actual status."""
     from app.adapters.document import AGToolsHttpAdapter
     from app.workflow.omni_tools import OmniToolError
@@ -257,6 +299,13 @@ async def _status_error(document_id: str, *, missing_part: bool = False):
             # §4.4 (U2.5 audit): a parsed image without a vision description has no text part
             return OmniToolError("vision_unavailable", "this image has no vision description; its content cannot be read",
                                  context={**context, "reason": "no_vision_description"}, retryable=False)
+        if section_id is not None:
+            # U2.6 FC-04: the document is parsed and readable; only the named section does not exist. That is a
+            # correctable argument (canonical ``section_not_found``): the same request can never succeed
+            # (retryable false), another section can. The model is told how to find the real sections.
+            return OmniToolError("section_not_found", "the document has no section with this id",
+                                 context={**context, "section_id": section_id, "reason": "part_not_found"},
+                                 retryable=False)
         code = "file_not_found"  # the document is parsed but the requested part is absent
         found["reason"] = "part_not_found"
     return OmniToolError(code, "document is not readable", context={**context, **found}, retryable=retryable)
@@ -494,6 +543,8 @@ class DynamicCapabilityDiscovery:
                 remaining = dict(args or {})
                 attachment_headers: Optional[Dict[str, str]] = None
                 document_id: Optional[str] = None
+                # U2.6 FC-04: the section the call names, so a 404 for it is reported as that section's absence
+                section_ref = str(remaining["section_id"]) if "{section_id}" in ep_path and remaining.get("section_id") else None
                 # WO-B01-S02 U2.3: honour the manifest's declared path parameters (``doc_id`` -> ``{id}``).
                 # A session attachment id takes the document adapter's guard, upstream id and tenant.
                 # AGTools' /tools/manifest does not project its catalogue's ``path_params``; its document
@@ -552,8 +603,11 @@ class DynamicCapabilityDiscovery:
                         return _with_evidence_fields(body, document_id)
                 except httpx.HTTPError as exc:
                     if document_id is None:
+                        refused = _upstream_refusal(exc)
+                        if refused is not None:
+                            raise refused from exc
                         raise
-                    raise await _document_tool_error(document_id, exc) from exc
+                    raise await _document_tool_error(document_id, exc, section_id=section_ref) from exc
             invoker = _default_http_invoker
 
         return self.registry.sync_agtools_manifest(

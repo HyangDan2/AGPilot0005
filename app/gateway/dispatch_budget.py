@@ -14,14 +14,25 @@ reservation is settled with the best usage source, in order: ``provider_reported
 ``engine_counted`` (DTA engine ``prompt_estimate``, input only), ``estimated_chars_2_5``. Output without
 provider usage is the reserve when reasoning is not observable. A failed dispatch keeps its reservation.
 A missing, unreadable or incomplete ledger refuses the dispatch (fail-closed): usage gaps never make a
-call free. The ledger is a JSON file guarded by an exclusive ``flock``, so separate processes share it.
+call free. The ledger is a JSON file guarded by an exclusive lock on ``<ledger>.lock``, so separate
+processes share it.
+
+U2.6 FC-01: the lock module is imported only when a ledger is actually opened (budget on): ``fcntl``
+on macOS / Linux, ``msvcrt`` on Windows (the same pattern as AGTools ``knowledge/store.py``). With the
+budget off nothing here touches a lock module or a file, so the ordinary agent path is unchanged.
+
+U2.6 FC-02: settlement re-checks the caps and the cost ceiling with the measured usage. An overrun is
+recorded with its numbers, the scenario (or, for a global overrun, the whole ledger) is halted so no
+further dispatch is admitted, and the run fails with ``dispatch_budget_exceeded``. Cost already incurred
+by the overrunning dispatch, or by a provider-side retry AGCore cannot see, is reported, not prevented.
 """
 from __future__ import annotations
 
-import fcntl
 import json
 import math
 import os
+import sys
+import threading
 import time
 from contextlib import contextmanager
 from typing import Any, Dict, Iterator, Optional
@@ -29,6 +40,7 @@ from typing import Any, Dict, Iterator, Optional
 ENV = "AGCORE_DISPATCH_BUDGET_PATH"
 CHARS_PER_TOKEN = 2.5
 _LIMIT_KEYS = ("max_calls", "max_input_tokens", "max_output_tokens")
+_THREAD_LOCK = threading.Lock()
 
 
 class DispatchBudgetExceeded(RuntimeError):
@@ -54,16 +66,65 @@ def body_chars(body: Dict[str, Any]) -> int:
     return len(json.dumps(body, ensure_ascii=False, separators=(",", ":"), default=str))
 
 
+def _lock_backend():
+    """Platform lock for the ledger, chosen and imported only when a ledger is opened."""
+    if sys.platform == "win32":
+        import msvcrt
+
+        def acquire(handle) -> None:
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+
+        def release(handle) -> None:
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+        return "msvcrt", acquire, release
+    import fcntl
+
+    return ("fcntl", lambda handle: fcntl.flock(handle.fileno(), fcntl.LOCK_EX),
+            lambda handle: fcntl.flock(handle.fileno(), fcntl.LOCK_UN))
+
+
+@contextmanager
+def _locked(path: str) -> Iterator[None]:
+    """Exclusive cross-thread / cross-process lock on ``<ledger>.lock``; released and closed on any exit."""
+    try:
+        _name, acquire, release = _lock_backend()
+    except ImportError:
+        raise DispatchBudgetExceeded("ledger_lock_unavailable") from None
+    with _THREAD_LOCK:
+        try:
+            handle = open(path + ".lock", "a+b")
+        except OSError:
+            raise DispatchBudgetExceeded("ledger_lock_unavailable") from None
+        try:
+            try:
+                acquire(handle)
+            except OSError:
+                raise DispatchBudgetExceeded("ledger_lock_failed") from None
+            try:
+                yield
+            finally:
+                try:
+                    release(handle)
+                except OSError:
+                    pass  # closing the handle below drops the lock as well
+        finally:
+            handle.close()
+
+
 @contextmanager
 def _ledger() -> Iterator[Dict[str, Any]]:
     path = os.environ.get(ENV, "").strip()
-    try:
-        handle = open(path, "r+", encoding="utf-8")
-    except OSError:
-        raise DispatchBudgetExceeded("ledger_unavailable") from None
-    with handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+    if not path or not os.path.isfile(path):
+        raise DispatchBudgetExceeded("ledger_unavailable")
+    with _locked(path):
         try:
+            handle = open(path, "r+", encoding="utf-8")
+        except OSError:
+            raise DispatchBudgetExceeded("ledger_unavailable") from None
+        with handle:
             try:
                 data = json.load(handle)
             except ValueError:
@@ -76,8 +137,6 @@ def _ledger() -> Iterator[Dict[str, Any]]:
             json.dump(data, handle, ensure_ascii=False, indent=1)
             handle.flush()
             os.fsync(handle.fileno())
-        finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
 
 
 def _cost(rate: Dict[str, Any], input_tokens: int, output_tokens: int) -> float:
@@ -96,6 +155,12 @@ def reserve(body: Dict[str, Any]) -> Dict[str, Any]:
     """Check and charge one dispatch before it is sent. Mutates ``body['max_tokens']`` to the reserve."""
     with _ledger() as data:
         scenario = data.get("active_scenario")
+        if data.get("halted"):
+            raise DispatchBudgetExceeded("budget_halted", {"scenario": scenario, "halted": data["halted"]})
+        halted = data.get("halted_scenarios") or {}
+        base = scenario[:-2] if isinstance(scenario, str) and scenario.endswith("-R") else scenario
+        if isinstance(scenario, str) and (scenario in halted or base in halted):
+            raise DispatchBudgetExceeded("scenario_halted", {"scenario": scenario, "halted": halted.get(scenario) or halted.get(base)})
         caps = (data.get("scenarios") or {}).get(scenario) if isinstance(scenario, str) else None
         glob, rate = data.get("global"), data.get("rate")
         reserve_out = data.get("reserved_output_tokens")
@@ -127,6 +192,9 @@ def reserve(body: Dict[str, Any]) -> Dict[str, Any]:
                 spent[key] += need[key]
         records = data.setdefault("dispatches", [])
         record = {"seq": len(records) + 1, "scenario": scenario, "at": time.time(), "status": "reserved",
+                  # one HTTP request AGCore -> model endpoint (DTA / Gateway); provider-side requests behind it
+                  # are not observable here (U2.6 FC-02), so they are never reported as counted
+                  "agcore_requests": 1, "provider_requests": "not_observable_by_agcore",
                   "body_chars": body_chars(body), "estimated_input_tokens": in_tokens,
                   "reserved_output_tokens": out_tokens}
         records.append(record)
@@ -157,10 +225,38 @@ def _settled(reservation: Dict[str, Any], reply: Any) -> Dict[str, Any]:
             "model_label": getattr(reply, "model_label", None), "provider_id": getattr(reply, "provider_id", None)}
 
 
+def _overrun(data: Dict[str, Any], scenario: Optional[str]) -> Optional[Dict[str, Any]]:
+    """The first cap or ceiling the settled spend now exceeds, if any (scenario first, then global)."""
+    caps = (data.get("scenarios") or {}).get(scenario) or {}
+    glob = data.get("global") or {}
+    for scope, limits in ((scenario, caps), ("global", glob)):
+        spent = _spent(data, scope)
+        for key, limit in zip(("calls", "input_tokens", "output_tokens"), _LIMIT_KEYS):
+            if isinstance(limits.get(limit), int) and spent[key] > limits[limit]:
+                return {"scope": "global" if scope == "global" else "scenario", "scenario": scenario,
+                        "reason": f"{'global' if scope == 'global' else 'scenario'}_{key}_overrun",
+                        "spent": spent[key], "cap": limits[limit]}
+    rate = data.get("rate") or {}
+    spent = _spent(data, "global")
+    if isinstance(glob.get("cost_ceiling"), (int, float)) and all(isinstance(rate.get(k), (int, float))
+                                                                  for k in ("input_per_mtok", "output_per_mtok")):
+        cost = _cost(rate, spent["input_tokens"], spent["output_tokens"])
+        if cost > float(glob["cost_ceiling"]):
+            return {"scope": "global", "scenario": scenario, "reason": "cost_ceiling_overrun",
+                    "spent_cost": round(cost, 6), "cap": glob["cost_ceiling"]}
+    return None
+
+
 def settle(reservation: Optional[Dict[str, Any]], reply: Any, *, failed: bool = False) -> None:
-    """Replace a reservation with the measured / estimated usage. A failed dispatch stays charged in full."""
+    """Replace a reservation with the measured / estimated usage. A failed dispatch stays charged in full.
+
+    If the measured usage pushes the spend past a cap or the cost ceiling, the overrun is recorded, the
+    scenario (or the whole ledger, for a global overrun) is halted, and ``DispatchBudgetExceeded`` is
+    raised so the run ends as budget exceeded instead of continuing.
+    """
     if reservation is None:
         return
+    overrun = None
     with _ledger() as data:
         record = next((r for r in data.get("dispatches", []) if r.get("seq") == reservation["seq"]), None)
         if record is None:
@@ -180,6 +276,17 @@ def settle(reservation: Optional[Dict[str, Any]], reply: Any, *, failed: bool = 
                       charged_output_tokens=settled["output_tokens"], input_source=settled["input_source"],
                       output_source=settled["output_source"], model_label=settled["model_label"],
                       provider_id=settled["provider_id"])
+        overrun = _overrun(data, reservation["scenario"])
+        if overrun is not None:
+            overrun.update(seq=reservation["seq"], at=time.time())
+            record["overrun"] = overrun
+            data.setdefault("overruns", []).append(overrun)
+            if overrun["scope"] == "global":
+                data["halted"] = overrun
+            else:
+                data.setdefault("halted_scenarios", {})[reservation["scenario"]] = overrun
+    if overrun is not None:
+        raise DispatchBudgetExceeded(overrun["reason"], overrun)
 
 
 def refuse_uncovered(route: str) -> None:

@@ -260,6 +260,36 @@ def _extract_llm_delivery_contract(state: AgentState) -> Tuple[List[Dict[str, An
 
 
 _RECOVERY_TARGET_KEYS = ("path", "filename", "output_path", "file_id", "doc_id", "base_ref", "target_ref", "query")
+# U2.6 FC-04: argument errors a model corrects by reading the same target differently (another sheet,
+# another section, no stale cursor). Only failed *reads* qualify; a failed write is never recovered by a read.
+_CORRECTABLE_READ_CODES = frozenset({"invalid_arguments", "invalid_request", "section_not_found", "cursor_invalid",
+                                     "stale_reference"})
+_READ_TARGET_KEYS = ("path", "file_id", "file_ref", "doc_id", "document_id")
+
+
+def _is_read_tool(shared_runtime: Any, name: str) -> bool:
+    registry = getattr(shared_runtime, "registry", None) if shared_runtime is not None else None
+    try:
+        spec = registry.get(name) if registry is not None else None
+    except Exception:  # noqa: BLE001 - unknown tool: not provably a read
+        spec = None
+    return bool(spec is not None and getattr(spec, "is_read_only", False))
+
+
+def _read_targets(args: Mapping[str, Any]) -> set:
+    return {str(v).strip() for k, v in dict(args or {}).items() if k in _READ_TARGET_KEYS and str(v or "").strip()}
+
+
+def _read_recovered(tr: Any, subsequent: List[Any], shared_runtime: Any) -> bool:
+    """A failed read with a correctable argument error is recovered when a later read-only call completed
+    on the same target (the same file / document), by the same or another read tool."""
+    if tr.error_code not in _CORRECTABLE_READ_CODES or not _is_read_tool(shared_runtime, tr.tool_name):
+        return False
+    targets = _read_targets(tr.arguments)
+    return bool(targets) and any(
+        s.status == "completed" and _is_read_tool(shared_runtime, s.tool_name) and targets & _read_targets(s.arguments)
+        for s in subsequent
+    )
 
 
 def _same_recovery_target(
@@ -456,7 +486,7 @@ def verify_actual_delivery(
                     continue
                 fallback_artifact_recovered = True
                 break
-        if not (same_tool_recovered or fallback_artifact_recovered):
+        if not (same_tool_recovered or fallback_artifact_recovered or _read_recovered(tr, subsequent, shared_runtime)):
             return DeliveryVerdict(
                 status="failed",
                 partial=False,

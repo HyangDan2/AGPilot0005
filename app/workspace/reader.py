@@ -132,8 +132,27 @@ def csv_width(text: str, delimiter: str = ",") -> int:
         return 0
 
 
-def _locator(effective: str, identity, content, result: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def _sheet_locator(sheet_ranges) -> Optional[Dict[str, Any]]:
+    """U2.6 FC-04: XLSX direct parse — the sheet and cell range of the table(s) AGTools returned."""
+    import re
+
+    if not sheet_ranges:
+        return None
+    if len(sheet_ranges) == 1:
+        sheet, cell_range = sheet_ranges[0]
+        rows = [int(n) for n in re.findall(r"[A-Z]+(\d+)", cell_range.upper())]
+        locator: Dict[str, Any] = {"unit": "sheet_rows", "sheet": sheet}
+        if len(rows) == 2:
+            locator.update(row_start=rows[0], row_end=rows[1])
+        locator["cell_range"] = cell_range
+        return locator
+    return {"unit": "sheet_ranges", "ranges": [{"sheet": s, "cell_range": r} for s, r in sheet_ranges]}
+
+
+def _locator(effective: str, identity, content, result: Dict[str, Any], sheet_ranges=None) -> Optional[Dict[str, Any]]:
     """§8.2 / FIX-04: built only from what the read returned; a missing locator part is a GAP."""
+    if sheet_ranges:
+        return _sheet_locator(sheet_ranges)
     rng = result.get("range") or {}
     if effective == "raw_text" and rng.get("unit") == "chars":
         text = content.text or ""
@@ -205,6 +224,7 @@ class DocumentReader:
         else:
             result = self._direct(identity, content, pages, position, budget_chars, sanitize)
 
+        sheet_ranges = result.pop("_sheet_ranges", None)
         cursor = None
         if result.pop("_next", None) is not None:
             cursor = encode_cursor(identity.file_id, content.revision, content.content_hash, effective, result.pop("_position"))
@@ -221,7 +241,7 @@ class DocumentReader:
             "revision": int(content.revision),
             "reader_status": "partial" if cursor is not None else "ok",
             "error_code": None,
-            "locator": _locator(effective, identity, content, result),
+            "locator": _locator(effective, identity, content, result, sheet_ranges),
         }
 
     # -- routing -------------------------------------------------------------------------
@@ -339,10 +359,15 @@ class DocumentReader:
 
         page_items: Dict[int, Dict[str, Any]] = {}
         blocks: List[str] = []
+        sheet_ranges: List[tuple] = []   # U2.6 FC-04: spreadsheet ranges the parser itself returned
 
         def walk(nodes):
             for node in nodes:
                 meta = node.meta or {}
+                loc = getattr(node, "locator", None)
+                if loc is not None and getattr(getattr(loc, "kind", None), "value", None) == "range" \
+                        and getattr(loc, "sheet", None) and getattr(loc, "range", None):
+                    sheet_ranges.append((str(loc.sheet), str(loc.range)))
                 text = (node.text or "").strip()
                 number = meta.get("pdf_page_number") or getattr(node.locator, "page", None)
                 if number:
@@ -379,4 +404,5 @@ class DocumentReader:
             "warnings": list(response.warnings),
             "_next": True if response.next_cursor else None,
             "_position": {"inner": response.next_cursor, "pages": pages},
+            "_sheet_ranges": list(dict.fromkeys(sheet_ranges)),
         }

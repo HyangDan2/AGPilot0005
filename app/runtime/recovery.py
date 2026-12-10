@@ -33,6 +33,9 @@ RECOVERY: Dict[str, str] = {
     "cursor_invalid": "read again without the cursor (or with a cursor from this file's latest read)",
     "parser_failed": "try mode=indexed_chunks if the index is ready; otherwise report the failure",
     "vision_unavailable": "say plainly that the image was not analysed; do not describe it",
+    # U2.6 FC-04: the document exists; only the named section does not (spreadsheet sheets are sections)
+    "section_not_found": "this document has no such section: list its sections with document.get_outline, "
+                         "then read one that exists (do not reuse this section_id)",
 }
 
 
@@ -93,7 +96,7 @@ def result_class(code: Optional[str], content: str = "") -> str:
         return "permission_denied"
     if code in RETRYABLE_CODES:
         return "retryable_error"
-    if code in ("invalid_arguments", "invalid_request", "cursor_invalid"):
+    if code in ("invalid_arguments", "invalid_request", "cursor_invalid", "section_not_found"):
         return "invalid_argument"
     if code in ("artifact_verification_required", "verification_failed"):
         return "verification_failed"
@@ -145,6 +148,9 @@ def recovery_suggestion(trace) -> Optional[Dict[str, Any]]:
         return {"tool": _read_file_name(name), "change": "read the original with mode=auto"}
     if code in {"stale_reference", "cursor_invalid"} and args.get("cursor"):
         return {"tool": name, "change": "drop the cursor and read from the start"}
+    if code == "section_not_found" and capability.startswith("document_"):
+        return {"tool": "document.get_outline" if "." in str(name) else "document_get_outline",
+                "change": "list the sections, then read an existing section_id"}
     if code in _AMBIGUOUS and _workspace_write(capability):
         return {"tool": _read_file_name(name), "change": "read the latest revision before any other write"}
     return None
