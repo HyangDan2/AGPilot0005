@@ -30,6 +30,8 @@ class AgentState(BaseModel):
 
     # WO-R21-ADD-01: unified document references + evidence coverage (None when nothing was requested)
     references: Optional[ReferenceResolution] = None
+    #: WO-B01-S02 U2.2: ``{file_id: {revision, content_hash, origin}}`` fixed at reference resolution.
+    reference_pins: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
     evidence: Optional[EvidenceCoverage] = None
     enrichment_attempts: int = 0
     recovery_planned: bool = False

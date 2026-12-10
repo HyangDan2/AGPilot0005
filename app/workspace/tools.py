@@ -998,6 +998,7 @@ class WorkspaceToolAdapter:
         file_ids = list(arguments.get("file_ids") or [])
         if arguments.get("file_id") and arguments["file_id"] not in file_ids:
             file_ids.append(arguments["file_id"])  # WP-03: one contract for file_id / file_ids
+        stale: List[Dict[str, Any]] = []
         response = self.assembler.build(
             workspace_id,
             query,
@@ -1005,6 +1006,7 @@ class WorkspaceToolAdapter:
             token_budget=budget,
             file_ids=file_ids or None,
             mode=mode,
+            stale_sink=stale,
         )
         include_context = bool(arguments.get("include_context", True))
         payload = response.model_dump(mode="json")
@@ -1015,15 +1017,20 @@ class WorkspaceToolAdapter:
         if not include_context:
             payload["context_text"] = ""
         neighbors = max(0, min(int(arguments.get("neighbor_chunks") or 0), 3))
-        payload["retrieved"] = self._locate_hits(workspace_id, context, payload.get("retrieved") or [], neighbors)
+        payload["retrieved"] = self._locate_hits(workspace_id, context, payload.get("retrieved") or [], neighbors, stale)
+        if stale:
+            # WO-B01-S02 U2.2: hits of another revision of a pinned file were dropped, not cited.
+            unique = {(item["file_id"], item["chunk_revision"]): item for item in stale}
+            payload["stale_hits"] = list(unique.values())[:20]
         # A hit is a pointer into a document, never proof the document was read in full.
         payload["coverage_note"] = "search_results_are_excerpts"
         if not payload["retrieved"]:
             payload["no_search_results"] = True
         return payload
 
-    def _locate_hits(self, workspace_id, context, hits, neighbors):
+    def _locate_hits(self, workspace_id, context, hits, neighbors, stale=None):
         """WP-03: give every hit a locator the reader accepts as-is, plus optional neighbours."""
+        from app.workspace.pins import chunk_is_stale
         from app.workspace.reader import encode_cursor
 
         rows = self.manager.store.chunks_by_ids([hit["chunk_id"] for hit in hits])
@@ -1033,6 +1040,8 @@ class WorkspaceToolAdapter:
             row = rows.get(hit["chunk_id"])
             if row is None or row["workspace_id"] != workspace_id:
                 located.append(hit)
+                continue
+            if chunk_is_stale(hit["file_id"], row["file_revision"], stale):
                 continue
             record = files.get(hit["file_id"])
             if record is None:

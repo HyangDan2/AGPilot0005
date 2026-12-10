@@ -62,7 +62,9 @@ def _workspace_inventory(runtime, workspace_id: str, scope, reference_scope: Ref
             size_bytes=getattr(identity, "size_bytes", None),
         )
         # An inventory entry is available by definition, but not requested until chosen or named.
-        inventory.append(reference.model_copy(update={"matched_by": []}))
+        # WO-B01-S02 U2.2: the content hash seen here is what the run's reads are pinned to.
+        metadata = {**reference.metadata, "content_hash": getattr(identity, "content_hash", None) or ""}
+        inventory.append(reference.model_copy(update={"matched_by": [], "metadata": metadata}))
     return inventory
 
 
@@ -521,6 +523,7 @@ class AgentRunner:
             )
             workspace_inventory: List[DocumentReference] = []
             workspace_missing: List[tuple] = []
+            run_pins: Dict[str, Any] = {}
             if workspace_id is not None and not skip_workspace_open:
                 from app.config import is_workspace_enabled, is_workspace_enabled_for_service
 
@@ -576,6 +579,15 @@ class AgentRunner:
                 except WorkspaceFailure as exc:
                     raise DocumentReferenceError(exc.error.code.value) from exc
                 known_file_ids = {item.document_id for item in workspace_inventory}
+                # WO-B01-S02 U2.2: fix every Workspace file's revision and hash for this run.
+                from app.workspace.pins import build_pins
+
+                client_pins = {pin.id: pin.revision for pin in req.reference_pins if pin.id in known_file_ids}
+                run_pins = build_pins(workspace_inventory, client_pins)
+                for pin_id, pin_revision in client_pins.items():
+                    if run_pins[pin_id].revision != pin_revision:
+                        # changed between HTTP validation and resolution: refuse, never read around it
+                        raise DocumentReferenceError("revision_conflict")
                 for ref in workspace_file_refs:
                     if ref not in known_file_ids:
                         # A file outside this conversation's workspace is refused, never guessed.
@@ -750,6 +762,7 @@ class AgentRunner:
                 document_titles=titles,
                 messages=messages,
                 references=resolution,
+                reference_pins={file_id: pin.as_dict() for file_id, pin in run_pins.items()},
                 evidence=evidence.coverage() if resolution.has_requested else None,
                 synthesis_reserve_tokens=synthesis_reserve,
                 request_message=req.message,

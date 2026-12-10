@@ -28,6 +28,15 @@ class SourceReference(BaseModel):
     id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,128}$")
 
 
+class ReferencePin(BaseModel):
+    """WO-B01-S02 U2.2: the revision the client saw when it chose a reference (Contract Lock §5)."""
+
+    model_config = {"extra": "forbid"}
+
+    id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,128}$")
+    revision: int = Field(ge=1)
+
+
 class SourceResult(SourceReference):
     title: str
     status: Literal["available", "missing"]
@@ -76,6 +85,7 @@ class AgentRunRequest(BaseModel):
     conversation_id: Optional[str] = Field(default=None, max_length=128)
     context_refs: List[str] = Field(default_factory=list)
     source_refs: List[SourceReference] = Field(default_factory=list, max_length=10)
+    reference_pins: List[ReferencePin] = Field(default_factory=list, max_length=10)
     stream: bool = False
     options: Optional[AgentRunOptions] = None
     history: List[Dict[str, str]] = Field(default_factory=list, max_length=16)

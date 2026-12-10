@@ -17,6 +17,7 @@ from app.workspace.contracts import (
 )
 from app.workspace.retrieval import WorkspaceRetriever
 from app.workspace.store import WorkspaceStore
+from app.workspace.pins import chunk_is_stale
 from app.workspace.textutil import estimate_tokens
 
 #: WP-06 / QP-13: the one guard used for every workspace document that reaches a prompt or a
@@ -82,6 +83,7 @@ class ContextAssembler:
         file_ids: Optional[Sequence[str]] = None,
         mode: SearchMode = SearchMode.HYBRID,
         allow_degraded: bool = True,
+        stale_sink: Optional[List[Dict[str, Any]]] = None,
     ) -> ContextResponse:
         default_budget = int(self.settings.context_budget_tokens)
         budget = int(token_budget) if token_budget else default_budget
@@ -139,6 +141,8 @@ class ContextAssembler:
                 if file_id not in file_cache:
                     file_cache[file_id] = self.store.get_file(workspace_id, file_id)
                 file_row = file_cache[file_id]
+                if chunk_is_stale(file_id, chunk["file_revision"], stale_sink):
+                    continue  # WO-B01-S02 U2.2: another revision of a pinned file is never cited
                 if file_row and file_row["revision"] == chunk["file_revision"]:
                     candidates.append((result, chunk, sanitize_document_text(chunk["content"])))
             passages = select_passages(query, candidates, semantic=search.semantic, budget=budget - header_tokens,
@@ -148,6 +152,8 @@ class ContextAssembler:
 
         for result, chunk, selected_text in selections:
             if chunk is None:
+                continue
+            if not distilled and chunk_is_stale(chunk["file_id"], chunk["file_revision"], stale_sink):
                 continue
             if chunk["content_hash"] in seen_hashes:
                 continue

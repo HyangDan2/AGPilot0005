@@ -1544,6 +1544,10 @@ class WorkspaceManager:
         workspace = self._workspace_record(workspace_id, scope)
         self._require_open(workspace)
         current_revision = int(record["revision"])
+        # WO-B01-S02 U2.2: a run reads only the revision it fixed at reference resolution.
+        from app.workspace.pins import check_bytes, check_read
+
+        pin = check_read(file_id, revision, current_revision)
         target = current_revision if revision is None else int(revision)
         if target < 1:
             raise WorkspaceFailure(WorkspaceErrorCode.INVALID_REQUEST, revision=target)
@@ -1551,6 +1555,7 @@ class WorkspaceManager:
         if row is None:
             raise WorkspaceFailure(WorkspaceErrorCode.FILE_NOT_FOUND, file_id=file_id, revision=target)
         data = self._read_content(workspace, record, target, max_bytes=max_bytes)
+        check_bytes(file_id, pin, target, data)
         try:
             text: Optional[str] = data.decode("utf-8")
         except UnicodeDecodeError:

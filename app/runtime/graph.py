@@ -553,6 +553,12 @@ async def tool_node(
     approvals_token = current_run_approvals.set(frozenset(state.approvals or ()))
     conv_token = current_run_conversation_id.set(state.conversation_id)
     workspace_token = current_run_workspace_binding.set(state.workspace_binding)
+    from app.workspace.pins import Pin, current_run_reference_pins
+
+    pins_token = current_run_reference_pins.set({
+        file_id: Pin(int(pin["revision"]), str(pin.get("content_hash") or ""), str(pin.get("origin") or "resolution"))
+        for file_id, pin in (state.reference_pins or {}).items()
+    } or None)
     # WO-UAT-01 WP-05: no identical retry of a failed call, no detour around a denial.
     from app.runtime.recovery import screen as _screen_calls
     identities = {}
@@ -572,6 +578,7 @@ async def tool_node(
             shared=getattr(state, "shared_runtime", None),
         )
     finally:
+        current_run_reference_pins.reset(pins_token)
         current_run_workspace_binding.reset(workspace_token)
         current_run_conversation_id.reset(conv_token)
         current_run_approvals.reset(approvals_token)

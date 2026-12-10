@@ -65,6 +65,51 @@ def require_attachment_telemetry_session(run_id: str, request: Request) -> None:
             raise HTTPException(404, "SESSION_NOT_FOUND")
         require_run_session(session, request)
 
+def _pin_error(code, message: str, **context):
+    from app.workspace.contracts import ERROR_STATUS, WorkspaceError
+
+    error = WorkspaceError(code=code, message=message, context=context)
+    return HTTPException(ERROR_STATUS[error.code], error.model_dump(mode="json"))
+
+
+def _validate_reference_pins(req: AgentRunRequest, scope) -> None:
+    """WO-B01-S02 U2.2 (Contract Lock §5): refuse a pin before the run, never read around it."""
+    from app.knowledge.references import is_workspace_reference_id
+    from app.workspace.contracts import WorkspaceErrorCode
+    from app.workspace.manager import WorkspaceFailure
+
+    seen: dict = {}
+    for pin in req.reference_pins:
+        if pin.id in seen and seen[pin.id] != pin.revision:
+            raise _pin_error(WorkspaceErrorCode.INVALID_REQUEST, "the same reference is pinned twice",
+                             reason="conflicting_pins", id=pin.id)
+        seen[pin.id] = pin.revision
+        if pin.id not in req.context_refs:
+            raise _pin_error(WorkspaceErrorCode.INVALID_REQUEST, "a pin must name a reference of this run",
+                             reason="pin_without_reference", id=pin.id)
+    for pin_id, revision in seen.items():
+        if is_session_attachment(pin_id):
+            if revision != 1:  # attachments are immutable: one upload, one revision
+                raise _pin_error(WorkspaceErrorCode.REVISION_CONFLICT, "attachments have a single revision",
+                                 file_id=pin_id, expected_revision=revision, current_revision=1)
+            continue
+        if not is_workspace_reference_id(pin_id) or not (req.workspace_id or "").strip():
+            raise _pin_error(WorkspaceErrorCode.FILE_NOT_FOUND, "pinned reference is not in this scope", file_id=pin_id)
+        from app.workspace.runtime import get_runtime
+
+        try:
+            identity = get_runtime().manager.get_file_metadata(req.workspace_id, pin_id, scope)
+        except WorkspaceFailure as exc:
+            if exc.error.code in (WorkspaceErrorCode.FILE_NOT_FOUND, WorkspaceErrorCode.FORBIDDEN,
+                                  WorkspaceErrorCode.WORKSPACE_NOT_FOUND):
+                raise _pin_error(WorkspaceErrorCode.FILE_NOT_FOUND, "pinned reference is not in this scope",
+                                 file_id=pin_id) from exc
+            raise HTTPException(exc.status_code, exc.error.model_dump(mode="json")) from exc
+        if int(identity.revision) != revision:
+            raise _pin_error(WorkspaceErrorCode.REVISION_CONFLICT, "the file changed after it was selected",
+                             file_id=pin_id, expected_revision=revision, current_revision=int(identity.revision))
+
+
 async def _apply_conversation_sync(req: AgentRunRequest, scope) -> Optional[JSONResponse]:
     """WO-R34 WP-01: store the new turn in the server archive (idempotent) before the run starts.
 
@@ -240,6 +285,8 @@ async def create_agent_run(req: AgentRunRequest, request: Request):
     if req.source_refs:
         declared = [ref.id for ref in req.source_refs if getattr(ref, "id", None)]
         req = req.model_copy(update={"context_refs": list(dict.fromkeys([*req.context_refs, *declared]))})
+    if req.reference_pins:
+        await run_in_threadpool(_validate_reference_pins, req, scope)
     # WO-R36-PRE STEP 1 (FIX-04): Always construct the shared OmniRuntimeBridge so Product API
     # runs receive the identical OmniToolRuntime (exclusive_definitions=True), Skills, Rules,
     # Hooks, ApprovalAuthority, ExecutionLedger, and AGTools/MCP discovery.
