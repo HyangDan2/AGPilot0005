@@ -87,6 +87,23 @@ app.add_middleware(
 _ATTACHMENT_UPLOAD_PATH = re.compile(r"/api/v1/conversations/[^/]+/attachments/?")
 
 
+def _payload_too_large(max_bytes: int) -> JSONResponse:
+    """WO-B01-S02 U2.4 (§7.1): the canonical ``file_too_large`` error body."""
+    from app.workspace.contracts import WorkspaceError, WorkspaceErrorCode
+
+    error = WorkspaceError(code=WorkspaceErrorCode.FILE_TOO_LARGE, message="Request payload too large.",
+                           context={"max_bytes": int(max_bytes)})
+    return JSONResponse(status_code=error.http_status, content={"detail": error.model_dump(mode="json")})
+
+
+def _invalid_content_length() -> JSONResponse:
+    from app.workspace.contracts import WorkspaceError, WorkspaceErrorCode
+
+    error = WorkspaceError(code=WorkspaceErrorCode.INVALID_REQUEST, message="invalid Content-Length",
+                           context={"reason": "invalid_content_length"})
+    return JSONResponse(status_code=error.http_status, content={"detail": error.model_dump(mode="json")})
+
+
 @app.middleware("http")
 async def security_and_limit_middleware(request: Request, call_next):
     # R1-FIX-05 C.2-C.4: Validate Content-Length safely AND enforce actual received body size
@@ -101,11 +118,11 @@ async def security_and_limit_middleware(request: Request, call_next):
         try:
             parsed_len = int(content_length.strip())
             if parsed_len < 0:
-                return JSONResponse(status_code=400, content={"detail": "invalid_content_length"})
+                return _invalid_content_length()
         except ValueError:
-            return JSONResponse(status_code=400, content={"detail": "invalid_content_length"})
+            return _invalid_content_length()
         if parsed_len > max_bytes:
-            return JSONResponse(status_code=413, content={"detail": "Request payload too large."})
+            return _payload_too_large(max_bytes)
 
     if request.method in ("POST", "PUT", "PATCH"):
         # WO-B01-S02 §4: stop reading at the cap instead of buffering an unbounded (chunked) body.
@@ -113,7 +130,7 @@ async def security_and_limit_middleware(request: Request, call_next):
         async for chunk in request.stream():
             received += len(chunk)
             if received > max_bytes:
-                return JSONResponse(status_code=413, content={"detail": "Request payload too large."})
+                return _payload_too_large(max_bytes)
             chunks.append(chunk)
         request._body = b"".join(chunks)  # what Request.body() caches; the endpoint reads it from here
 

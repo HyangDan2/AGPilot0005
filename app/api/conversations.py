@@ -67,9 +67,13 @@ def _upstream_error(response: Optional[httpx.Response], exc: Optional[Exception]
         return _not_found()
     if status == 413:
         return _error(WorkspaceErrorCode.FILE_TOO_LARGE, "file exceeds the document service limit")
-    if status in (400, 415, 422):
-        return _error(WorkspaceErrorCode.UNSUPPORTED_MEDIA_TYPE, "the document service refused this file",
-                      reason="input_rejected", upstream_status=status)
+    if status == 415:
+        return _error(WorkspaceErrorCode.UNSUPPORTED_MEDIA_TYPE, "the document service does not support this file",
+                      reason="upstream_rejected", upstream_status=status)
+    if status in (400, 422):
+        # §7.3: by AGTools status — a 400/422 input refusal is invalid_request, not a media type verdict.
+        return _error(WorkspaceErrorCode.INVALID_REQUEST, "the document service refused this file",
+                      reason="upstream_rejected", upstream_status=status)
     if status == 429:
         context = {"reason": "upstream_busy"}
         retry_after = response.headers.get("retry-after", "")

@@ -230,7 +230,9 @@ async def test_upload_failures_use_the_error_contract_and_leave_traceable_rows(a
         await _bind(client)
         agtools.upload_mode = "reject"
         rejected = await _upload(client, name="bad.pdf")
-        assert rejected.status_code == 415 and rejected.json()["detail"]["code"] == "unsupported_media_type"
+        # U2.4 (§7.3): an AGTools 400 refusal is invalid_request (415 stays unsupported_media_type).
+        assert rejected.status_code == 400 and rejected.json()["detail"]["code"] == "invalid_request"
+        assert rejected.json()["detail"]["context"] == {"reason": "upstream_rejected", "upstream_status": 400}
         assert rejected.json()["detail"]["retryable"] is False
         agtools.upload_mode = "busy"
         busy = await _upload(client, name="busy.pdf")

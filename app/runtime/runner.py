@@ -113,6 +113,21 @@ def _attachment_inventory_message(inventory: List[DocumentReference], total: int
     return "\n".join(lines)
 
 
+def _mention_hint_message(resolution: ReferenceResolution) -> Optional[str]:
+    """F01 §9.1: references the message seems to name, as a hint only (the model decides)."""
+    requested = {ref.document_key for ref in resolution.requested_refs}
+    hinted = [ref for ref in resolution.available_refs if ref.matched_by and ref.document_key not in requested]
+    if not hinted:
+        return None
+    lines = ["메시지에서 언급된 것으로 보이는 자료입니다(힌트일 뿐, 자동으로 읽지 않습니다). 필요하면 직접 읽으세요."]
+    for ref in hinted[:10]:
+        where = "워크스페이스 파일" if ref.source_type.value == "workspace_file" else "세션 첨부"
+        lines.append(f"- [{where}] {ref.name or ref.document_id} (id={ref.document_id}, revision={ref.revision})")
+    if any(ref.name for ref in hinted) and len({ref.name for ref in hinted}) < len(hinted):
+        lines.append("같은 이름의 자료가 여러 개입니다. 어느 것인지 불분명하면 사용자에게 확인하세요.")
+    return "\n".join(lines)
+
+
 def _reference_system_message(resolution: ReferenceResolution) -> str:
     lines = [
         "이번 요청에서 사용자가 지정한 자료입니다. 답변 전에 각 자료를 해당 도구로 실제로 읽으세요.",
@@ -226,7 +241,56 @@ def _context_report(
 
 
 class DocumentReferenceError(ValueError):
-    pass
+    """A reference problem found before the run starts (Contract Lock §7.3).
+
+    ``str(exc)`` keeps the legacy message. ``code``/``reason``/``context``/``retryable`` carry the
+    canonical ``WorkspaceError`` when the raiser knows it; ``canonical_reference_error`` maps the
+    legacy messages that predate it.
+    """
+
+    def __init__(self, message: str, *, code: Optional[str] = None, reason: Optional[str] = None,
+                 retryable: bool = False, **context: Any) -> None:
+        super().__init__(message)
+        self.code = code
+        self.reason = reason
+        self.retryable = retryable
+        self.context = context
+
+
+_LEGACY_REFERENCE_ERRORS: Dict[str, Tuple[str, Optional[str]]] = {
+    "Invalid document references": ("invalid_request", "invalid_reference"),
+    "Too many public document references": ("invalid_request", "too_many_references"),
+    "workspace_reference_requires_binding": ("invalid_request", "workspace_binding_required"),
+    "workspace_file_not_found": ("file_not_found", None),
+    "workspace_disabled": ("capability_denied", "workspace_disabled"),
+    "workspace_disabled_for_service": ("capability_denied", "workspace_disabled_for_service"),
+    "invalid_workspace_id": ("invalid_request", "invalid_workspace_id"),
+    "revision_conflict": ("revision_conflict", None),
+    "attachment_scope_required": ("invalid_request", "attachment_conversation_required"),
+}
+
+
+def canonical_reference_error(exc: "DocumentReferenceError"):
+    """``WorkspaceError`` for a pre-run reference failure; never leaks paths or tenants."""
+    from app.workspace.contracts import WorkspaceError, WorkspaceErrorCode
+
+    from app.core.attachment_registry import ATTACHMENT_REASON_CODES
+
+    legacy = str(exc)
+    code, reason = (exc.code, exc.reason) if exc.code else _LEGACY_REFERENCE_ERRORS.get(legacy, (None, None))
+    if code is None and legacy in ATTACHMENT_REASON_CODES:
+        code, reason = ATTACHMENT_REASON_CODES[legacy][0], legacy
+        exc.retryable = exc.retryable or ATTACHMENT_REASON_CODES[legacy][1]
+    if code is None:
+        try:
+            code = WorkspaceErrorCode(legacy).value  # a WorkspaceFailure code passed through
+        except ValueError:
+            code, reason = "invalid_request", "invalid_reference"
+    context = dict(exc.context)
+    if reason:
+        context.setdefault("reason", reason)
+    return WorkspaceError(code=WorkspaceErrorCode(code), message="reference is not usable for this run",
+                          retryable=bool(exc.retryable), context=context)
 
 
 class HarnessInitializationError(RuntimeError):
@@ -491,9 +555,12 @@ class AgentRunner:
                     try:
                         outline = await document_adapter.get_outline(ref)
                     except AttachmentUnavailable as exc:
-                        raise DocumentReferenceError(exc.reason) from exc
+                        raise DocumentReferenceError(exc.reason, document_id=ref) from exc
                     if outline.get("error") or outline.get("status") != "completed":
-                        raise DocumentReferenceError(f"Document '{ref}' is unavailable or not yet parsed")
+                        # §7.3: decided by the document's actual status, never by default.
+                        status = await document_adapter.document_status(ref)
+                        raise DocumentReferenceError(
+                            f"Document '{ref}' is unavailable or not yet parsed", document_id=ref, **status)
                     titles[ref] = outline.get('document_name') or '첨부 문서'
             finally:
                 current_run_conversation_id.reset(conversation_token)
@@ -632,11 +699,13 @@ class AgentRunner:
                 for pin_id, pin_revision in client_pins.items():
                     if run_pins[pin_id].revision != pin_revision:
                         # changed between HTTP validation and resolution: refuse, never read around it
-                        raise DocumentReferenceError("revision_conflict")
+                        raise DocumentReferenceError(
+                            "revision_conflict", file_id=pin_id, expected_revision=pin_revision,
+                            current_revision=run_pins[pin_id].revision)
                 for ref in workspace_file_refs:
                     if ref not in known_file_ids:
                         # A file outside this conversation's workspace is refused, never guessed.
-                        raise DocumentReferenceError("workspace_file_not_found")
+                        raise DocumentReferenceError("workspace_file_not_found", file_id=ref)
             if refs:
                 messages.append(GatewayMessage(
                     role="system",
@@ -646,16 +715,22 @@ class AgentRunner:
                 ))
 
             # WO-R21-ADD-01: one reference contract for workspace files and session attachments.
+            # WO-B01-S02 U2.3: registry attachments are available without resent ids.
+            registry_attachments = _attachment_inventory(
+                caller_scope, (req.conversation_id or "").strip() or None, reference_scope)
+            available_attachment_ids = [ref.document_id for ref in registry_attachments]
             unified_available: List[DocumentReference] = list(workspace_inventory)
             for ref in (item for item in refs if is_session_attachment(item)):
-                unified_available.append(
-                    attachment_reference(
-                        document_id=ref,
-                        name=titles.get(ref, ""),
-                        scope=reference_scope,
-                    )
-                )
+                registered = next((item for item in registry_attachments if item.document_id == ref), None)
+                unified_available.append(registered or attachment_reference(
+                    document_id=ref,
+                    name=titles.get(ref, ""),
+                    scope=reference_scope,
+                ))
+            known_ids = {ref.document_id for ref in unified_available}
+            unified_available.extend(ref for ref in registry_attachments if ref.document_id not in known_ids)
             unified_explicit = [item for item in refs if is_session_attachment(item) or is_workspace_reference_id(item)]
+            # U2.4 (F01): a name in the message is only a ``matched_by`` hint on an available entry.
             resolution = resolve_references(
                 message=req.message,
                 explicit_ids=unified_explicit,
@@ -663,21 +738,14 @@ class AgentRunner:
                 scope=reference_scope,
                 missing_explicit=workspace_missing,
             )
-            # WO-B01-S02 U2.3: registry attachments are available without resent ids. They join the
-            # inventory after resolution, so a file name in the message never makes one requested.
-            registry_attachments = _attachment_inventory(
-                caller_scope, (req.conversation_id or "").strip() or None, reference_scope)
-            known_available = {ref.document_id for ref in resolution.available_refs}
-            extra_available = [ref for ref in registry_attachments if ref.document_id not in known_available]
-            if extra_available:
-                resolution = resolution.model_copy(
-                    update={"available_refs": [*resolution.available_refs, *extra_available]})
-            available_attachment_ids = [ref.document_id for ref in registry_attachments]
             if registry_attachments:
                 messages.append(GatewayMessage(
                     role="system",
                     content=_attachment_inventory_message(registry_attachments, len(registry_attachments)),
                 ))
+            hint_line = _mention_hint_message(resolution)
+            if hint_line:
+                messages.append(GatewayMessage(role="system", content=hint_line))
             synthesis_reserve = (
                 max(256, int(effective_context_budget * float(settings.SYNTHESIS_RESERVE_RATIO)))
                 if resolution.has_requested else 0

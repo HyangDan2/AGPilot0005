@@ -321,7 +321,11 @@ async def create_agent_run(req: AgentRunRequest, request: Request):
             detail={"code": "harness_initialization_failed", "message": str(exc)},
         ) from exc
     except DocumentReferenceError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        # WO-B01-S02 U2.4 (Contract Lock §7.3): canonical WorkspaceError, status = ERROR_STATUS.
+        from app.runtime.runner import canonical_reference_error
+
+        error = canonical_reference_error(exc)
+        raise HTTPException(status_code=error.http_status, detail=error.model_dump(mode="json")) from exc
     except PermissionError as exc:
         raise HTTPException(status_code=401, detail=str(exc)) from exc
     except ProviderContractUnavailableError as exc:

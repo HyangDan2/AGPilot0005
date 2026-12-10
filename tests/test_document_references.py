@@ -1,6 +1,8 @@
 """Document references must reach the model and constrain document tools."""
 from unittest.mock import AsyncMock, patch
 
+import json
+
 import pytest
 
 from app.runtime.runner import DocumentReferenceError, runner
@@ -39,7 +41,8 @@ async def test_unreferenced_document_tool_is_denied():
     call = ToolCall(id="call-1", function=FunctionCall(name="document.get_outline", arguments='{"doc_id":"doc_other"}'))
     result = await dispatcher.execute_tool_call(call, allowed_document_ids=["doc_allowed"])
     assert result.is_error
-    assert result.trace.error_code == "document_not_referenced"
+    assert result.trace.error_code == "file_not_found"  # WO-B01-S02 U2.4 §7.1 (reason: document_not_referenced)
+    assert json.loads(result.content)["context"]["reason"] == "document_not_referenced"
 
 
 @pytest.mark.asyncio
@@ -55,7 +58,9 @@ async def test_first_document_step_requires_outline_tool():
 
 
 @pytest.mark.asyncio
-async def test_first_outline_uses_verified_reference_id():
+async def test_first_outline_keeps_the_model_arguments():
+    """WO-B01-S02 U2.4 (F01 §9.3): the step-0 doc_id overwrite is removed. The model's arguments
+    are executed as given; an id outside the run is refused by the dispatcher (file_not_found)."""
     call = ToolCall(id="call-1", function=FunctionCall(name="document.get_outline", arguments='{"doc_id":"made_up"}'))
     state = AgentState(run_id="r1", service_id="hd2ai-beta", context_refs=["doc_abc123"],
                        messages=[GatewayMessage(role="assistant", content=None, tool_calls=[call])],
@@ -64,7 +69,7 @@ async def test_first_outline_uses_verified_reference_id():
         execute.return_value = []
         await tool_node(state)
     sent = execute.await_args.kwargs["calls"][0]
-    assert sent.function.arguments == '{"doc_id": "doc_abc123"}'
+    assert sent.function.arguments == '{"doc_id":"made_up"}'
 
 
 @pytest.mark.asyncio

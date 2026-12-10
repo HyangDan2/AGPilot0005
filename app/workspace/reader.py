@@ -105,6 +105,48 @@ def family(name: str, mime_type: Optional[str]) -> str:
     return "text"
 
 
+# ----------------------------------------------------------------------------- locators
+def _line_of(text: str, offset: int) -> int:
+    return text.count("\n", 0, max(0, offset)) + 1
+
+
+def _csv_record_of(text: str, offset: int) -> int:
+    """1-based logical CSV record holding ``offset``: newlines inside quotes do not end a record."""
+    record, quoted = 1, False
+    for char in text[:max(0, offset)]:
+        if char == '"':
+            quoted = not quoted
+        elif char == "\n" and not quoted:
+            record += 1
+    return record
+
+
+def _locator(effective: str, identity, content, result: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """§8.2 / FIX-04: built only from what the read returned; a missing locator part is a GAP."""
+    rng = result.get("range") or {}
+    if effective == "raw_text" and rng.get("unit") == "chars":
+        text = content.text or ""
+        start, end = int(rng.get("start") or 0), int(rng.get("end") or 0)
+        last = max(start, end - 1)
+        locator: Dict[str, Any] = {"unit": "lines", "line_start": _line_of(text, start), "line_end": _line_of(text, last)}
+        suffix = PurePosixPath(identity.name).suffix.lower()
+        if suffix in (".csv", ".tsv"):
+            locator.update({"unit": "rows", "row_start": _csv_record_of(text, start), "row_end": _csv_record_of(text, last),
+                            "gaps": ["column_range"]})
+        elif suffix == ".json":
+            locator["gaps"] = ["json_path"]
+        return locator
+    if effective == "indexed_chunks":
+        pages = sorted({c.get("pdf_page_number") for c in result.get("chunks") or [] if c.get("pdf_page_number")})
+        locator = {"unit": "chunks", "chunk_start": rng.get("start"), "chunk_end": rng.get("end")}
+        if pages:
+            locator["pages"] = [pages[0], pages[-1]]
+        return locator
+    if rng.get("unit") == "pages" and rng.get("start") is not None:
+        return {"unit": "pages", "page_start": rng.get("start"), "page_end": rng.get("end")}
+    return None
+
+
 # ----------------------------------------------------------------------------- reader
 class DocumentReader:
     """Stateless; one instance per adapter. ``parse_inline`` is injected (AGTools read-inline)."""
@@ -159,6 +201,12 @@ class DocumentReader:
             "has_more": cursor is not None,
             "truncated": cursor is not None,
             **result,
+            # WO-B01-S02 U2.4 (§8.1): common evidence fields; the locator is only what this read produced.
+            "document_id": identity.file_id,
+            "revision": int(content.revision),
+            "reader_status": "partial" if cursor is not None else "ok",
+            "error_code": None,
+            "locator": _locator(effective, identity, content, result),
         }
 
     # -- routing -------------------------------------------------------------------------

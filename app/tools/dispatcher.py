@@ -209,9 +209,13 @@ class ToolDispatcher:
         # dispatching to OmniToolRuntime, and permanently disable legacy direct handler fallback.
         if func_name.startswith("document.") and allowed_document_ids is not None and args.get("doc_id") not in allowed_document_ids:
             trace.status = "failed"
-            trace.error_code = "document_not_referenced"
+            # WO-B01-S02 U2.4 (§7.1, §9.3): canonical ``file_not_found`` (existence not disclosed);
+            # the legacy code stays as the reason so existing consumers keep their meaning.
+            trace.error_code = "file_not_found"
             trace.error_message = "Document is not in this run's authorized references."
-            return DispatchResult(call_id, func_name, json.dumps({"error": True, "code": trace.error_code}), trace, is_error=True)
+            payload = {"error": True, "code": "file_not_found", "message": "document is not available to this run",
+                       "retryable": False, "context": {"reason": "document_not_referenced"}}
+            return DispatchResult(call_id, func_name, json.dumps(payload, ensure_ascii=False), trace, is_error=True)
 
         if shared is None:
             trace.status = "failed"
@@ -281,9 +285,14 @@ class ToolDispatcher:
             payload = {"error": True, "code": trace.error_code, "message": str(exc)}
             if hasattr(exc, "retryable"):
                 payload["retryable"] = bool(getattr(exc, "retryable"))
+            # WO-B01-S02 U2.4 (§7.2): the canonical context (reason, document_id, ...) reaches the model.
+            context = {key: value for key, value in dict(getattr(exc, "context", None) or {}).items()
+                       if key != "raw_result"}
+            if context:
+                payload["context"] = context
             return DispatchResult(
                 call_id, func_name,
-                json.dumps(payload, ensure_ascii=False),
+                json.dumps(payload, ensure_ascii=False, default=str),
                 trace, is_error=True,
             )
         except Exception as exc:  # noqa: BLE001 - classified, never escapes the dispatcher

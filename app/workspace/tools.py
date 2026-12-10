@@ -597,6 +597,22 @@ def _unified_diff(path: str, before: str, after: str, *, context: int = 3) -> st
     return "\n".join(diff[:400])
 
 
+_RETRYABLE_READ_CODES = {WorkspaceErrorCode.INDEX_NOT_READY, WorkspaceErrorCode.VISION_UNAVAILABLE}
+_RETRYABLE_READ_REASONS = {"parser_unavailable", "parser_timeout", "upstream_busy", "vision_service_unavailable"}
+
+
+def _read_failure(failure: "WorkspaceFailure", file_id: str, revision) -> "WorkspaceFailure":
+    """WO-B01-S02 U2.4 (§8.1): a failed read carries the common evidence fields and no locator."""
+    error = failure.error
+    context = {key: value for key, value in error.context.items() if key != "locator"}
+    context.update({"document_id": file_id, "revision": int(revision) if revision else None,
+                    "reader_status": "failed", "error_code": error.code.value})
+    out = WorkspaceFailure(error.code, error.message, **context)
+    out.error.retryable = bool(error.retryable or error.code in _RETRYABLE_READ_CODES
+                               or context.get("reason") in _RETRYABLE_READ_REASONS)
+    return out
+
+
 class WorkspaceToolAdapter:
     def __init__(
         self,
@@ -783,12 +799,15 @@ class WorkspaceToolAdapter:
         max_tokens = int(arguments.get("max_tokens") or min(2000, context.context_budget or 2000))
         if context.context_budget:
             max_tokens = min(max_tokens, int(context.context_budget))
-        content = self.manager.read_file(
-            workspace_id,
-            identity.file_id,
-            context.scope,
-            revision=int(arguments["revision"]) if arguments.get("revision") else None,
-        )
+        try:
+            content = self.manager.read_file(
+                workspace_id,
+                identity.file_id,
+                context.scope,
+                revision=int(arguments["revision"]) if arguments.get("revision") else None,
+            )
+        except WorkspaceFailure as failure:
+            raise _read_failure(failure, identity.file_id, getattr(identity, "revision", None)) from None
         if arguments.get("include_indexed_text") and not arguments.get("mode"):
             arguments = {**arguments, "mode": "indexed_chunks"}  # backward compatible flag
         try:
@@ -801,7 +820,8 @@ class WorkspaceToolAdapter:
                 sanitize=sanitize_document_text,
             )
         except ReaderError as exc:
-            raise WorkspaceFailure(exc.code, exc.message, file_id=identity.file_id, **exc.context) from None
+            raise _read_failure(WorkspaceFailure(exc.code, exc.message, file_id=identity.file_id, **exc.context),
+                                identity.file_id, content.revision) from None
         return {
             "file_id": identity.file_id,
             "path": relative_path_of(identity),

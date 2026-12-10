@@ -13,7 +13,7 @@ from app.adapters.document import document_owner_id, tool_token_budget
 from app.core.auth import current_run_workspace_binding
 from app.core.session_attachments import is_session_attachment
 from app.config import settings
-from app.knowledge.references import EvidenceTracker, SynthesisBudget, enrichment_query, plan_enrichment, is_workspace_reference_id
+from app.knowledge.references import EvidenceTracker, SynthesisBudget, is_workspace_reference_id
 
 
 def _budget_focus(state: AgentState) -> Optional[BudgetFocus]:
@@ -107,42 +107,26 @@ def _request_text(state: AgentState) -> str:
     return ""
 
 
-def _enrichment_tool_calls(state: AgentState) -> tuple[list[ToolCall], list[str]]:
-    """Bounded reads for the requested references that still have no evidence."""
+def _unread_reference_note(state: AgentState) -> tuple[Optional[GatewayMessage], list[str]]:
+    """WO-B01-S02 U2.4 (F01, P-4): a model-facing note naming explicit references still unread.
+
+    The system builds no tool call. The model decides whether and how to read; a reference left
+    unread is reported through the existing coverage (``missing_references``, run ``partial``).
+    """
 
     if state.evidence is None or not state.evidence.incomplete:
-        return [], []
-    remaining_attempts = max(0, int(settings.EVIDENCE_ENRICHMENT_LIMIT) - int(state.enrichment_attempts or 0))
-    if remaining_attempts <= 0:
-        return [], []
-    attempted = set(state.enrichment_attempted_keys or [])
+        return None, []
     tracker = EvidenceTracker.from_coverage(state.evidence)
-    candidates = [ref for ref in tracker.missing_references() if ref.document_key not in attempted]
-    if not candidates:
-        return [], []
-    plan = plan_enrichment(candidates[:remaining_attempts], query=enrichment_query(_request_text(state)))
-    calls: list[ToolCall] = []
-    keys: list[str] = []
-    for index, item in enumerate(plan):
-        tool_name = item.tool_name
-        shared_rt = getattr(state, "shared_runtime", None)
-        if shared_rt is not None and not shared_rt.handles(tool_name):
-            # HF02 FIX-03: a plan names a builtin tool by its capability; call it by the qualified
-            # name the shared runtime exposes for that capability (no alias, registry lookup only).
-            registry = getattr(shared_rt, "registry", None)
-            by_capability = getattr(registry, "by_capability", None)
-            for spec in (by_capability(tool_name) if callable(by_capability) else ()):
-                if spec.source == "builtin" and shared_rt.handles(spec.qualified_name):
-                    tool_name = spec.qualified_name
-                    break
-        calls.append(
-            ToolCall(
-                id=f"enrich-{state.step_count}-{index}",
-                function={"name": tool_name, "arguments": json.dumps(item.arguments, ensure_ascii=False)},
-            )
-        )
-        keys.append(item.reference_key)
-    return calls, keys
+    missing = tracker.missing_references()
+    if not missing:
+        return None, []
+    lines = ["사용자가 지정한 자료 중 아직 읽지 않은 자료가 있습니다. 답변 전에 읽을지, 어떤 도구로 읽을지 판단하세요."]
+    for ref in missing:
+        where = "워크스페이스 파일" if ref.source_type.value == "workspace_file" else "세션 첨부"
+        lines.append(f"- [{where}] {ref.name or ref.document_id} (id={ref.document_id})")
+    lines.append("읽지 않고 답한다면 어떤 자료를 왜 읽지 않았는지 답변에 밝히세요.")
+    return GatewayMessage(role="system", content="\n".join(lines)), [ref.document_key for ref in missing]
+
 
 async def model_node(
     state: AgentState,
@@ -442,11 +426,29 @@ async def model_node(
             model_label = None
 
     enrichment_keys: list[str] = []
-    if allow_tools and not tool_calls and state.references is not None and state.references.has_requested:
-        enrichment_calls, enrichment_keys = _enrichment_tool_calls(state)
-        if enrichment_calls:
-            tool_calls = enrichment_calls
-            content = None
+    note_attempts = int(state.enrichment_attempts or 0)
+    note_limit = int(settings.EVIDENCE_ENRICHMENT_LIMIT)
+    while (
+        pending_enrichment and allow_tools and not tool_calls and not strict
+        and state.references is not None and state.references.has_requested
+        and note_attempts < note_limit
+    ):
+        # F01 (P-4): no system-built read — tell the model what is unread and let it decide.
+        note, keys = _unread_reference_note(state)
+        if note is None:
+            break
+        note_attempts += 1
+        enrichment_keys.extend(keys)
+        pruned_msgs = [*pruned_msgs, GatewayMessage(role="assistant", content=content or ""), note]
+        content, tool_calls, finish_reason = await _invoke_client(
+            pruned_msgs,
+            tools_arg=call_tools,
+            choice_arg=call_choice,
+            delta_cb=(_guarded_on_delta if on_delta is not None else None) if note_attempts >= note_limit else None,
+        )
+    if pending_enrichment and not tool_calls and content and on_delta is not None and note_attempts < note_limit:
+        # The model answered without reading and no note was left to send: stream the answer now.
+        await _guarded_on_delta(content)
     
     new_messages = list(state.messages)
     assistant_msg = GatewayMessage(
@@ -463,7 +465,7 @@ async def model_node(
         "usage": accumulated_usage,
     }
     if enrichment_keys:
-        updates["enrichment_attempts"] = int(state.enrichment_attempts or 0) + 1
+        updates["enrichment_attempts"] = note_attempts
         updates["enrichment_attempted_keys"] = list(dict.fromkeys(list(state.enrichment_attempted_keys or []) + enrichment_keys))
     
     if tool_calls:
@@ -504,14 +506,8 @@ async def tool_node(
     citations = list(state.citations)
     attachment_ids = attachment_refs(state)
     document_ids = document_tool_refs(state)
-    # U2.3: the legacy step-0 overwrite (removed in U2.4, F01) never extends to the registry inventory.
-    explicit_ids = explicit_document_refs(state)
-    if validated_calls is None and explicit_ids and state.tool_call_count == 0:
-        for index, call in enumerate(calls):
-            if call.function.name == "document.get_outline":
-                call.function.arguments = json.dumps({"doc_id": explicit_ids[min(index, len(explicit_ids) - 1)]})
-        if new_messages and new_messages[-1].role == "assistant":
-            new_messages[-1].tool_calls = calls
+    # WO-B01-S02 U2.4 (F01 §9.3): the step-0 ``document.get_outline`` doc_id overwrite is removed.
+    # The model's arguments are executed as given; an id outside the run is refused and it replans.
     new_tool_count = state.tool_call_count + len(calls)
     tracker = EvidenceTracker.from_coverage(state.evidence) if state.evidence is not None else None
     

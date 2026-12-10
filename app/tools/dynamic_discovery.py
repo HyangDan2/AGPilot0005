@@ -25,6 +25,82 @@ __all__ = [
 ]
 
 
+def _with_evidence_fields(body: Any, document_id: str) -> Any:
+    """WO-B01-S02 U2.4 (§8.1): common read fields on a ``document.*`` result.
+
+    The id is the one the run uses (``att-...`` for an attachment, immutable: revision 1). A locator
+    is set only from a page the service itself returned; otherwise it is absent, never guessed.
+    """
+    if not isinstance(body, dict):
+        return body
+    from app.core.session_attachments import is_session_attachment
+
+    pages = sorted({
+        int(page) for page in (
+            body.get("page"), (body.get("source") or {}).get("page") if isinstance(body.get("source"), dict) else None,
+            *[(item.get("source") or {}).get("page") for item in body.get("chunks") or [] if isinstance(item, dict)
+              and isinstance(item.get("source"), dict)],
+        ) if isinstance(page, int)
+    })
+    truncated = bool(body.get("truncated") or body.get("has_more") or body.get("next_cursor"))
+    fields = {
+        "document_id": document_id,
+        "revision": 1 if is_session_attachment(document_id) else body.get("revision"),
+        "reader_status": "partial" if truncated else "ok",
+        "truncated": truncated,
+        "error_code": None,
+    }
+    if pages:
+        fields["locator"] = {"unit": "pages", "page_start": pages[0], "page_end": pages[-1]}
+    return {**body, **{key: value for key, value in fields.items() if key not in body or key == "document_id"}}
+
+
+async def _document_tool_error(document_id: str, exc: Exception):
+    """WO-B01-S02 U2.4 (§7.2, §16.7): a failed ``document.*`` call as a canonical tool error.
+
+    AGTools answers 404 both for a missing document and for one not parsed yet, so the code is
+    decided by the document's actual status (the document adapter's rule), never by default.
+    """
+    from app.adapters.document import AGToolsHttpAdapter
+    from app.workflow.omni_tools import OmniToolError
+
+    context = {"document_id": document_id}
+    if isinstance(exc, httpx.TimeoutException):
+        return OmniToolError("parser_failed", "document service timed out",
+                             context={**context, "reason": "parser_timeout"}, retryable=True)
+    response = getattr(exc, "response", None)
+    if response is None:
+        return OmniToolError("parser_failed", "document service unreachable",
+                             context={**context, "reason": "parser_unavailable"}, retryable=True)
+    status = response.status_code
+    if status == 429:
+        retry_after = response.headers.get("retry-after", "")
+        extra = {"retry_after": int(retry_after)} if retry_after.isdigit() else {}
+        return OmniToolError("parser_failed", "document service is busy",
+                             context={**context, "reason": "upstream_busy", **extra}, retryable=True)
+    if status >= 500:
+        return OmniToolError("parser_failed", "document service failed",
+                             context={**context, "reason": "parser_unavailable", "upstream_status": status}, retryable=True)
+    if status in (404, 409):
+        try:
+            found = await AGToolsHttpAdapter().document_status(document_id)
+        except Exception:  # noqa: BLE001 - e.g. revoked meanwhile: report not found, never guess content
+            found = {"code": "file_not_found"}
+        found = dict(found)
+        code = found.pop("code")
+        retryable = bool(found.pop("retryable", False))
+        if code == "text_not_available" and status == 404:
+            code = "file_not_found"  # the document is parsed but the requested part is absent
+            found["reason"] = "part_not_found"
+        return OmniToolError(code, "document is not readable", context={**context, **found}, retryable=retryable)
+    if status == 413:
+        return OmniToolError("file_too_large", "document exceeds the service limit", context=context)
+    if status == 415:
+        return OmniToolError("unsupported_media_type", "document format is not supported", context=context)
+    return OmniToolError("invalid_request", "document service refused the request",
+                         context={**context, "reason": "upstream_rejected", "upstream_status": status})
+
+
 class DynamicCapabilityDiscovery:
     """Authenticated manifest fetcher and UnifiedToolRegistry synchronizer (A-03)."""
 
@@ -256,6 +332,7 @@ class DynamicCapabilityDiscovery:
                     raise ToolSpecError(f"missing_endpoint:{name}")
                 remaining = dict(args or {})
                 attachment_headers: Optional[Dict[str, str]] = None
+                document_id: Optional[str] = None
                 # WO-B01-S02 U2.3: honour the manifest's declared path parameters (``doc_id`` -> ``{id}``).
                 # A session attachment id takes the document adapter's guard, upstream id and tenant.
                 # AGTools' /tools/manifest does not project its catalogue's ``path_params``; its document
@@ -270,10 +347,20 @@ class DynamicCapabilityDiscovery:
                     value = str(remaining.pop(arg_name))
                     from app.core.session_attachments import is_session_attachment
 
+                    if arg_name == "doc_id":
+                        document_id = value
+                    from app.workflow.omni_tools import OmniToolError
                     if is_session_attachment(value):
                         from app.adapters.document import attachment_tool_target
+                        from app.core.attachment_registry import AttachmentUnavailable, attachment_error
 
-                        value, attachment_headers = attachment_tool_target(value)
+                        try:
+                            value, attachment_headers = attachment_tool_target(value)
+                        except AttachmentUnavailable as exc:
+                            code, retryable = attachment_error(exc.reason)
+                            raise OmniToolError(code, "attachment is not readable in this conversation",
+                                                context={"reason": exc.reason, "document_id": document_id},
+                                                retryable=retryable) from exc
                     ep_path = ep_path.replace(token, quote(value, safe=""))
                 for key in list(remaining.keys()):
                     placeholder = "{" + key + "}"
@@ -288,10 +375,16 @@ class DynamicCapabilityDiscovery:
                         req_kwargs["params"] = remaining
                 else:
                     req_kwargs["json"] = remaining
-                async with httpx.AsyncClient(timeout=float(endpoint.get("timeout_seconds") or resolved_timeout)) as c:
-                    r = await c.request(method, ep_url, **req_kwargs)
-                    r.raise_for_status()
-                    return r.json()
+                try:
+                    async with httpx.AsyncClient(timeout=float(endpoint.get("timeout_seconds") or resolved_timeout)) as c:
+                        r = await c.request(method, ep_url, **req_kwargs)
+                        r.raise_for_status()
+                        body = r.json()
+                        return _with_evidence_fields(body, document_id) if document_id else body
+                except httpx.HTTPError as exc:
+                    if document_id is None:
+                        raise
+                    raise await _document_tool_error(document_id, exc) from exc
             invoker = _default_http_invoker
 
         return self.registry.sync_agtools_manifest(

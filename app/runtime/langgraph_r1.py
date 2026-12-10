@@ -20,7 +20,7 @@ from app.core.clock import Clock, system_clock
 from app.gateway.client import GatewayStreamError
 from app.runtime.context import context_manager
 from app.runtime.fence import HardDeadline, TerminalStateFence
-from app.runtime.graph import _enrichment_tool_calls, model_node, tool_node
+from app.runtime.graph import model_node, tool_node
 from app.runtime.policy.ag_policy import (AGPolicy, DefaultAGPolicy, EvidenceStrategy, PolicyProposal, StateView,
                                           action_policy_enabled, adaptive_evidence_policy_enabled)
 from app.runtime.policy.constraints import ActionType, ConstraintSpec
@@ -110,10 +110,9 @@ def _planned_reads(state: AgentState, constraints: ConstraintSpec):
     if proposal and constraints.check_tool_permission(proposal[0])[0]:
         name, arguments = proposal
         return [ToolCall(id=f'recover-{state.step_count}',function={'name':name,'arguments':json.dumps(arguments,ensure_ascii=False)})], []
-    calls, keys = _enrichment_tool_calls(state)
-    approved = [(call,key) for call,key in zip(calls,keys) if constraints.check_tool_permission(call.function.name)[0]]
-    approved = approved[:max(0,constraints.max_tool_calls-state.tool_call_count)]
-    return [call for call,_ in approved],[key for _,key in approved]
+    # WO-B01-S02 U2.4 (F01, P-4): no read of a reference is built by the system; unread explicit
+    # references get a model-facing note in the model node, and coverage reports them.
+    return [], []
 
 
 def _build_state_view(gstate: R1GraphState, ctx: _RunContext) -> StateView:

@@ -89,21 +89,37 @@ def result_class(code: Optional[str], content: str = "") -> str:
     return "success"
 
 
+def _capability(name: str) -> str:
+    """HF02-B2 (WO-B01-S02 U2.4): compare by canonical capability, not by the bare name."""
+    from app.gateway.wire import to_wire_name
+
+    try:
+        return to_wire_name(str(name or ""))
+    except Exception:  # noqa: BLE001 - an unknown name matches nothing
+        return ""
+
+
+def _read_file_name(like: str) -> str:
+    """``workspace_read_file`` in the naming style of ``like`` (canonical ``workspace.read_file``)."""
+    return "workspace.read_file" if "." in (like or "") else "workspace_read_file"
+
+
 def recovery_read(trace):
     """Derive a read-only recovery proposal from a previously validated call's scope."""
     if trace is None or trace.status != 'failed':
         return None
     code, name, args = trace.error_code, trace.tool_name, dict(trace.arguments or {})
-    if code == 'index_not_ready' and name in {'workspace_read_file','workspace_retrieve'}:
+    capability = _capability(name)
+    if code == 'index_not_ready' and capability in {'workspace_read_file','workspace_retrieve'}:
         lookup = {k:args[k] for k in ('workspace_id','file_id','path') if args.get(k)}
-        return ('workspace_read_file',{**lookup,'mode':'auto'}) if lookup.get('workspace_id') and len(lookup)>1 else None
-    if code in {'stale_reference','cursor_invalid'} and name == 'workspace_read_file' and args.get('cursor'):
+        return (_read_file_name(name),{**lookup,'mode':'auto'}) if lookup.get('workspace_id') and len(lookup)>1 else None
+    if code in {'stale_reference','cursor_invalid'} and capability == 'workspace_read_file' and args.get('cursor'):
         args.pop('cursor')
         return (name,args)
-    if code in _AMBIGUOUS and _workspace_write(name):
+    if code in _AMBIGUOUS and _workspace_write(capability):
         locator = {k:args[k] for k in ('workspace_id','file_id','path') if args.get(k)}
-        return ('workspace_read_file',{**locator,'mode':'auto'}) if locator.get('workspace_id') and len(locator)>1 else None
-    if code in _IDENTICAL_READ_RETRY and not _workspace_write(name) and os.environ.get('AGCORE_RESULT_AWARE_RECOVERY_ENABLED','').lower() in {'1','true','yes'}:
+        return (_read_file_name(name),{**locator,'mode':'auto'}) if locator.get('workspace_id') and len(locator)>1 else None
+    if code in _IDENTICAL_READ_RETRY and not _workspace_write(capability) and os.environ.get('AGCORE_RESULT_AWARE_RECOVERY_ENABLED','').lower() in {'1','true','yes'}:
         return name,args
     return None
 

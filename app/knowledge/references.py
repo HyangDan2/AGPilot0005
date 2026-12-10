@@ -449,23 +449,18 @@ def resolve_references(
             )
         )
 
+    hinted: Dict[str, DocumentReference] = {}
     if infer_natural_language and message:
+        # WO-B01-S02 U2.4 (F01 §9.1): a name in the message is a hint on the available entry
+        # (``matched_by``), never a request: no forced read, no synthesis reserve, no enrichment.
         explicit_keys = {ref.document_key for ref in requested}
         for ref in available:
             if ref.document_key in explicit_keys:
                 continue
             matched = match_mentions(message, ref)
-            if not matched:
-                continue
-            _add(
-                ref.model_copy(
-                    update={
-                        "origin": ReferenceOrigin.NATURAL_LANGUAGE,
-                        "matched_by": matched,
-                        "analysis_target": target,
-                    }
-                )
-            )
+            if matched:
+                hinted[ref.document_key] = ref.model_copy(
+                    update={"origin": ReferenceOrigin.NATURAL_LANGUAGE, "matched_by": matched})
 
     for ref in list(requested):
         if ref.availability is ReferenceAvailability.AVAILABLE and ref.document_key not in by_key:
@@ -474,7 +469,7 @@ def resolve_references(
 
     route = "document" if requested else "chat"
     return ReferenceResolution(
-        available_refs=list(available),
+        available_refs=[hinted.get(ref.document_key, ref) for ref in available],
         requested_refs=requested,
         unresolved=unresolved,
         route=route,

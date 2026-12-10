@@ -24,6 +24,10 @@ class DocumentSection(BaseModel):
 
 class DocumentAdapter:
     """Interface for querying document intelligence services."""
+    async def document_status(self, doc_id: str) -> Dict[str, Any]:
+        """Canonical error fields for a document that could not be opened."""
+        return {"code": "file_not_found"}
+
     async def get_outline(self, doc_id: str) -> Dict[str, Any]:
         raise NotImplementedError
 
@@ -329,6 +333,36 @@ class AGToolsHttpAdapter(DocumentAdapter):
         headers = self._headers(attachment=True)
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             return await client.get(url, headers=headers)
+
+    async def document_status(self, doc_id: str) -> Dict[str, Any]:
+        """Canonical error fields for a document that could not be opened (Contract Lock §7.3, §16.7)."""
+        try:
+            url, headers = self._document_target(doc_id, "status")
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                resp = await client.get(url, headers=headers)
+        except httpx.TimeoutException:
+            return {"code": "parser_failed", "reason": "parser_timeout", "retryable": True}
+        except httpx.HTTPError:
+            return {"code": "parser_failed", "reason": "parser_unavailable", "retryable": True}
+        except (RuntimeError, ValueError):
+            return {"code": "parser_failed", "reason": "parser_not_configured"}
+        if resp.status_code == 404:
+            return {"code": "file_not_found"}
+        if resp.status_code == 429:
+            return {"code": "parser_failed", "reason": "upstream_busy", "retryable": True}
+        if resp.status_code >= 500:
+            return {"code": "parser_failed", "reason": "parser_unavailable", "retryable": True,
+                    "upstream_status": resp.status_code}
+        if resp.status_code != 200:
+            return {"code": "parser_failed", "reason": "upstream_rejected", "upstream_status": resp.status_code}
+        status = str((resp.json() or {}).get("status") or "")
+        if status in ("queued", "processing"):
+            return {"code": "index_not_ready", "retryable": True, "parse_status": status}
+        if status == "failed":
+            return {"code": "parser_failed", "parse_status": status}
+        if status in ("deleting", "deleted"):
+            return {"code": "file_not_found"}
+        return {"code": "text_not_available", "parse_status": status}
 
     async def get_outline(self, doc_id: str) -> Dict[str, Any]:
         url, headers = self._document_target(doc_id, "outline")

@@ -110,29 +110,26 @@ def test_capability_rules_still_bind_renamed_tools(registry):
     assert _rule_names(echo.qualified_name, echo) == ("system.echo",)
 
 
-def test_enrichment_resolves_capability_to_qualified_name(registry, monkeypatch):
+def test_unread_references_get_a_note_never_a_system_tool_call(monkeypatch):
+    """WO-B01-S02 U2.4 (F01, P-4) replaced HF02's enrichment calls: the system builds no tool call;
+    the model gets a note naming the unread explicit references and decides how to read them."""
     from app.runtime import graph
+    from app.knowledge.references import ReferenceSourceType
 
-    exposed = {spec.qualified_name for spec in registry.list_specs()}
-    shared = SimpleNamespace(registry=registry, handles=lambda name: name in exposed)
-    plan = [SimpleNamespace(tool_name="workspace_retrieve", arguments={"query": "q"}, reference_key="k1")]
-    monkeypatch.setattr(graph, "plan_enrichment", lambda *a, **k: plan)
-    monkeypatch.setattr(graph, "enrichment_query", lambda text: text)
-    monkeypatch.setattr(graph, "_request_text", lambda state: "q")
+    assert not hasattr(graph, "_enrichment_tool_calls")
+
+    ref = SimpleNamespace(document_key="d1", document_id="wf_1", name="plan.md",
+                          source_type=ReferenceSourceType.WORKSPACE_FILE)
 
     class _Tracker:
         @staticmethod
         def from_coverage(coverage):
-            return SimpleNamespace(missing_references=lambda: [SimpleNamespace(document_key="d1")])
+            return SimpleNamespace(missing_references=lambda: [ref])
 
     monkeypatch.setattr(graph, "EvidenceTracker", _Tracker)
-    monkeypatch.setattr(graph.settings, "EVIDENCE_ENRICHMENT_LIMIT", 2, raising=False)
-    state = SimpleNamespace(
-        evidence=SimpleNamespace(incomplete=True), enrichment_attempts=0, enrichment_attempted_keys=[],
-        shared_runtime=shared, step_count=1,
-    )
-    calls, keys = graph._enrichment_tool_calls(state)
-    assert [c.function.name for c in calls] == ["workspace.retrieve"] and keys == ["k1"]
+    note, keys = graph._unread_reference_note(SimpleNamespace(evidence=SimpleNamespace(incomplete=True)))
+    assert keys == ["d1"] and note.role == "system" and "plan.md" in note.content and "wf_1" in note.content
+    assert getattr(note, "tool_calls", None) in (None, [])
 
 
 def test_written_files_reads_canonical_names(monkeypatch):

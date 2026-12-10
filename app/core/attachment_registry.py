@@ -54,6 +54,21 @@ _PUBLIC_FIELDS = (
 )
 
 
+# WO-B01-S02 U2.4 (§7): one mapping from a registry refusal to the canonical error code.
+ATTACHMENT_REASON_CODES = {
+    "attachment_detached": ("stale_reference", False),
+    "attachment_deleted": ("stale_reference", False),
+    "attachment_upload_uploading": ("index_not_ready", True),
+    "attachment_upload_rejected": ("file_not_found", False),
+    "attachment_upload_interrupted": ("file_not_found", False),
+}
+
+
+def attachment_error(reason: str) -> tuple[str, bool]:
+    """``(code, retryable)`` for an ``AttachmentUnavailable.reason``."""
+    return ATTACHMENT_REASON_CODES.get(reason, ("file_not_found", False))
+
+
 class AttachmentUnavailable(ValueError):
     """The attachment exists in this conversation but may not be read (detached, deleted, not parsed)."""
 

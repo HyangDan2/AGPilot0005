@@ -212,7 +212,6 @@ async def test_manifest_document_tool_fills_id_and_takes_the_attachment_guard(ag
     attachment tenant and refuse a detached attachment before any HTTP call."""
     import httpx as real_httpx
 
-    from app.core.attachment_registry import AttachmentUnavailable
     from app.core.auth import ExecutionScope, current_execution_scope, current_run_conversation_id
     from app.core.session_attachments import attachment_tenant
     from app.tools import dynamic_discovery
@@ -261,9 +260,14 @@ async def test_manifest_document_tool_fills_id_and_takes_the_attachment_guard(ag
             await client.patch(f"/api/v1/conversations/{CONV}/attachments/{att}", headers=_headers(),
                                json={"lifecycle": "detached"})
             calls = len(seen)
-            with pytest.raises(AttachmentUnavailable):
+            from app.workflow.omni_tools import OmniToolError
+
+            with pytest.raises(OmniToolError) as refused:
                 await tool(doc_id=att)
             assert len(seen) == calls          # refused before any request reached AGTools
+            # U2.4 (§7.2): canonical code and reason, not a generic execution failure
+            assert refused.value.code == "stale_reference" and refused.value.retryable is False
+            assert refused.value.context == {"reason": "attachment_detached", "document_id": att}
         finally:
             current_run_conversation_id.reset(c)
             current_execution_scope.reset(s)
