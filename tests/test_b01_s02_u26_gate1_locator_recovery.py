@@ -168,36 +168,103 @@ def test_agtools_4xx_with_a_canonical_code_reaches_the_model_as_that_code():
 
 
 class _Spec:
-    def __init__(self, read):
-        self.is_read_only = read
+    def __init__(self, name):
+        reads = {"office.xlsx.analyze", "workspace.read_file", "workspace.get_file_info", "workspace.list_files"}
+        self.is_read_only = name in reads
+        self.side_effect = "read" if self.is_read_only else "write"
+        if name.startswith("workspace."):
+            self.source, self.capability, self.evidence = "builtin", "workspace_" + name.split(".", 1)[1], None
+        else:   # the AGTools-declared evidence contract of office.xlsx.analyze (r3_capabilities)
+            self.source, self.capability = "agtools", name
+            self.evidence = {"kind": "workspace_file", "id_field": "file_ref", "argument_fields": ["file_ref"],
+                             "text_fields": ["sheet", "columns", "stats", "summary", "sheets", "tables", "result"]}
 
 
 class _Registry:
-    def __init__(self, reads):
-        self.reads = reads
-
     def get(self, name):
-        return _Spec(name in self.reads)
+        return _Spec(name)
 
 
-def _t(name, code=None, **args):
-    return ToolExecutionTrace(step=1, tool_name=name, tool_call_id="c", arguments=args,
+def _t(name, code=None, call="c0", **args):
+    return ToolExecutionTrace(step=1, tool_name=name, tool_call_id=call, arguments=args,
                               status="failed" if code else "completed", error_code=code)
 
 
-def test_delivery_gate_read_recovery_is_narrow():
-    from types import SimpleNamespace
+CELLS = json.dumps({"file_id": "wf_1", "text": "sheet 2026 A1:D20\n[[\"product\",\"q1_price\"],[\"P-0001\",\"101\"]]",
+                    "locator": {"unit": "sheet_rows", "sheet": "2026", "row_start": 1, "row_end": 20}})
+STATS = json.dumps({"ok": True, "data": {"sheet": "2026", "columns": ["product", "q1_price"],
+                                         "stats": {"q1_price": {"count": 19, "avg": 110.0}}}})
+INFO = json.dumps({"file": {"file_id": "wf_1", "name": "recovery_prices.xlsx", "revision": 1, "size_bytes": 5308}})
+EMPTY = json.dumps({"file_id": "wf_1", "text": ""})
 
+
+def _rt():
+    from types import SimpleNamespace
+    return SimpleNamespace(registry=_Registry())
+
+
+FAILED = _t("office.xlsx.analyze", "invalid_request", call="c1", file_ref="wf_1", sheet="2025")
+
+
+def test_dc02_real_content_read_of_the_same_file_recovers():
     from app.runtime.delivery_gate import _read_recovered
 
-    rt = SimpleNamespace(registry=_Registry({"office.xlsx.analyze", "workspace.read_file"}))
-    failed = _t("office.xlsx.analyze", "invalid_request", file_ref="wf_1", sheet="2025")
-    assert _read_recovered(failed, [_t("workspace.read_file", workspace_id="w", file_id="wf_1")], rt)
-    assert _read_recovered(failed, [_t("office.xlsx.analyze", file_ref="wf_1")], rt)
-    assert not _read_recovered(failed, [_t("workspace.read_file", workspace_id="w", file_id="wf_2")], rt)   # other file
-    assert not _read_recovered(failed, [_t("workspace.read_file", "invalid_request", file_id="wf_1")], rt)  # not completed
-    denied = _t("office.xlsx.analyze", "forbidden", file_ref="wf_1")
-    assert not _read_recovered(denied, [_t("workspace.read_file", file_id="wf_1")], rt)                    # not correctable
-    write = _t("workspace.patch_file", "invalid_request", file_id="wf_1")
-    assert not _read_recovered(write, [_t("workspace.read_file", file_id="wf_1")], rt)                     # a write
-    assert not _read_recovered(failed, [_t("workspace.patch_file", file_id="wf_1")], rt)                   # not a read
+    read = _t("workspace.read_file", call="c2", workspace_id="w", file_id="wf_1")
+    assert _read_recovered(FAILED, [read], _rt(), {"c2": CELLS})
+    again = _t("office.xlsx.analyze", call="c2", file_ref="wf_1")          # same tool, declared evidence fields
+    assert _read_recovered(FAILED, [again], _rt(), {"c2": STATS})
+
+
+def test_dc02_metadata_only_on_the_same_file_does_not_recover():
+    from app.runtime.delivery_gate import _read_recovered
+
+    info = _t("workspace.get_file_info", call="c2", workspace_id="w", file_id="wf_1")
+    assert not _read_recovered(FAILED, [info], _rt(), {"c2": INFO})
+    empty = _t("workspace.read_file", call="c2", workspace_id="w", file_id="wf_1")
+    assert not _read_recovered(FAILED, [empty], _rt(), {"c2": EMPTY})       # no content returned
+    assert not _read_recovered(FAILED, [empty], _rt(), {})                  # no tool result at all
+
+
+def test_dc02_content_of_another_file_does_not_recover():
+    from app.runtime.delivery_gate import _read_recovered
+
+    other = _t("workspace.read_file", call="c2", workspace_id="w", file_id="wf_2")
+    assert not _read_recovered(FAILED, [other], _rt(), {"c2": CELLS.replace("wf_1", "wf_2")})
+
+
+def test_dc02_failed_write_is_never_recovered_by_a_read():
+    from app.runtime.delivery_gate import _read_recovered
+
+    write = _t("workspace.patch_file", "invalid_request", call="c1", file_id="wf_1")
+    read = _t("workspace.read_file", call="c2", workspace_id="w", file_id="wf_1")
+    assert not _read_recovered(write, [read], _rt(), {"c2": CELLS})
+    assert not _read_recovered(FAILED, [_t("workspace.patch_file", call="c2", file_id="wf_1")], _rt(), {"c2": CELLS})
+    denied = _t("office.xlsx.analyze", "forbidden", call="c1", file_ref="wf_1")
+    assert not _read_recovered(denied, [read], _rt(), {"c2": CELLS})       # not a correctable code
+    failed_again = _t("workspace.read_file", "invalid_request", call="c2", file_id="wf_1")
+    assert not _read_recovered(FAILED, [failed_again], _rt(), {"c2": CELLS})
+
+
+def _gate(traces, results):
+    from types import SimpleNamespace
+
+    from app.runtime.delivery_gate import verify_actual_delivery
+    from app.schemas.gateway import GatewayMessage
+
+    msgs = [GatewayMessage(role="tool", name=tr.tool_name, tool_call_id=tr.tool_call_id,
+                           content=results.get(tr.tool_call_id, json.dumps({"error": True, "code": tr.error_code})))
+            for tr in traces]
+    state = SimpleNamespace(traces=traces, messages=msgs, status="completed", final_answer="2026 시트 요약", run_id="r",
+                            required_artifacts=[], inferred_required_artifacts=[], shared_context={},
+                            workspace_id="w", execution_scope=None, backing_store=None)
+    return verify_actual_delivery(state, shared_runtime=SimpleNamespace(registry=_Registry(), pending_approval=None,
+                                                                         written_artifacts=[], office=None))
+
+
+def test_dc02_delivery_gate_verdicts():
+    read = _t("workspace.read_file", call="c2", workspace_id="w", file_id="wf_1")
+    assert _gate([FAILED, read], {"c2": CELLS}).outcome == "delivered"
+    info = _t("workspace.get_file_info", call="c2", workspace_id="w", file_id="wf_1")
+    assert _gate([FAILED, info], {"c2": INFO}).outcome == "tool_failed_unrecovered"
+    empty_same_tool = _t("office.xlsx.analyze", call="c2", file_ref="wf_1")
+    assert _gate([FAILED, empty_same_tool], {"c2": json.dumps({"ok": True, "data": {}})}).outcome == "tool_failed_unrecovered"

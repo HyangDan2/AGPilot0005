@@ -35,7 +35,7 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
-from typing import Any, Dict, Iterator, Optional
+from typing import Any, Dict, Iterator, Optional, Mapping
 
 ENV = "AGCORE_DISPATCH_BUDGET_PATH"
 CHARS_PER_TOKEN = 2.5
@@ -226,25 +226,39 @@ def _settled(reservation: Dict[str, Any], reply: Any) -> Dict[str, Any]:
 
 
 def _overrun(data: Dict[str, Any], scenario: Optional[str]) -> Optional[Dict[str, Any]]:
-    """The first cap or ceiling the settled spend now exceeds, if any (scenario first, then global)."""
+    """The cap or ceiling the settled spend now exceeds, if any.
+
+    Gate 2 DC-01: the global caps and the cost ceiling are judged first. When a scenario cap and a global
+    cap (or the ceiling) are exceeded at once, the global verdict wins and the whole budget halts; the
+    scenario overrun is still recorded alongside (``also``)."""
     caps = (data.get("scenarios") or {}).get(scenario) or {}
     glob = data.get("global") or {}
-    for scope, limits in ((scenario, caps), ("global", glob)):
-        spent = _spent(data, scope)
+
+    def caps_over(scope_key: str, limits: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+        spent = _spent(data, scope_key)
+        label = "global" if scope_key == "global" else "scenario"
         for key, limit in zip(("calls", "input_tokens", "output_tokens"), _LIMIT_KEYS):
             if isinstance(limits.get(limit), int) and spent[key] > limits[limit]:
-                return {"scope": "global" if scope == "global" else "scenario", "scenario": scenario,
-                        "reason": f"{'global' if scope == 'global' else 'scenario'}_{key}_overrun",
+                return {"scope": label, "scenario": scenario, "reason": f"{label}_{key}_overrun",
                         "spent": spent[key], "cap": limits[limit]}
-    rate = data.get("rate") or {}
-    spent = _spent(data, "global")
-    if isinstance(glob.get("cost_ceiling"), (int, float)) and all(isinstance(rate.get(k), (int, float))
-                                                                  for k in ("input_per_mtok", "output_per_mtok")):
-        cost = _cost(rate, spent["input_tokens"], spent["output_tokens"])
-        if cost > float(glob["cost_ceiling"]):
-            return {"scope": "global", "scenario": scenario, "reason": "cost_ceiling_overrun",
-                    "spent_cost": round(cost, 6), "cap": glob["cost_ceiling"]}
-    return None
+        return None
+
+    found = caps_over("global", glob)
+    if found is None:
+        rate = data.get("rate") or {}
+        spent = _spent(data, "global")
+        if isinstance(glob.get("cost_ceiling"), (int, float)) and all(isinstance(rate.get(k), (int, float))
+                                                                      for k in ("input_per_mtok", "output_per_mtok")):
+            cost = _cost(rate, spent["input_tokens"], spent["output_tokens"])
+            if cost > float(glob["cost_ceiling"]):
+                found = {"scope": "global", "scenario": scenario, "reason": "cost_ceiling_overrun",
+                         "spent_cost": round(cost, 6), "cap": glob["cost_ceiling"]}
+    scenario_found = caps_over(scenario, caps) if scenario else None
+    if found is None:
+        return scenario_found
+    if scenario_found is not None:
+        found["also"] = [scenario_found]
+    return found
 
 
 def settle(reservation: Optional[Dict[str, Any]], reply: Any, *, failed: bool = False) -> None:
@@ -282,7 +296,9 @@ def settle(reservation: Optional[Dict[str, Any]], reply: Any, *, failed: bool = 
             record["overrun"] = overrun
             data.setdefault("overruns", []).append(overrun)
             if overrun["scope"] == "global":
-                data["halted"] = overrun
+                data["halted"] = overrun          # DC-01: the whole U2.6 stops; no further dispatch
+                if overrun.get("also"):
+                    data.setdefault("halted_scenarios", {})[reservation["scenario"]] = overrun
             else:
                 data.setdefault("halted_scenarios", {})[reservation["scenario"]] = overrun
     if overrun is not None:

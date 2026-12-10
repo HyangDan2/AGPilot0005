@@ -330,3 +330,56 @@ def test_fc02_runtime_reports_budget_exceeded_not_completed():
     assert "DispatchBudgetExceeded" in src and '"dispatch_budget_exceeded"' in src
     exc = dispatch_budget.DispatchBudgetExceeded("global_input_tokens_overrun", {"scope": "global"})
     assert exc.code == "dispatch_budget_exceeded" and exc.reason.endswith("_overrun")
+
+
+# ------------------------------------------------------------------ Gate 2 entry DC-01: global first
+
+def _halted_everywhere(path):
+    for scenario in ("S5", "S5-R", "S6"):
+        _set_scenario(path, scenario)
+        with pytest.raises(dispatch_budget.DispatchBudgetExceeded) as again:
+            dispatch_budget.reserve({"messages": []})
+        assert again.value.reason == "budget_halted"
+
+
+def test_dc01_scenario_and_global_exceeded_together_halts_all_of_u26(tmp_path, monkeypatch):
+    path = _ledger(tmp_path, **{"global": {"max_calls": 20, "max_input_tokens": 40_000, "max_output_tokens": 30_000,
+                                           "cost_ceiling": 10.0}})
+    monkeypatch.setenv(dispatch_budget.ENV, str(path))
+    r = dispatch_budget.reserve({"messages": []})
+    with pytest.raises(dispatch_budget.DispatchBudgetExceeded) as caught:    # 60k > scenario 50k AND global 40k
+        dispatch_budget.settle(r, ModelReply(content="x", usage=ModelUsage(prompt_tokens=60_000, completion_tokens=1)))
+    assert caught.value.reason == "global_input_tokens_overrun" and caught.value.context["scope"] == "global"
+    assert caught.value.context["also"][0]["reason"] == "scenario_input_tokens_overrun"
+    data = json.loads(path.read_text())
+    assert data["halted"]["reason"] == "global_input_tokens_overrun" and "S5" in data["halted_scenarios"]
+    calls_before = data["spent"]["global"]["calls"]
+    _halted_everywhere(path)
+    assert json.loads(path.read_text())["spent"]["global"]["calls"] == calls_before   # no further dispatch
+
+
+def test_dc01_scenario_and_cost_ceiling_exceeded_together_halts_all_of_u26(tmp_path, monkeypatch):
+    path = _ledger(tmp_path, **{"global": {"max_calls": 20, "max_input_tokens": 10_000_000, "max_output_tokens": 30_000,
+                                           "cost_ceiling": 0.02}})
+    monkeypatch.setenv(dispatch_budget.ENV, str(path))
+    r = dispatch_budget.reserve({"messages": []})
+    with pytest.raises(dispatch_budget.DispatchBudgetExceeded) as caught:    # 60k > scenario 50k AND cost > 0.02
+        dispatch_budget.settle(r, ModelReply(content="x", usage=ModelUsage(prompt_tokens=60_000, completion_tokens=1)))
+    assert caught.value.reason == "cost_ceiling_overrun"
+    assert caught.value.context["also"][0]["reason"] == "scenario_input_tokens_overrun"
+    _halted_everywhere(path)
+
+
+def test_dc01_client_dispatches_nothing_after_a_combined_overrun(tmp_path, monkeypatch):
+    path = _ledger(tmp_path, **{"global": {"max_calls": 20, "max_input_tokens": 40_000, "max_output_tokens": 30_000,
+                                           "cost_ceiling": 10.0}})
+    monkeypatch.setenv(dispatch_budget.ENV, str(path))
+    from app.schemas.gateway import GatewayMessage
+    sent = []
+    client = _client_with(monkeypatch, [_ok(prompt=60_000), _ok()], sent)
+    with pytest.raises(dispatch_budget.DispatchBudgetExceeded) as caught:
+        asyncio.run(client.complete(messages=[GatewayMessage(role="user", content="hi")]))
+    assert caught.value.reason == "global_input_tokens_overrun"
+    with pytest.raises(dispatch_budget.DispatchBudgetExceeded) as again:
+        asyncio.run(client.complete(messages=[GatewayMessage(role="user", content="hi")]))
+    assert again.value.reason == "budget_halted" and len(sent) == 1

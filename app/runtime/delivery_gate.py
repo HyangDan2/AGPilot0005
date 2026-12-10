@@ -267,12 +267,16 @@ _CORRECTABLE_READ_CODES = frozenset({"invalid_arguments", "invalid_request", "se
 _READ_TARGET_KEYS = ("path", "file_id", "file_ref", "doc_id", "document_id")
 
 
-def _is_read_tool(shared_runtime: Any, name: str) -> bool:
+def _spec(shared_runtime: Any, name: str) -> Any:
     registry = getattr(shared_runtime, "registry", None) if shared_runtime is not None else None
     try:
-        spec = registry.get(name) if registry is not None else None
+        return registry.get(name) if registry is not None else None
     except Exception:  # noqa: BLE001 - unknown tool: not provably a read
-        spec = None
+        return None
+
+
+def _is_read_tool(shared_runtime: Any, name: str) -> bool:
+    spec = _spec(shared_runtime, name)
     return bool(spec is not None and getattr(spec, "is_read_only", False))
 
 
@@ -280,16 +284,50 @@ def _read_targets(args: Mapping[str, Any]) -> set:
     return {str(v).strip() for k, v in dict(args or {}).items() if k in _READ_TARGET_KEYS and str(v or "").strip()}
 
 
-def _read_recovered(tr: Any, subsequent: List[Any], shared_runtime: Any) -> bool:
-    """A failed read with a correctable argument error is recovered when a later read-only call completed
-    on the same target (the same file / document), by the same or another read tool."""
+def _content_read(trace: Any, content: Any, targets: set, shared_runtime: Any) -> bool:
+    """Gate 2 DC-02: the read actually returned content of the failed target, judged by the existing
+    EvidenceTracker rules (text, chunk, page, citation, or the tool's declared evidence text fields).
+    Inventory, file info and outlines are structure, not content, and never count."""
+    from app.knowledge.references import (CoverageStatus, DocumentReference, EvidenceTracker,
+                                          ReferenceSourceType)
+
+    if content is None:
+        return False
+    spec = _spec(shared_runtime, trace.tool_name)
+    # same evidence key as the runtime (graph.py, HF02 FIX-03)
+    if spec is not None and getattr(spec, "source", None) == "builtin" and getattr(spec, "capability", None):
+        name = spec.capability
+    else:
+        name = trace.tool_name[len("builtin."):] if trace.tool_name.startswith("builtin.") else trace.tool_name
+    kind = ReferenceSourceType.SESSION_ATTACHMENT if name.startswith("document.") else ReferenceSourceType.WORKSPACE_FILE
+    try:
+        tracker = EvidenceTracker([DocumentReference(source_type=kind, document_id=t, file_id=t, name=t)
+                                   for t in sorted(targets)])
+        tracker.record_tool_result(name, dict(trace.arguments or {}), content, is_error=False,
+                                   evidence_contract=getattr(spec, "evidence", None) if spec is not None else None,
+                                   side_effect=getattr(spec, "side_effect", None) if spec is not None else None)
+    except (ValueError, TypeError, AttributeError):
+        return False
+    return any(e.status is CoverageStatus.COVERED for e in tracker.entries)
+
+
+def _read_recovered(tr: Any, subsequent: List[Any], shared_runtime: Any, results: Mapping[str, Any]) -> bool:
+    """A failed read with a correctable argument error is recovered only when a later read-only call on the
+    same file / document completed AND its tool result carries content of that file (DC-02). The same tool and
+    another read tool meet the same evidence contract; a read of another file, a metadata-only call, an empty
+    result or a failed write never recovers it."""
     if tr.error_code not in _CORRECTABLE_READ_CODES or not _is_read_tool(shared_runtime, tr.tool_name):
         return False
     targets = _read_targets(tr.arguments)
-    return bool(targets) and any(
-        s.status == "completed" and _is_read_tool(shared_runtime, s.tool_name) and targets & _read_targets(s.arguments)
-        for s in subsequent
-    )
+    if not targets:
+        return False
+    for s in subsequent:
+        if s.status != "completed" or not _is_read_tool(shared_runtime, s.tool_name):
+            continue
+        same = targets & _read_targets(s.arguments)
+        if same and _content_read(s, results.get(s.tool_call_id), same, shared_runtime):
+            return True
+    return False
 
 
 def _same_recovery_target(
@@ -461,14 +499,20 @@ def verify_actual_delivery(
     # (a) the same tool subsequently completed on the SAME target/arguments (retry recovery), OR
     # (b) a subsequent DIFFERENT fallback tool produced a verified artifact of THIS run that
     #     corresponds to that fallback call (never an unrelated pre-existing artifact or mismatched path).
+    tool_results = {m.tool_call_id: m.content for m in tool_messages if getattr(m, "tool_call_id", None)}
     for idx, tr in enumerate(state.traces):
         if tr.status != "failed":
             continue
         subsequent = state.traces[idx + 1 :]
+        # DC-02: a failed read with a correctable argument code is recovered by the same tool only under the
+        # same evidence contract as any other read: the later result must carry content of that target.
+        read_fix = tr.error_code in _CORRECTABLE_READ_CODES and _is_read_tool(shared_runtime, tr.tool_name)
         same_tool_recovered = any(
             s.status == "completed"
             and s.tool_name == tr.tool_name
             and _same_recovery_target(tr.arguments, s.arguments, error_code=tr.error_code)
+            and (not read_fix or _content_read(s, tool_results.get(s.tool_call_id),
+                                               _read_targets(s.arguments) or {"_"}, shared_runtime))
             for s in subsequent
         )
         failed_path = (tr.arguments or {}).get("path") or (tr.arguments or {}).get("filename") or (tr.arguments or {}).get("output_path")
@@ -486,7 +530,8 @@ def verify_actual_delivery(
                     continue
                 fallback_artifact_recovered = True
                 break
-        if not (same_tool_recovered or fallback_artifact_recovered or _read_recovered(tr, subsequent, shared_runtime)):
+        if not (same_tool_recovered or fallback_artifact_recovered
+                or _read_recovered(tr, subsequent, shared_runtime, tool_results)):
             return DeliveryVerdict(
                 status="failed",
                 partial=False,
