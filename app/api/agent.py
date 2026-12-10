@@ -14,6 +14,7 @@ from app.core.auth import (
 from app.runtime.event_bus import EventReplayExpiredError
 from app.core.session_attachments import ATTACHMENT_RUN_PREFIX, attachments_enabled, is_session_attachment
 from app.runtime.runner import runner, DocumentReferenceError, SOURCE_RUN_PREFIX
+from app.gateway.client import gateway_client, gateway_for_service
 from app.schemas.agent import AgentRunRequest, AgentRunResponse
 from app.tracing.store import get_trajectory_logger
 import hashlib
@@ -117,6 +118,57 @@ async def _bind_conversation_execution(req: AgentRunRequest, run_id: str) -> Non
 
 
 MAX_HISTORY_TRANSPORT_BYTES = 512 * 1024  # DoS transport ceiling; semantic windowing uses provider context budget
+
+
+
+_STATUS_CONTRACT_KEYS = ("model_label", "reasoning_effort", "context_tokens", "max_output_tokens", "version", "revision")
+
+
+@router.get("/status")
+async def agent_execution_status(request: Request):
+    """WO-B01-INT04-HF02-R1 C2: agent-execution readiness for the caller's service.
+
+    Read-only; it executes nothing. Three verdicts are kept apart:
+    * ``health`` — this AGCore process answered.
+    * ``model`` — the model runtime's own verdict, via ``get_route_status()``. That is the Server
+      Gateway ``/internal/{route}/status``, or the Desktop Provider Adapter ``/ready`` + ``/limits``.
+    * ``agent`` — AGCore's verdict: the caller's route is configured and its model is ready.
+    The top level keeps the existing ``/status`` schema (``ready``, ``model_label``,
+    ``reasoning_available``, ``reasoning_effort``) that the shared frontend reads.
+    """
+    scope = require_authenticated_caller(request)
+    client = gateway_for_service(scope.service_id, gateway_client)
+    route = (client.route or "").strip()
+    data: dict = {}
+    if not route:
+        model = {"ready": False, "reason": "gateway_route_not_configured"}
+    else:
+        status = await client.get_route_status(route)
+        if status.get("ok"):
+            data = status.get("data") or {}
+            model_ready = data.get("ready") is True
+            model = {"ready": model_ready, "reason": None if model_ready else (data.get("reason") or "model_not_ready")}
+            if data.get("readiness_source"):
+                model["source"] = data["readiness_source"]
+        else:
+            code = int(status.get("status_code") or 503)
+            model = {"ready": False, "reason": "model_runtime_unavailable" if code >= 500 else "model_runtime_rejected",
+                     "status_code": code}
+    agent = {"ready": model["ready"], "reason": None if model["ready"] else model["reason"]}
+    payload = {
+        "ready": agent["ready"],
+        "reason": agent["reason"],
+        "route": route or None,
+        **{key: data.get(key) for key in _STATUS_CONTRACT_KEYS},
+        "checks": {
+            "health": {"ok": True, "gateway_connected": not client.mock_mode},
+            "model": model,
+            "agent": agent,
+        },
+    }
+    if isinstance(data.get("reasoning_available"), bool):
+        payload["reasoning_available"] = data["reasoning_available"]
+    return payload
 
 
 @router.post("/runs")

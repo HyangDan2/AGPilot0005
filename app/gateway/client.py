@@ -149,8 +149,10 @@ class AIGatewayClient:
         transport = self._get_transport()
 
         codec = ToolNameCodec(tools)
+        # WO-B01-INT04-HF02-R1 C1: the route identifier travels only in the URL path. The body carries
+        # no model identifier, so the runtime uses the model assigned to the route (Server Gateway route
+        # policy; Desktop Provider Adapter assigned-model contract). A route id is not a model id.
         req_body = {
-            "model": self.route,
             "messages": codec.messages(messages),
             "stream": stream,
             "temperature": temperature,
@@ -434,6 +436,10 @@ class AIGatewayClient:
                             "route": target,
                             "error": f"Desktop Provider Adapter health 오류 (HTTP {health_resp.status_code})",
                         }
+                    # WO-B01-INT04-HF02-R1 C2: model readiness is the adapter's own verdict
+                    # (``/ready`` routes.chat). ``/limits`` supplies the execution contract. An adapter
+                    # without ``/ready`` falls back to the ``/limits`` answer alone.
+                    chat_readiness = _adapter_chat_readiness(await client.get(f"{self.base_url}/ready"))
                     limits_resp = await client.get(
                         f"{self.base_url}/internal/{target}/limits",
                         headers=self._get_headers(),
@@ -446,16 +452,25 @@ class AIGatewayClient:
                         and "context_tokens" in limits_data
                         and "max_output_tokens" in limits_data
                     )
+                    if chat_readiness is not None and not chat_readiness["ready"]:
+                        ready, reason = False, chat_readiness["reason"] or "model_not_ready"
+                    elif not has_limits:
+                        ready, reason = False, _reason_code(_response_detail(limits_resp)) or "model_contract_unavailable"
+                    else:
+                        ready, reason = True, None
+                    reasoning_available = limits_data.get("reasoning_available")
                     return {
                         "ok": True,
                         "status_code": 200,
                         "route": target,
                         "data": {
-                            "ready": has_limits,
+                            "ready": ready,
+                            "reason": reason,
+                            "readiness_source": "adapter_ready" if chat_readiness is not None else "adapter_limits",
+                            "reasoning_available": reasoning_available if isinstance(reasoning_available, bool) else None,
                             "health": "ok",
-                            "model_label": safe_model_label(
-                                limits_data.get("model_label") or limits_data.get("model")
-                            ),
+                            "model_label": safe_model_label(limits_data.get("model_label"))
+                            or safe_model_label(limits_data.get("model")),
                             "context_tokens": limits_data.get("context_tokens"),
                             "max_output_tokens": limits_data.get("max_output_tokens"),
                             "reasoning_effort": limits_data.get("reasoning_effort"),
@@ -536,6 +551,34 @@ class AIGatewayClient:
         except Exception:
             return None
         return None
+
+
+def _reason_code(value: Any) -> Optional[str]:
+    """A machine reason code from the model runtime, or None (never free text)."""
+    return value if isinstance(value, str) and re.fullmatch(r"[a-z0-9_]{1,60}", value) else None
+
+
+def _response_detail(resp: httpx.Response) -> Any:
+    try:
+        body = resp.json()
+    except ValueError:
+        return None
+    return body.get("detail") if isinstance(body, dict) else None
+
+
+def _adapter_chat_readiness(resp: httpx.Response) -> Optional[Dict[str, Any]]:
+    """Read the Desktop Provider Adapter ``/ready`` verdict for the chat route (200 or 503 body)."""
+    if resp.status_code not in (200, 503):
+        return None
+    try:
+        body = resp.json()
+    except ValueError:
+        return None
+    routes = body.get("routes") if isinstance(body, dict) else None
+    chat = routes.get("chat") if isinstance(routes, dict) else None
+    if not isinstance(chat, dict) or not isinstance(chat.get("ready"), bool):
+        return None
+    return {"ready": chat["ready"], "reason": _reason_code(chat.get("reason"))}
 
 gateway_client = AIGatewayClient()
 
