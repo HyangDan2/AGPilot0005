@@ -284,6 +284,30 @@ def _read_targets(args: Mapping[str, Any]) -> set:
     return {str(v).strip() for k, v in dict(args or {}).items() if k in _READ_TARGET_KEYS and str(v or "").strip()}
 
 
+def _declares_file_target(spec: Any) -> bool:
+    """INT01-R1 REG-01: does the tool's own input schema take a file / document target?
+
+    A tool that declares one (``path``, ``file_id``, ``file_ref``, ``doc_id``, ``document_id``) is a
+    file read even when the failed call omitted that target: the target was missing, so DC-02 applies.
+    Only a tool whose schema has no such parameter (a search over a scope) is targetless by nature.
+    An unknown tool or schema is treated as file-bound, so DC-02 is never relaxed by missing metadata."""
+    if spec is None:
+        return True
+    schema = getattr(spec, "input_schema", None)
+    props = schema.get("properties") if isinstance(schema, Mapping) else None
+    if not isinstance(props, Mapping):
+        return True
+    return any(key in props for key in _READ_TARGET_KEYS)
+
+
+def _has_result(content: Any) -> bool:
+    """INT01-R1 REG-01: the retried call actually returned a tool result (success evidence)."""
+    if content is None:
+        return False
+    text = content if isinstance(content, str) else str(content)
+    return text.strip() not in ("", "null", "None", "{}", "[]", '""')
+
+
 def _content_read(trace: Any, content: Any, targets: set, shared_runtime: Any) -> bool:
     """Gate 2 DC-02: the read actually returned content of the failed target, judged by the existing
     EvidenceTracker rules (text, chunk, page, citation, or the tool's declared evidence text fields).
@@ -507,12 +531,20 @@ def verify_actual_delivery(
         # DC-02: a failed read with a correctable argument code is recovered by the same tool only under the
         # same evidence contract as any other read: the later result must carry content of that target.
         read_fix = tr.error_code in _CORRECTABLE_READ_CODES and _is_read_tool(shared_runtime, tr.tool_name)
+        # INT01-R1 REG-01: DC-02 is a file-content rule. It applies when the failed call named a file or the
+        # tool's schema takes one (a missing target stays file-bound). A read-only tool with no file target in
+        # its schema (a scoped search) is recovered only by the same tool completing with corrected arguments
+        # (RC-03) AND returning a tool result; a different tool or an empty result never recovers it.
+        file_bound = read_fix and (bool(_read_targets(tr.arguments))
+                                   or _declares_file_target(_spec(shared_runtime, tr.tool_name)))
         same_tool_recovered = any(
             s.status == "completed"
             and s.tool_name == tr.tool_name
             and _same_recovery_target(tr.arguments, s.arguments, error_code=tr.error_code)
-            and (not read_fix or _content_read(s, tool_results.get(s.tool_call_id),
-                                               _read_targets(s.arguments) or {"_"}, shared_runtime))
+            and (not read_fix
+                 or (_content_read(s, tool_results.get(s.tool_call_id),
+                                   _read_targets(s.arguments) or {"_"}, shared_runtime) if file_bound
+                     else _has_result(tool_results.get(s.tool_call_id))))
             for s in subsequent
         )
         failed_path = (tr.arguments or {}).get("path") or (tr.arguments or {}).get("filename") or (tr.arguments or {}).get("output_path")
