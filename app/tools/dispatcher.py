@@ -207,7 +207,10 @@ class ToolDispatcher:
 
         # WO-R36-PRE STEP 1 (FIX-02 / FIX-04): Enforce document access restriction before
         # dispatching to OmniToolRuntime, and permanently disable legacy direct handler fallback.
-        if func_name.startswith("document.") and allowed_document_ids is not None and args.get("doc_id") not in allowed_document_ids:
+        # U2.6-HF01 FIX-03: an omitted doc_id is a missing required argument (refused by the schema
+        # validator with a canonical error), not an out-of-run document; a supplied id is scope-checked.
+        if (func_name.startswith("document.") and allowed_document_ids is not None
+                and args.get("doc_id") not in (None, "") and args.get("doc_id") not in allowed_document_ids):
             trace.status = "failed"
             # WO-B01-S02 U2.4 (§7.1, §9.3): canonical ``file_not_found`` (existence not disclosed);
             # the legacy code stays as the reason so existing consumers keep their meaning.

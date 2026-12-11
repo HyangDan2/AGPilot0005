@@ -6,7 +6,7 @@ from typing import Any, Dict, Optional
 from app.gateway.client import AIGatewayClient, gateway_client, gateway_for_service
 from app.runtime.context import BudgetFocus, context_manager, is_context_overflow_error
 from app.runtime.state import AgentState
-from app.schemas.gateway import GatewayMessage, ToolCall, ToolDefinition, ToolFunctionDefinition
+from app.schemas.gateway import GatewayMessage, ToolDefinition, ToolFunctionDefinition
 from app.tools.dispatcher import dispatcher
 from app.schemas.agent import ToolExecutionTrace
 from app.adapters.document import document_owner_id, tool_token_budget
@@ -54,48 +54,31 @@ def explicit_document_refs(state: AgentState) -> list[str]:
     return [ref for ref in (state.context_refs or []) if not is_workspace_reference_id(ref)]
 
 
-def _attachment_tool_definitions(
-    tools: list[ToolDefinition], refs: list[str]
-) -> tuple[list[ToolDefinition], dict[str, frozenset[str]]]:
-    """Use the run's authorized attachment references in model-facing schemas."""
+def _attachment_tool_definitions(tools: list[ToolDefinition], refs: list[str]) -> list[ToolDefinition]:
+    """Use the run's authorized attachment references in model-facing schemas.
+
+    WO-B01-S02 U2.6-HF01 FIX-03: ``doc_id`` stays in the schema and stays required for one attachment
+    as for many; the in-scope ids are offered as its allowed values and the model picks one. The system
+    never fills, replaces or drops an argument (the legacy singleton binding is removed); a missing or
+    unknown argument is refused by the existing validator with a canonical error the model can act on.
+    """
 
     definitions = []
-    allowed_arguments: dict[str, frozenset[str]] = {}
     for tool in tools:
         function = tool.function
         properties = function.parameters.get("properties", {})
         if not function.name.startswith("document.") or "doc_id" not in properties:
             definitions.append(tool)
             continue
-        allowed_arguments[function.name] = frozenset(properties)
         properties = dict(properties)
-        parameters = {**function.parameters, "properties": properties, "additionalProperties": False}
-        if len(refs) == 1:
-            properties.pop("doc_id")
-            parameters["required"] = [key for key in parameters.get("required", []) if key != "doc_id"]
-        else:
-            properties["doc_id"] = {**properties["doc_id"], "enum": refs}
+        properties["doc_id"] = {**properties["doc_id"], "enum": list(refs),
+                                "description": "Session attachment id (att-...) from this conversation's attachment "
+                                               "list. A workspace file id (wf_...) is read with workspace_* tools."}
+        required = [key for key in function.parameters.get("required", []) if key != "doc_id"]
+        parameters = {**function.parameters, "properties": properties, "required": ["doc_id", *required],
+                      "additionalProperties": False}
         definitions.append(tool.model_copy(update={"function": function.model_copy(update={"parameters": parameters})}))
-    return definitions, allowed_arguments
-
-
-def _bind_attachment_arguments(
-    call: ToolCall, allowed_arguments: frozenset[str], attachment_id: Optional[str]
-) -> ToolCall:
-    """Normalize registered arguments and keep explicit IDs for scope validation."""
-
-    raw = call.function.arguments
-    try:
-        arguments = json.loads(raw) if raw.strip() else {}
-    except ValueError:
-        return call
-    if not isinstance(arguments, dict):
-        return call
-    arguments = {key: value for key, value in arguments.items() if key in allowed_arguments}
-    if attachment_id is not None and "doc_id" not in arguments:
-        arguments["doc_id"] = attachment_id
-    function = call.function.model_copy(update={"arguments": json.dumps(arguments, ensure_ascii=False)})
-    return call.model_copy(update={"function": function})
+    return definitions
 
 
 def _request_text(state: AgentState) -> str:
@@ -251,9 +234,8 @@ async def model_node(
     # based on document references; let the Autonomous Harness choose tools freely.
     if allowed_tools_override is not None:
         tools = [tool for tool in tools if tool.function.name in allowed_tools_override]
-    attachment_arguments: dict[str, frozenset[str]] = {}
     if state.workspace_binding is not None and attachment_ids:
-        tools, attachment_arguments = _attachment_tool_definitions(tools, attachment_ids)
+        tools = _attachment_tool_definitions(tools, attachment_ids)
 
     # WO-R21-ADD-01: a draft answer produced before the requested references were read is not
     # streamed — bounded enrichment reads the missing references and the grounded answer follows.
@@ -475,17 +457,8 @@ async def model_node(
         updates["final_answer"] = content or ""
         updates["model_label"] = model_label
 
-    if allow_tools and tool_calls and attachment_arguments:
-        attachment_id = attachment_ids[0] if len(attachment_ids) == 1 else None
-        tool_calls = [
-            _bind_attachment_arguments(call, attachment_arguments[call.function.name], attachment_id)
-            if call.function.name in attachment_arguments else call
-            for call in tool_calls
-        ]
-        updates["pending_tool_calls"] = tool_calls
-        if new_messages and new_messages[-1].role == "assistant" and new_messages[-1].tool_calls:
-            new_messages[-1].tool_calls = tool_calls
-
+    # U2.6-HF01 FIX-03: the model's tool calls stay exactly as proposed (no rewrite of the assistant
+    # message or of the pending calls; the legacy attachment argument binding is removed).
     return updates
 
 async def tool_node(
@@ -602,6 +575,13 @@ async def tool_node(
     from app.runtime.recovery import failure_counts as _failure_counts, fingerprint as _fingerprint, \
         recovery_block as _recovery_block, recovery_suggestion as _recovery_suggestion
     prior_failures = _failure_counts(state.traces)
+    visible_tools: list[str] = []
+    if getattr(state, "shared_runtime", None) is not None:
+        try:  # U2.6-HF01: a recovery hint names only tools the model is offered
+            visible_tools = [str((item.get("function") or {}).get("name") or "")
+                             for item in state.shared_runtime.definitions() if isinstance(item, dict)]
+        except Exception:  # noqa: BLE001 - no catalogue: suggest no tool
+            visible_tools = []
     for res in results:
         res.trace._workspace_target = identities.get(res.trace.tool_call_id)
         if res.is_error and res.trace.status == "failed":
@@ -612,7 +592,9 @@ async def tool_node(
             except (TypeError, ValueError):
                 payload = None
             if isinstance(payload, dict):
-                payload["recovery"] = _recovery_block(res.trace.error_code, count, _recovery_suggestion(res.trace))
+                context = payload.get("context") if isinstance(payload.get("context"), dict) else None
+                payload["recovery"] = _recovery_block(res.trace.error_code, count,
+                                                      _recovery_suggestion(res.trace, context, visible_tools))
                 res.content = json.dumps(payload, ensure_ascii=False)
         new_traces.append(res.trace)
         if tracker is not None:

@@ -140,6 +140,25 @@ def extract_tool_failure(value: Any) -> Optional[Tuple[str, str]]:
 _APPROVAL_TARGET_PARAMS = ("path", "target_path", "id", "uri", "url", "name", "key", "recipient")
 
 
+def _undeclared_arguments(spec: Any, args: Mapping[str, Any], bound_keys: Sequence[str] = (), *,
+                          tool_name: str = "") -> List[str]:
+    """Arguments a closed tool schema does not declare (U2.6-HF01 FIX-03).
+
+    A schema is closed when it says so (``additionalProperties: false``) or when it is a ``document.*``
+    schema with ``doc_id``: those are the schemas the runtime closes for the model (graph
+    ``_attachment_tool_definitions``). Server-bound scope keys are never counted.
+    """
+    schema = getattr(spec, "input_schema", None) or {}
+    props = schema.get("properties") or {}
+    names = (tool_name, str(getattr(spec, "name", "")), str(getattr(spec, "capability", "") or ""),
+             f"{getattr(spec, 'namespace', '')}.{getattr(spec, 'name', '')}")
+    closed = schema.get("additionalProperties") is False or (
+        any(n.startswith("document.") for n in names) and "doc_id" in props)
+    if not closed or not props:
+        return []
+    return sorted(k for k in args if k not in props and k not in bound_keys)
+
+
 class OmniToolError(RuntimeError):
     def __init__(
         self,
@@ -828,6 +847,13 @@ class OmniToolRuntime:
                     )
                 args.pop(key, None)
 
+        # U2.6-HF01 FIX-03: the model-facing schema of this tool is closed, so an argument it does not
+        # declare is refused (canonical invalid_request) before dispatch, never silently dropped.
+        unknown = _undeclared_arguments(spec, args, bound_keys, tool_name=name)
+        if unknown:
+            raise OmniToolError("invalid_request", f"{name} does not accept argument(s): {', '.join(unknown)}",
+                                context={"reason": "unknown_argument", "arguments": unknown,
+                                         "accepted": sorted(schema_props)}, retryable=False)
         # Schema validation derived strictly from UnifiedToolSpec.input_schema
         schema_err = _validate_args_against_schema(args, spec.input_schema)
         if schema_err:
@@ -904,6 +930,14 @@ class OmniToolRuntime:
             else:
                 code = "agtools_contract_stale" if "agtools_contract_stale" in str(exc) else "tool_execution_failed"
             retryable = bool(getattr(exc, "retryable", False)) or code in ("transient_backend", "timeout", "upstream_unavailable")
+            # U2.6-HF01 FIX-05: an upstream HTTP failure never reaches the model or the user as raw transport
+            # text (it names internal URLs); the structured status travels in the context instead.
+            response = getattr(exc, "response", None)
+            upstream_status = getattr(response, "status_code", None) if response is not None else None
+            if isinstance(upstream_status, int):
+                raise OmniToolError(code, f"{name}: the tool service answered HTTP {upstream_status}",
+                                    context={"upstream_status": upstream_status, "reason": "upstream_http_error"},
+                                    retryable=retryable) from exc
             raise OmniToolError(code, f"{name}: {exc}", retryable=retryable) from exc
         finally:
             self.note_tool_call(name)

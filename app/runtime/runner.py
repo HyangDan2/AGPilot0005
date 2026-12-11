@@ -102,7 +102,7 @@ def _attachment_inventory(scope, conversation_id: Optional[str], reference_scope
 
 
 def _attachment_inventory_message(inventory: List[DocumentReference], total: int) -> str:
-    lines = ["이 대화에 첨부된 자료 목록입니다(메타데이터만, 본문 아님). 필요하다고 판단할 때만 document.* 도구에 해당 id로 읽으세요."]
+    lines = ["이 대화에 첨부된 자료 목록입니다(메타데이터만, 본문 아님). 필요하다고 판단할 때만 document.* 도구의 doc_id에 해당 id를 넣어 읽으세요(workspace_* 도구는 워크스페이스 파일 전용)."]
     for ref in inventory:
         meta = ref.metadata or {}
         lines.append(f"- id={ref.document_id}, 이름={ref.name or '(이름 없음)'}, 형식={ref.mime_type}, "
@@ -134,7 +134,7 @@ def _reference_system_message(resolution: ReferenceResolution) -> str:
     ]
     for ref in resolution.requested_refs:
         where = "워크스페이스 파일" if ref.source_type.value == "workspace_file" else "세션 첨부"
-        tool = "workspace_retrieve/workspace_read_file" if where == "워크스페이스 파일" else "document.get_outline/read_section/search"
+        tool = "workspace_retrieve/workspace_read_file" if where == "워크스페이스 파일" else "document.search/get_outline/read_chunk (doc_id=이 id)"
         lines.append(
             f"- [{where}] {ref.name or ref.document_id} (id={ref.document_id}, revision={ref.revision}, "
             f"citation_ref={ref.citation_ref}, 확인 도구={tool})"
@@ -713,7 +713,7 @@ class AgentRunner:
                 messages.append(GatewayMessage(
                     role="system",
                     content=("사용자가 참조한 AGTools 문서 ID: " + ", ".join(refs) +
-                             ". 문서 내용을 추측하지 말고 document.search, document.read_section 등으로 확인한 후 답하세요. "
+                             ". 문서 내용을 추측하지 말고 document.search, document.get_outline, document.read_chunk 등으로 확인한 후 답하세요. "
                              "문서 도구에는 이 목록의 doc_id만 사용하세요."),
                 ))
 

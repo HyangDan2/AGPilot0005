@@ -137,13 +137,41 @@ def _read_file_name(like: str) -> str:
     return "workspace.read_file" if "." in (like or "") else "workspace_read_file"
 
 
-def recovery_suggestion(trace) -> Optional[Dict[str, Any]]:
+def _visible(candidates: Sequence[str], like: str, visible: Optional[Iterable[str]]) -> List[str]:
+    """``candidates`` (canonical names) the model was actually offered, in the naming style of ``like``."""
+    offered = {_capability(item) for item in (visible or ())}
+    dotted = "." in (like or "")
+    return [c if dotted else c.replace(".", "_") for c in candidates if _capability(c) in offered]
+
+
+def recovery_suggestion(trace, context: Optional[Dict[str, Any]] = None,
+                        visible: Optional[Iterable[str]] = None) -> Optional[Dict[str, Any]]:
     """A recovery *suggestion* for the model (FIX-02). The system never turns it into a call: the model
-    decides whether to recover, with which tool, target and arguments."""
+    decides whether to recover, with which tool, target and arguments.
+
+    U2.6-HF01: ``context`` is the failure's canonical context and ``visible`` the tool names the model was
+    offered; a suggestion names only offered tools (none offered -> no tool suggestion)."""
     if trace is None or getattr(trace, "status", None) != "failed":
         return None
     code, name, args = trace.error_code, trace.tool_name, dict(trace.arguments or {})
     capability = _capability(name)
+    reason = str((context or {}).get("reason") or "")
+    if code == "invalid_request" and reason == "reference_type_mismatch" \
+            and (context or {}).get("reference_type") == "session_attachment":
+        tools = _visible(("document.search", "document.get_outline", "document.read_chunk"), name, visible)
+        if tools:
+            return {"tools": tools, "change": "this id is a session attachment: read it with a document tool, "
+                                              "giving the same id as doc_id"}
+        return None
+    if code == "invalid_request" and reason == "chunk_not_found" and capability.startswith("document_"):
+        tools = _visible(("document.search",), name, visible)
+        if tools:
+            return {"tools": tools, "change": "use a chunk_id returned for this document (results[].chunk_id of a "
+                                              "search); an outline section_id is not a chunk_id"}
+        return None
+    if code == "text_not_available" and reason == "no_text_layer" and capability.startswith("document_"):
+        return {"change": "this document has no text layer: say its text could not be read and do not describe "
+                          "its content"}
     if code == "index_not_ready" and capability in {"workspace_read_file", "workspace_retrieve"}:
         return {"tool": _read_file_name(name), "change": "read the original with mode=auto"}
     if code in {"stale_reference", "cursor_invalid"} and args.get("cursor"):

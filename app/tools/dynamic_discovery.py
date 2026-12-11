@@ -102,6 +102,65 @@ async def _mark_pdf_without_text(client, ep_url: str, headers: Dict[str, str], b
     return body
 
 
+_SECTION_CHECK_MAX = 50
+
+
+async def _mark_pdf_structure_without_text(client, ep_url: str, headers: Dict[str, str], body: Any, document_id: str) -> Any:
+    """U2.6-HF01 FIX-04: a parsed PDF whose pages have no text layer, seen through an outline or an empty search.
+
+    An outline lists sections (metadata; a scanned page gets a synthetic title such as "Page 1") and a search
+    of a scanned PDF finds nothing, so neither tells the model that the pages have no text. Whether a page has
+    text is decided by the same rule as ``_mark_pdf_without_text``: the section's own extracted content
+    (``GET /documents/{id}/sections/{section_id}``). Every PDF section empty -> ``text_not_available`` /
+    ``no_text_layer``; some -> the outline names ``pages_without_text``. When a check cannot be completed
+    (an error, a non-PDF section, more than ``_SECTION_CHECK_MAX`` sections) nothing is decided.
+    """
+    if not isinstance(body, dict):
+        return body
+    is_outline = isinstance(body.get("sections"), list)
+    is_empty_search = isinstance(body.get("results"), list) and not body["results"] and "query" in body
+    if not (is_outline or is_empty_search):
+        return body
+    match = re.match(r"(.*/documents/[^/]+)/", ep_url)
+    if not match:
+        return body
+    sections = body.get("sections") if is_outline else None
+    if sections is None:
+        try:
+            r = await client.get(f"{match.group(1)}/outline", headers=headers)
+            sections = (r.json() or {}).get("sections") if r.status_code == 200 else None
+        except (httpx.HTTPError, ValueError, AttributeError):
+            return body
+    if not isinstance(sections, list) or not sections or len(sections) > _SECTION_CHECK_MAX:
+        return body
+    if not all(isinstance(s, dict) and s.get("section_id") and (s.get("source") or {}).get("type") == "pdf"
+               for s in sections):
+        return body
+    empty = []
+    for section in sections:
+        try:
+            r = await client.get(f"{match.group(1)}/sections/{quote(str(section['section_id']), safe='')}", headers=headers)
+            content = (r.json() or {}).get("content") if r.status_code == 200 else None
+        except (httpx.HTTPError, ValueError, AttributeError):
+            return body
+        if not isinstance(content, str):
+            return body
+        if not content.strip():
+            empty.append(section)
+    pages = sorted({int(p) for p in ((s.get("source") or {}).get("page") for s in empty) if isinstance(p, int)})
+    if empty and len(empty) == len(sections):
+        from app.workflow.omni_tools import OmniToolError
+
+        raise OmniToolError("text_not_available", "this PDF has no extractable text (scanned or image-only); its "
+                            "section titles are structure metadata, not page text, and it was not read",
+                            context={"document_id": document_id, "reason": "no_text_layer", "pages": pages},
+                            retryable=False)
+    if empty and is_outline:
+        body = dict(body)
+        body["pages_without_text"] = pages
+    return body
+
+
 def _sheet_width(items) -> int:
     """Columns actually present in the returned xlsx rows (AGTools writes cells tab-separated from column A)."""
     width = 0
@@ -218,7 +277,8 @@ def _is_image_attachment(document_id: str) -> bool:
     return bool(row) and str(row.get("detected_type") or "").startswith("image/")
 
 
-async def _document_tool_error(document_id: str, exc: Exception, *, section_id: Optional[str] = None):
+async def _document_tool_error(document_id: str, exc: Exception, *, section_id: Optional[str] = None,
+                               chunk_id: Optional[str] = None):
     """WO-B01-S02 U2.4 (§7.2, §16.7): a failed ``document.*`` call as a canonical tool error.
 
     AGTools answers 404 both for a missing document and for one not parsed yet, so the code is
@@ -245,7 +305,7 @@ async def _document_tool_error(document_id: str, exc: Exception, *, section_id: 
         return OmniToolError("parser_failed", "document service failed",
                              context={**context, "reason": "parser_unavailable", "upstream_status": status}, retryable=True)
     if status in (404, 409):
-        return await _status_error(document_id, missing_part=status == 404, section_id=section_id)
+        return await _status_error(document_id, missing_part=status == 404, section_id=section_id, chunk_id=chunk_id)
     if status == 413:
         return OmniToolError("file_too_large", "document exceeds the service limit", context=context)
     if status == 415:
@@ -254,15 +314,20 @@ async def _document_tool_error(document_id: str, exc: Exception, *, section_id: 
                          context={**context, "reason": "upstream_rejected", "upstream_status": status})
 
 
+#: AGTools' structured not-found codes (``{"detail": {"code": ...}}``) for a referenced file or document.
+_UPSTREAM_NOT_FOUND = frozenset({"document_not_found"})
+
+
 def _upstream_refusal(exc: Exception):
     """U2.6 FC-04: an AGTools 4xx that names a canonical code (e.g. ``invalid_request`` "sheet '2025'") reaches
     the model as that canonical error with AGTools' own message, not as raw transport text. Only refusals of
-    the request itself (4xx except 401/403/404/429) are mapped; everything else keeps the existing path."""
+    the request itself (4xx except 401/403/429; a 404 only with AGTools' structured not-found code) are mapped;
+    everything else keeps the existing path."""
     from app.workflow.omni_tools import OmniToolError
     from app.workspace.contracts import WorkspaceErrorCode
 
     response = getattr(exc, "response", None)
-    if response is None or not 400 <= response.status_code < 500 or response.status_code in (401, 403, 404, 429):
+    if response is None or not 400 <= response.status_code < 500 or response.status_code in (401, 403, 429):
         return None
     try:
         detail = response.json().get("detail")
@@ -271,6 +336,14 @@ def _upstream_refusal(exc: Exception):
     if not isinstance(detail, dict):
         return None
     code = str(detail.get("code") or "")
+    if response.status_code == 404:
+        # U2.6-HF01 FIX-05: only AGTools' own structured "not found" code is mapped (to the canonical
+        # file_not_found, existence not disclosed); a 404 without it (e.g. an unknown route) keeps the
+        # existing path, whose message carries no transport text (OmniToolRuntime).
+        if code not in _UPSTREAM_NOT_FOUND:
+            return None
+        return OmniToolError("file_not_found", "the referenced file was not found",
+                             context={"upstream_status": 404, "reason": code}, retryable=False)
     if code not in {c.value for c in WorkspaceErrorCode} | {"invalid_arguments"}:
         return None
     message = " ".join(str(detail.get("message") or code).split())[:200]
@@ -281,7 +354,8 @@ def _upstream_refusal(exc: Exception):
 _UNREADABLE_STATES = ("failed", "queued", "processing", "deleting", "deleted")
 
 
-async def _status_error(document_id: str, *, missing_part: bool = False, section_id: Optional[str] = None):
+async def _status_error(document_id: str, *, missing_part: bool = False, section_id: Optional[str] = None,
+                        chunk_id: Optional[str] = None):
     """The canonical error for a document that could not be read, decided by its actual status."""
     from app.adapters.document import AGToolsHttpAdapter
     from app.workflow.omni_tools import OmniToolError
@@ -305,6 +379,13 @@ async def _status_error(document_id: str, *, missing_part: bool = False, section
             # (retryable false), another section can. The model is told how to find the real sections.
             return OmniToolError("section_not_found", "the document has no section with this id",
                                  context={**context, "section_id": section_id, "reason": "part_not_found"},
+                                 retryable=False)
+        if chunk_id is not None:
+            # U2.6-HF01 FIX-02: the document is parsed and readable (its own status says so); only the named
+            # chunk does not exist. A correctable argument: the same request never succeeds (retryable false),
+            # a chunk_id taken from this document's search or chunk results can. A section_id is not a chunk_id.
+            return OmniToolError("invalid_request", "the document has no chunk with this id",
+                                 context={**context, "chunk_id": chunk_id, "reason": "chunk_not_found"},
                                  retryable=False)
         code = "file_not_found"  # the document is parsed but the requested part is absent
         found["reason"] = "part_not_found"
@@ -545,6 +626,8 @@ class DynamicCapabilityDiscovery:
                 document_id: Optional[str] = None
                 # U2.6 FC-04: the section the call names, so a 404 for it is reported as that section's absence
                 section_ref = str(remaining["section_id"]) if "{section_id}" in ep_path and remaining.get("section_id") else None
+                # U2.6-HF01 FIX-02: likewise the chunk it names (``document.read_chunk``)
+                chunk_ref = str(remaining["chunk_id"]) if "{chunk_id}" in ep_path and remaining.get("chunk_id") else None
                 # WO-B01-S02 U2.3: honour the manifest's declared path parameters (``doc_id`` -> ``{id}``).
                 # A session attachment id takes the document adapter's guard, upstream id and tenant.
                 # AGTools' /tools/manifest does not project its catalogue's ``path_params``; its document
@@ -600,6 +683,7 @@ class DynamicCapabilityDiscovery:
                             raise await _status_error(document_id)
                         _refuse_image_without_vision(body, document_id)
                         body = await _mark_pdf_without_text(c, ep_url, req_kwargs["headers"], body, document_id)
+                        body = await _mark_pdf_structure_without_text(c, ep_url, req_kwargs["headers"], body, document_id)
                         return _with_evidence_fields(body, document_id)
                 except httpx.HTTPError as exc:
                     if document_id is None:
@@ -607,7 +691,8 @@ class DynamicCapabilityDiscovery:
                         if refused is not None:
                             raise refused from exc
                         raise
-                    raise await _document_tool_error(document_id, exc, section_id=section_ref) from exc
+                    raise await _document_tool_error(document_id, exc, section_id=section_ref,
+                                                     chunk_id=chunk_ref) from exc
             invoker = _default_http_invoker
 
         return self.registry.sync_agtools_manifest(

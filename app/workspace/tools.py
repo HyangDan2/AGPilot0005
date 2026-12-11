@@ -504,6 +504,43 @@ def relative_path_of(identity: FileIdentity) -> str:
     return (identity.path or "/").lstrip("/")
 
 
+def _active_session_attachment(file_id: str) -> bool:
+    """U2.6-HF01 FIX-01: whether ``file_id`` is a session attachment readable in the *active* run scope.
+
+    Decided at call time from the attachment registry, keyed by the caller's tenant, owner, service and
+    the run's conversation (never from a cached inventory): only an ``active`` + ``stored`` row counts.
+    A deleted, detached, unknown or foreign id is not one, so it keeps the fail-closed ``file_not_found``
+    and its existence is not disclosed.
+    """
+
+    from app.core.session_attachments import is_session_attachment
+
+    if not is_session_attachment(file_id):
+        return False
+    try:
+        from app.core.attachment_registry import registry
+        from app.core.auth import current_execution_scope, current_run_conversation_id
+
+        caller, conversation = current_execution_scope.get(), current_run_conversation_id.get()
+        if caller is None or not conversation:
+            return False
+        row = registry().get(caller, conversation, file_id)
+    except Exception:  # noqa: BLE001 - no scope or registry: not known to be readable, stay fail-closed
+        return False
+    return bool(row) and row.get("lifecycle") == "active" and row.get("upload_state") == "stored"
+
+
+def _reference_type_mismatch(file_id: str) -> WorkspaceFailure:
+    """A valid attachment id given to a Workspace tool: a correctable argument, not a missing file."""
+
+    return WorkspaceFailure(
+        WorkspaceErrorCode.INVALID_REQUEST,
+        "this id is a session attachment, not a workspace file; workspace tools read workspace files only",
+        reason="reference_type_mismatch", file_id=file_id,
+        reference_type="session_attachment", expected_reference_type="workspace_file",
+    )
+
+
 def resolve_file(
     manager: WorkspaceManager,
     workspace_id: str,
@@ -515,7 +552,12 @@ def resolve_file(
     """Resolve one file by id or by workspace-relative path (single path gate)."""
 
     if file_id:
-        return manager.get_file_metadata(workspace_id, file_id, scope)
+        try:
+            return manager.get_file_metadata(workspace_id, file_id, scope)
+        except WorkspaceFailure as failure:
+            if failure.error.code == WorkspaceErrorCode.FILE_NOT_FOUND and _active_session_attachment(file_id):
+                raise _reference_type_mismatch(file_id) from None
+            raise
     if not path:
         raise WorkspaceFailure(WorkspaceErrorCode.INVALID_REQUEST, "file_id or path is required")
     try:
