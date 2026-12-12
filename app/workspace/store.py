@@ -222,6 +222,14 @@ CREATE TABLE IF NOT EXISTS workspace_embedding_cache (
     PRIMARY KEY (workspace_id, index_key, content_hash)
 );
 
+-- WO-B01-S03 U3.2: full canonical fingerprint of every index key ever used (never truncated)
+CREATE TABLE IF NOT EXISTS workspace_index_identity (
+    index_key TEXT PRIMARY KEY,
+    fingerprint_sha256 TEXT NOT NULL,
+    canonical TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS workspace_watch_state (
     workspace_id TEXT PRIMARY KEY,
     last_scan_at TEXT,
@@ -1518,6 +1526,58 @@ class WorkspaceStore:
                     (*part, index_key, workspace_id),
                 ).fetchall())
         return out
+
+    # -- index identity (WO-B01-S03 U3.2) -------------------------------------------
+    def register_index_identity(self, index_key: str, sha: str, canonical: str) -> None:
+        """Record the full fingerprint behind ``index_key``; a different fingerprint under the same key
+        is a collision and fails closed (never decided on the truncated key)."""
+
+        from app.workspace.index_identity import IndexIdentityCollision
+
+        with self.write() as conn:
+            row = conn.execute("SELECT fingerprint_sha256 FROM workspace_index_identity WHERE index_key=?",
+                               (index_key,)).fetchone()
+            if row is None:
+                conn.execute("INSERT INTO workspace_index_identity(index_key, fingerprint_sha256, canonical, created_at) "
+                             "VALUES(?,?,?,datetime('now'))", (index_key, sha, canonical))
+            elif row["fingerprint_sha256"] != sha:
+                raise IndexIdentityCollision(index_key)
+
+    def index_identity(self, index_key: str) -> Optional[Dict[str, Any]]:
+        with self.read() as conn:
+            row = conn.execute("SELECT * FROM workspace_index_identity WHERE index_key=?", (index_key,)).fetchone()
+        return dict(row) if row else None
+
+    def chunks_missing_vectors(self, workspace_id: Optional[str], index_key: str, limit: int) -> List[Dict[str, Any]]:
+        """Current-revision chunks that have no vector under ``index_key`` (re-embedding work)."""
+
+        sql = ("SELECT c.chunk_id, c.workspace_id, c.file_id, c.file_revision, c.content, c.content_hash "
+               "FROM workspace_chunk c JOIN workspace_file f ON f.file_id=c.file_id AND f.revision=c.file_revision "
+               "WHERE f.deleted_at IS NULL AND NOT EXISTS (SELECT 1 FROM workspace_chunk_vector v WHERE v.chunk_id=c.chunk_id AND v.index_key=?)")
+        args: List[Any] = [index_key]
+        if workspace_id is not None:
+            sql += " AND c.workspace_id=?"
+            args.append(workspace_id)
+        sql += " ORDER BY c.workspace_id, c.file_id, c.chunk_index LIMIT ?"
+        args.append(max(1, int(limit)))
+        with self.read() as conn:
+            return [dict(r) for r in conn.execute(sql, args).fetchall()]
+
+    def vector_keys(self, workspace_id: str) -> Dict[str, int]:
+        with self.read() as conn:
+            rows = conn.execute("SELECT index_key, COUNT(*) AS c FROM workspace_chunk_vector WHERE workspace_id=? "
+                                "GROUP BY index_key", (workspace_id,)).fetchall()
+        return {r["index_key"]: int(r["c"]) for r in rows}
+
+    def purge_index_vectors(self, workspace_id: str, index_key: str) -> Tuple[int, int]:
+        """Hard-delete one (non-active) index key's vectors and cached embeddings in a workspace."""
+
+        with self.write() as conn:
+            vec = conn.execute("DELETE FROM workspace_chunk_vector WHERE workspace_id=? AND index_key=?",
+                               (workspace_id, index_key)).rowcount
+            cache = conn.execute("DELETE FROM workspace_embedding_cache WHERE workspace_id=? AND index_key=?",
+                                 (workspace_id, index_key)).rowcount
+        return int(vec), int(cache)
 
     def count_vectors(self, workspace_id: str, index_key: str) -> int:
         with self.read() as conn:

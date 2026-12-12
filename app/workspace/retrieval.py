@@ -129,6 +129,12 @@ class WorkspaceRetriever:
             )
         return results
 
+    def _index_key(self) -> str:
+        from app.workspace.index_identity import ensure_identity
+
+        return ensure_identity(self.embedder, self.settings, self.store) or \
+            f"{self.embedder.model_id}:{self.embedder.dimension}"
+
     # ------------------------------------------------------------------ vector
     def search_vector(
         self,
@@ -143,7 +149,7 @@ class WorkspaceRetriever:
     ) -> List[SearchResult]:
         if not self.embedder_available():
             return []
-        index_key = getattr(self.embedder, "index_key", f"{self.embedder.model_id}:{self.embedder.dimension}")
+        index_key = self._index_key()
         files = self._file_map(workspace_id, file_ids)
         if mime_types and files:
             allowed_mimes = {mime.lower() for mime in mime_types}
@@ -159,6 +165,8 @@ class WorkspaceRetriever:
             if entry is None:
                 return []
             q_vals = [float(v) for v in self.embedder.embed_query(embedding_query or query)]
+            if self._index_key() != index_key:
+                return []  # identity changed while embedding the query: never compare across fingerprints
             approx = vector_index.top_candidates(entry, q_vals, set(files), max(top_k * 4, 40))
             rows = self.store.vector_rows_by_ids(workspace_id, index_key, [chunk_id for chunk_id, _ in approx])
             candidates: List[Tuple[float, Dict[str, Any]]] = []
@@ -356,14 +364,15 @@ class WorkspaceRetriever:
                     **({'embedding_query':embedding_query} if embedding_query else {}),
                 )
                 if effective is SearchMode.HYBRID and not vector_results:
-                    index_key = getattr(
-                        self.embedder, "index_key", f"{self.embedder.model_id}:{self.embedder.dimension}"
-                    )
+                    index_key = self._index_key()
                     if self.store.count_vectors(workspace_id, index_key) == 0:
-                        provider_status.embedding = "empty_index"
+                        # U3.2: chunks exist but no vector under the active fingerprint yet -> the
+                        # index is (re)building; never fall back to vectors of another fingerprint.
+                        building = self.store.count_chunks(workspace_id) > 0
+                        provider_status.embedding = "index_building" if building else "empty_index"
                         effective = SearchMode.KEYWORD
                         degraded = True
-                        reason = reason or "vector_index_empty"
+                        reason = reason or "vector_index_empty"  # reason contract unchanged; state is in provider_status
         except EmbeddingUnavailable:
             if keyword_future is not None:
                 keyword_results = keyword_future.result()

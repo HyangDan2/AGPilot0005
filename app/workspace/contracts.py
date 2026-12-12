@@ -560,6 +560,13 @@ class EmbedderStatus(BaseModel):
     dimension: int
     available: bool
     degraded_reason: Optional[str] = None
+    # WO-B01-S03 U3.2 (additive): index identity of the active vector index
+    index_key: Optional[str] = None
+    fingerprint_sha256: Optional[str] = None
+    model_revision: Optional[str] = None
+    index_state: Optional[str] = None  # active | building | unavailable
+    missing_vectors: Optional[int] = None
+    stale_vectors: Optional[int] = None
 
 
 class IndexSummary(BaseModel):

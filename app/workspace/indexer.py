@@ -10,6 +10,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 
+from app.workspace.index_identity import ensure_identity
 from app.workspace.chunking import SourceChunk
 from app.workspace.config import WorkspaceSettings
 from app.workspace.contracts import (
@@ -143,7 +144,63 @@ class WorkspaceIndexer:
             # The queue is process-wide; a claimed job is always processed so no job is lost.
             self._process(job)
             processed += 1
+        self.backfill_vectors(workspace_id)
         return processed
+
+    def backfill_vectors(self, workspace_id: Optional[str] = None, limit: Optional[int] = None) -> int:
+        """Re-embedding job (U3.2): embed current chunks that have no vector under the active
+        fingerprint, a bounded batch per pass on the worker thread (serial to the provider)."""
+
+        embedder = self.embedder
+        if embedder is None or not getattr(embedder, "available", False):
+            return 0
+        key = ensure_identity(embedder, self.settings, self.store)
+        if not key or not getattr(embedder, "available", False):
+            return 0
+        batch = max(1, int(getattr(embedder, "batch_size", 32)))
+        rows = self.store.chunks_missing_vectors(workspace_id, key, limit or batch)
+        done = 0
+        by_file: Dict[tuple, List[Dict[str, Any]]] = {}
+        for row in rows:
+            by_file.setdefault((row["workspace_id"], row["file_id"], int(row["file_revision"])), []).append(row)
+        for (ws, fid, rev), chunk_rows in by_file.items():
+            reusable = self._reusable_vectors(ws, chunk_rows)
+            if self._embed_chunks(ws, fid, rev, chunk_rows, reusable) is not None:
+                break  # provider failure: retried on the next pass, never a hash fallback
+            done += len(chunk_rows)
+        self.embedding_stats["backfilled"] = self.embedding_stats.get("backfilled", 0) + done
+        return done
+
+    def index_identity_status(self, workspace_id: str) -> Dict[str, Any]:
+        """Active / building / stale view of the workspace's vector indexes (no deletion)."""
+
+        embedder = self.embedder
+        key = ensure_identity(embedder, self.settings, self.store) if embedder is not None else None
+        keys = self.store.vector_keys(workspace_id)
+        chunks = self.store.count_chunks(workspace_id)
+        active = keys.get(key, 0) if key else 0
+        missing = len(self.store.chunks_missing_vectors(workspace_id, key, chunks + 1)) if key else chunks
+        return {
+            "index_key": key,
+            "fingerprint_sha256": getattr(embedder, "fingerprint", None),
+            "model_revision": ((getattr(embedder, "fingerprint_doc", None) or {}).get("provider") or {}).get("model_revision"),
+            "state": "unavailable" if not (embedder is not None and getattr(embedder, "available", False))
+                     else ("active" if missing == 0 else "building"),
+            "chunks": chunks, "active_vectors": active, "missing_vectors": missing,
+            "stale": {k: v for k, v in keys.items() if k != key},
+        }
+
+    def purge_stale_index(self, workspace_id: str, scope: Any, index_key: str, *, actor: str) -> Dict[str, Any]:
+        """Explicit, audited deletion of a non-active index key (never automatic, never the active key)."""
+
+        self.manager.ensure_open(workspace_id, scope)
+        active = ensure_identity(self.embedder, self.settings, self.store) if self.embedder is not None else None
+        if index_key == active:
+            raise ValueError("refusing to purge the active index")
+        vectors, cached = self.store.purge_index_vectors(workspace_id, index_key)
+        record = {"index_key": index_key, "vectors": vectors, "cached_embeddings": cached, "actor": actor}
+        self.manager._emit(workspace_id, None, "index.stale_purged", 0, record)
+        return record
 
     def process_job(self, job: Dict[str, Any]) -> None:
         self._process(job)
@@ -334,8 +391,8 @@ class WorkspaceIndexer:
         embedder = self.embedder
         if embedder is None or not getattr(embedder, "available", False) or not hasattr(self.store, "vectors_for_hashes"):
             return {}
-        index_key = getattr(embedder, "index_key", None)
-        if not index_key:
+        index_key = ensure_identity(embedder, self.settings, self.store)
+        if not index_key or not getattr(embedder, "available", False):
             return {}
         try:
             return {"index_key": index_key, "vectors": self.store.vectors_for_hashes(workspace_id, index_key, [row["content_hash"] for row in rows])}
@@ -352,9 +409,13 @@ class WorkspaceIndexer:
         if not getattr(embedder, "available", False):
             return "embedding_unavailable"
         try:
+            ensure_identity(embedder, self.settings, self.store)
+            if not getattr(embedder, "available", False):
+                return getattr(embedder, "unavailable_reason", None) or "embedding_unavailable"
             reuse = (reusable or {}).get("vectors") or {}
             if reuse and (reusable or {}).get("index_key") != getattr(embedder, "index_key", None):
                 reuse = {}
+            reuse_key = getattr(embedder, "index_key", None)
             # WO-R34: chunks whose exact text was already embedded under this index key are reused
             missing = [i for i, row in enumerate(rows) if row["content_hash"] not in reuse]
             texts = [rows[i]["content"] for i in missing]
@@ -377,7 +438,11 @@ class WorkspaceIndexer:
                     vectors[i] = list(restored)
             # A provider may learn its dimension from the first response (the Gateway reports it),
             # so the index key and dimension are taken after embedding rather than before.
-            index_key = getattr(embedder, "index_key", None) or f"{embedder.model_id}:{embedder.dimension}"
+            index_key = ensure_identity(embedder, self.settings, self.store) or f"{embedder.model_id}:{embedder.dimension}"
+            if not getattr(embedder, "available", False):
+                return getattr(embedder, "unavailable_reason", None) or "embedding_unavailable"
+            if reuse and len(missing) < len(rows) and index_key != reuse_key:
+                return "embedding_identity_changed"  # reused vectors belong to the previous fingerprint
             dim = int(getattr(embedder, "dimension", 0) or 0)
             if len(vectors) != len(rows):
                 return "embedding_dimension_mismatch"
@@ -450,8 +515,20 @@ class WorkspaceIndexer:
             model_id=getattr(embedder, "model_id", "none") if embedder else "none",
             dimension=int(getattr(embedder, "dimension", 0)) if embedder else 0,
             available=bool(getattr(embedder, "available", False)) if embedder else False,
-            degraded_reason=None if embedder and getattr(embedder, "available", False) else "embedding_unavailable",
+            degraded_reason=None if embedder and getattr(embedder, "available", False) else (
+                getattr(embedder, "unavailable_reason", None) if embedder and getattr(embedder, "unavailable_reason", None) == "index_identity_collision"
+                else "embedding_unavailable"),
         )
+        if embedder is not None:
+            ident = self.index_identity_status(workspace_id)
+            embedder_status.index_key = ident["index_key"]
+            embedder_status.fingerprint_sha256 = ident["fingerprint_sha256"]
+            embedder_status.model_revision = ident["model_revision"]
+            embedder_status.index_state = ident["state"]
+            embedder_status.missing_vectors = ident["missing_vectors"]
+            embedder_status.stale_vectors = sum(ident["stale"].values())
+            if ident["state"] == "building" and embedder_status.degraded_reason is None:
+                embedder_status.degraded_reason = "index_building"
         modes = [SearchMode.KEYWORD]
         if embedder_status.available:
             modes.append(SearchMode.VECTOR)
@@ -525,6 +602,8 @@ class WorkspaceIndexer:
                 try:
                     futures = [future for future in futures if not future.done()]
                     self.reconcile()
+                    if not futures:
+                        self.backfill_vectors()
                     while not self._stop.is_set() and len(futures) < concurrency:
                         job = self.store.claim_next_job(self.clock())
                         if job is None:
