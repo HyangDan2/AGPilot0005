@@ -1548,7 +1548,8 @@ class WorkspaceStore:
             row = conn.execute("SELECT * FROM workspace_index_identity WHERE index_key=?", (index_key,)).fetchone()
         return dict(row) if row else None
 
-    def chunks_missing_vectors(self, workspace_id: Optional[str], index_key: str, limit: int) -> List[Dict[str, Any]]:
+    def chunks_missing_vectors(self, workspace_id: Optional[str], index_key: str, limit: int,
+                               exclude_workspaces: Optional[Any] = None) -> List[Dict[str, Any]]:
         """Current-revision chunks that have no vector under ``index_key`` (re-embedding work)."""
 
         sql = ("SELECT c.chunk_id, c.workspace_id, c.file_id, c.file_revision, c.content, c.content_hash "
@@ -1558,10 +1559,18 @@ class WorkspaceStore:
         if workspace_id is not None:
             sql += " AND c.workspace_id=?"
             args.append(workspace_id)
+        excluded = sorted(exclude_workspaces or ())
+        if excluded:
+            sql += " AND c.workspace_id NOT IN (%s)" % ",".join("?" * len(excluded))
+            args.extend(excluded)
         sql += " ORDER BY c.workspace_id, c.file_id, c.chunk_index LIMIT ?"
         args.append(max(1, int(limit)))
         with self.read() as conn:
             return [dict(r) for r in conn.execute(sql, args).fetchall()]
+
+    def workspaces_with_vectors(self) -> List[str]:
+        with self.read() as conn:
+            return [r[0] for r in conn.execute("SELECT DISTINCT workspace_id FROM workspace_chunk_vector").fetchall()]
 
     def vector_keys(self, workspace_id: str) -> Dict[str, int]:
         with self.read() as conn:

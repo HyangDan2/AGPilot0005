@@ -312,6 +312,12 @@ class GatewayEmbeddingProvider:
         self.profile_facts = {k: profile.get(k) for k in (
             "profile_id", "model_config_id", "model_revision", "normalization", "distance_metric", "version",
             "capability_source", "dimension_source")} if profile.get("available") else {}
+        # WO-B01-S03-HF01 WP-01: the Gateway's model identity (a string) joins the index identity;
+        # DTA's structured identity is not used here so existing Desktop indexes keep their keys.
+        if profile.get("available") and isinstance(profile.get("embedding_identity"), str):
+            self.profile_facts["embedding_identity"] = profile["embedding_identity"]
+        # A profile that says the model requires a role but declares none cannot be served correctly.
+        self.input_type_required = bool(profile.get("input_type_required")) if profile.get("available") else False
         self.unavailable_reason = self._why_unavailable()
         self.available = self.unavailable_reason is None
         self.index_key = f"{self.model_id}:{self.dimension}"
@@ -325,6 +331,8 @@ class GatewayEmbeddingProvider:
             return "gateway_token_not_configured"
         if not self.model_id:
             return self.capability_source
+        if getattr(self, "input_type_required", False) and not {"query", "passage"} <= set(self.input_types):
+            return "embedding_input_type_contract"
         return None
 
     def _http_client(self) -> httpx.Client:

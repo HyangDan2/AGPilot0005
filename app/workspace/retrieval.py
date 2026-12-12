@@ -370,6 +370,10 @@ class WorkspaceRetriever:
                         # index is (re)building; never fall back to vectors of another fingerprint.
                         building = self.store.count_chunks(workspace_id) > 0
                         provider_status.embedding = "index_building" if building else "empty_index"
+                        from app.workspace.index_identity import reindex_required
+                        if building and reindex_required(self.embedder, self.store, workspace_id):
+                            # HF01 WP-04: identity unprovable after a restart; waits for an explicit reindex
+                            provider_status.embedding = "reindex_required"
                         effective = SearchMode.KEYWORD
                         degraded = True
                         reason = reason or "vector_index_empty"  # reason contract unchanged; state is in provider_status
@@ -427,8 +431,12 @@ class WorkspaceRetriever:
     def _evidence(self, results: Sequence[SearchResult], semantic: bool) -> Dict[str, Any]:
         """Retrieval-stage evidence decision (WO-R34 WP-04): is anything here actually about the query?"""
 
-        min_cov = float(getattr(self.settings, "search_evidence_min_coverage", 0.0))
-        min_sim = float(getattr(self.settings, "search_evidence_min_similarity", 1.0))
+        # WO-B01-S03-HF01 WP-02: thresholds come from the retrieval policy bound to the active index
+        # (product default unless a calibrated policy binds to it); the policy is reported, not hidden.
+        from .retrieval_policy import resolve as resolve_policy
+        policy = resolve_policy(getattr(self.embedder, "fingerprint_doc", None) if semantic else None,
+                                self.settings, semantic=semantic)
+        min_cov, min_sim = policy["min_term_coverage"], policy["min_similarity"]
         best_cov = max((r.term_coverage or 0.0 for r in results), default=0.0)
         best_sim = max(((2.0 * r.vector_score - 1.0) for r in results if r.vector_score is not None), default=None)
         by_terms = best_cov >= min_cov
@@ -436,7 +444,9 @@ class WorkspaceRetriever:
         return {"found": bool(results) and (by_terms or by_meaning), "best_term_coverage": round(best_cov, 4),
                 "best_similarity": None if best_sim is None else round(best_sim, 4),
                 "min_term_coverage": min_cov, "min_similarity": min_sim if semantic else None,
-                "basis": "terms" if by_terms else ("meaning" if by_meaning else "none")}
+                "basis": "terms" if by_terms else ("meaning" if by_meaning else "none"),
+                "policy": {k: policy[k] for k in ("policy_id", "policy_version", "calibration_status", "evidence_ref",
+                                                  "candidates")}}
 
     @staticmethod
     def _retain_plausible_evidence(results: Sequence[SearchResult], evidence: Dict[str, Any]) -> None:

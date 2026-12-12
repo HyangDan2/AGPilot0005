@@ -58,7 +58,7 @@ def _provider_group(embedder: Any, settings: Any) -> Dict[str, Any]:
                           else f"gateway:{route}/{profile_id}@v{facts.get('version')}" if profile_id
                           else f"gateway:{route}/capability:{getattr(embedder, 'capability_source', '')}")
         return {"provider_kind": "dta" if dta else "gateway", "route_identity": route_identity,
-                "endpoint_identity": facts.get("endpoint_fingerprint"),
+                "endpoint_identity": facts.get("endpoint_fingerprint") or facts.get("embedding_identity"),
                 "model_id": model_id, "model_revision": facts.get("model_revision") or REVISION_UNKNOWN,
                 "dimension": dim,
                 "provider_config": {"max_input_chars": int(getattr(embedder, "max_input_tokens", 0)) * 4},
@@ -148,3 +148,58 @@ def ensure_identity(embedder: Any, settings: Any, store: Any) -> Optional[str]:
             seen.add((id(store), sha))
         return key
     return embedder.index_key
+
+
+# ---------------------------------------------------------------- WO-B01-S03-HF01 WP-04
+# An identity whose provider revision is unknown carries a per-process epoch (C-3), so after a
+# restart its key changes and the old vectors become stale. Re-embedding them automatically would
+# turn every restart into a full external re-embedding; instead the workspace is marked
+# ``reindex_required`` (keyword-only search, cause recorded) until an explicit reindex request
+# authorises the rebuild for the current (process-local) key. Identities with a known revision are
+# unaffected: their key is stable across restarts and their vectors are reused as before.
+REINDEX_REASON = "revision_unknown_restart"
+
+
+def _without_epoch(doc: Dict[str, Any]) -> str:
+    return canonical({k: v for k, v in (doc or {}).items() if k != "unverified_epoch"})
+
+
+def reindex_required(embedder: Any, store: Any, workspace_id: str) -> bool:
+    doc = getattr(embedder, "fingerprint_doc", None)
+    key = getattr(embedder, "index_key", None)
+    if not doc or "unverified_epoch" not in doc or not key or store is None:
+        return False
+    if (workspace_id, key) in getattr(embedder, "_reindex_authorized", set()):
+        return False
+    try:
+        keys = store.vector_keys(workspace_id)
+    except Exception:
+        return False
+    if keys.get(key):
+        return False                       # this process already built (part of) its index
+    mine = _without_epoch(doc)
+    for other, count in keys.items():
+        if other == key or not count:
+            continue
+        row = store.index_identity(other)
+        if not row:
+            continue
+        try:
+            prior = json.loads(row["canonical"])
+        except (TypeError, ValueError):
+            continue
+        if "unverified_epoch" in prior and _without_epoch(prior) == mine:
+            return True                    # same identity from an earlier process: identity unprovable
+    return False
+
+
+def authorize_reindex(embedder: Any, workspace_id: str) -> Optional[str]:
+    """Record an explicit rebuild request for the current key (process-local, like the key itself)."""
+    key = getattr(embedder, "index_key", None)
+    if key:
+        seen = getattr(embedder, "_reindex_authorized", None)
+        if seen is None:
+            seen = set()
+            setattr(embedder, "_reindex_authorized", seen)
+        seen.add((workspace_id, key))
+    return key

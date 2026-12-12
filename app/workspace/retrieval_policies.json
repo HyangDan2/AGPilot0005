@@ -1,0 +1,29 @@
+{
+  "schema": "hdai-retrieval-policy/v1",
+  "note": "WO-B01-S03-HF01 WP-02. Evidence-gate thresholds bound to an index identity. Not part of the index fingerprint: editing a threshold never re-embeds. Only status 'product_default' or 'calibrated' entries can apply; 'diagnostic_candidate' entries are listed for evaluation and never activated.",
+  "policies": [
+    {
+      "policy_id": "product-default",
+      "version": 1,
+      "status": "product_default",
+      "min_term_coverage": "settings",
+      "min_similarity": "settings",
+      "binds_to": null,
+      "evidence_ref": "WO-R34 WP-04 product gate; S03 U3.6 (C-6 defaults kept)",
+      "reference_bindings": [
+        {"semantic": false},
+        {"model_id": "qwen3-embedding:0.6b", "dimension": 1024, "query_input_type": null,
+         "query_prefix": "Instruct: Given a question, retrieve passages from the documents that answer it\nQuery:{query}"}
+      ]
+    },
+    {
+      "policy_id": "nemotron-3.5-embed-8b-diagnostic",
+      "version": 1,
+      "status": "diagnostic_candidate",
+      "min_term_coverage": 0.5,
+      "min_similarity": 0.30,
+      "binds_to": {"model_id": "nvidia/nemotron-3.5-embed-8b", "dimension": 4096, "query_input_type": "query", "query_prefix": null},
+      "evidence_ref": "Research-Hub c2902a5 reports/b01-s03/U3.6_NV_COMPARISON_RECORD.md; HF01 preliminary calibration report. PRELIMINARY DIAGNOSTIC - NOT FOR PRODUCTION PROMOTION"
+    }
+  ]
+}

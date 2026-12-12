@@ -10,7 +10,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 
-from app.workspace.index_identity import ensure_identity
+from app.workspace.index_identity import authorize_reindex, ensure_identity, reindex_required, REINDEX_REASON
 from app.workspace.chunking import SourceChunk
 from app.workspace.config import WorkspaceSettings
 from app.workspace.contracts import (
@@ -158,7 +158,12 @@ class WorkspaceIndexer:
         if not key or not getattr(embedder, "available", False):
             return 0
         batch = max(1, int(getattr(embedder, "batch_size", 32)))
-        rows = self.store.chunks_missing_vectors(workspace_id, key, limit or batch)
+        # HF01 WP-04: a workspace whose index identity cannot be proven after a restart is never
+        # re-embedded automatically; it waits for an explicit reindex request.
+        blocked = self._reindex_blocked(workspace_id)
+        if workspace_id is not None and workspace_id in blocked:
+            return 0
+        rows = self.store.chunks_missing_vectors(workspace_id, key, limit or batch, exclude_workspaces=blocked)
         done = 0
         by_file: Dict[tuple, List[Dict[str, Any]]] = {}
         for row in rows:
@@ -170,6 +175,13 @@ class WorkspaceIndexer:
             done += len(chunk_rows)
         self.embedding_stats["backfilled"] = self.embedding_stats.get("backfilled", 0) + done
         return done
+
+    def _reindex_blocked(self, workspace_id: Optional[str]) -> set:
+        embedder = self.embedder
+        if embedder is None or "unverified_epoch" not in (getattr(embedder, "fingerprint_doc", None) or {}):
+            return set()
+        ids = [workspace_id] if workspace_id is not None else self.store.workspaces_with_vectors()
+        return {ws for ws in ids if reindex_required(embedder, self.store, ws)}
 
     def index_identity_status(self, workspace_id: str) -> Dict[str, Any]:
         """Active / building / stale view of the workspace's vector indexes (no deletion)."""
@@ -185,9 +197,11 @@ class WorkspaceIndexer:
             "fingerprint_sha256": getattr(embedder, "fingerprint", None),
             "model_revision": ((getattr(embedder, "fingerprint_doc", None) or {}).get("provider") or {}).get("model_revision"),
             "state": "unavailable" if not (embedder is not None and getattr(embedder, "available", False))
-                     else ("active" if missing == 0 else "building"),
+                     else ("reindex_required" if reindex_required(embedder, self.store, workspace_id)
+                           else ("active" if missing == 0 else "building")),
             "chunks": chunks, "active_vectors": active, "missing_vectors": missing,
             "stale": {k: v for k, v in keys.items() if k != key},
+            "reindex_reason": REINDEX_REASON if key and reindex_required(embedder, self.store, workspace_id) else None,
         }
 
     def purge_stale_index(self, workspace_id: str, scope: Any, index_key: str, *, actor: str) -> Dict[str, Any]:
@@ -412,6 +426,8 @@ class WorkspaceIndexer:
             ensure_identity(embedder, self.settings, self.store)
             if not getattr(embedder, "available", False):
                 return getattr(embedder, "unavailable_reason", None) or "embedding_unavailable"
+            if reindex_required(embedder, self.store, workspace_id):
+                return "index_reindex_required"   # HF01 WP-04: keyword-ready; vectors wait for an explicit reindex
             reuse = (reusable or {}).get("vectors") or {}
             if reuse and (reusable or {}).get("index_key") != getattr(embedder, "index_key", None):
                 reuse = {}
@@ -470,6 +486,10 @@ class WorkspaceIndexer:
     def reindex(self, workspace_id: str, scope: Any, file_id: Optional[str] = None) -> List[IndexJob]:
         manager = self.manager
         manager.ensure_open(workspace_id, scope)
+        if self.embedder is not None and getattr(self.embedder, "available", False):
+            # HF01 WP-04: an explicit reindex is the authorisation to rebuild an unprovable index
+            ensure_identity(self.embedder, self.settings, self.store)
+            authorize_reindex(self.embedder, workspace_id)
         if file_id is not None:
             targets = [manager.get_file_metadata(workspace_id, file_id, scope)]
         else:
