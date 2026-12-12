@@ -91,3 +91,20 @@ def test_threshold_change_reuses_vectors_and_keeps_the_fingerprint(tmp_path, mon
     assert sum(calls) - query_calls <= 1                                  # only the query embedding, no re-index
     assert env.store.chunks_missing_vectors(env.ws, key, 100) == []       # every vector still under the same key
     assert env.indexer.index_identity_status(env.ws)["state"] == "active"
+
+
+def test_candidate_binds_to_the_model_served_behind_a_gateway_profile():
+    """Via the shared Gateway the index model id is the Gateway reference; the diagnostic candidate
+    still binds to the provider model named in the profile's embedding identity (listed, not applied)."""
+    from app.workspace.retrieval_policy import resolve
+    from types import SimpleNamespace
+    doc = {"provider": {"semantic": True, "model_id": "custom/nv43ba082fdf81", "dimension": 4096,
+                        "endpoint_identity": "gateway:custom/nv43ba082fdf81->nvidia/nemotron-3.5-embed-8b@integrate.api.nvidia.com",
+                        "model_revision": "REVISION_UNKNOWN"},
+           "vector_space": {"query_input_type": "query", "query_prefix": None}, "unverified_epoch": "x"}
+    s = SimpleNamespace(search_evidence_min_coverage=0.5, search_evidence_min_similarity=0.55)
+    r = resolve(doc, s, semantic=True)
+    assert r["candidates"] == ["nemotron-3.5-embed-8b-diagnostic"]
+    assert r["calibration_status"] == "uncalibrated_for_index" and r["min_similarity"] == 0.55
+    other = dict(doc, provider=dict(doc["provider"], endpoint_identity="gateway:custom/x->vendor/other@h"))
+    assert resolve(other, s, semantic=True)["candidates"] == []

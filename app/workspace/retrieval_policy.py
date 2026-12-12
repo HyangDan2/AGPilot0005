@@ -47,12 +47,19 @@ def index_binding(fingerprint_doc: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     if not fingerprint_doc:
         return {"semantic": False}
     prov, vs = fingerprint_doc.get("provider") or {}, fingerprint_doc.get("vector_space") or {}
-    return {"semantic": bool(prov.get("semantic")), "model_id": prov.get("model_id"), "dimension": prov.get("dimension"),
-            "query_input_type": vs.get("query_input_type"), "query_prefix": vs.get("query_prefix")}
+    # Behind a Gateway profile the index model id is the Gateway reference; the provider model it
+    # serves is part of the profile's embedding identity "gateway:<ref>-><provider model>@<host>".
+    endpoint = prov.get("endpoint_identity")
+    served = endpoint.split("->", 1)[1].rsplit("@", 1)[0] if isinstance(endpoint, str) and "->" in endpoint else None
+    return {"semantic": bool(prov.get("semantic")), "model_id": prov.get("model_id"), "served_model": served,
+            "dimension": prov.get("dimension"), "query_input_type": vs.get("query_input_type"),
+            "query_prefix": vs.get("query_prefix")}
 
 
 def _matches(binds_to: Optional[Dict[str, Any]], binding: Dict[str, Any]) -> bool:
-    return isinstance(binds_to, dict) and bool(binds_to) and all(binding.get(k) == v for k, v in binds_to.items())
+    def same(k, v):
+        return binding.get(k) == v or (k == "model_id" and v is not None and binding.get("served_model") == v)
+    return isinstance(binds_to, dict) and bool(binds_to) and all(same(k, v) for k, v in binds_to.items())
 
 
 def resolve(fingerprint_doc: Optional[Dict[str, Any]], settings: Any, *, semantic: bool) -> Dict[str, Any]:
