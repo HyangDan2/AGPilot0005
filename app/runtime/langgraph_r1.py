@@ -86,6 +86,13 @@ class R1GraphState(TypedDict, total=False):
     workflow_skipped_steps: List[str]
 
 
+
+def _abstain_replacement_allowed() -> bool:
+    """WO-B01-S03 C-4: the system-generated abstention answer is never used."""
+    from app.runtime.grounded_synthesis import ABSTAIN_REPLACEMENT_ALLOWED
+
+    return ABSTAIN_REPLACEMENT_ALLOWED
+
 def _estimate_tokens(messages: List[GatewayMessage]) -> int:
     total_chars = 0
     for m in messages:
@@ -132,7 +139,7 @@ def _build_state_view(gstate: R1GraphState, ctx: _RunContext) -> StateView:
                         and tuple(st.archive_ref['key'][:3])==approved_scope()),
                         can_prepare_read=bool(_planned_reads(st,constraints)[0]),
                         can_verify_packet=can_fit and not protected and features['verification_required'] and bool(features['evidence_count']),
-                        can_abstain=not protected and not features['verification_required'] and
+                        can_abstain=_abstain_replacement_allowed() and not protected and not features['verification_required'] and
                         features['evidence_count']==0 and features['retrieval_complete'],
                         can_direct_answer=can_fit and not protected and not constraints.allowed_tools and
                         not features['references_requested'] and not features['verification_required'] and features['evidence_count'] is None)
@@ -798,7 +805,7 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
             from app.runtime.grounded_synthesis import packet_for
 
             packet=packet_for(st.messages,st.request_message,inspect_only=True)
-            if packet and packet.retrieval_complete and not packet.passages:
+            if _abstain_replacement_allowed() and packet and packet.retrieval_complete and not packet.passages:
                 st.final_answer=packet.abstention()
                 st.messages.append(GatewayMessage(role='assistant',content=st.final_answer))
                 await _emit_with_fence(ctx,'answer.delta',{'delta':st.final_answer,'step':st.step_count})

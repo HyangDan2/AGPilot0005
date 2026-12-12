@@ -11,6 +11,14 @@ from app.schemas.gateway import GatewayMessage
 from app.workspace.evidence import query_facets
 
 _ID = re.compile(r"cit_[a-f0-9]+\Z")
+
+# WO-B01-S03 C-4 (PO decision): B3 is a deterministic Evidence Integrity Validator only
+# (app.runtime.evidence_integrity). The two answer-producing paths below are permanently inactive,
+# by explicit guard — not by a tool-name mismatch — and regression tests pin them off:
+#   GROUNDED_DISPATCH_ALLOWED   graph._grounded_step: extra synthesis / repair LLM dispatches
+#   ABSTAIN_REPLACEMENT_ALLOWED packet.abstention() standing in for, or replacing, the LLM answer
+GROUNDED_DISPATCH_ALLOWED = False
+ABSTAIN_REPLACEMENT_ALLOWED = False
 _VALUES = re.compile(r"\d+(?:[.:/-]\d+)*|\b[A-Za-z]{1,12}-\d+[A-Za-z0-9-]*\b")
 _QUESTION = re.compile(r"[?？]\s*$|(?:알려\s*줘|알려주세요|무엇인지|어디인지)[.!]?\s*$", re.I)
 _ACTIONS = re.compile(r"(?:저장|작성|수정|삭제|업로드|보내|승인|생성).{0,9}(?:해|하라|하세요)|\b(?:write|delete|send|publish|upload|create|edit)\b", re.I)

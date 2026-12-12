@@ -163,14 +163,25 @@ async def test_real_qualification_never_returns_mock_on_http_or_transport_failur
 
 
 @pytest.mark.asyncio
-async def test_actual_graph_abstention_uses_no_model_and_reports_validated_action(monkeypatch):
+async def test_actual_graph_never_answers_with_a_system_abstention(monkeypatch):
+    # WO-B01-S03 C-4 (PO decision) replaces the R34 behaviour this test used to pin: the ABSTAIN action
+    # is never offered or executed, the model answers with its own words, and no abstention text appears.
     monkeypatch.setenv('AGCORE_ACTION_POLICY_ENABLED','true')
+    calls=[]
+
+    class Client:
+        async def execute(self, **kwargs):
+            calls.append(kwargs)
+            return '문서에서 허가 위치를 찾지 못했습니다.', [], 'stop'
+
     state=AgentState(run_id='abstain',service_id='agcore-test',status='running',request_message='Where is the permit?',
+                     custom_client=Client(),
                      messages=[Message(role='user',content='Where is the permit?'),tool_call('read'),result('read','',evidence=False)])
     constraints=ConstraintSpec(service_id='agcore-test',owner_id='qa',authenticated=True)
     trace=await LangGraphR1Runtime().execute(state,constraints)
-    assert state.status=='completed' and 'do not establish' in state.final_answer
-    assert trace['decision_records'][0]['chosen_action']=='ABSTAIN'
+    assert all(r['chosen_action']!='ABSTAIN' for r in trace['decision_records'])
+    assert 'do not establish' not in (state.final_answer or '')
+    assert len(calls)==1 and state.final_answer=='문서에서 허가 위치를 찾지 못했습니다.'
 
 
 def test_recovery_suggests_a_read_only_followup_without_building_a_call():

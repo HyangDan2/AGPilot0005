@@ -143,7 +143,8 @@ async def model_node(
             if effective_input_budget is not None
             else int(context_budget_override)
         )
-    from app.runtime.grounded_synthesis import RESPONSE_FORMAT, deduplicate_grounding, packet_for, policy_evidence_features, verify_draft
+    from app.runtime.grounded_synthesis import (GROUNDED_DISPATCH_ALLOWED, RESPONSE_FORMAT, deduplicate_grounding,
+                                                packet_for, policy_evidence_features, verify_draft)
     from app.runtime.policy.ag_policy import EvidenceStrategy, adaptive_evidence_policy_enabled
 
     selected = evidence_strategy_override
@@ -341,11 +342,14 @@ async def model_node(
             return raw.content, raw.tool_calls, raw.finish_reason
         return raw
 
-    strict = strict and not pending_enrichment
+    # WO-B01-S03 C-4: no grounded-synthesis dispatch, no system answer — the model's own call runs.
+    strict = strict and not pending_enrichment and GROUNDED_DISPATCH_ALLOWED
     synthesis_calls = 0
 
     async def _grounded_step(messages):
         nonlocal synthesis_calls
+        if not GROUNDED_DISPATCH_ALLOWED:  # unreachable; a second fence for the C-4 contract
+            raise RuntimeError("grounded synthesis dispatch is disabled (WO-B01-S03 C-4)")
         answer = None
         citations = []
         verdict = "no_evidence"

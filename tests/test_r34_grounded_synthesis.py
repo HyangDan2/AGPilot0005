@@ -42,30 +42,30 @@ def history(query="Which gate is approved?", *, empty=False):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("empty", [False, True])
-async def test_normal_model_entry_validates_before_streaming_and_repairs_only_once(monkeypatch, empty):
+@pytest.mark.parametrize("strategy", [None, "grounded_synthesis", "selective_verification", "evidence_abstention"])
+async def test_grounded_dispatch_and_abstain_replacement_stay_off(monkeypatch, empty, strategy):
+    """WO-B01-S03 C-4 (PO decision) replaces the R34 behaviour this test used to pin: even with the
+    flag on, a matching evidence packet and any evidence strategy, the model's own single call runs,
+    its answer is delivered unchanged, and no synthesis/repair dispatch or abstention text appears."""
     monkeypatch.setenv("AGCORE_GROUNDED_SYNTHESIS_ENABLED", "true")
     requests, visible = [], []
 
     class Client:
         async def execute(self, **kwargs):
             requests.append(kwargs)
-            answer = draft("North Gate, 19 minutes") if len(requests) == 1 else draft("North Gate")
-            return answer, [], "stop"
+            return "North Gate, 19 minutes", [], "stop"
 
     async def delta(value):
         visible.append(value)
 
     state = AgentState(run_id="grounding-test", service_id="agcore-test", custom_client=Client(),
                        messages=history(empty=empty), context_report={})
-    result = await model_node(state, on_delta=delta, disable_tools=True)
-    assert not result["pending_tool_calls"]
-    assert visible == [result["messages"][-1].content]
-    assert len(requests) == (0 if empty else 2)
-    if not empty:
-        assert "19 minutes" not in visible[0] and CID in visible[0]
-        assert all("DISTRACTOR MUST NOT BE SENT" not in str(request["messages"]) for request in requests)
-        assert all(request["on_content_delta"] is None for request in requests)
-    assert state.context_report["grounded_synthesis"]["abstain"] is empty
+    assert packet_for(state.messages, "", inspect_only=True) is not None  # the packet would match
+    result = await model_node(state, on_delta=delta, disable_tools=True, evidence_strategy_override=strategy)
+    assert len(requests) == 1 and requests[0].get("response_format") is None        # 0 grounded dispatch
+    assert result["messages"][-1].content == "North Gate, 19 minutes"               # 0 answer replacement
+    assert "근거를 확인할 수 없습니다" not in str(visible) and "do not establish" not in str(visible)
+    assert "grounded_synthesis" not in state.context_report
 
 
 def test_grounding_does_not_intercept_write_intents_and_mismatched_tool_pairs(monkeypatch):

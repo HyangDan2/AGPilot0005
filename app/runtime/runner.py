@@ -1187,6 +1187,10 @@ class AgentRunner:
                 claim_finding = truthfulness.apply(state)
                 if claim_finding is not None:
                     await session.emit("answer.delta", {"delta": "\n\n" + claim_finding["notice"], "step": state.step_count})
+                # WO-B01-S03 U3.4: deterministic citation integrity check (answer never changed).
+                from app.runtime import evidence_integrity
+
+                evidence_integrity.apply(state, evidence_integrity.existing_workspace_store)
                 _record_conversation_continuity(state)
                 session.fence.try_finalize(state.status)
                 coverage = state.evidence
