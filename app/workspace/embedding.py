@@ -301,8 +301,17 @@ class GatewayEmbeddingProvider:
             elif self.profile is not None and self.profile.get("state") not in ("unreachable", "invalid"):
                 # the Gateway answered: this route has no (enabled) embedding grant
                 self.capability_source = f"embedding_profile_{self.profile.get('state') or 'unavailable'}"
+        # WO-B01-S03 U3.1: the role is sent only as the profile declares it. A profile that declares
+        # ``input_types`` carries the role as ``input_type`` and gets no text template; otherwise no
+        # ``input_type`` is ever sent and a query template (profile first, then settings) is applied once.
+        declared = (self.profile or {}).get("input_types")
+        self.input_types = frozenset(t for t in declared if t in ("query", "passage")) if isinstance(declared, list) else frozenset()
         template = str((self.profile or {}).get("query_template") or getattr(settings, "embedding_query_template", "") or "")
-        self.query_template = template if "{query}" in template else ""
+        self.query_template = template if template.count("{query}") == 1 and "query" not in self.input_types else ""
+        profile = self.profile or {}
+        self.profile_facts = {k: profile.get(k) for k in (
+            "profile_id", "model_config_id", "model_revision", "normalization", "distance_metric", "version",
+            "capability_source", "dimension_source")} if profile.get("available") else {}
         self.unavailable_reason = self._why_unavailable()
         self.available = self.unavailable_reason is None
         self.index_key = f"{self.model_id}:{self.dimension}"
@@ -344,10 +353,13 @@ class GatewayEmbeddingProvider:
     def _endpoint(self) -> str:
         return f"{self.base_url}/internal/{self.route}/embeddings"
 
-    def _post(self, client: httpx.Client, texts: Sequence[str]) -> Tuple[List[List[float]], Optional[int]]:
+    def _post(self, client: httpx.Client, texts: Sequence[str], role: str = "passage") -> Tuple[List[List[float]], Optional[int]]:
+        body: Dict[str, Any] = {"model": self.model_id, "input": list(texts)}
+        if role in getattr(self, "input_types", ()):
+            body["input_type"] = role  # declared by the profile; never guessed, never stripped on refusal
         response = client.post(
             self._endpoint(),
-            json={"model": self.model_id, "input": list(texts)},
+            json=body,
             headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"},
         )
         if response.status_code >= 400:
@@ -380,6 +392,9 @@ class GatewayEmbeddingProvider:
         )
 
     def embed_documents(self, texts: Sequence[str]) -> List[List[float]]:
+        return self._embed(texts, "passage")
+
+    def _embed(self, texts: Sequence[str], role: str) -> List[List[float]]:
         if not self.available:
             raise EmbeddingUnavailable(self.unavailable_reason or "gateway_unavailable")
         client, owned = (self._client, False) if self._client is not None else (self._http_client(), True)
@@ -389,7 +404,7 @@ class GatewayEmbeddingProvider:
                 batch = [text[: self.max_input_tokens * 4] for text in texts[start : start + self.batch_size]]
                 if not batch:
                     continue
-                batch_vectors, dimensions = self._post(client, batch)
+                batch_vectors, dimensions = self._post(client, batch, role)
                 if dimensions and dimensions != self.dimension:
                     # The model owns its dimension; the index key follows it.
                     self.dimension = dimensions
@@ -402,11 +417,25 @@ class GatewayEmbeddingProvider:
 
     def embed_query(self, text: str) -> List[float]:
         # instruction-tuned models (e.g. Qwen3-Embedding) expect the task instruction on the query only
-        query = self.query_template.replace("{query}", text) if getattr(self, "query_template", "") else text
-        vectors = self.embed_documents([query])
+        query = apply_query_template(getattr(self, "query_template", ""), text)
+        # role declared -> input_type=query; otherwise the wire request is the passage request (no input_type)
+        vectors = (self._embed([query], "query") if "query" in getattr(self, "input_types", ())
+                   else self.embed_documents([query]))
         if not vectors:
             raise EmbeddingUnavailable("empty_embedding")
         return vectors[0]
+
+
+def apply_query_template(template: str, text: str) -> str:
+    """Apply a ``{query}`` template exactly once (WO-B01-S03 C-1): a text that already carries the
+    template's prefix and suffix is not wrapped again; no template means the raw text."""
+
+    if not template or template.count("{query}") != 1:
+        return text
+    head, tail = template.split("{query}")
+    if (head or tail) and text.startswith(head) and text.endswith(tail):
+        return text
+    return head + text + tail
 
 
 def _read_token(path: str) -> str:
