@@ -172,6 +172,39 @@ async def model_node(
         prompt_history = deduplicate_grounding(prompt_history, packet)
     elif projected:
         prompt_history = packet.project(prompt_history)
+    # Offload restorable file reads before rolling compaction. The original messages, proofs and
+    # tool call arguments stay in AgentState; only the model's projection uses receipts.
+    if not state.context_report:
+        state.context_report = {}
+    allocation = context_manager.allocate_budget(prompt_history, budget_tokens=effective_input_budget,
+                                                 route=calibration_key, focus=focus)
+    prompt_tokens = context_manager.estimate_messages_tokens(prompt_history, route=calibration_key)
+    if prompt_tokens > allocation.soft_threshold:
+        from app.runtime.context import execution_snapshot, project_pinned_results
+
+        prompt_history, offloaded = project_pinned_results(
+            prompt_history, state, allocation.tool_stub_budget,
+            lambda message: context_manager.estimate_message_tokens(message, route=calibration_key),
+        )
+        if offloaded:
+            state.context_report.setdefault("context_offloading", []).append({
+                "step": state.step_count, "references": offloaded,
+                "estimated_tokens_removed": prompt_tokens - context_manager.estimate_messages_tokens(
+                    prompt_history, route=calibration_key),
+            })
+        # Apply the structured snapshot to the active user message so it remains a data payload,
+        # legal provider tool pairs stay together, and system-level authority does not change.
+        current_index = next((index for index in reversed(range(len(prompt_history)))
+                              if prompt_history[index].role == "user"), None)
+        if current_index is not None and (offloaded or getattr(state, "task_state", None) is not None):
+            current = prompt_history[current_index]
+            user_text = current.content or ""
+            snapshot = execution_snapshot(state, user_text, offloaded)
+            prompt_history = list(prompt_history)
+            prompt_history[current_index] = current.model_copy(update={"content": user_text +
+                "\n\n[Execution state data. Plan claims do not prove completion.]\n" +
+                json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))})
+            state.context_report["structured_snapshot_step"] = state.step_count
     selection_mode = os.environ.get('AGCORE_CONTEXT_SELECTION','').lower()
     if not protected and selection_mode in ('priority','relevance','utility'):
         from app.runtime.context_selection import select_context
@@ -309,6 +342,13 @@ async def model_node(
                 accumulated_usage[key] = accumulated_usage.get(key, 0) + val
 
     async def _invoke_client(msgs, *, tools_arg, choice_arg, delta_cb, response_format=None):
+        state.usage["model_dispatches"] = state.usage.get("model_dispatches", 0) + 1
+        state.usage["estimated_message_tokens"] = state.usage.get("estimated_message_tokens", 0) + (
+            context_manager.estimate_messages_tokens(msgs, route=calibration_key))
+        if tools_arg:
+            schema_text = json.dumps([tool.model_dump(mode="json") for tool in tools_arg], ensure_ascii=False)
+            state.usage["estimated_tool_schema_tokens"] = state.usage.get("estimated_tool_schema_tokens", 0) + (
+                context_manager.estimate_tokens(schema_text, route=calibration_key))
         kw = dict(label_options)
         if structured_kw:
             kw[structured_kw] = True
@@ -485,7 +525,6 @@ async def tool_node(
     document_ids = document_tool_refs(state)
     # WO-B01-S02 U2.4 (F01 §9.3): the step-0 ``document.get_outline`` doc_id overwrite is removed.
     # The model's arguments are executed as given; an id outside the run is refused and it replans.
-    new_tool_count = state.tool_call_count + len(calls)
     tracker = EvidenceTracker.from_coverage(state.evidence) if state.evidence is not None else None
     
     if on_tool_event:
@@ -579,6 +618,11 @@ async def tool_node(
     from app.runtime.recovery import failure_counts as _failure_counts, fingerprint as _fingerprint, \
         recovery_block as _recovery_block, recovery_suggestion as _recovery_suggestion
     prior_failures = _failure_counts(state.traces)
+    approval_pause_codes = {"awaiting_approval", "approval_required"}
+    attempted_ids = {result.tool_call_id for result in results if result.trace.error_code not in approval_pause_codes}
+    state.usage["tool_dispatch_attempts"] = state.usage.get("tool_dispatch_attempts", 0) + len(attempted_ids)
+    runtime = getattr(state, "shared_runtime", None)
+    state.usage["tool_dispatches"] = len(getattr(runtime, "dispatched_calls", ()))
     visible_tools: list[str] = []
     if getattr(state, "shared_runtime", None) is not None:
         try:  # U2.6-HF01: a recovery hint names only tools the model is offered
@@ -680,11 +724,13 @@ async def tool_node(
 
     updates = {
         "messages": new_messages,
-        "tool_call_count": new_tool_count,
+        "tool_call_count": state.tool_call_count + len(attempted_ids) + len(refused_calls),
         'citations': citations,
         "pending_tool_calls": [],
         "traces": new_traces,
         "status": "running",
+        "approval_batch_remaining": [call for call in calls if call.id not in attempted_ids]
+        if getattr(runtime, "pending_approval", None) is not None else [],
     }
     if tracker is not None:
         updates["evidence"] = tracker.coverage()

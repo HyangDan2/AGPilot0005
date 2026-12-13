@@ -44,10 +44,15 @@ class RunApprovalRequest(BaseModel):
     approval_token: Optional[Any] = None
     approval_tokens: Optional[dict[str, Any]] = None
     tool_name: Optional[str] = None
+    expected_approval_id: Optional[str] = None
     expected_args_hash: Optional[str] = None
     expected_contract_revision: Optional[str] = None
     expected_target_revision: Optional[int] = None
     reason: Optional[str] = None
+
+
+class RunSteeringRequest(BaseModel):
+    instruction: str = Field(min_length=1, max_length=8000)
 
 
 def require_run_session(session, request: Request) -> None:
@@ -294,6 +299,7 @@ async def create_agent_run(req: AgentRunRequest, request: Request):
 
     from app.core.runtime_config import ProviderContractUnavailableError
     from app.runtime.runner import HarnessInitializationError
+    from app.library.workflows import WorkflowInputError
 
     try:
         try:
@@ -302,13 +308,18 @@ async def create_agent_run(req: AgentRunRequest, request: Request):
             raise HarnessInitializationError(f"omni_bridge_error: {exc}") from exc
         if bridge is None:
             raise HarnessInitializationError("omni_bridge_unavailable")
-        await bridge.dispatch_session_start(req, scope)
         try:
             shared_services = bridge.shared_services(req, scope)
+        except WorkflowInputError as exc:
+            raise HTTPException(422, detail={"code": exc.code}) from exc
         except Exception as exc:  # noqa: BLE001
             raise HarnessInitializationError(f"shared_services_error: {exc}") from exc
         if shared_services is None or getattr(shared_services, "tool_runtime", None) is None:
             raise HarnessInitializationError("omni_tool_runtime_unavailable")
+        try:
+            await bridge.dispatch_session_start(req, scope)
+        except RuntimeError as exc:
+            raise HarnessInitializationError("session_start_hook_blocked") from exc
         await shared_services.prepare()
         session = await runner.create_run(
             req, service_id=service_id, owner_id=owner, caller_scope=scope,
@@ -396,6 +407,7 @@ async def get_agent_run(run_id: str, request: Request):
         sources=_sources_from_references(state),
         traces=state.traces,
         usage={
+            **state.usage,
             "steps": state.step_count,
             "tool_calls": state.tool_call_count,
             "duration_seconds": round(session.finished_at - session.created_at, 2) if session.finished_at else None,
@@ -415,6 +427,7 @@ async def get_agent_run(run_id: str, request: Request):
         },
         evidence_coverage=coverage,
         synthesis_budget=(coverage.get("budget") if coverage else None),
+        task_state=state.task_state,
     )
 
 
@@ -525,6 +538,8 @@ async def approve_agent_run(run_id: str, body: RunApprovalRequest, request: Requ
     from app.workflow.safety import ApprovalError, classify_principal
 
     scope = require_authenticated_caller(request)
+    if classify_principal(scope) != "user":
+        raise HTTPException(status_code=403, detail="approval_requires_user_principal")
     session = runner.get_session(run_id)
     if session is None:
         raise HTTPException(status_code=404, detail="SESSION_NOT_FOUND")
@@ -532,7 +547,9 @@ async def approve_agent_run(run_id: str, body: RunApprovalRequest, request: Requ
 
     if body.decision == "deny":
         try:
-            updated = await runner.deny_approval(run_id, caller_scope=scope, reason=body.reason)
+            updated = await runner.deny_approval(
+                run_id, caller_scope=scope, reason=body.reason, expected_approval_id=body.expected_approval_id,
+            )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except PermissionError as exc:
@@ -587,6 +604,7 @@ async def approve_agent_run(run_id: str, body: RunApprovalRequest, request: Requ
             expected_args_hash=body.expected_args_hash,
             expected_contract_revision=body.expected_contract_revision,
             expected_target_revision=body.expected_target_revision,
+            expected_approval_id=body.expected_approval_id,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -605,6 +623,23 @@ async def approve_agent_run(run_id: str, body: RunApprovalRequest, request: Requ
             "stream_url": f"/api/v1/agent/runs/{run_id}/events",
         },
     )
+
+
+@router.post("/runs/{run_id}/steer", status_code=202)
+async def steer_agent_run(run_id: str, body: RunSteeringRequest, request: Request):
+    """Queue a human instruction for the next safe boundary of the existing run."""
+    scope = require_authenticated_caller(request)
+    session = runner.get_session(run_id)
+    if session is None:
+        raise HTTPException(404, "SESSION_NOT_FOUND")
+    require_run_session(session, request)
+    try:
+        return await runner.queue_steering(session, scope, body.instruction)
+    except PermissionError as exc:
+        raise HTTPException(404, "SESSION_NOT_FOUND") from exc
+    except ValueError as exc:
+        code = str(exc)
+        raise HTTPException(422 if code == "empty_instruction" else 409, code) from exc
 
 
 @router.post("/runs/{run_id}/cancel")

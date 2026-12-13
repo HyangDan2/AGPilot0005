@@ -306,8 +306,18 @@ class AgentRunSession:
         self.task: Optional[asyncio.Task] = None
         self.created_at = time.time()
         self.finished_at: Optional[float] = None
+        self.approval_expiry: Optional[asyncio.TimerHandle] = None
+        self.approval_expires_at: Optional[float] = None
+        self.approval_tool_contract: Optional[Dict[str, Any]] = None
         #: FIX-02 P1: the shared R3 stack (skills/rules/hooks/MCP) for this run, if wired.
         self.shared_services = shared_services
+
+    def clear_approval_deadline(self) -> None:
+        if self.approval_expiry is not None:
+            self.approval_expiry.cancel()
+        self.approval_expiry = None
+        self.approval_expires_at = None
+        self.approval_tool_contract = None
 
     async def emit(self, event_name: str, data: Dict[str, Any]):
         if event_name in ("run.completed", "run.failed", "run.cancelled"):
@@ -775,6 +785,7 @@ class AgentRunner:
             # verbatim, older ones in a cited summary); the legacy ``history`` field is then ignored.
             archive_ref = getattr(req, "_archive_ref", None)
             archived = None
+            task_state = None
             summary_block = ""
             if archive_ref is not None:
                 try:
@@ -796,6 +807,11 @@ class AgentRunner:
                 except Exception:  # noqa: BLE001 - reported, never silent: the run goes on without history
                     archived = {"messages": [], "summary_block": "", "report": {"archive": "unavailable"}}
                 summary_block = archived["summary_block"]
+                if archived["report"].get("archive") != "unavailable":
+                    task_state = await asyncio.to_thread(
+                        ca.archive().load_task_state, tuple(archive_ref["key"]), archive_ref["branch_id"],
+                        archive_ref["message_id"], workspace_id,
+                    )
                 for message in archived["messages"]:
                     messages.append(GatewayMessage(role=message["role"], content=message["content"]))
             else:
@@ -858,8 +874,9 @@ class AgentRunner:
                                    "사용자에게 그 사실을 알리고, 스킬 없이 진행할지 물어보세요.]")
             # The summary is reference data in the user turn (never a system message: override routes drop those).
             summary_prefix = (summary_block + "\n\n") if summary_block else ""
+            workflow_guidance = getattr(effective_shared_services, "workflow_guidance", "")
             messages.append(GatewayMessage(role="user", content=summary_prefix + req.message + examples_context(examples)
-                                           + memory_block + skill_block))
+                                           + memory_block + skill_block + workflow_guidance))
             if memory_used:
                 shared_context["memory"] = memory_used
 
@@ -898,6 +915,7 @@ class AgentRunner:
                 evidence=evidence.coverage() if resolution.has_requested else None,
                 synthesis_reserve_tokens=synthesis_reserve,
                 request_message=req.message,
+                task_state=task_state,
                 max_steps=min(opts.max_steps, get_runtime_config().max_agent_steps) if opts and opts.max_steps else get_runtime_config().max_agent_steps,
                 max_tool_calls=min(opts.max_tool_calls, get_runtime_config().max_tool_calls) if opts and opts.max_tool_calls else get_runtime_config().max_tool_calls,
                 stream=req.stream,
@@ -946,6 +964,7 @@ class AgentRunner:
             return False
         # RC-02: Normalize cancellation while paused in AWAITING_APPROVAL (task has exited cleanly)
         if session.state.status == "awaiting_approval":
+            session.clear_approval_deadline()
             shared = session.state.shared_runtime
             if shared is not None:
                 shared.pending_approval = None
@@ -959,6 +978,8 @@ class AgentRunner:
                     "cancelled",
                     {"run_id": run_id, "message": "User requested cancellation while awaiting approval"},
                 )
+                _archive_assistant(session.state, "cancelled", "")
+                await self._finish_run_hooks(session)
             return True
         if not session.task or session.task.done():
             return False
@@ -968,6 +989,76 @@ class AgentRunner:
             session.finished_at = time.time()
             await session.emit("run.cancelled", {"message": "User requested cancellation"})
         return True
+
+    async def queue_steering(self, session: AgentRunSession, caller_scope: Any, instruction: str) -> Dict[str, Any]:
+        from app.workflow.safety import classify_principal
+
+        state = session.state
+        if (
+            not getattr(caller_scope, "authenticated", False)
+            or classify_principal(caller_scope) != "user"
+            or any(getattr(caller_scope, field, None) != getattr(state, field)
+                   for field in ("tenant_id", "owner_id", "service_id"))
+        ):
+            raise PermissionError("steering_scope_mismatch")
+        if session.fence.is_terminal or state.status not in ("queued", "running", "awaiting_approval"):
+            raise ValueError("run_not_steerable")
+        instruction = instruction.strip()
+        if not instruction:
+            raise ValueError("empty_instruction")
+        if len(state.steering_queue) >= 8:
+            raise ValueError("steering_queue_full")
+        steering_id = "steer_" + uuid.uuid4().hex
+        state.steering_queue.append({"steering_id": steering_id, "instruction": instruction})
+        shared = state.shared_runtime
+        pending = getattr(shared, "pending_approval", None)
+        invalidated = pending.approval_id if pending is not None and session.approval_expires_at is not None else None
+        if invalidated is not None:
+            session.clear_approval_deadline()
+            shared.pending_approval = None
+            shared.approval_grants.clear()
+            state.pending_tool_calls = state.paused_tool_calls
+            state.paused_tool_calls = []
+            state.delivery_verdict = None
+            state.status = "running"
+        event = {"run_id": state.run_id, "steering_id": steering_id, "status": "queued",
+                 "approval_invalidated": invalidated is not None, "invalidated_approval_id": invalidated}
+        await session.emit("run.steering", event)
+        if invalidated is not None:
+            await self.start_run(session)
+        return event
+
+    async def _finish_run_hooks(self, session: AgentRunSession) -> None:
+        from app.workflow.hooks import HookEvent
+
+        state = session.state
+        payload = {"run_id": state.run_id, "executor": "omni", "status": state.status,
+                   "conversation_id": state.conversation_id, "tenant_id": state.tenant_id, "owner_id": state.owner_id}
+        if state.status == "completed":
+            await self._dispatch_shared_hook(session, HookEvent.WORKFLOW_COMPLETED, payload)
+        if state.status == "failed" and state.error:
+            await self._dispatch_shared_hook(session, HookEvent.ON_ERROR, {**payload, **state.error})
+        await self._dispatch_shared_hook(session, HookEvent.SESSION_END, payload)
+
+    async def _expire_approval(self, session: AgentRunSession, approval_id: str) -> None:
+        state = session.state
+        shared = state.shared_runtime
+        pending = getattr(shared, "pending_approval", None)
+        if state.status != "awaiting_approval" or pending is None or pending.approval_id != approval_id:
+            return
+        if not session.fence.try_finalize("failed"):
+            return
+        session.clear_approval_deadline()
+        shared.pending_approval = None
+        state.paused_tool_calls = []
+        state.pending_tool_calls = []
+        state.status = "failed"
+        state.error = {"code": "approval_expired", "message": "승인 요청이 만료되었습니다.", "retryable": False}
+        state.delivery_verdict = None
+        session.finished_at = time.time()
+        archived = _archive_assistant(state, "failed", "")
+        await session.emit("run.failed", {**state.error, **({"conversation": archived} if archived else {})})
+        await self._finish_run_hooks(session)
 
     async def _dispatch_shared_hook(self, session: AgentRunSession, event: Any, payload: Dict[str, Any]) -> None:
         """FIX-02 P1: fire a common lifecycle hook on the Omni path (fail-open)."""
@@ -994,10 +1085,13 @@ class AgentRunner:
             "max_steps": state.max_steps,
             "max_tool_calls": state.max_tool_calls,
         })
+        if state.task_state is not None:
+            await session.emit("run.task_state", {"run_id": state.run_id, "task_state": state.task_state})
         
         timeout_seconds = get_runtime_config().run_timeout_seconds
         run_deadline = HardDeadline(timeout_seconds)
         start_time = time.time()
+        parked = False
 
         try:
             from app.core.runtime_config import ProviderContractUnavailableError, resolve_provider_context_budget
@@ -1099,30 +1193,39 @@ class AgentRunner:
                 from dataclasses import replace as _dc_replace
 
                 recorded_contract_rev = ((state.context_report or {}).get("provider_contract") or {}).get("contract_revision")
-                recorded_file_id: Optional[str] = None
-                recorded_target_rev: Optional[int] = None
+                recorded_file_id = pending_approval.target_file_id
+                recorded_target_rev = pending_approval.target_revision
                 cand_file_id = (pending_approval.arguments or {}).get("file_id")
-                if cand_file_id and state.workspace_id and state.execution_scope is not None:
+                cand_path = next((pending_approval.arguments.get(key) for key in ("path", "output_path", "target_path")
+                                  if isinstance(pending_approval.arguments.get(key), str)), None)
+                if (cand_file_id or cand_path) and state.workspace_id and state.execution_scope is not None:
                     try:
                         from app.workspace.runtime import get_runtime as _get_ws_runtime
+                        from app.workspace.tools import resolve_file
 
-                        ws_ident = _get_ws_runtime().manager.get_file_metadata(
-                            state.workspace_id, str(cand_file_id), state.execution_scope
+                        ws_ident = resolve_file(
+                            _get_ws_runtime().manager, state.workspace_id, state.execution_scope,
+                            file_id=str(cand_file_id) if cand_file_id else None, path=cand_path,
                         )
                         recorded_file_id = str(ws_ident.file_id)
                         recorded_target_rev = int(ws_ident.revision)
-                    except Exception:  # noqa: BLE001 - non-workspace file_id stays None
-                        recorded_file_id = str(cand_file_id)
-                        recorded_target_rev = None
+                    except Exception:  # noqa: BLE001 - preserve a verified target supplied by the runtime
+                        pass
                 pol_dec = shared_runtime.policy_for(pending_approval.tool_name, arguments=pending_approval.arguments)
                 pending_approval = _dc_replace(
                     pending_approval,
+                    approval_id="apreq_" + uuid.uuid4().hex,
                     capability=pol_dec.capability or pending_approval.tool_name,
                     contract_revision=str(recorded_contract_rev) if recorded_contract_rev is not None else None,
                     target_file_id=recorded_file_id,
                     target_revision=recorded_target_rev,
                 )
                 shared_runtime.pending_approval = pending_approval
+                spec = shared_runtime.registry.get(pending_approval.tool_name)
+                session.approval_tool_contract = spec.model_dump() if spec is not None else None
+                ttl = getattr(getattr(shared_runtime, "approvals", None), "default_ttl_seconds", 300)
+                session.approval_expires_at = time.time() + ttl
+                session.finished_at = None
 
                 state.status = "awaiting_approval"
                 state.delivery_verdict = {
@@ -1145,9 +1248,21 @@ class AgentRunner:
                         "target_file_id": pending_approval.target_file_id,
                         "target_revision": pending_approval.target_revision,
                         "reason": pending_approval.reason,
+                        "expires_at": session.approval_expires_at,
                         "resumable": True,
                         "runtime_engine": "langgraph_r1",
                     },
+                )
+                session.approval_expiry = asyncio.get_running_loop().call_later(
+                    ttl, lambda: asyncio.create_task(self._expire_approval(session, pending_approval.approval_id)),
+                )
+                parked = True
+                from app.workflow.hooks import HookEvent
+
+                await self._dispatch_shared_hook(
+                    session, HookEvent.ON_APPROVAL_REQUIRED,
+                    {"run_id": state.run_id, "approval_id": pending_approval.approval_id,
+                     "capability": pending_approval.capability, "status": "awaiting_approval"},
                 )
                 return
 
@@ -1231,6 +1346,7 @@ class AgentRunner:
                     terminal_payload["conversation"] = archived
                 if state.context_report is not None:
                     terminal_payload["context_report"] = state.context_report
+                terminal_payload["usage"] = state.usage
                 await session.emit("run.completed", terminal_payload)
             else:
                 if state.evidence is not None:
@@ -1253,6 +1369,7 @@ class AgentRunner:
                     "fallback_applied": bool(r1_res.get("fallback_applied_any", False)),
                     "reason_code": r1_res.get("last_fallback_reason"),
                     "runtime_engine": "langgraph_r1",
+                    "usage": state.usage,
                 })
             return
 
@@ -1308,27 +1425,13 @@ class AgentRunner:
                 session.finished_at = time.time()
                 await session.emit("run.failed", state.error)
         finally:
-            if state.archive_ref is not None and not state.archive_ref.get("recorded"):
+            if not parked and state.archive_ref is not None and not state.archive_ref.get("recorded"):
                 # cancelled / timed out / crashed: the user turn stays, with a stub reply (no silent loss)
                 _archive_assistant(state, "cancelled" if state.status == "cancelled" else "failed", "")
-            if state.status != "awaiting_approval" and not session.event_bus.is_finalized:
+            if not parked and not session.event_bus.is_finalized:
                 session.event_bus.publish_terminal("run.failed", state.status, state.error or {"code": "terminated", "message": "실행이 종료되었습니다."})
-            # FIX-02 P1: the common hooks fire on the ordinary Omni path as well.
-            from app.workflow.hooks import HookEvent as _HookEvent
-
-            await self._dispatch_shared_hook(
-                session, _HookEvent.SESSION_END,
-                {
-                    "run_id": state.run_id, "executor": "omni", "status": state.status,
-                    "conversation_id": state.conversation_id,
-                    "tenant_id": state.tenant_id, "owner_id": state.owner_id,
-                },
-            )
-            if state.status == "failed" and state.error:
-                await self._dispatch_shared_hook(
-                    session, _HookEvent.ON_ERROR,
-                    {"run_id": state.run_id, "executor": "omni", **dict(state.error)},
-                )
+            if not parked and session.event_bus.is_finalized:
+                await self._finish_run_hooks(session)
             self.evict_expired_sessions()
 
     async def deny_approval(
@@ -1337,6 +1440,7 @@ class AgentRunner:
         *,
         caller_scope: Any,
         reason: Optional[str] = None,
+        expected_approval_id: Optional[str] = None,
     ) -> AgentRunSession:
         """A2-03: Deny a pending human approval, cancelling the run with zero side effects."""
         session = self.get_session(run_id)
@@ -1354,6 +1458,10 @@ class AgentRunner:
             raise ValueError(f"run_not_awaiting_approval:{state.status}")
 
         shared = state.shared_runtime
+        pending = getattr(shared, "pending_approval", None)
+        if expected_approval_id is not None and expected_approval_id != getattr(pending, "approval_id", None):
+            raise ValueError("approval_id_mismatch")
+        session.clear_approval_deadline()
         if shared is not None:
             shared.pending_approval = None
         state.paused_tool_calls = []
@@ -1380,6 +1488,8 @@ class AgentRunner:
                 "message": deny_reason,
             },
         )
+        _archive_assistant(state, "cancelled", "")
+        await self._finish_run_hooks(session)
         return session
 
     async def resume_run(
@@ -1391,6 +1501,7 @@ class AgentRunner:
         expected_args_hash: Optional[str] = None,
         expected_contract_revision: Optional[str] = None,
         expected_target_revision: Optional[int] = None,
+        expected_approval_id: Optional[str] = None,
     ) -> AgentRunSession:
         """A2-03 / G-03: Resumable entry for an ``awaiting_approval`` run on the exact same ``run_id``.
 
@@ -1425,6 +1536,10 @@ class AgentRunner:
             raise ValueError("missing_pending_approval")
         if callable(getattr(shared, "is_cancelled", None)) and shared.is_cancelled():
             raise ValueError("run_cancelled")
+        if expected_approval_id is not None and expected_approval_id != pending.approval_id:
+            raise ValueError("approval_id_mismatch")
+        if session.approval_expires_at is not None and time.time() >= session.approval_expires_at:
+            raise ValueError("approval_expired")
 
         # Revalidate args_hash if supplied by caller
         if expected_args_hash is not None and str(expected_args_hash) != str(pending.args_hash):
@@ -1436,6 +1551,8 @@ class AgentRunner:
             spec = reg.get(pending.tool_name)
             if spec is None:
                 raise ValueError(f"capability_unavailable:{pending.tool_name}")
+            if session.approval_tool_contract is not None and spec.model_dump() != session.approval_tool_contract:
+                raise ValueError("contract_revision_changed")
             if spec.source == "agtools":
                 stale_fn = getattr(reg, "tool_stale_reason", None)
                 stale_reason = stale_fn(pending.tool_name) if callable(stale_fn) else getattr(reg, "agtools_stale_reason", None)
@@ -1501,7 +1618,8 @@ class AgentRunner:
             raise ApprovalError("approval_required")
 
         # All pre-execution revalidations passed -> inject token and resume on the exact same run_id
-        shared.approval_grants.update(tokens_map)
+        session.clear_approval_deadline()
+        shared.approval_grants[pending.tool_name] = supplied_token
         shared.pending_approval = None
 
         # Strip the temporary awaiting_approval tool error message & failed trace so the paused call executes cleanly
@@ -1601,7 +1719,8 @@ class AgentRunner:
         bridge = get_omni_bridge(create=True)
         if bridge is None:
             raise HarnessInitializationError("omni_bridge_unavailable")
-        shared_svcs = bridge.shared_services(req, scope)
+        injected_backing = any(part is not None for part in (unified_registry, backing_store, office, mcp))
+        shared_svcs = bridge.shared_services(req, scope, allow_unstored_workspace=injected_backing)
         omni_runtime = shared_svcs.tool_runtime
         if unified_registry is not None:
             omni_runtime.registry = unified_registry

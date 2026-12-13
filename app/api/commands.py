@@ -45,7 +45,7 @@ COMMANDS: List[Dict[str, Any]] = [
      "examples": ["/agent 자료를 비교 분석해 보고서로 저장"]},
     {"name": "workflow", "group": "execution", "title": "워크플로 실행", "usage": "/workflow <이름>",
      "description": "저장된 워크플로(기본 제공·프로젝트)를 입력값과 함께 실행합니다.",
-     "handler": {"kind": "workflow_library", "endpoint": "/api/v1/workflow-library/{id}/runs"},
+     "handler": {"kind": "agent_run", "endpoint": "/api/v1/agent/runs", "workflow_reference": True},
      "requires": {"workflow": True}, "dynamic": "workflows", "examples": ["/workflow report-generation"]},
     {"name": "skill", "group": "execution", "title": "스킬 사용", "usage": "/skill <스킬> <요청>",
      "description": "Library·프로젝트 스킬의 절차를 적용해 요청을 수행합니다.",
@@ -157,7 +157,7 @@ async def _dynamic(scope: ExecutionScope, workspace_id: Optional[str]) -> Dict[s
         from app.api.workflows_library import _summary, library_workflows, project_workflows
 
         items = [*project_workflows(workspace_id, scope), *library_workflows()]
-        out["workflows"] = [{k: v for k, v in _summary(item).items() if k in ("id", "source", "name", "description", "inputs", "valid")}
+        out["workflows"] = [{k: v for k, v in _summary(item).items() if k in ("id", "source", "name", "description", "inputs", "valid", "checksum")}
                             for item in items]
     except Exception:  # noqa: BLE001
         pass

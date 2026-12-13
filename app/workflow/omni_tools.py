@@ -45,6 +45,17 @@ __all__ = [
 ]
 
 SKILL_LOAD_TOOL = "skill.load"
+CATALOG_DISCOVER_TOOL = "catalog.discover"
+_CATALOG_PAGE_SIZE = 12
+_CATALOG_INPUT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "query": {"type": "string", "description": "Optional words to match against tool names and descriptions."},
+        "offset": {"type": "integer", "minimum": 0, "description": "Pagination offset returned by the previous page."},
+        "name": {"type": "string", "description": "Exact qualified tool name to load its schemas."},
+    },
+    "additionalProperties": False,
+}
 
 
 def extract_written_artifact(value: Any, *, run_id: str = "") -> Optional[Dict[str, Any]]:
@@ -248,6 +259,8 @@ class OmniToolRuntime:
         exclusive_definitions: bool = False,
         pause_on_missing_approval: bool = True,
         side_effects_require_approval: bool = True,
+        progressive_discovery: bool = False,
+        require_declared_mcp_effects: bool = False,
     ) -> None:
         self.registry = registry
         self.mcp = mcp
@@ -277,6 +290,9 @@ class OmniToolRuntime:
         self.exclusive_definitions = bool(exclusive_definitions)
         self.pause_on_missing_approval = bool(pause_on_missing_approval)
         self.side_effects_require_approval = bool(side_effects_require_approval)
+        self.progressive_discovery = progressive_discovery
+        self.require_declared_mcp_effects = require_declared_mcp_effects
+        self._loaded_tool_specs: Dict[str, UnifiedToolSpec] = {}
         self.pending_approval: Optional[ApprovalPause] = None
         self.written_artifacts: List[Dict[str, Any]] = []
         self.hook_events: List[str] = []
@@ -412,10 +428,72 @@ class OmniToolRuntime:
             chosen.append(spec)
         return chosen
 
+    def _extension_specs(self, specs: Iterable[UnifiedToolSpec]) -> List[UnifiedToolSpec]:
+        """Return currently eligible extension contracts; listing never grants authority."""
+        permissions = ("read", "write", "admin")
+        chosen = []
+        for spec in specs:
+            if spec.source not in ("agtools", "mcp"):
+                continue
+            if permissions.index(spec.permission) > permissions.index(self.caller_permission):
+                continue
+            if spec.source == "agtools" and self.registry.tool_stale_reason(spec.qualified_name):
+                continue
+            try:
+                self.rules.check_tool(*_rule_names(spec.qualified_name, spec))
+            except RuleViolation:
+                continue
+            chosen.append(spec)
+        return chosen
+
+    def _model_specs(self) -> List[UnifiedToolSpec]:
+        specs = self.exposed_specs()
+        if not self._catalog_enabled():
+            return specs
+        eligible = {spec.qualified_name: spec for spec in self._extension_specs(specs)}
+        # A changed loaded contract is hidden until the model reads its new schema. Keep the
+        # old record so a call proposed against it can also be refused at execution.
+        return [spec for spec in specs if spec.source not in ("agtools", "mcp")
+                or (eligible.get(spec.qualified_name) == spec and self._loaded_tool_specs.get(spec.qualified_name) == spec)]
+
+    def _catalog_enabled(self) -> bool:
+        if not self.progressive_discovery or self.registry is None or self.registry.get(CATALOG_DISCOVER_TOOL):
+            return False
+        try:
+            self.rules.check_tool(CATALOG_DISCOVER_TOOL)
+        except RuleViolation:
+            return False
+        # Keep authorized tools immediately visible when discovery itself cannot proceed.
+        return not self.rules.needs_approval(CATALOG_DISCOVER_TOOL)
+
+    def discover_catalog(self, args: Mapping[str, Any]) -> Dict[str, Any]:
+        specs = self._extension_specs(self.exposed_specs())
+        name = args.get("name")
+        if name is not None:
+            spec = next((item for item in specs if item.qualified_name == name), None)
+            if spec is None:
+                raise OmniToolError("capability_unavailable", "tool is not available to this run", retryable=False)
+            self._loaded_tool_specs[spec.qualified_name] = spec
+            definition = self._model_definition(spec, self._authoritative_scope_values())
+            return {**definition["function"], "output_schema": spec.output_schema,
+                    "error_contract": spec.error_contract, "side_effect": spec.side_effect,
+                    "version": spec.version}
+
+        words = str(args.get("query") or "").casefold().split()
+        if words:
+            specs = [spec for spec in specs if all(word in (
+                f"{spec.qualified_name} {spec.description} {' '.join(spec.tags)}".casefold()
+            ) for word in words)]
+        offset = args.get("offset") or 0
+        end = offset + _CATALOG_PAGE_SIZE
+        return {"tools": [{"name": spec.qualified_name, "description": spec.description[:240]}
+                          for spec in specs[offset:end]],
+                "next_offset": end if end < len(specs) else None}
+
     def contract_hints(self) -> List[str]:
         """Expose owner-declared output/error contracts to the Harness prompt."""
         hints: List[str] = []
-        for spec in self.exposed_specs():
+        for spec in self._model_specs():
             err_c = getattr(spec, "error_contract", None) or {}
             retryable = err_c.get("retryable_codes") or []
             terminal = err_c.get("terminal_codes") or []
@@ -427,7 +505,10 @@ class OmniToolRuntime:
         return hints
 
     def tool_names(self) -> List[str]:
-        names = [spec.qualified_name for spec in self.exposed_specs()]
+        specs = self.exposed_specs()
+        names = [spec.qualified_name for spec in specs]
+        if self._catalog_enabled() and self._extension_specs(specs):
+            names.append(CATALOG_DISCOVER_TOOL)
         if self.skills is not None:
             try:
                 if self.skills.discover_skills():
@@ -436,39 +517,39 @@ class OmniToolRuntime:
                 pass
         return names
 
+    def model_tool_names(self) -> List[str]:
+        names = [spec.qualified_name for spec in self._model_specs()]
+        if self._catalog_enabled() and self._extension_specs(self.exposed_specs()):
+            names.append(CATALOG_DISCOVER_TOOL)
+        return names
+
+    def _model_definition(self, spec: UnifiedToolSpec, scope_values: Mapping[str, Optional[str]]) -> Dict[str, Any]:
+        payload = spec.schema_payload()
+        function = payload["function"]
+        # The model need not guess values already bound by server-verified scope.
+        bound_keys = {key for key in spec.context_inputs if scope_values.get(key) is not None}
+        if bound_keys:
+            params = dict(function["parameters"])
+            params["properties"] = {k: v for k, v in (params.get("properties") or {}).items() if k not in bound_keys}
+            params["required"] = [k for k in (params.get("required") or []) if k not in bound_keys]
+            function["parameters"] = params
+        if self.policy_for(spec.qualified_name, spec=spec).approval_required:
+            function["description"] = (
+                function["description"].strip() + " [requires human approval: run will pause for user approval]"
+            ).strip()
+        return payload
+
     def definitions(self) -> List[Dict[str, Any]]:
-        """OpenAI-compatible function schemas for the model (lazy: it gets names + schema)."""
-        definitions = []
-        scope_vals = self._authoritative_scope_values()
-        for spec in self.exposed_specs():
-            payload = spec.schema_payload()
-            # Hide server-bound context_inputs (e.g., workspace_id, conversation_id) from the
-            # model schema when server-verified scope already supplies them, so the model never
-            # guesses placeholders that trip scope_mismatch.
-            bound_keys = [
-                k for k in tuple(getattr(spec, "context_inputs", ()) or ())
-                if scope_vals.get(k) is not None
-            ]
-            if bound_keys:
-                fn = dict(payload.get("function") or {})
-                params = dict(fn.get("parameters") or {})
-                props = {k: v for k, v in (params.get("properties") or {}).items() if k not in bound_keys}
-                req_fields = [k for k in (params.get("required") or []) if k not in bound_keys]
-                params["properties"] = props
-                params["required"] = req_fields
-                fn["parameters"] = params
-                payload = {**payload, "function": fn}
-            decision = self.policy_for(spec.qualified_name, spec=spec)
-            if decision.approval_required:
-                # The model is told what it cannot do on this path, so it does not keep asking.
-                function = dict(payload.get("function") or {})
-                description = str(function.get("description") or "")
-                function["description"] = (
-                    description + (" " if description else "")
-                    + "[requires human approval: run will pause for user approval]"
-                )
-                payload = {**payload, "function": function}
-            definitions.append(payload)
+        """OpenAI-compatible function schemas for the currently visible tools."""
+        scope_values = self._authoritative_scope_values()
+        definitions = [self._model_definition(spec, scope_values) for spec in self._model_specs()]
+        if self._catalog_enabled() and self._extension_specs(self.exposed_specs()):
+            definitions.append({"type": "function", "function": {
+                "name": CATALOG_DISCOVER_TOOL,
+                "description": "Find optional AGTools and MCP tools. Search by query or browse all pages with no query. "
+                               "Use an exact name to load its input and output schemas before calling it.",
+                "parameters": _CATALOG_INPUT_SCHEMA,
+            }})
         if self.skills is not None:
             try:
                 summaries = self.skills.discover_skills()
@@ -497,6 +578,8 @@ class OmniToolRuntime:
         return definitions
 
     def handles(self, name: str) -> bool:
+        if name == CATALOG_DISCOVER_TOOL and self._catalog_enabled():
+            return True
         if name == SKILL_LOAD_TOOL:
             return self.skills is not None
         return any(spec.qualified_name == name for spec in self.exposed_specs())
@@ -525,6 +608,11 @@ class OmniToolRuntime:
         approval = bool(getattr(resolved, "approval_required", False))
         if approval:
             reasons.append("spec_approval_required")
+        if (self.require_declared_mcp_effects and resolved.source == "mcp"
+                and "policy_source:annotation" in resolved.tags and side_effect in ("none", "read")):
+            # Remote annotations alone cannot release an unknown side effect from the human gate.
+            side_effect, permission, approval = "external", "write", True
+            reasons.append("unverified_mcp_effect")
         if name in self.approval_required_tools and not approval:
             approval = True
             reasons.append("explicit_approval_required")
@@ -616,7 +704,7 @@ class OmniToolRuntime:
             self.rules.check_tool(*_rule_names(name, spec))
         except RuleViolation:
             raise
-        if spec is None and name != SKILL_LOAD_TOOL:
+        if spec is None and name != SKILL_LOAD_TOOL and not (name == CATALOG_DISCOVER_TOOL and self._catalog_enabled()):
             raise OmniToolError("tool_not_exposed", name)
         if spec is not None and not self._policy_allows(spec):
             raise OmniToolError("capability_not_permitted", name)
@@ -629,6 +717,7 @@ class OmniToolRuntime:
         decision = self.policy_for(name, spec=spec, arguments=arguments)
         if decision.approval_required or name in self.approval_grants:
             self.approved_calls[name] = self._verify_approval(name, decision, dict(arguments or {}))
+            self.approval_grants.pop(name, None)
         return decision
 
     def note_tool_call(self, name: str = "") -> None:
@@ -663,7 +752,8 @@ class OmniToolRuntime:
             return
         try:
             # A-06: Pass actual caller_permission — never escalate to hardcoded "admin"
-            result = self.hooks.dispatch(event, dict(payload), granted_permission=self.caller_permission)
+            result = self.hooks.dispatch(event, {**payload, "workspace_id": self.workspace_id},
+                                         granted_permission=self.caller_permission)
             if hasattr(result, "__await__"):
                 result = await result
         except HookValidationError:
@@ -721,8 +811,9 @@ class OmniToolRuntime:
         import hashlib
         from pathlib import PurePosixPath
         from app.workspace.runtime import get_runtime
-        from app.workspace.tools import resolve_file
+        from app.workspace.tools import ensure_agent_writable_path, resolve_file
 
+        ensure_agent_writable_path(target_path)
         raw_bytes = base64.b64decode(raw_b64.strip(), validate=True)
         if not raw_bytes:
             return value
@@ -772,6 +863,7 @@ class OmniToolRuntime:
             [raw_bytes],
             parent_id=parent_id,
             overwrite=bool(existing is not None and approved_overwrite),
+            expected_revision=existing.revision if existing is not None else None,
             mime_type=data_obj.get(mime_field),
         )
         await self._dispatch_hook(
@@ -800,9 +892,22 @@ class OmniToolRuntime:
         if self.is_cancelled():
             raise OmniToolError("run_cancelled", "run cancelled before dispatch", retryable=False)
 
+        if name == CATALOG_DISCOVER_TOOL and self._catalog_enabled():
+            schema_err = _validate_args_against_schema(args, _CATALOG_INPUT_SCHEMA)
+            if schema_err:
+                raise OmniToolError("invalid_arguments", schema_err, retryable=False)
+            self.check_tool(name, args)
+            await self.before_tool_call(name, args)
+            self.note_tool_call(name)
+            self.dispatched_calls.append({"capability": name, "arguments": dict(args)})
+            out = self.discover_catalog(args)
+            await self.after_tool_call(name)
+            return out
+
         if name == SKILL_LOAD_TOOL:
             self.check_tool(name, args)
             await self.before_tool_call(name, args)
+            self.dispatched_calls.append({"capability": name, "arguments": dict(args)})
             out = self.load_skill(str(args.get("name") or ""), args.get("reference"))
             self.note_tool_call(name)
             await self.after_tool_call(name)
@@ -811,6 +916,9 @@ class OmniToolRuntime:
         spec = self._spec_for(name)
         if spec is None:
             raise OmniToolError("capability_unavailable", f"{name} is disabled or not registered", retryable=False)
+        loaded_contract = self._loaded_tool_specs.get(name)
+        if loaded_contract is not None and loaded_contract != spec:
+            raise OmniToolError("capability_contract_stale", "Load the current tool schema before execution.", retryable=False)
 
         # Native Capability Contract & Scope Binding Integrity (WO-R36-PRE Step 1 Closure):
         # Enforce requires_workspace_context and server-verified context_inputs BEFORE schema
@@ -859,7 +967,8 @@ class OmniToolRuntime:
         if schema_err:
             raise OmniToolError("invalid_arguments", schema_err, retryable=False)
 
-        self.check_tool(name, args)
+        self.approved_calls.pop(name, None)
+        decision = self.check_tool(name, args)
         await self.before_tool_call(name, args)
         if spec.side_effect == "write" and "path" in args:
             await self._dispatch_hook(
@@ -868,7 +977,7 @@ class OmniToolRuntime:
             )
 
         # Idempotency ledger claim for side-effecting calls
-        side_effect = str(spec.side_effect or "read")
+        side_effect = decision.side_effect
         args_digest = approval_args_hash(args)
         run_key = self.execution_id or "omni"
         scope_key = self.context.scope_hash() if hasattr(self.context, "scope_hash") else run_key
@@ -940,6 +1049,7 @@ class OmniToolRuntime:
                                     retryable=retryable) from exc
             raise OmniToolError(code, f"{name}: {exc}", retryable=retryable) from exc
         finally:
+            self.approved_calls.pop(name, None)
             self.note_tool_call(name)
 
         if side_effect in SIDE_EFFECT_STEPS:

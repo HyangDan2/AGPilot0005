@@ -214,20 +214,23 @@ class RuleEnforcer:
             + _as_list(rules.get("deny_tools"))
             + _as_list(rules.get("tool_denylist"))
         )
-        self.allowed = (
-            _as_list(rules.get("tools.allow"))
-            + _as_list(rules.get("allow_tools"))
+        self.allow_groups = tuple(
+            patterns for key in ("tools.allow", "allow_tools")
+            if (patterns := _as_list(rules.get(key)))
         )
+        self.allowed = [pattern for group in self.allow_groups for pattern in group]
         self.approval_required = (
             _as_list(rules.get("tools.approval_required"))
             + _as_list(rules.get("require_approval"))
         )
-        limit = rules.get("limits.max_tool_calls", rules.get("max_tool_calls"))
-        self.max_tool_calls: Optional[int]
-        try:
-            self.max_tool_calls = int(limit) if limit is not None else None
-        except (TypeError, ValueError):
-            self.max_tool_calls = None
+        limits = []
+        for key in ("limits.max_tool_calls", "max_tool_calls"):
+            if key in rules:
+                try:
+                    limits.append(max(0, int(rules[key])))
+                except (TypeError, ValueError):
+                    raise RuleViolation("invalid_tool_budget", key) from None
+        self.max_tool_calls = min(limits, default=None)
         self.effective = rules
 
     @classmethod
@@ -244,7 +247,7 @@ class RuleEnforcer:
         for name in candidates:
             if _matches(name, self.denied):
                 raise RuleViolation("rule_tool_denied", name)
-        if self.allowed and not any(_matches(name, self.allowed) for name in candidates):
+        if any(not any(_matches(name, group) for name in candidates) for group in self.allow_groups):
             raise RuleViolation("rule_tool_not_allowed", ",".join(candidates))
 
     def needs_approval(self, *names: str) -> bool:

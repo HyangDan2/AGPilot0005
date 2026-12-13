@@ -41,6 +41,9 @@ class AgentState(BaseModel):
     enrichment_attempted_keys: List[str] = Field(default_factory=list)
     synthesis_reserve_tokens: int = 0
     request_message: str = ""
+    current_user_instruction: Optional[str] = None
+    steering_queue: List[Dict[str, str]] = Field(default_factory=list)
+    task_state: Optional[Dict[str, Any]] = None
     
     # Message history
     messages: List[GatewayMessage] = Field(default_factory=list)

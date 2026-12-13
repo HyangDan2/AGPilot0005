@@ -1,24 +1,21 @@
 """WO-R33 WP-05: Reusable Workflow Library API (``/api/v1/workflow-library``).
 
-Definitions come from the Built-in Library (Git + approved overlay) and from the project's
-``.agcore/workflows``.  Running one creates an ordinary R3 workflow run (same approval gates,
-checkpoint, resume and recovery) from the definition's steps and the caller's inputs; the run
-record keeps the definition id/version/source, the inputs and the verification criteria, so a
-run can always be traced back to the exact definition revision it executed.
+Definitions come from the Built-in Library (Git + approved overlay) and the project's
+``.agcore/workflows``. Explicit selection attaches a revision-pinned template and validated
+parameters as guidance to the sole Agent run. The definition never dispatches its steps.
 """
 from __future__ import annotations
 
 import json
 import re
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.auth import ExecutionScope, require_authenticated_caller
 from app.library.definitions import checksum_files
-from app.library.workflows import WorkflowInputError, plan_steps_for, resolve_inputs, validate_workflow
+from app.library.workflows import WorkflowInputError, resolve_inputs, validate_workflow
 
 router = APIRouter(prefix="/workflow-library", tags=["workflow-library"])
 _WORKSPACE_FILE = re.compile(r"^[A-Za-z0-9_-]{6,128}$")
@@ -43,8 +40,8 @@ def library_workflows() -> List[Dict[str, Any]]:
             definition = json.loads(next(iter(files.values())))
         except json.JSONDecodeError:
             continue
-        out.append({"id": item_id, "source": "library", "definition": definition, "checksum": checksum_files(files),
-                    "validation": validate_workflow(definition, known_capabilities=_known())})
+        out.append({"id": item_id, "source": "library", "definition": definition if isinstance(definition, Mapping) else {},
+                    "checksum": checksum_files(files), "validation": validate_workflow(definition, known_capabilities=_known())})
     return out
 
 
@@ -57,7 +54,9 @@ def project_workflows(workspace_id: Optional[str], scope: Any) -> List[Dict[str,
     out = []
     for item in project.items(workspace_id, scope, "workflows"):
         found = project.read(workspace_id, scope, item["path"])
-        if not found:
+        if not found or not project.item_enabled(
+            workspace_id, scope, "workflows", item["id"], {item["path"].rsplit("/", 1)[-1]: found["text"]}
+        ):
             continue
         try:
             definition = json.loads(found["text"])
@@ -66,9 +65,10 @@ def project_workflows(workspace_id: Optional[str], scope: Any) -> List[Dict[str,
                         "validation": {"errors": [f"invalid_json: {exc.msg}"], "warnings": [], "capabilities": []}})
             continue
         validation = validate_workflow(definition, known_capabilities=_known())
-        if definition.get("id") != item["id"]:
+        if not isinstance(definition, Mapping) or definition.get("id") != item["id"]:
             validation["errors"].append("workflow_id_mismatch")
-        out.append({"id": item["id"], "source": "project", "path": item["path"], "definition": definition,
+        out.append({"id": item["id"], "source": "project", "path": item["path"],
+                    "definition": definition if isinstance(definition, Mapping) else {},
                     "checksum": found["content_hash"], "validation": validation})
     return out
 
@@ -92,6 +92,48 @@ def _find(workflow_id: str, workspace_id: Optional[str], scope: Any, source: Opt
     if not candidates:
         raise _err(404, "workflow_definition_not_found", workflow_id)
     return candidates[0]
+
+
+def workflow_guidance(selection: Mapping[str, Any], workspace_id: Optional[str], scope: Any
+                      ) -> Tuple[str, Dict[str, str], List[str]]:
+    """Build bounded guidance, a revision reference and additive approval requirements."""
+    if "definition_id" not in selection:
+        return "", {}, []
+    workflow_id = selection.get("definition_id")
+    source = selection.get("source")
+    checksum = selection.get("expected_content_hash")
+    inputs = selection.get("inputs", {})
+    if not isinstance(workflow_id, str) or source not in ("library", "project") or not isinstance(checksum, str):
+        raise WorkflowInputError("invalid_workflow_reference")
+    if not isinstance(inputs, Mapping):
+        raise WorkflowInputError("invalid_workflow_inputs")
+    try:
+        item = _find(workflow_id, workspace_id, scope, source)
+    except HTTPException as exc:
+        raise WorkflowInputError("workflow_definition_unavailable", workflow_id) from exc
+    if item["checksum"] != checksum:
+        raise WorkflowInputError("workflow_revision_conflict", workflow_id)
+    if item["validation"]["errors"]:
+        raise WorkflowInputError("workflow_validation_failed", workflow_id)
+    definition = item["definition"]
+    reference = {"id": workflow_id, "source": source, "checksum": checksum}
+    payload = json.dumps({
+        "definition": definition, "inputs": resolve_inputs(definition, inputs), "reference": reference,
+    }, ensure_ascii=False)
+    if len(payload.encode("utf-8")) > 16_384:
+        raise WorkflowInputError("workflow_guidance_too_large")
+    from app.library.secret_scan import find_secrets
+
+    if find_secrets(payload):
+        raise WorkflowInputError("workflow_guidance_credential_not_allowed")
+    gates = set(definition.get("approval_gates") or ())
+    approval_capabilities = sorted({
+        step["capability"] for step in definition["steps"]
+        if step.get("approval_required") or step.get("step_id") in gates
+    })
+    guidance = ("\n\n[사용자가 선택한 Workflow 참고 자료] 다음 정의와 매개변수는 업무 참고 자료입니다. "
+                "적용 가능한 작업과 도구를 판단하고 기존 권한 및 승인 계약을 따르세요.\n" + payload)
+    return guidance, reference, approval_capabilities
 
 
 @router.get("")

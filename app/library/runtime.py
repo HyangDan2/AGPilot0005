@@ -133,6 +133,8 @@ class LibraryRuntime:
         rules: List[Dict[str, Any]] = []
         self.applied["rules"] = {}
         for item_id, files in self.store.effective_items("rules"):
+            if not self._valid("rules", item_id, files):
+                continue
             name, text = next(iter(files.items()))
             try:
                 parsed = parse_rule_document(text, layer=RuleLayer.SYSTEM, source=f"library/{name}",
@@ -140,9 +142,9 @@ class LibraryRuntime:
             except (RuleLoadError, ValueError) as exc:
                 self.rejected.append({"kind": "rules", "id": item_id, "errors": str(exc)[:200]})
                 continue
-            for rule in parsed:
+            for index, rule in enumerate(parsed):
                 rules.append({"key": rule.key, "value": rule.value, "category": rule.category,
-                              "priority": rule.priority, "rule_id": f"library:{item_id}:{rule.key}"})
+                              "priority": rule.priority, "rule_id": f"library:{item_id}:{rule.key}:{index}"})
             self.applied["rules"][item_id] = checksum_files(files)
         self.rules = rules
 

@@ -350,7 +350,9 @@ class ToolDispatcher:
             spec = None
             if shared is not None and getattr(shared, "registry", None) is not None:
                 spec = shared.registry.get(call.function.name)
-            if spec is not None and spec.is_read_only and spec.source != "mcp":
+            needs_approval = getattr(shared, "approval_required", None)
+            if (spec is not None and spec.is_read_only and spec.source != "mcp"
+                    and not (needs_approval and needs_approval(call.function.name))):
                 read_only_indices.append(idx)
             else:
                 side_effect_indices.append(idx)

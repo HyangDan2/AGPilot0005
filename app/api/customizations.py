@@ -22,6 +22,7 @@ from app.library.project import (
     ProjectError,
     _now,
     get_project_customizations,
+    is_authoring_state_path,
 )
 
 router = APIRouter(tags=["customizations"])
@@ -90,6 +91,21 @@ class ItemBody(BaseModel):
     text: str
     expected_content_hash: Optional[str] = None
     file_name: Optional[str] = None
+    draft: bool = False
+
+
+class ActivationBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool
+    expected_content_hash: str = Field(min_length=1, max_length=80)
+
+
+class RollbackBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    revision: int = Field(ge=1)
+    expected_content_hash: str = Field(min_length=1, max_length=80)
 
 
 class MemoryBody(BaseModel):
@@ -153,6 +169,8 @@ async def write_file(workspace_id: str, body: FileBody,
     from app.library.project import _kind_of
 
     project = get_project_customizations()
+    if is_authoring_state_path(body.path):
+        raise HTTPException(403, detail={"code": "authoring_state_managed"})
     kind_item = _kind_of(body.path)
     if kind_item is not None:
         report = validate_item(kind_item[0], kind_item[1], {kind_item[2]: body.text})
@@ -172,6 +190,8 @@ async def write_file(workspace_id: str, body: FileBody,
 @router.delete(BASE + "/file")
 async def delete_file(workspace_id: str, path: str = Query(...),
                       scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
+    if is_authoring_state_path(path):
+        raise HTTPException(403, detail={"code": "authoring_state_managed"})
     result = _call(get_project_customizations().delete, workspace_id, scope, path)
     return {**result, "runtime": _call(runtime_view, workspace_id, scope)}
 
@@ -190,7 +210,17 @@ async def diff(workspace_id: str, path: str = Query(...), base: int = Query(...)
 
 @router.get(BASE + "/items/{kind}")
 async def items(workspace_id: str, kind: str, scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
-    return {"kind": kind, "items": _call(get_project_customizations().items, workspace_id, scope, kind)}
+    project = get_project_customizations()
+    records = _call(project.items, workspace_id, scope, kind)
+    if kind == "skills":
+        registered = set(_call(runtime_view, workspace_id, scope)["skills"]["registered"])
+        records = [{**item, "enabled": item["id"] in registered} for item in records]
+    if kind == "workflows":
+        from app.api.workflows_library import project_workflows
+
+        active = {item["id"] for item in _call(project_workflows, workspace_id, scope) if not item["validation"]["errors"]}
+        records = [{**item, "enabled": item["id"] in active} for item in records]
+    return {"kind": kind, "items": records}
 
 
 @router.put(BASE + "/items/{kind}/{item_id}")
@@ -200,7 +230,44 @@ async def save_item(workspace_id: str, kind: str, item_id: str, body: ItemBody,
 
     result = _call(get_project_customizations().save_item, workspace_id, scope, kind, item_id, body.text,
                    expected_content_hash=body.expected_content_hash, known_capabilities=known_capabilities(),
-                   file_name=body.file_name)
+                   file_name=body.file_name, draft=body.draft)
+    return {**result, "runtime": _call(runtime_view, workspace_id, scope)}
+
+
+@router.post(BASE + "/items/{kind}/{item_id}/preview")
+async def preview_item(workspace_id: str, kind: str, item_id: str, body: ItemBody,
+                       scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
+    from app.api.library import known_capabilities
+
+    return _call(get_project_customizations().preview_item, workspace_id, scope, kind, item_id, body.text,
+                 known_capabilities=known_capabilities(), file_name=body.file_name)
+
+
+def _require_user(scope: ExecutionScope) -> None:
+    from app.workflow.safety import classify_principal
+
+    if classify_principal(scope) != "user":
+        raise HTTPException(403, detail={"code": "human_author_required"})
+
+
+@router.post(BASE + "/items/{kind}/{item_id}/activation")
+async def activate_item(workspace_id: str, kind: str, item_id: str, body: ActivationBody,
+                        scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
+    _require_user(scope)
+    result = _call(get_project_customizations().set_item_enabled, workspace_id, scope, kind, item_id,
+                   enabled=body.enabled, expected_content_hash=body.expected_content_hash)
+    return {**result, "runtime": _call(runtime_view, workspace_id, scope)}
+
+
+@router.post(BASE + "/items/{kind}/{item_id}/rollback")
+async def restore_item(workspace_id: str, kind: str, item_id: str, body: RollbackBody,
+                       scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
+    from app.api.library import known_capabilities
+
+    _require_user(scope)
+    result = _call(get_project_customizations().restore_item, workspace_id, scope, kind, item_id,
+                   revision=body.revision, expected_content_hash=body.expected_content_hash,
+                   known_capabilities=known_capabilities())
     return {**result, "runtime": _call(runtime_view, workspace_id, scope)}
 
 

@@ -655,6 +655,18 @@ def _read_failure(failure: "WorkspaceFailure", file_id: str, revision) -> "Works
     return out
 
 
+def ensure_agent_writable_path(path: str) -> str:
+    """Keep versioned project policy and authoring state behind its management boundary."""
+    try:
+        normalized = validate_relative_path(path)
+    except InvalidRelativePath as exc:
+        raise WorkspaceFailure(WorkspaceErrorCode.INVALID_PATH, str(exc)) from exc
+    component = normalized.split("/", 1)[0].split(":", 1)[0].rstrip(" .").casefold()
+    if component == ".agcore":
+        raise WorkspaceFailure(WorkspaceErrorCode.FORBIDDEN, reason="project_authoring_requires_manual_review")
+    return normalized
+
+
 class WorkspaceToolAdapter:
     def __init__(
         self,
@@ -1139,10 +1151,7 @@ class WorkspaceToolAdapter:
     # -- write tools --------------------------------------------------------------
     def _workspace_create_file(self, arguments: Dict[str, Any], context: ToolInvocationContext) -> Dict[str, Any]:
         workspace_id = self._require(arguments, "workspace_id")
-        try:
-            rel = validate_relative_path(self._require(arguments, "path"))
-        except InvalidRelativePath as exc:
-            raise WorkspaceFailure(WorkspaceErrorCode.INVALID_PATH, str(exc)) from exc
+        rel = ensure_agent_writable_path(self._require(arguments, "path"))
         content = arguments.get("content")
         if not isinstance(content, str):
             raise ValueError("content must be a string")
@@ -1270,7 +1279,7 @@ class WorkspaceToolAdapter:
         if not isinstance(blocks, list) or not blocks:
             raise ValueError("blocks must be a non-empty list")
         return self._artifact_call(lambda: self._artifacts().create(
-            workspace_id, context.scope, path=self._require(arguments, "path"), blocks=blocks,
+            workspace_id, context.scope, path=ensure_agent_writable_path(self._require(arguments, "path")), blocks=blocks,
             sheet_name=arguments.get("sheet_name"),
             overwrite=bool(arguments.get("overwrite")), confirm_overwrite=bool(arguments.get("confirm_overwrite")),
         ))
@@ -1280,10 +1289,15 @@ class WorkspaceToolAdapter:
         operations = arguments.get("operations")
         if not isinstance(operations, list) or not operations:
             raise ValueError("operations must be a non-empty list")
+        identity = resolve_file(self.manager, workspace_id, context.scope, file_id=arguments.get("file_id"), path=arguments.get("path"))
+        ensure_agent_writable_path(relative_path_of(identity))
+        output_path = arguments.get("output_path")
+        if output_path:
+            output_path = ensure_agent_writable_path(output_path)
         return self._artifact_call(lambda: self._artifacts().update(
             workspace_id, context.scope, file_id=arguments.get("file_id"), path=arguments.get("path"),
             operations=operations, expected_revision=arguments.get("expected_revision"),
-            output_path=arguments.get("output_path"), overwrite=bool(arguments.get("overwrite")),
+            output_path=output_path, overwrite=bool(arguments.get("overwrite")),
             confirm_overwrite=bool(arguments.get("confirm_overwrite")),
         ))
 
@@ -1299,6 +1313,7 @@ class WorkspaceToolAdapter:
             file_id=arguments.get("file_id"),
             path=arguments.get("path"),
         )
+        ensure_agent_writable_path(relative_path_of(identity))
         if identity.kind is not FileKind.FILE:
             raise WorkspaceFailure(WorkspaceErrorCode.INVALID_REQUEST, "folder has no content")
         expected = arguments.get("expected_revision")
@@ -1407,11 +1422,8 @@ class WorkspaceToolAdapter:
             file_id=arguments.get("file_id"),
             path=arguments.get("path"),
         )
-        try:
-            new_rel = validate_relative_path(self._require(arguments, "new_path"))
-        except InvalidRelativePath as exc:
-            raise WorkspaceFailure(WorkspaceErrorCode.INVALID_PATH, str(exc)) from exc
-        from_path = relative_path_of(identity)
+        new_rel = ensure_agent_writable_path(self._require(arguments, "new_path"))
+        from_path = ensure_agent_writable_path(relative_path_of(identity))
         if new_rel == from_path:
             return {"file": self._entry(identity), "from_path": from_path, "to_path": new_rel, "no_change": True}
         existing = self._find_rel(workspace_id, context.scope, new_rel)
@@ -1452,7 +1464,7 @@ class WorkspaceToolAdapter:
             file_id=arguments.get("file_id"),
             path=arguments.get("path"),
         )
-        rel_target = relative_path_of(identity)
+        rel_target = ensure_agent_writable_path(relative_path_of(identity))
         if not arguments.get("confirm"):
             from app.core.auth import current_run_approvals, has_user_approval
 
@@ -1477,7 +1489,8 @@ class WorkspaceToolAdapter:
 
     def _workspace_create_directory(self, arguments: Dict[str, Any], context: ToolInvocationContext) -> Dict[str, Any]:
         workspace_id = self._require(arguments, "workspace_id")
-        folder = self.manager.create_directory(workspace_id, context.scope, self._require(arguments, "path"))
+        path = ensure_agent_writable_path(self._require(arguments, "path"))
+        folder = self.manager.create_directory(workspace_id, context.scope, path)
         return {"workspace_id": workspace_id, "folder": self._entry(folder)}
 
     # -- deprecated v1 aliases ----------------------------------------------------

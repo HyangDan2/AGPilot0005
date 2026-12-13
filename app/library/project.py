@@ -46,7 +46,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
-from app.library.definitions import validate_item
+from app.library.definitions import checksum_files, validate_item
 from app.library.secret_scan import find_secrets
 
 __all__ = ["ProjectCustomizations", "ProjectError", "MemoryEntry", "MEMORY_CATEGORIES", "SessionMemory",
@@ -59,7 +59,13 @@ _META_PAIR = re.compile(r'(\w+)=("([^"]*)"|\S+)')
 _INDEX_START = "<!-- agcore:index:start -->"
 _INDEX_END = "<!-- agcore:index:end -->"
 _MAX_ENTRY_CHARS = 4000
+_AUTHORABLE = frozenset({"skills", "workflows"})
 _KIND_DIRS = {"skills": "skills", "rules": "rules", "hooks": "hooks", "workflows": "workflows"}
+
+
+def is_authoring_state_path(path: str) -> bool:
+    parts = [part.split(":", 1)[0].rstrip(" .").casefold() for part in path.split("/")]
+    return parts[:2] == [ROOT, "authoring"]
 
 
 class ProjectError(RuntimeError):
@@ -355,11 +361,13 @@ class ProjectCustomizations:
         try:
             result = self.manager().write_file(workspace_id, scope, WorkspaceWriteRequest(
                 path=rel, content=text, mime_type="text/markdown" if rel.endswith(".md") else "application/json",
-                expected_content_hash=expected_content_hash,
+                expected_content_hash=expected_content_hash, overwrite=not create_only,
             ))
         except WorkspaceFailure as exc:
             code = getattr(getattr(exc, "error", None), "code", None)
             code_value = getattr(code, "value", str(code))
+            if code_value == "file_exists" and create_only:
+                raise ProjectError("already_exists", rel, status=409) from exc
             if code_value == "content_conflict":
                 raise ProjectError("edit_conflict", "the file changed since it was read", status=409) from exc
             raise ProjectError(code_value or "workspace_error", str(exc), status=getattr(exc, "status_code", 400)) from exc
@@ -694,21 +702,44 @@ class ProjectCustomizations:
                 out.append({"id": sub.split("/")[1].rsplit(".", 1)[0], "path": rel})
         return out
 
-    def skill_files(self, workspace_id: str, scope: Any) -> Dict[str, Dict[str, str]]:
-        files = self._files(workspace_id, scope)
+    def skill_files(self, workspace_id: str, scope: Any, *, enabled_only: bool = False) -> Dict[str, Dict[str, str]]:
         grouped: Dict[str, Dict[str, str]] = {}
-        for rel in sorted(files):
+        for rel in sorted(self._files(workspace_id, scope)):
             sub = rel[len(ROOT) + 1:]
             parts = sub.split("/")
             if len(parts) >= 3 and parts[0] == "skills":
                 found = self.read(workspace_id, scope, rel)
                 if found:
                     grouped.setdefault(parts[1], {})["/".join(parts[2:])] = found["text"]
-        return {name: group for name, group in grouped.items() if "SKILL.md" in group}
+        return {
+            name: group for name, group in grouped.items()
+            if "SKILL.md" in group and (
+                not enabled_only or self.item_enabled(workspace_id, scope, "skills", name, group)
+            )
+        }
 
-    def save_item(self, workspace_id: str, scope: Any, kind: str, item_id: str, text: str, *,
-                  expected_content_hash: Optional[str] = None, known_capabilities: Optional[Iterable[str]] = None,
-                  file_name: Optional[str] = None) -> Dict[str, Any]:
+    def _activation_path(self, kind: str, item_id: str) -> str:
+        if kind not in _AUTHORABLE:
+            raise ProjectError("not_authorable", kind, status=422)
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{1,63}", item_id):
+            raise ProjectError("invalid_item_id", item_id, status=422)
+        return f"{ROOT}/authoring/{kind}/{item_id}.json"
+
+    def item_enabled(self, workspace_id: str, scope: Any, kind: str, item_id: str,
+                     files: Mapping[str, str]) -> bool:
+        state = self.read(workspace_id, scope, self._activation_path(kind, item_id))
+        if state is None:
+            return True  # preserve existing file-based authoring for legacy project bundles
+        try:
+            checksum = json.loads(state["text"]).get("active_checksum")
+        except (ValueError, AttributeError):
+            return False
+        return checksum == checksum_files(files)
+
+    def preview_item(self, workspace_id: str, scope: Any, kind: str, item_id: str, text: str, *,
+                     known_capabilities: Optional[Iterable[str]] = None,
+                     file_name: Optional[str] = None) -> Dict[str, Any]:
+        self.access(workspace_id, scope)
         suffix = ".md" if (kind == "rules" and (file_name or "").endswith(".md")) else ".json"
         rel = self.item_path(kind, item_id, suffix=suffix)
         name = rel.rsplit("/", 1)[-1]
@@ -716,44 +747,149 @@ class ProjectCustomizations:
         if kind == "skills":
             files = {**self.skill_files(workspace_id, scope).get(item_id, {}), "SKILL.md": text}
         report = validate_item(kind, item_id, files, known_capabilities=known_capabilities)
-        if not report.ok:
-            raise ProjectError("validation_failed", "; ".join(report["errors"][:5]), status=422, report=dict(report))
-        result = self.write(workspace_id, scope, rel, text, expected_content_hash=expected_content_hash)
-        return {**result, "validation": dict(report)}
+        return {"ok": report.ok, "validation": dict(report), "path": rel}
+
+    def save_item(self, workspace_id: str, scope: Any, kind: str, item_id: str, text: str, *,
+                  expected_content_hash: Optional[str] = None, known_capabilities: Optional[Iterable[str]] = None,
+                  file_name: Optional[str] = None, draft: bool = False) -> Dict[str, Any]:
+        manager = self.manager()
+        with manager.sync_service.workspace_lock(workspace_id):
+            preview = self.preview_item(workspace_id, scope, kind, item_id, text,
+                                        known_capabilities=known_capabilities, file_name=file_name)
+            report = preview["validation"]
+            if not preview["ok"]:
+                raise ProjectError("validation_failed", "; ".join(report["errors"][:5]), status=422, report=report)
+            rel = preview["path"]
+            if draft:
+                activation_path = self._activation_path(kind, item_id)
+                current = self.read(workspace_id, scope, rel)
+                if current is not None and current["content_hash"] != expected_content_hash:
+                    raise ProjectError("edit_conflict", "the file changed since it was read", status=409)
+                # Withdraw activation before the content write, including when restoring
+                # the same checksum. If the write fails the item stays withdrawn.
+                self.write(workspace_id, scope, activation_path, '{"active_checksum":null}\n')
+                result = self.write(workspace_id, scope, rel, text, expected_content_hash=expected_content_hash,
+                                    create_only=current is None)
+            else:
+                result = self.write(workspace_id, scope, rel, text, expected_content_hash=expected_content_hash)
+            return {**result, "validation": report}
+
+    def set_item_enabled(self, workspace_id: str, scope: Any, kind: str, item_id: str, *,
+                         enabled: bool, expected_content_hash: str) -> Dict[str, Any]:
+        rel = self.item_path(kind, item_id)
+        activation_path = self._activation_path(kind, item_id)
+        manager = self.manager()
+        with manager.sync_service.workspace_lock(workspace_id):
+            current = self.read(workspace_id, scope, rel)
+            if current is None:
+                raise ProjectError("not_found", rel, status=404)
+            if current["content_hash"] != expected_content_hash:
+                raise ProjectError("edit_conflict", "the file changed since it was read", status=409)
+            checksum = None
+            if enabled:
+                files = {rel.rsplit("/", 1)[-1]: current["text"]}
+                if kind == "skills":
+                    files = self.skill_files(workspace_id, scope)[item_id]
+                report = validate_item(kind, item_id, files)
+                if not report.ok:
+                    raise ProjectError("validation_failed", "; ".join(report["errors"][:5]), status=422, report=dict(report))
+                checksum = checksum_files(files)
+            self.write(workspace_id, scope, activation_path, json.dumps({"active_checksum": checksum}) + "\n")
+            return {"enabled": enabled, "content_hash": current["content_hash"]}
+
+    def restore_item(self, workspace_id: str, scope: Any, kind: str, item_id: str, *, revision: int,
+                     expected_content_hash: str, known_capabilities: Optional[Iterable[str]] = None) -> Dict[str, Any]:
+        self._activation_path(kind, item_id)
+        rel = self.item_path(kind, item_id)
+        prior = self.read(workspace_id, scope, rel, revision=revision)
+        if prior is None:
+            raise ProjectError("not_found", rel, status=404)
+        return self.save_item(workspace_id, scope, kind, item_id, prior["text"], draft=True,
+                              expected_content_hash=expected_content_hash, known_capabilities=known_capabilities)
 
     def export_bundle(self, workspace_id: str, scope: Any) -> Dict[str, Any]:
         files = {}
         for rel in sorted(self._files(workspace_id, scope)):
             found = self.read(workspace_id, scope, rel)
-            if found:
+            if found and not is_authoring_state_path(rel):
                 files[rel] = found["text"]
         return {"format": "agcore.project-bundle/1", "exported_at": time.time(), "files": files}
 
     def import_bundle(self, workspace_id: str, scope: Any, bundle: Mapping[str, Any], *, overwrite: bool = False) -> Dict[str, Any]:
+        from app.workspace.contracts import InvalidRelativePath, validate_relative_path
+
         if bundle.get("format") != "agcore.project-bundle/1":
             raise ProjectError("unsupported_bundle_format", str(bundle.get("format")), status=422)
-        existing = self._files(workspace_id, scope)
+        incoming = bundle.get("files", {})
+        if not isinstance(incoming, Mapping):
+            raise ProjectError("invalid_bundle_files", status=422)
+        self._require_writable(workspace_id, scope)
+        manager = self.manager()
         written, skipped, failed = [], [], []
-        for rel, text in (bundle.get("files") or {}).items():
-            rel = str(rel)
-            if not rel.startswith(ROOT + "/"):
-                failed.append({"path": rel, "code": "path_outside_agcore"})
-                continue
-            if rel in existing and not overwrite:
-                skipped.append(rel)
-                continue
-            kind_item = _kind_of(rel)
-            if kind_item is not None:
-                kind, item_id, name = kind_item
-                report = validate_item(kind, item_id, {name: str(text)})
-                if not report.ok:
-                    failed.append({"path": rel, "code": "validation_failed", "errors": report["errors"][:3]})
+        with manager.sync_service.workspace_lock(workspace_id):
+            existing = self._files(workspace_id, scope)
+            skill_files = self.skill_files(workspace_id, scope)
+            writes: Dict[str, str] = {}
+            skill_groups: Dict[str, List[str]] = {}
+            workflows: Dict[str, str] = {}
+            for rel, text in incoming.items():
+                try:
+                    normalized = validate_relative_path(rel)
+                except (InvalidRelativePath, TypeError):
+                    failed.append({"path": str(rel), "code": "invalid_path"})
                     continue
-            try:
-                self.write(workspace_id, scope, rel, str(text))
-                written.append(rel)
-            except ProjectError as exc:
-                failed.append({"path": rel, "code": exc.code})
+                if not normalized.startswith(ROOT + "/") or is_authoring_state_path(normalized):
+                    failed.append({"path": rel, "code": "path_not_importable"})
+                    continue
+                if rel in existing and not overwrite:
+                    skipped.append(rel)
+                    continue
+                if not isinstance(text, str):
+                    failed.append({"path": rel, "code": "invalid_text"})
+                    continue
+                if find_secrets(text):
+                    failed.append({"path": rel, "code": "credential_not_allowed"})
+                    continue
+                parts = normalized.split("/")
+                if len(parts) >= 4 and parts[1] == "skills":
+                    item_id, name = parts[2], "/".join(parts[3:])
+                    skill_files.setdefault(item_id, {})[name] = text
+                    skill_groups.setdefault(item_id, []).append(rel)
+                else:
+                    kind_item = _kind_of(normalized)
+                    if kind_item is not None:
+                        kind, item_id, name = kind_item
+                        report = validate_item(kind, item_id, {name: text})
+                        if not report.ok:
+                            failed.append({"path": rel, "code": "validation_failed", "errors": report["errors"][:3]})
+                            continue
+                        if kind == "workflows":
+                            workflows[item_id] = rel
+                writes[rel] = text
+
+            for item_id, paths in skill_groups.items():
+                report = validate_item("skills", item_id, skill_files[item_id])
+                if not report.ok:
+                    for rel in paths:
+                        del writes[rel]
+                        failed.append({"path": rel, "code": "validation_failed", "errors": report["errors"][:3]})
+            groups = [("skills", item_id, paths) for item_id, paths in skill_groups.items()
+                      if any(rel in writes for rel in paths)]
+            groups.extend(("workflows", item_id, [rel]) for item_id, rel in workflows.items())
+            for kind, item_id, paths in groups:
+                try:
+                    state_path = self._activation_path(kind, item_id)
+                    self.write(workspace_id, scope, state_path, '{"active_checksum":null}\n')
+                except ProjectError as exc:
+                    for rel in paths:
+                        del writes[rel]
+                        failed.append({"path": rel, "code": exc.code})
+            for rel, text in writes.items():
+                try:
+                    self.write(workspace_id, scope, rel, text, create_only=not overwrite)
+                    written.append(rel)
+                except ProjectError as exc:
+                    failed.append({"path": rel, "code": exc.code})
         return {"written": written, "skipped": skipped, "failed": failed}
 
 

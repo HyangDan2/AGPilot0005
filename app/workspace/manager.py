@@ -1815,6 +1815,35 @@ class WorkspaceManager:
         }
 
     # ------------------------------------------------------------------ write contract
+    def restore_file_revision(self, workspace_id: str, file_id: str, scope: ScopeView,
+                              revision: int, expected_revision: int) -> WorkspaceWriteResult:
+        """Restore retained managed bytes as a new revision, conditional on the current revision."""
+        import base64
+
+        with self.sync_service.workspace_lock(workspace_id):
+            workspace = self._workspace_record(workspace_id, scope)
+            self._require_writable(workspace)
+            self._require_open(workspace, for_write=True)
+            record = self._file_record(workspace_id, file_id, scope)
+            identity = self.get_file_metadata(workspace_id, file_id, scope)
+            if (identity.storage_provider is not WorkspaceStorageProvider.SERVER_MANAGED
+                    or identity.content_origin is not ContentOrigin.BLOB or self._is_folder_backed(workspace)
+                    or identity.kind is not FileKind.FILE):
+                raise WorkspaceFailure(WorkspaceErrorCode.PROVIDER_MISMATCH, "retained_managed_revision_required")
+            if identity.revision != expected_revision or revision >= expected_revision:
+                raise WorkspaceFailure(WorkspaceErrorCode.REVISION_CONFLICT, file_id=file_id,
+                                       expected_revision=expected_revision, current_revision=identity.revision)
+            from app.workspace.tools import relative_path_of
+
+            path = relative_path_of(identity)
+            if path.split("/", 1)[0].casefold() == ".agcore":
+                raise WorkspaceFailure(WorkspaceErrorCode.FORBIDDEN, "use the authoring revision contract")
+            data, _ = self.read_revision_bytes(workspace, record, revision)
+            return self._write_file_locked(workspace_id, scope, WorkspaceWriteRequest(
+                path=path, content_base64=base64.b64encode(data).decode("ascii"), mime_type=identity.mime_type,
+                expected_revision=expected_revision, expected_content_hash=identity.content_hash, create_parents=False,
+            ))
+
     def write_file(
         self, workspace_id: str, scope: ScopeView, request: WorkspaceWriteRequest
     ) -> WorkspaceWriteResult:

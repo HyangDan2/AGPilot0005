@@ -70,6 +70,8 @@ def validate_workflow(payload: Any, *, known_capabilities: Optional[Iterable[str
             continue
         if str(item.get("type") or "string") not in _INPUT_TYPES:
             errors.append(f"input_invalid_type: {item['name']}")
+        if item["name"] in input_names:
+            errors.append(f"duplicate_input: {item['name']}")
         input_names.add(str(item["name"]))
     steps = payload.get("steps")
     if not isinstance(steps, list) or not steps:
@@ -109,9 +111,15 @@ def validate_workflow(payload: Any, *, known_capabilities: Optional[Iterable[str
         step_ids.append(parsed.step_id)
         capabilities.append(parsed.capability)
     declared = payload.get("required_capabilities")
-    if declared is not None and sorted(set(declared)) != sorted(set(capabilities)):
+    if declared is not None and (
+        not isinstance(declared, list) or not all(isinstance(value, str) for value in declared)
+        or set(declared) != set(capabilities)
+    ):
         errors.append("required_capabilities_mismatch")
-    gates = payload.get("approval_gates") or []
+    gates = payload.get("approval_gates", [])
+    if not isinstance(gates, list) or not all(isinstance(value, str) for value in gates):
+        errors.append("approval_gates_must_be_string_list")
+        gates = []
     for gate in gates:
         if gate not in step_ids:
             errors.append(f"approval_gate_unknown_step: {gate}")
@@ -120,7 +128,11 @@ def validate_workflow(payload: Any, *, known_capabilities: Optional[Iterable[str
         for capability in capabilities:
             if capability not in known:
                 warnings.append(f"capability_unavailable: {capability}")
-    criteria = (payload.get("verification") or {}).get("criteria") or []
+    verification = payload.get("verification") or {}
+    criteria = verification.get("criteria", []) if isinstance(verification, Mapping) else None
+    if not isinstance(criteria, list):
+        errors.append("invalid_verification_criteria")
+        criteria = []
     for item in criteria:
         if not isinstance(item, Mapping) or item.get("type") not in (
             "functional", "structural", "content", "numerical", "visual", "accessibility", "policy",

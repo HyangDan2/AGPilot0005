@@ -32,9 +32,11 @@ from app.runtime.policy.validator import (
     ValidationResult,
 )
 from app.runtime.state import AgentState
+from app.runtime.task_state import active_task_run
 from app.schemas.gateway import FunctionCall, GatewayMessage, ToolCall
 from app.tools.adapters import EscalationGate, PostCallAdapter
 from app.tracing.store import TrajectoryLogger
+from app.tracing.sanitizer import sanitize_value
 
 
 @dataclass
@@ -239,6 +241,32 @@ _CF_REASONS = {
 
 async def _propose_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[str, Any]:
     ctx = _ctx_from_config(config)
+    st = ctx.agent_state
+    if st.steering_queue and not ctx.fence.is_terminal:
+        queued = st.steering_queue[:]
+        st.steering_queue.clear()
+        superseded = {call.id for call in st.pending_tool_calls}
+        if superseded:
+            st.messages = [m for m in st.messages if not (m.role == "tool" and m.tool_call_id in superseded)]
+            st.traces = [t for t in st.traces if not (
+                t.tool_call_id in superseded and t.error_code in ("approval_required", "awaiting_approval")
+            )]
+            for call in st.pending_tool_calls:
+                st.messages.append(GatewayMessage(
+                    role="tool", name=call.function.name, tool_call_id=call.id,
+                    content=json.dumps({"error": True, "code": "superseded_by_steering"}),
+                ))
+            st.pending_tool_calls = []
+            grants = getattr(st.shared_runtime, "approval_grants", None)
+            if grants is not None:
+                grants.clear()
+        st.final_answer = None
+        for item in queued:
+            st.current_user_instruction = item["instruction"]
+            st.messages.append(GatewayMessage(role="user", content=item["instruction"]))
+            await _emit_with_fence(ctx, "run.steering", {
+                "run_id": st.run_id, "steering_id": item["steering_id"], "status": "applied",
+            })
     trace = list(gstate.get("node_trace", []))
     trace.append("propose")
     sv = _build_state_view(gstate, ctx)
@@ -378,6 +406,9 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
     if run_fence.is_terminal:
         run_fence.record_late_result()
         return {"node_trace": trace, "terminal_status": run_fence.terminal_state}
+    if st.steering_queue and action == ActionType.CALL_TOOLS.value:
+        # The previous safe boundary passed before the request arrived. No call in this batch started.
+        return {"node_trace": trace, "terminal_status": None}
 
     emitted_count = int(gstate.get("emitted_event_count", 0))
     if ctx.trajectory_logger is not None:
@@ -475,9 +506,14 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
                 run_fence.record_late_result()
                 return {"node_trace": trace, "terminal_status": run_fence.terminal_state}
 
+            if st.steering_queue and not res.get("pending_tool_calls"):
+                st.step_count = res["step_count"]
+                st.final_answer = None
+                return {"node_trace": trace, "terminal_status": None}
             st.messages = res["messages"]
             st.step_count = res["step_count"]
             st.pending_tool_calls = res.get("pending_tool_calls", [])
+            st.usage["tool_proposals"] = st.usage.get("tool_proposals", 0) + len(st.pending_tool_calls)
             if "enrichment_attempts" in res:
                 st.enrichment_attempts = int(res["enrichment_attempts"] or 0)
             if "enrichment_attempted_keys" in res:
@@ -592,19 +628,24 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
                         "step": st.step_count,
                         "tool_name": tc.function.name,
                         "tool_call_id": tc.id,
-                        "arguments": tc.function.arguments,
+                        "arguments": sanitize_value(tc.function.arguments, key_hint="arguments"),
                     },
                 )
 
             tool_timeout = run_deadline.cap_timeout(settings.TOOL_TIMEOUT_SECONDS)
-            async with asyncio.timeout(run_deadline.remaining_seconds()):
-                t_res = await tool_node(
-                    st,
-                    validated_calls=validated_tc_objs,
-                    constraints=constraints_spec,
-                    timeout_override=tool_timeout,
-                    approved_context_budget=gstate.get("approved_context_budget"),
-                )
+            previous_task_state = st.task_state
+            task_token = active_task_run.set(st)
+            try:
+                async with asyncio.timeout(run_deadline.remaining_seconds()):
+                    t_res = await tool_node(
+                        st,
+                        validated_calls=validated_tc_objs,
+                        constraints=constraints_spec,
+                        timeout_override=tool_timeout,
+                        approved_context_budget=gstate.get("approved_context_budget"),
+                    )
+            finally:
+                active_task_run.reset(task_token)
 
             if run_fence.is_terminal:
                 run_fence.record_late_result()
@@ -614,6 +655,8 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
             st.tool_call_count = t_res["tool_call_count"]
             st.traces = t_res.get("traces", st.traces)
             st.citations = t_res.get("citations", st.citations)
+            if st.task_state is not previous_task_state:
+                await _emit_with_fence(ctx, "run.task_state", {"run_id": st.run_id, "task_state": st.task_state})
             if t_res.get("evidence") is not None:
                 st.evidence = t_res["evidence"]
                 if st.evidence.requested:
@@ -756,11 +799,17 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
                         },
                     )
             if getattr(st.shared_runtime, "pending_approval", None) is not None:
-                # G-03: awaiting_approval is a resumable non-terminal state; NEVER finalize run_fence!
-                st.status = "awaiting_approval"
-                st.paused_tool_calls = list(validated_tc_objs)
-                terminal_status = "awaiting_approval"
-                outcome = "awaiting_approval"
+                remaining = t_res.get("approval_batch_remaining", validated_tc_objs)
+                if st.steering_queue:
+                    st.shared_runtime.pending_approval = None
+                    st.pending_tool_calls = remaining
+                    outcome = "steering_queued"
+                else:
+                    # Keep the denied call and undispatched tail, never earlier completed calls.
+                    st.status = "awaiting_approval"
+                    st.paused_tool_calls = remaining
+                    terminal_status = "awaiting_approval"
+                    outcome = "awaiting_approval"
             elif any_tool_err:
                 outcome = "failed"
             elif any_tool_unknown:

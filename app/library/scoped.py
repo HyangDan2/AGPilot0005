@@ -43,7 +43,7 @@ class ScopedSkillCatalog:
         if not workspace_id or base is None:
             return base
         try:
-            groups = self.project.skill_files(workspace_id, scope)
+            groups = self.project.skill_files(workspace_id, scope, enabled_only=True)
         except Exception:  # noqa: BLE001 - an unreadable project falls back to the Library only
             return base
         if not groups:
@@ -103,34 +103,32 @@ class ProjectHookSync:
             return []
         from app.workflow.hooks import FailurePolicy, HookDefinition, HookEvent
 
-        try:
-            documents = []
-            for item in self.project.items(workspace_id, scope, "hooks"):
-                found = self.project.read(workspace_id, scope, item["path"])
-                if found:
-                    documents.append((item["id"], found["text"]))
-        except Exception:  # noqa: BLE001
-            return []
+        from app.library.project import ProjectError
+
+        documents = []
+        for item in self.project.items(workspace_id, scope, "hooks"):
+            found = self.project.read(workspace_id, scope, item["path"])
+            if not found:
+                raise ProjectError("project_hook_unavailable", item["path"], status=503)
+            documents.append((item["id"], found["text"]))
         checksum = hashlib.sha256(json.dumps(documents, ensure_ascii=False).encode("utf-8")).hexdigest()
         with self._lock:
             current = self._registered.get(workspace_id)
             if current is not None and current[0] == checksum:
                 return current[1]
-            for hook_id in (current[1] if current else []):
-                hooks.unregister(hook_id)
-            registered: List[str] = []
+            definitions: Dict[str, HookDefinition] = {}
             for item_id, text in documents:
                 report = validate_item("hooks", item_id, {f"{item_id}.json": text})
                 if not report.ok:
-                    continue
+                    raise ProjectError("project_hook_unavailable", item_id, status=503, errors=report["errors"][:3])
                 for hook in json.loads(text).get("hooks", []):
                     if hook.get("enabled") is False:
                         continue
                     for event in hook.get("events") or [hook.get("event")]:
                         hook_id = f"project:{workspace_id}:{hook['hook_id']}@{event}"
-                        if hook_id in hooks:
-                            hooks.unregister(hook_id)
-                        hooks.register(HookDefinition(
+                        if hook_id in definitions:
+                            raise ProjectError("duplicate_project_hook", hook_id, status=503)
+                        definitions[hook_id] = HookDefinition(
                             hook_id=hook_id, event=HookEvent(event),
                             handler=_workspace_gate(workspace_id, handler(hook["handler"])),
                             failure_policy=FailurePolicy(hook.get("failure_policy") or "fail_open"),
@@ -138,16 +136,19 @@ class ProjectHookSync:
                             priority=int(hook.get("priority", 50)),
                             timeout_seconds=float(hook.get("timeout_seconds", 5)),
                             description=str(hook.get("description") or ""),
-                        ))
-                        registered.append(hook_id)
+                        )
+            for hook_id in (current[1] if current else []):
+                hooks.unregister(hook_id)
+            for definition in definitions.values():
+                hooks.register(definition)
+            registered = list(definitions)
             self._registered[workspace_id] = (checksum, registered)
             return registered
 
 
 def _workspace_gate(workspace_id: str, fn: Any) -> Any:
     def gated(payload: Mapping[str, Any]) -> Any:
-        arguments = payload.get("arguments") if isinstance(payload.get("arguments"), Mapping) else {}
-        target = payload.get("workspace_id") or arguments.get("workspace_id")
+        target = payload.get("workspace_id")
         if str(target or "") != workspace_id:
             return None
         return fn(payload)
@@ -162,22 +163,16 @@ def project_rules(project: Any, workspace_id: Optional[str], scope: Any) -> List
     from app.workflow.rules import RuleLayer, RuleLoadError, parse_rule_document
 
     out: List[Dict[str, Any]] = []
-    try:
-        items = project.items(workspace_id, scope, "rules")
-    except Exception:  # noqa: BLE001
-        return []
+    items = project.items(workspace_id, scope, "rules")
     for item in items:
         found = project.read(workspace_id, scope, item["path"])
         if not found:
-            continue
-        try:
-            rules = parse_rule_document(found["text"], layer=RuleLayer.WORKSPACE, source=item["path"],
-                                        fmt="md" if item["path"].endswith(".md") else "json")
-        except (RuleLoadError, ValueError):
-            continue
+            raise RuleLoadError(item["path"], "rule_file_unavailable")
+        rules = parse_rule_document(found["text"], layer=RuleLayer.WORKSPACE, source=item["path"],
+                                    fmt="md" if item["path"].endswith(".md") else "json")
         for rule in rules:
             out.append({"key": rule.key, "value": rule.value, "category": rule.category, "layer": "workspace",
-                        "priority": rule.priority, "rule_id": f"project:{workspace_id}:{item['id']}:{rule.key}"})
+                        "priority": rule.priority, "rule_id": f"project:{workspace_id}:{item['path']}:{rule.rule_id}"})
     return out
 
 

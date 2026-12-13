@@ -69,6 +69,100 @@ class CompactionReport:
     trimmed: bool
 
 
+def project_pinned_results(messages: List[GatewayMessage], state: Any, min_tokens: int, estimate) -> tuple:
+    """Replace old directly restorable file content only in the provider view of the run."""
+    if not state.workspace_bound or not state.reference_pins or state.execution_scope is None:
+        return messages, []
+    registry = getattr(state.shared_runtime, "registry", None)
+    if registry is None:
+        return messages, []
+    latest_batch = next((message for message in reversed(messages) if message.tool_calls), None)
+    active_calls = {call.id for call in latest_batch.tool_calls} if latest_batch else set()
+    original_calls = {call.id: call for message in messages for call in message.tool_calls or ()}
+    projected = []
+    receipts = []
+    for message in messages:
+        projected.append(message)
+        call_id = message.tool_call_id
+        if message.role != "tool" or call_id in active_calls or estimate(message) <= min_tokens:
+            continue
+        call = original_calls.get(call_id)
+        if call is None or message.name != call.function.name:
+            continue
+        spec = registry.get(message.name)
+        contract = (spec.evidence or {}) if spec and spec.source == "builtin" and spec.is_read_only else {}
+        # A single workspace read is reconstructible by the same tool and its original selector.
+        # Search/aggregation outputs and unpinned data have no equivalent restoration contract.
+        if contract.get("kind") != "workspace_file" or tuple(contract.get("rows", ())) != ("result",):
+            continue
+        try:
+            payload = json.loads(message.content or "")
+            args = json.loads(call.function.arguments)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(args, dict) or not isinstance(payload, dict) or payload.get("status") != "ok":
+            continue
+        result = payload.get("result")
+        if not isinstance(result, dict):
+            continue
+        file_id = result.get(contract.get("id_field"))
+        pin = state.reference_pins.get(file_id) if isinstance(file_id, str) else None
+        if not pin or result.get("revision") != pin["revision"] or not pin.get("content_hash"):
+            continue
+        if result.get("content_hash") != pin["content_hash"]:
+            continue
+        id_argument = contract.get("argument_field")
+        if not id_argument or id_argument not in spec.parameters.get("properties", {}):
+            continue
+        # These are model-facing reference data. They are never converted into an automatic call.
+        original_selector = {key: value for key, value in args.items() if key not in spec.context_inputs}
+        if "path" in original_selector and id_argument not in original_selector:
+            original_selector.pop("path")
+        original_selector[id_argument] = file_id
+        if "revision" in spec.parameters.get("properties", {}):
+            original_selector["revision"] = pin["revision"]
+        receipt = {
+            "tool_call_id": call_id, "tool": message.name, "file_id": file_id,
+            "revision": pin["revision"], "content_hash": pin["content_hash"],
+            "result_sha256": hashlib.sha256((message.content or "").encode()).hexdigest(),
+        }
+        stub = GatewayMessage(role="tool", name=message.name, tool_call_id=call_id, content=json.dumps({
+            "status": "context_offloaded", "reference": receipt, "original_selector": original_selector,
+            "next_cursor": result.get("next_cursor"),
+            "note": "The earlier file content remains in its pinned workspace file. Read the reference only if needed.",
+        }, ensure_ascii=False))
+        if estimate(stub) < estimate(message):
+            projected[-1] = stub
+            receipts.append(receipt)
+    return (projected, receipts) if receipts else (messages, [])
+
+
+def execution_snapshot(state: Any, current_user: str, offloaded: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Project authoritative runtime state; a planning status is never evidence of completion."""
+    task_state = getattr(state, "task_state", None)
+    pending = getattr(state.shared_runtime, "pending_approval", None)
+    evidence = [entry.model_dump(mode="json", include={"status", "citation_refs"}) for entry in state.evidence.entries
+                if entry.citation_refs] if state.evidence else []
+    artifacts = getattr(state.shared_runtime, "written_artifacts", ())
+    # Scope and digest evidence may be projected, but no principal identifiers, tokens, or arguments.
+    return {
+        "original_objective": "in_current_message" if state.request_message and state.request_message in current_user
+        else state.request_message,
+        "current_user_instruction": getattr(state, "current_user_instruction", None) or "in_current_message",
+        "constraints": {"instructions": "in_system_messages", "required_artifacts": state.required_artifacts},
+        "plan_and_todos": task_state,
+        "tool_evidence": evidence,
+        "unresolved_error": (state.error or {}).get("code"),
+        "pending_approval": {"approval_id": pending.approval_id, "tool": pending.tool_name}
+        if pending else None,
+        "file_references": [{key: artifact[key] for key in ("file_id", "path", "revision", "sha256")
+                             if key in artifact} for artifact in artifacts],
+        "offloaded_references": offloaded,
+        "scope": {"workspace_id": state.workspace_id, "conversation_id": state.conversation_id},
+        "execution_state": {"status": state.status, "step": state.step_count, "tool_calls": state.tool_call_count},
+    }
+
+
 class ContextManager:
     def __init__(
         self,

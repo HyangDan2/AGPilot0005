@@ -235,6 +235,10 @@ class RunEventBus:
                     if self.terminal_event is None and self._paused_seq is not None and last_sent_seq >= self._paused_seq:
                         return
 
+                # Reconnecting with the pause cursor must not leave a parked stream hanging.
+                if self.terminal_event is None and self._paused_seq is not None and last_sent_seq >= self._paused_seq:
+                    return
+
                 if self.terminal_event is not None:
                     while not sub.queue.empty():
                         q_evt = sub.queue.get_nowait()

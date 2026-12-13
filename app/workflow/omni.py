@@ -8,6 +8,7 @@ with ZERO dependency on legacy ``WorkflowService`` or ``WorkflowRuntime``.
 from __future__ import annotations
 
 import inspect
+import logging
 import os
 import secrets
 from typing import Any, Dict, List, Mapping, Optional, Sequence
@@ -19,6 +20,8 @@ from app.workflow.registry import UnifiedToolRegistry
 from app.workflow.rules import RuleDefinition, RuleLayer, RulesEngine
 from app.workflow.safety import ApprovalAuthority, ExecutionContext
 from app.workflow.skills import SkillsEngine
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "OmniRuntimeBridge",
@@ -49,6 +52,7 @@ class OmniSharedServices:
         self.context: Dict[str, Any] = dict(context or {})
         self._hooks = hooks
         self.tool_runtime = tool_runtime
+        self.workflow_guidance = ""
 
     @property
     def runtime_available(self) -> bool:
@@ -73,15 +77,21 @@ class OmniSharedServices:
     def as_dict(self) -> Dict[str, Any]:
         return dict(self.context)
 
-    async def dispatch(self, event: Any, payload: Mapping[str, Any]) -> None:
+    async def dispatch(self, event: Any, payload: Mapping[str, Any]) -> Any:
         if self._hooks is None:
             return
         try:
-            result = self._hooks.dispatch(event, dict(payload), granted_permission="admin")
+            hook_payload = {**payload, "workspace_id": getattr(self.tool_runtime, "workspace_id", None)}
+            result = self._hooks.dispatch(
+                event, hook_payload,
+                granted_permission=getattr(self.tool_runtime, "caller_permission", "read"),
+            )
             if inspect.isawaitable(result):
-                await result
+                return await result
+            return result
         except Exception:  # noqa: BLE001 - observational lifecycle hook
-            return
+            logger.warning("lifecycle hook dispatch failed for %s", event)
+            return None
 
     def guidance_lines(self) -> List[str]:
         """System-prompt lines describing active shared skills, rules, and tools."""
@@ -99,7 +109,8 @@ class OmniSharedServices:
         runtime = self.tool_runtime
         if runtime is not None:
             try:
-                tools = [name for name in runtime.tool_names() if name != "skill.load"]
+                model_tool_names = getattr(runtime, "model_tool_names", runtime.tool_names)
+                tools = [name for name in model_tool_names() if name != "skill.load"]
             except Exception:  # noqa: BLE001
                 tools = []
         if tools:
@@ -152,16 +163,12 @@ class _SharedComponentHolder:
         self.tool_policy = ToolAccessPolicy()
         self.library: Any = None
         if os.environ.get("AGCORE_LIBRARY_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off"):
-            try:
-                from app.library.runtime import LibraryRuntime, get_library_store
+            from app.library.runtime import LibraryRuntime, get_library_store
 
-                self.library = LibraryRuntime(
-                    get_library_store(),
-                    skills=self.skills,
-                    hooks=self.hooks,
-                )
-            except Exception:  # noqa: BLE001
-                self.library = None
+            store = get_library_store()
+            if store.manifest.get("error"):
+                raise RuntimeError("library_manifest_unavailable")
+            self.library = LibraryRuntime(store, skills=self.skills, hooks=self.hooks)
 
     @property
     def runtime(self) -> "_SharedComponentHolder":
@@ -207,42 +214,25 @@ class OmniRuntimeBridge:
         return getattr(self.service, "library", None)
 
     def resolve_rules(self, *, extra_rules: Optional[Sequence[Mapping[str, Any]]] = None) -> Dict[str, Any]:
-        """Resolve effective rules directly via RulesEngine (no WorkflowRunRequest dependency)."""
+        """Resolve the current Library and workspace rules through the same engine."""
         base_engine = getattr(self.runtime, "rules", None)
-        if not extra_rules:
-            if base_engine is not None and hasattr(base_engine, "resolve"):
-                try:
-                    return dict(base_engine.resolve().effective)
-                except Exception:  # noqa: BLE001
-                    return {}
-            return {}
         engine = RulesEngine()
-        if base_engine is not None and hasattr(base_engine, "rules"):
-            for existing in base_engine.rules():
-                try:
-                    engine.register(existing)
-                except Exception:  # noqa: BLE001
-                    continue
-        for idx, item in enumerate(extra_rules):
+        if isinstance(base_engine, RulesEngine):
+            engine = RulesEngine(base_engine.rules())
+        elif base_engine is not None:
+            for key, value in base_engine.effective.items():
+                engine.add(RuleLayer.SYSTEM, key, value)
+        if self.library is not None:
+            if any(item["kind"] == "rules" for item in self.library.rejected):
+                raise RuntimeError("library_rules_unavailable")
+            self.library.add_rules_to(engine)
+        for item in extra_rules or ():
             if isinstance(item, RuleDefinition):
-                engine.register(item)
-                continue
-            if not isinstance(item, Mapping):
-                continue
-            try:
-                engine.register(
-                    RuleDefinition(
-                        id=str(item.get("id") or f"project-rule-{idx}"),
-                        layer=RuleLayer.WORKSPACE,
-                        settings=dict(item.get("settings") or item.get("rules") or item),
-                    )
-                )
-            except Exception:  # noqa: BLE001
-                continue
-        try:
-            return dict(engine.resolve().effective)
-        except Exception:  # noqa: BLE001
-            return {}
+                rule = item
+            else:
+                rule = RuleDefinition.model_validate({**item, "layer": RuleLayer.WORKSPACE})
+            engine.register(rule)
+        return dict(engine.resolve().effective)
 
     def describe(self) -> Dict[str, Any]:
         return {
@@ -308,22 +298,31 @@ class OmniRuntimeBridge:
                 capabilities.append(spec.capability)
         return capabilities
 
-    def shared_services(self, agent_request: Any, scope: Any) -> Optional[OmniSharedServices]:
+    def shared_services(self, agent_request: Any, scope: Any, *,
+                        allow_unstored_workspace: bool = False) -> Optional[OmniSharedServices]:
         """Build OmniSharedServices + OmniToolRuntime from the single shared component holder."""
         context: Dict[str, Any] = {}
         workspace_id = str(getattr(agent_request, "workspace_id", "") or "") or None
         skills_engine = self.skills
         project_rule_items: List[Dict[str, Any]] = []
         if workspace_id:
-            try:
-                from app.library.scoped import get_project_hooks, get_scoped_catalog, project_rules
-                from app.library.project import get_project_customizations
+            from app.library.scoped import get_project_hooks, get_scoped_catalog, project_rules
+            from app.library.project import get_project_customizations
+            from app.workspace.contracts import WorkspaceErrorCode
+            from app.workspace.manager import WorkspaceFailure
 
+            project = get_project_customizations()
+            try:
+                project.access(workspace_id, scope)
+            except WorkspaceFailure as exc:
+                # Only the internal facade can deliberately supply an injected backing
+                # store without a persisted Workspace. HTTP product entry uses the default.
+                if not allow_unstored_workspace or exc.error.code != WorkspaceErrorCode.WORKSPACE_NOT_FOUND:
+                    raise
+            else:
                 skills_engine = get_scoped_catalog().engine_for(self.skills, workspace_id, scope)
                 get_project_hooks().sync(self.hooks, workspace_id, scope)
-                project_rule_items = project_rules(get_project_customizations(), workspace_id, scope)
-            except Exception:  # noqa: BLE001
-                skills_engine = self.skills
+                project_rule_items = project_rules(project, workspace_id, scope)
         try:
             context["capabilities"] = self.available_capabilities(scope)
         except Exception:  # noqa: BLE001
@@ -337,13 +336,8 @@ class OmniRuntimeBridge:
                 ]
         except Exception:  # noqa: BLE001
             context["skills"] = []
-        try:
-            extra_rules = list((getattr(agent_request, "workflow", None) or {}).get("rules") or [])
-            if project_rule_items:
-                extra_rules.extend(project_rule_items)
-            context["rules"] = self.resolve_rules(extra_rules=extra_rules or None)
-        except Exception:  # noqa: BLE001
-            context["rules"] = {}
+        # Workflow input is model guidance and cannot supply execution policy.
+        context["rules"] = self.resolve_rules(extra_rules=project_rule_items)
         try:
             mcp_tools = [
                 spec.qualified_name for spec in self.registry.list_specs(source="mcp")
@@ -370,8 +364,21 @@ class OmniRuntimeBridge:
         except Exception:  # noqa: BLE001
             context["hooks"] = 0
 
+        guidance = ""
+        workflow = getattr(agent_request, "workflow", None)
+        if workflow and "definition_id" in workflow:
+            from app.api.workflows_library import workflow_guidance
+            from app.workflow.authorization import _as_list
+
+            guidance, reference, approvals = workflow_guidance(workflow, workspace_id, scope)
+            context["workflow_ref"] = reference
+            if approvals:
+                key = "tools.approval_required"
+                context["rules"][key] = [*_as_list(context["rules"].get(key)), *approvals]
         tool_runtime = self.build_tool_runtime(agent_request, scope, context, skills=skills_engine)
-        return OmniSharedServices(context=context, hooks=self.hooks, tool_runtime=tool_runtime)
+        services = OmniSharedServices(context=context, hooks=self.hooks, tool_runtime=tool_runtime)
+        services.workflow_guidance = guidance
+        return services
 
     def build_tool_runtime(
         self,
@@ -403,6 +410,8 @@ class OmniRuntimeBridge:
             exclusive_definitions=True,
             pause_on_missing_approval=True,
             side_effects_require_approval=False,
+            progressive_discovery=True,
+            require_declared_mcp_effects=True,
         )
 
     @staticmethod
@@ -427,20 +436,19 @@ class OmniRuntimeBridge:
     async def dispatch_session_start(self, agent_request: Any, scope: Any, *, run_id: str = "") -> None:
         if self.hooks is None:
             return
-        try:
-            res = self.hooks.dispatch(
-                HookEvent.SESSION_START,
-                {
-                    "run_id": run_id,
-                    "service_id": getattr(scope, "service_id", None),
-                    "workspace_id": getattr(agent_request, "workspace_id", None),
-                },
-                granted_permission="admin",
-            )
-            if inspect.isawaitable(res):
-                await res
-        except Exception:  # noqa: BLE001
-            return
+        result = self.hooks.dispatch(
+            HookEvent.SESSION_START,
+            {
+                "run_id": run_id,
+                "service_id": getattr(scope, "service_id", None),
+                "workspace_id": getattr(agent_request, "workspace_id", None),
+            },
+            granted_permission="admin" if getattr(scope, "is_admin", False) else "write",
+        )
+        if inspect.isawaitable(result):
+            result = await result
+        if getattr(result, "blocked", False):
+            raise RuntimeError("session_start_hook_blocked")
 
 
 _OMNI_BRIDGE: Optional[OmniRuntimeBridge] = None

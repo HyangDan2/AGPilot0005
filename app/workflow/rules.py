@@ -68,6 +68,13 @@ LAYER_SPECIFICITY: Dict[RuleLayer, int] = {
 
 #: Categories a lower layer may never weaken.
 PROTECTED_CATEGORIES = frozenset({"auth", "security", "approval", "data_isolation"})
+RESTRICTIVE_PATTERN_RULES = frozenset({
+    "tools.deny", "deny_tools", "tool_denylist", "tools.approval_required", "require_approval",
+})
+LIMITING_PATTERN_RULES = frozenset({"tools.allow", "allow_tools"})
+PROTECTED_EXECUTION_KEYS = RESTRICTIVE_PATTERN_RULES | LIMITING_PATTERN_RULES | {
+    "limits.max_tool_calls", "max_tool_calls",
+}
 
 _MAX_LIMIT_HINTS = ("max", "limit", "budget", "cap", "token", "count", "timeout")
 _MIN_HINTS = ("min", "required")
@@ -112,7 +119,7 @@ class RuleDefinition(BaseModel):
 
     @property
     def is_protected(self) -> bool:
-        return self.category in PROTECTED_CATEGORIES
+        return self.category in PROTECTED_CATEGORIES or self.key in PROTECTED_EXECUTION_KEYS
 
 
 class RuleConflict(BaseModel):
@@ -309,6 +316,16 @@ def is_stricter(upper: Any, lower: Any, *, key: str = "") -> bool:
         return True
     if isinstance(upper, bool) or isinstance(lower, bool):
         return isinstance(upper, bool) and isinstance(lower, bool) and (lower is True) and (upper is False)
+    if key in RESTRICTIVE_PATTERN_RULES | LIMITING_PATTERN_RULES:
+        from app.workflow.authorization import _as_list
+
+        upper_patterns = set(_as_list(upper))
+        lower_patterns = set(_as_list(lower))
+        if key in RESTRICTIVE_PATTERN_RULES:
+            return lower_patterns >= upper_patterns
+        if not upper_patterns:
+            return True
+        return bool(lower_patterns) and lower_patterns <= upper_patterns
     upper_set, lower_set = _as_set(upper), _as_set(lower)
     if upper_set is not None and lower_set is not None:
         return lower_set < upper_set

@@ -10,6 +10,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.auth import ExecutionScope, resolve_caller_scope
 from app.core.http_uploads import parse_multipart_upload
@@ -320,6 +321,29 @@ def write_file(
     """Canvas / Coding Agent common write contract (§A1.5)."""
 
     return runtime.manager.write_file(workspace_id, scope, body).model_dump(mode="json")
+
+
+class RestoreFileRevisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    revision: int = Field(ge=1)
+    expected_revision: int = Field(ge=1)
+
+
+@router.post("/{workspace_id}/files/{file_id}/restore")
+@guarded
+def restore_file_revision(
+    workspace_id: str, file_id: str, body: RestoreFileRevisionRequest,
+    scope: ExecutionScope = Depends(get_scope),
+    runtime: WorkspaceRuntime = Depends(get_workspace_runtime),
+) -> Dict[str, Any]:
+    from app.workflow.safety import classify_principal
+
+    if classify_principal(scope) != "user":
+        raise WorkspaceFailure(WorkspaceErrorCode.FORBIDDEN, "restore_requires_user")
+    return runtime.manager.restore_file_revision(
+        workspace_id, file_id, scope, body.revision, body.expected_revision,
+    ).model_dump(mode="json")
 
 
 @router.get("/{workspace_id}/access")

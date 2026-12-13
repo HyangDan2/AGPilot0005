@@ -54,6 +54,9 @@ CREATE INDEX IF NOT EXISTS message_seq ON message(cid, server_seq);
 CREATE TABLE IF NOT EXISTS turn_execution(
   cid INTEGER NOT NULL, branch_id TEXT NOT NULL, message_id TEXT NOT NULL,
   request_hash TEXT NOT NULL, run_id TEXT, PRIMARY KEY(cid, branch_id, message_id));
+CREATE TABLE IF NOT EXISTS turn_task_state(
+  cid INTEGER NOT NULL, branch_id TEXT NOT NULL, message_id TEXT NOT NULL, workspace TEXT NOT NULL,
+  payload TEXT NOT NULL, PRIMARY KEY(cid, branch_id, message_id, workspace));
 CREATE VIRTUAL TABLE IF NOT EXISTS archive_search USING fts5(cid UNINDEXED, mid UNINDEXED, body);
 CREATE TABLE IF NOT EXISTS branch(
   cid INTEGER NOT NULL, branch_id TEXT NOT NULL, forked_from_message_id TEXT, head_message_id TEXT,
@@ -403,6 +406,36 @@ class ConversationArchive:
         return {"message_id": mid, "server_seq": seq, "branch_id": branch_id, "status": status}
 
     # ------------------------------------------------------------------ read
+    def save_task_state(self, key: Sequence[str], branch_id: str, message_id: str,
+                        workspace_id: Optional[str], projection: Dict[str, Any]) -> None:
+        with self._lock, closing(self._connect()) as conn:
+            cid = self._cid(conn, key, create=False)
+            if cid is None or not conn.execute(
+                "SELECT 1 FROM turn_execution WHERE cid=? AND branch_id=? AND message_id=? AND run_id=?",
+                (cid, branch_id, message_id, projection["run_id"]),
+            ).fetchone():
+                raise SyncError("task_state_turn_unavailable")
+            conn.execute(
+                "INSERT INTO turn_task_state VALUES(?,?,?,?,?) "
+                "ON CONFLICT(cid,branch_id,message_id,workspace) DO UPDATE SET payload=excluded.payload",
+                (cid, branch_id, message_id, workspace_id or "", json.dumps(projection, ensure_ascii=False)),
+            )
+
+    def load_task_state(self, key: Sequence[str], branch_id: str, message_id: str,
+                        workspace_id: Optional[str]) -> Optional[Dict[str, Any]]:
+        with self._lock, closing(self._connect()) as conn:
+            cid = self._cid(conn, key, create=False)
+            if cid is None:
+                return None
+            for ancestor, *_ in reversed(self.lineage(conn, cid, message_id)):
+                row = conn.execute(
+                    "SELECT payload FROM turn_task_state WHERE cid=? AND branch_id=? AND message_id=? AND workspace=?",
+                    (cid, branch_id, ancestor, workspace_id or ""),
+                ).fetchone()
+                if row:
+                    return json.loads(row[0])
+        return None
+
     def lineage(self, conn, cid: int, head: Optional[str]) -> List[Tuple[str, int, str, int, str]]:
         """``(message_id, server_seq, role, tokens_est, status)`` from the root to ``head``."""
 

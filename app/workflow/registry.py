@@ -703,11 +703,28 @@ class UnifiedToolRegistry:
 
 def register_native_builtins(registry: UnifiedToolRegistry) -> List[str]:
     """Register AGCore-owned native builtin capabilities directly into UnifiedToolRegistry."""
+    from app.runtime.task_state import TaskPlan, update_task_plan
     from app.tools.builtin.math import calculate
     from app.tools.builtin.system import echo, get_datetime
 
     registered: List[str] = []
     specs = [
+        (
+            UnifiedToolSpec(
+                name="task_plan_update",
+                namespace="system",
+                version="1.0.0",
+                description="Maintain the current plan and todos for multi-step work. Use stable todo IDs and "
+                            "completed tool-call IDs for evidence. This does not verify deliverables.",
+                input_schema=TaskPlan.model_json_schema(),
+                output_schema={"type": "object", "properties": {"task_state": {"type": "object"}}},
+                capability="system.task_plan_update",
+                permission="read",
+                side_effect="none",
+                source="builtin",
+            ),
+            update_task_plan,
+        ),
         (
             UnifiedToolSpec(
                 name="echo",
