@@ -199,6 +199,15 @@ class AttachmentRegistry:
                 f" WHERE {where}", (state, json.dumps(detail, sort_keys=True)[:4000], state, time.time(), *args))
             return self._row(conn, where, args)
 
+    def bind_legacy_original(self, scope: Any, conversation_id: str, attachment_id: str,
+                             digest: str, size: int) -> None:
+        """Bind a pre-registry upload to the immutable identity attested by AGTools."""
+        with self._lock, self._connect() as conn:
+            where, args = self._by_id(scope, conversation_id, attachment_id)
+            conn.execute(f"UPDATE session_attachment SET sha256=?, size_bytes=? WHERE {where}"
+                         " AND lifecycle='active' AND upload_state='stored' AND origin='legacy' AND sha256=''",
+                         (digest, size, *args))
+
     # ------------------------------------------------------------------ reads
     def get(self, scope: Any, conversation_id: str, attachment_id: str) -> Optional[Dict[str, Any]]:
         with self._connect() as conn:

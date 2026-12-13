@@ -14,6 +14,7 @@ class AgentState(BaseModel):
     archive_ref: Optional[Dict[str, Any]] = None
     #: WO-R34 WP-05: context report (per-component tokens, archive/summary state, stage latencies)
     context_report: Optional[Dict[str, Any]] = None
+    durable_evidence: List[Dict[str, Any]] = Field(default_factory=list)
     service_id: Optional[str] = None
     owner_id: str = "default_user"
     tenant_id: str = "default_tenant"

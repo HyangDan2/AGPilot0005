@@ -652,6 +652,7 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
                 return {"node_trace": trace, "terminal_status": run_fence.terminal_state}
 
             st.messages = t_res["messages"]
+            st.durable_evidence = t_res.get("durable_evidence", st.durable_evidence)
             st.tool_call_count = t_res["tool_call_count"]
             st.traces = t_res.get("traces", st.traces)
             st.citations = t_res.get("citations", st.citations)
@@ -868,11 +869,14 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
 
         elif action == ActionType.COMPACT_CONTEXT.value:
             target_budget = int(params.get("target_budget_tokens", constraints_spec.context_budget_tokens))
+            from app.runtime.tool_evidence import project
+
+            compact_history = project(st.messages, st.durable_evidence, retain_latest_slice=False)
             strategy=os.environ.get('AGCORE_CONTEXT_SELECTION','').lower()
             if strategy in ('priority','relevance','utility') and not (st.evidence and st.evidence.incomplete):
                 from app.runtime.context_selection import select_context
 
-                selection=select_context(st.messages,target_budget,context_manager.estimate_message_tokens,strategy)
+                selection=select_context(compact_history,target_budget,context_manager.estimate_message_tokens,strategy)
                 st.messages, _ = context_manager.compact_with_report(
                     selection.messages, budget_tokens=target_budget, route=st.service_id, preserve_mandatory=True,
                 )
@@ -881,7 +885,7 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
                                                                     'dropped_turns':selection.dropped_turns}
             else:
                 st.messages, _ = context_manager.compact_with_report(
-                    st.messages,budget_tokens=target_budget,route=st.service_id,preserve_mandatory=True,
+                    compact_history,budget_tokens=target_budget,route=st.service_id,preserve_mandatory=True,
                 )
             context_compacted = True
 

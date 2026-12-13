@@ -428,6 +428,19 @@ class OmniToolRuntime:
             chosen.append(spec)
         return chosen
 
+    def evidence_source(self, name: str) -> Optional[UnifiedToolSpec]:
+        """Recheck read authority for a stored result without invoking or approving its source."""
+        spec = next((item for item in self.exposed_specs() if item.qualified_name == name), None)
+        permissions = ("read", "write", "admin")
+        if spec is None or permissions.index(spec.permission) > permissions.index(self.caller_permission):
+            return None
+        if spec.source == "mcp" and self.mcp is None:
+            return None
+        if spec.source == "agtools" and self.registry.tool_stale_reason(name):
+            return None
+        self.rules.check_tool(*_rule_names(name, spec))
+        return spec
+
     def _extension_specs(self, specs: Iterable[UnifiedToolSpec]) -> List[UnifiedToolSpec]:
         """Return currently eligible extension contracts; listing never grants authority."""
         permissions = ("read", "write", "admin")

@@ -367,3 +367,51 @@ def test_provider_search_and_read_honour_the_registry(monkeypatch, tmp_path):
     provider = providers.SessionAttachmentProvider.__new__(providers.SessionAttachmentProvider)
     with pytest.raises(KnowledgeError):
         provider.read_for_conversation(scope, "c1", SimpleNamespace(document_id="docB"))
+
+
+@pytest.mark.asyncio
+async def test_exact_attachment_original_remains_scoped_and_version_checked(agtools):
+    import hashlib
+
+    original = b"%PDF-1.7\r\n\x00\xff exact"
+    digest = hashlib.sha256(original).hexdigest()
+    async with await _client() as client:
+        await _bind(client)
+        uploaded = await _upload(client, data=original)
+        assert uploaded.status_code == 202, uploaded.text
+        att = uploaded.json()["document_id"]
+        url = f"/api/v1/conversations/conv-u21/attachments/{att}/original"
+        # Only the mock AGTools wire is replaced. The existing on-disk registry and HTTP admission remain real.
+        previous = agtools.handler
+
+        def response(request):
+            if request.url.path.endswith("/original"):
+                return httpx.Response(200, content=original, headers={
+                    "X-Content-SHA256": digest, "X-Document-Revision": "1",
+                })
+            return previous(request)
+
+        # MockTransport holds its handler at construction; change the server's original handler seam.
+        from app import adapters
+        adapter = adapters.document.AGToolsHttpAdapter
+        previous_read = adapter.read_attachment
+
+        async def read(self, attachment_id, view):
+            if view == "original":
+                return response(httpx.Request("GET", "http://agtools.test/original"))
+            return await previous_read(self, attachment_id, view)
+
+        from unittest.mock import patch
+
+        with patch.object(adapter, "read_attachment", read):
+            restored = await client.get(url, headers=_headers(), params={"sha256": digest, "revision": 1})
+            assert restored.status_code == 200, restored.text
+            assert restored.content == original
+            assert restored.headers["cache-control"] == "no-store"
+            assert (await client.get(url, headers=_headers(), params={"revision": 2})).status_code == 409
+            assert (await client.get(url, headers=_headers(), params={"sha256": "0" * 64})).status_code == 409
+            assert (await client.get(url, headers=_headers(owner="other"))).status_code == 404
+            revoked = await client.patch(url.removesuffix("/original"), headers=_headers(),
+                                         json={"lifecycle": "detached"})
+            assert revoked.status_code == 200
+            assert (await client.get(url, headers=_headers())).status_code == 409

@@ -3,8 +3,8 @@ import hashlib
 from typing import Literal, Optional
 
 import httpx
-from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
@@ -307,6 +307,53 @@ async def delete_session_attachment(conversation_id: str, attachment_id: str, re
     if state != "completed":
         content["retryable"] = True
     return JSONResponse(status_code=status_code, content=content)
+
+
+@router.get("/{conversation_id}/attachments/{attachment_id}/original")
+async def read_attachment_original(
+    conversation_id: str, attachment_id: str, request: Request,
+    revision: int = Query(1, ge=1), sha256: Optional[str] = Query(None, pattern=r"^[a-f0-9]{64}$"),
+):
+    scope = await _attachment_scope(request, conversation_id)
+    await _known_attachment(scope, conversation_id, attachment_id)
+    store = attachment_registry()
+
+    def readable() -> dict:
+        try:
+            row = store.require_readable(scope, conversation_id, attachment_id)
+        except AttachmentUnavailable as exc:
+            raise _error(WorkspaceErrorCode.STALE_REFERENCE, reason=exc.reason) from exc
+        if row is None:
+            raise _not_found(attachment_id)
+        return row
+
+    row = await run_in_threadpool(readable)
+    if revision != 1 or (sha256 and row["sha256"] and row["sha256"] != sha256):
+        raise _error(WorkspaceErrorCode.STALE_REFERENCE, reason="attachment_identity_changed")
+    response = await _call_agtools(scope, conversation_id, AGToolsHttpAdapter().read_attachment,
+                                   attachment_id, "original")
+    if response.status_code == 409:
+        raise _error(WorkspaceErrorCode.STALE_REFERENCE, reason="attachment_integrity_mismatch")
+    if response.status_code != 200:
+        raise _upstream_error(response)
+    content = response.content
+    digest = hashlib.sha256(content).hexdigest()
+    if (not content or len(content) > MAX_ATTACHMENT_BYTES or response.headers.get("X-Content-SHA256") != digest
+            or response.headers.get("X-Document-Revision") != "1" or (sha256 and digest != sha256)):
+        raise _error(WorkspaceErrorCode.STALE_REFERENCE, reason="attachment_integrity_mismatch")
+    if not row["sha256"] and row["origin"] == "legacy":
+        await run_in_threadpool(store.bind_legacy_original, scope, conversation_id, attachment_id, digest, len(content))
+    await _attachment_scope(request, conversation_id)
+    current = await run_in_threadpool(readable)
+    if current["sha256"] != digest or current["size_bytes"] != len(content):
+        raise _error(WorkspaceErrorCode.STALE_REFERENCE, reason="attachment_integrity_mismatch")
+    from app.canvas.export import build_content_disposition
+
+    return Response(content, media_type="application/octet-stream", headers={
+        "Content-Disposition": build_content_disposition(current["display_name"] or "attachment"),
+        "X-Content-SHA256": digest, "X-Document-Revision": "1", "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+    })
 
 
 @router.get("/{conversation_id}/attachments/{attachment_id}/{view}")

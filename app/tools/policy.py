@@ -21,6 +21,7 @@ VALID_ID = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 
 BUILTIN_TOOLS = [
     "system.echo",
+    "system.evidence_restore",
     "system.get_datetime",
     "math.calculate",
     "document.get_outline",
@@ -126,6 +127,7 @@ DEFAULT_POLICY: Dict[str, Any] = {
                 "web.search",
                 "math.calculate",
                 "system.get_datetime",
+                "system.evidence_restore",
                 # R2 Workspace & Canvas tools (feature-flag gated in is_tool_allowed; CP-03)
                 "workspace_list_files",
                 "workspace_find_files",
@@ -170,6 +172,7 @@ DEFAULT_POLICY: Dict[str, Any] = {
                 "document.get_figure_info",
                 "math.calculate",
                 "system.get_datetime",
+                "system.evidence_restore",
             ],
             "max_tool_calls": 10,
         },

@@ -704,6 +704,7 @@ class UnifiedToolRegistry:
 def register_native_builtins(registry: UnifiedToolRegistry) -> List[str]:
     """Register AGCore-owned native builtin capabilities directly into UnifiedToolRegistry."""
     from app.runtime.task_state import TaskPlan, update_task_plan
+    from app.runtime.tool_evidence import RESTORE, restore_evidence
     from app.tools.builtin.math import calculate
     from app.tools.builtin.system import echo, get_datetime
 
@@ -724,6 +725,23 @@ def register_native_builtins(registry: UnifiedToolRegistry) -> List[str]:
                 source="builtin",
             ),
             update_task_plan,
+        ),
+        (
+            UnifiedToolSpec(
+                name="evidence_restore", namespace="system", version="1.0.0",
+                description="Read an exact segment of an original tool result using its evidence receipt. "
+                            "Offsets count Unicode characters. Follow next_offset for more.",
+                input_schema={"type": "object", "additionalProperties": False, "properties": {
+                    "reference": {"type": "string", "pattern": "^ev-[a-f0-9]{32}$"},
+                    "revision": {"type": "integer", "minimum": 1},
+                    "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+                    "offset": {"type": "integer", "minimum": 0, "default": 0},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 4000, "default": 4000},
+                }, "required": ["reference", "revision", "sha256"]},
+                output_schema={"type": "object"}, capability=RESTORE, permission="read", side_effect="none",
+                source="builtin",
+            ),
+            restore_evidence,
         ),
         (
             UnifiedToolSpec(

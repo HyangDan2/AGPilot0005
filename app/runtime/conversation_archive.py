@@ -51,6 +51,12 @@ CREATE TABLE IF NOT EXISTS message(
   content_hash TEXT NOT NULL, tokens_est INTEGER NOT NULL, status TEXT NOT NULL,
   truncated_bytes INTEGER, run_id TEXT, created_at REAL NOT NULL, PRIMARY KEY(cid, message_id));
 CREATE INDEX IF NOT EXISTS message_seq ON message(cid, server_seq);
+CREATE TABLE IF NOT EXISTS tool_evidence(
+  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, owner_id TEXT NOT NULL, service_id TEXT NOT NULL,
+  conversation_id TEXT NOT NULL, workspace_id TEXT NOT NULL, branch_id TEXT NOT NULL,
+  turn_id TEXT NOT NULL, metadata TEXT NOT NULL, payload BLOB NOT NULL, created_at REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS tool_evidence_scope
+  ON tool_evidence(tenant_id, owner_id, service_id, conversation_id, workspace_id, branch_id, created_at);
 CREATE TABLE IF NOT EXISTS turn_execution(
   cid INTEGER NOT NULL, branch_id TEXT NOT NULL, message_id TEXT NOT NULL,
   request_hash TEXT NOT NULL, run_id TEXT, PRIMARY KEY(cid, branch_id, message_id));
@@ -155,6 +161,31 @@ class ConversationArchive:
     _MEMORY_SCOPE = (
         "tenant_id=? AND owner_id=? AND service_id=? AND conversation_id=? AND workspace_id=? AND branch_id=?"
     )
+
+    def store_tool_evidence(self, key: Sequence[str], turn_id: str, metadata: dict, payload: bytes) -> None:
+        with closing(self._connect()) as conn:
+            conn.execute("PRAGMA synchronous=FULL")
+            conn.execute("INSERT INTO tool_evidence VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                         (metadata["reference"], *key, turn_id, json.dumps(metadata), payload, time.time()))
+
+    def tool_evidence(self, key: Sequence[str], reference: str = "", *, turn_id: str = ""):
+        with closing(self._connect()) as conn:
+            if reference:
+                rows = conn.execute(
+                    f"SELECT turn_id,metadata,payload FROM tool_evidence WHERE {self._MEMORY_SCOPE} AND id=?",
+                    (*key, reference),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"SELECT turn_id,metadata,NULL FROM tool_evidence WHERE {self._MEMORY_SCOPE} "
+                    "ORDER BY created_at DESC LIMIT 12", key,
+                ).fetchall()
+            ancestors = None
+            if turn_id:
+                cid = self._cid(conn, key[:4], create=False)
+                ancestors = {row[0] for row in self.lineage(conn, cid, turn_id)} if cid is not None else set()
+            return [(json.loads(meta), payload) for source, meta, payload in rows
+                    if (source in ancestors if ancestors is not None else not source)]
 
     def remember(self, key: Sequence[str], entry_id: str, payload: Dict[str, Any], limit: int,
                  *, supersedes_id: Optional[str] = None) -> None:

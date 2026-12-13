@@ -942,6 +942,10 @@ class AgentRunner:
                     "exclusive_definitions": bool(getattr(effective_shared_runtime, "exclusive_definitions", False)),
                 },
             )
+            if initial_state.conversation_id:
+                from app.runtime.tool_evidence import recent
+
+                initial_state.durable_evidence = list(reversed(await asyncio.to_thread(recent, initial_state)))
             session = AgentRunSession(initial_state, shared_services=effective_shared_services)
             async with self._lock:
                 self.sessions[run_id] = session

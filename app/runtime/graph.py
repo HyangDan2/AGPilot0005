@@ -6,6 +6,7 @@ from typing import Any, Dict, Optional
 from app.gateway.client import AIGatewayClient, gateway_client, gateway_for_service
 from app.runtime.context import BudgetFocus, context_manager, is_context_overflow_error
 from app.runtime.state import AgentState
+from app.runtime import tool_evidence
 from app.schemas.gateway import GatewayMessage, ToolDefinition, ToolFunctionDefinition
 from app.tools.dispatcher import dispatcher
 from app.schemas.agent import ToolExecutionTrace
@@ -167,13 +168,13 @@ async def model_node(
     if selected == EvidenceStrategy.ABSTAIN and packet and packet.retrieval_complete and not packet.passages:
         strict = True
     focus = _budget_focus(state)
-    prompt_history = state.messages
+    prompt_history = tool_evidence.project(state.messages, state.durable_evidence)
     if packet and dedup:
         prompt_history = deduplicate_grounding(prompt_history, packet)
     elif projected:
         prompt_history = packet.project(prompt_history)
-    # Offload restorable file reads before rolling compaction. The original messages, proofs and
-    # tool call arguments stay in AgentState; only the model's projection uses receipts.
+    # Offload pinned file reads before rolling compaction. Durable result receipts
+    # are projected above and retain their independent exact-byte contract.
     if not state.context_report:
         state.context_report = {}
     allocation = context_manager.allocate_budget(prompt_history, budget_tokens=effective_input_budget,
@@ -205,6 +206,15 @@ async def model_node(
                 "\n\n[Execution state data. Plan claims do not prove completion.]\n" +
                 json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))})
             state.context_report["structured_snapshot_step"] = state.step_count
+    if state.durable_evidence:
+        current_index = next((i for i in reversed(range(len(prompt_history)))
+                              if prompt_history[i].role == "user"), None)
+        if current_index is not None:
+            current = prompt_history[current_index]
+            prompt_history = list(prompt_history)
+            prompt_history[current_index] = current.model_copy(update={"content":
+                (current.content or "") + "\n\n[Original tool evidence references. Use system.evidence_restore.]\n" +
+                json.dumps(state.durable_evidence[-12:], ensure_ascii=False, separators=(",", ":"))})
     selection_mode = os.environ.get('AGCORE_CONTEXT_SELECTION','').lower()
     if not protected and selection_mode in ('priority','relevance','utility'):
         from app.runtime.context_selection import select_context
@@ -584,6 +594,8 @@ async def tool_node(
     # WO-UAT-01 WP-05: no identical retry of a failed call, no detour around a denial.
     from app.runtime.recovery import screen as _screen_calls
     identities = {}
+    evidence_before = await asyncio.to_thread(tool_evidence.snapshot, state, attachment_ids) if calls else None
+    receipts = list(state.durable_evidence)
     try:
         calls, refused_calls = await asyncio.to_thread(
             _screen_calls, state.traces, calls, scope=state.execution_scope, identities=identities,
@@ -684,6 +696,12 @@ async def tool_node(
                                              and data['source'].get('sheet') else {})})
             except (ValueError,TypeError,AttributeError):
                 pass
+        if not res.is_error and len(res.content) >= tool_evidence.OFFLOAD_BYTES // 4:
+            receipt = await asyncio.to_thread(tool_evidence.persist, state, res, evidence_before)
+            if receipt:
+                receipts.append(receipt)
+                if state.context_report is not None:
+                    state.context_report.setdefault("durable_evidence", []).append(receipt)
         # Append tool message response
         new_messages.append(
             GatewayMessage(
@@ -724,6 +742,7 @@ async def tool_node(
 
     updates = {
         "messages": new_messages,
+        "durable_evidence": receipts,
         "tool_call_count": state.tool_call_count + len(attempted_ids) + len(refused_calls),
         'citations': citations,
         "pending_tool_calls": [],
