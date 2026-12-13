@@ -128,8 +128,24 @@ async def test_f06_snapshot_remove_empty_failure_recovery_and_multi_server_isola
         assert registry.get("mcp.alpha.extra") is None
         assert runtime.evidence_source(old.qualified_name) is None
         assert "mcp.alpha.read" not in runtime.tool_names()
+        calls_before_recovery = alpha.executions
+        with pytest.raises(MCPUnavailable, match="mcp_list_tools_failed"):
+            await manager.call_tool("alpha", "read", {"value": 4}, context=runtime.context)
+        assert alpha.executions == calls_before_recovery
         assert registry.get("mcp.beta.read") is beta
         assert registry.get("math.calculate") is builtin
+
+        alpha.tools = [{"name": "extra", "inputSchema": INPUT, "outputSchema": OUTPUT}]
+        await manager.discover_tools("alpha")
+        assert manager.catalogue_current("alpha")
+        assert old.qualified_name not in runtime.tool_names()
+        recovered_name = "mcp.alpha.extra"
+        assert recovered_name in runtime.tool_names()
+        recovered = runtime.discover_catalog({"name": recovered_name})
+        assert recovered["parameters"] == INPUT and recovered["output_schema"] == OUTPUT
+        assert (await runtime.execute(recovered_name, {"value": 4}))["mcp_result"] == WIRE
+        assert alpha.executions == calls_before_recovery + 1
+
         alpha.tools = []
         await manager.discover_tools("alpha")
         assert manager.catalogue_current("alpha")
