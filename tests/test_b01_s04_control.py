@@ -162,3 +162,35 @@ def test_restore_retained_workspace_revision_as_new_revision():
     assert restored.revision == changed.revision + 1
     assert manager.read_file(workspace.workspace_id, file.file_id, scope).bytes == b"first"
     assert manager.read_file(workspace.workspace_id, file.file_id, scope, revision=changed.revision).bytes == b"second"
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_external_dispatch_cannot_reexecute_after_human_approval():
+    from app.workflow.omni_tools import OmniToolError, OmniToolRuntime
+    from app.workflow.safety import ExecutionContext, approval_args_hash
+
+    attempts = []
+
+    async def ambiguous(label):
+        attempts.append(label)
+        raise TimeoutError()
+
+    registry = UnifiedToolRegistry()
+    registry.register(UnifiedToolSpec(
+        name="submit", namespace="fixture", capability="fixture.submit",
+        permission="write", side_effect="external",
+        input_schema={"type":"object","properties":{"label":{"type":"string"}}},
+    ), handler=ambiguous)
+    scope = ExecutionContext(tenant_id="fixture", owner_id="fixture")
+    authority = ApprovalAuthority("fixture-only")
+    runtime = OmniToolRuntime(registry=registry, context=scope, approvals=authority, execution_id="run-fixture")
+    arguments = {"label": "synthetic"}
+    for code in ("side_effect_outcome_unconfirmed", "duplicate_side_effect_blocked"):
+        runtime.approval_grants["fixture.submit"] = authority.issue_user_approval(
+            scope, approved_by="fixture", run_id="run-fixture", capability="fixture.submit",
+            args_hash=approval_args_hash(arguments),
+        )
+        with pytest.raises(OmniToolError) as error:
+            await runtime.execute("fixture.submit", arguments)
+        assert error.value.code == code
+    assert attempts == ["synthetic"]

@@ -983,6 +983,7 @@ class OmniToolRuntime:
         scope_key = self.context.scope_hash() if hasattr(self.context, "scope_hash") else run_key
         idem_key = f"{run_key}:{name}:{args_digest}"
         step_key = f"{name}:{args_digest[:12]}"
+        irreversible = side_effect in ("external", "destructive")
         if side_effect in SIDE_EFFECT_STEPS:
             claim = self.execution_ledger.claim(
                 run_key, step_key, idempotency_key=idem_key, scope_key=scope_key, side_effect=side_effect, attempt=1,
@@ -1022,8 +1023,23 @@ class OmniToolRuntime:
                                     retryable=bool(structured and err_obj.get("retryable")))
             # STEP 2-C: Declarative provider-generated binary artifact persistence inside OmniToolRuntime
             value = await self._persist_declared_artifact(spec, args, value)
-        except (HookValidationError, RuleViolation, OmniToolError):
+        except asyncio.CancelledError:
             if side_effect in SIDE_EFFECT_STEPS:
+                self.execution_ledger.mark_uncertain(
+                    run_key, step_key, "dispatch_interrupted", idempotency_key=idem_key, scope_key=scope_key,
+                )
+            raise
+        except (HookValidationError, RuleViolation, OmniToolError) as exc:
+            if side_effect in SIDE_EFFECT_STEPS:
+                if irreversible and isinstance(exc, OmniToolError) and exc.code != "approval_required":
+                    self.execution_ledger.mark_uncertain(
+                        run_key, step_key, "side_effect_outcome_unconfirmed",
+                        idempotency_key=idem_key, scope_key=scope_key,
+                    )
+                    raise OmniToolError(
+                        "side_effect_outcome_unconfirmed", "The external or irreversible outcome could not be verified.",
+                        retryable=False,
+                    ) from exc
                 self.execution_ledger.fail(run_key, step_key, "policy_error", idempotency_key=idem_key, scope_key=scope_key)
             raise
         except (ScopeViolation, ApprovalError) as exc:
@@ -1031,6 +1047,15 @@ class OmniToolRuntime:
                 self.execution_ledger.fail(run_key, step_key, f"{exc.code}: {exc}", idempotency_key=idem_key, scope_key=scope_key)
             raise OmniToolError(exc.code, str(exc), retryable=False) from exc
         except Exception as exc:  # noqa: BLE001 - classified by the dispatcher
+            if irreversible:
+                self.execution_ledger.mark_uncertain(
+                    run_key, step_key, "side_effect_outcome_unconfirmed",
+                    idempotency_key=idem_key, scope_key=scope_key,
+                )
+                raise OmniToolError(
+                    "side_effect_outcome_unconfirmed", "The external or irreversible outcome could not be verified.",
+                    retryable=False,
+                ) from exc
             if side_effect in SIDE_EFFECT_STEPS:
                 self.execution_ledger.fail(run_key, step_key, str(exc), idempotency_key=idem_key, scope_key=scope_key)
             exc_code = getattr(exc, "code", None)
