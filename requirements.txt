@@ -50,3 +50,6 @@ zstandard==0.25.0
 openpyxl==3.1.5
 et_xmlfile==2.0.0
 tzdata==2026.6  # WO-R3.2: zoneinfo on Windows (no system tz database)
+
+# HF02 MCP schema validation
+jsonschema==4.23.0

@@ -73,3 +73,10 @@ xlsxwriter==3.3.5
 xxhash==4.0.2
 zstandard==0.25.0
 tzdata==2026.6  # WO-R3.2: zoneinfo data on Windows (pure Python; no effect where the OS has a tz database)
+
+# HF02 MCP JSON Schema validation
+attrs==25.3.0
+jsonschema==4.23.0
+jsonschema-specifications==2025.4.1
+referencing==0.36.2
+rpds-py==0.24.0

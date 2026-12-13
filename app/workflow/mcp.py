@@ -19,6 +19,7 @@ socket.
 """
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import os
@@ -39,6 +40,7 @@ from app.workflow.isolation import (
     validate_endpoint,
     validate_resource_root,
 )
+from app.workflow.mcp_schema import schema_error, schema_validator
 from app.workflow.registry import UnifiedToolRegistry, UnifiedToolSpec
 from app.workflow.safety import ExecutionContext, PromptInjectionGuard
 from app.workflow.transport import (
@@ -314,6 +316,7 @@ class MCPToolDefinition(BaseModel):
     description: str = ""
     input_schema: Dict[str, Any] = Field(default_factory=dict)
     annotations: Dict[str, Any] = Field(default_factory=dict)
+    output_schema: Optional[Dict[str, Any]] = None
 
 
 class MCPResource(BaseModel):
@@ -353,6 +356,8 @@ class MCPToolResult(BaseModel):
     server_id: str
     tool: str
     content: Any = None
+    wire_result: Optional[Dict[str, Any]] = None
+    is_error: bool = False
     tagged: str = ""
     untrusted: bool = True
     suspicious: bool = False
@@ -532,6 +537,12 @@ class MCPClientManager:
         self._prompts: Dict[str, List[MCPPrompt]] = {}
         self._tools: Dict[str, List[MCPToolDefinition]] = {}
         self.last_errors: Dict[str, str] = {}
+        self._catalogue_current: set[str] = set()
+        self._catalogue_epochs: Dict[str, int] = {}
+        self._refresh_locks: Dict[str, asyncio.Lock] = {}
+        self._connect_locks: Dict[str, asyncio.Lock] = {}
+        self._refresh_tasks: Dict[str, asyncio.Task] = {}
+        self._next_revision = 0
 
     # -- registration ------------------------------------------------------------------
     def register_server(self, config: MCPServerConfig) -> MCPServerConfig:
@@ -546,6 +557,11 @@ class MCPClientManager:
         return config
 
     def unregister_server(self, server_id: str) -> None:
+        self._invalidate_catalogue(server_id)
+        self._cancel_refresh(server_id)
+        self.registry.replace_mcp_catalogue(server_id, ())
+        self._refresh_locks.pop(server_id, None)
+        self._connect_locks.pop(server_id, None)
         self._states.pop(server_id, None)
         self._configs.pop(server_id, None)
         client = self._clients.pop(server_id, None)
@@ -608,38 +624,68 @@ class MCPClientManager:
         try:
             result = client.close()
             if inspect.iscoroutine(result):
-                # Sync path without a running loop: dispose instead of leaving it unawaited.
-                result.close()
+                try:
+                    asyncio.get_running_loop().create_task(result)
+                except RuntimeError:
+                    result.close()
         except Exception:  # noqa: BLE001 - closing must never raise
             pass
 
     # -- lifecycle ---------------------------------------------------------------------
     async def connect(self, server_id: str) -> MCPState:
+        self.config(server_id)
+        async with self._connect_locks.setdefault(server_id, asyncio.Lock()):
+            return await self._connect(server_id)
+
+    async def _connect(self, server_id: str) -> MCPState:
         config = self.config(server_id)
         state = self.state(server_id)
         if state == MCPState.CONNECTED and server_id in self._clients:
             return state
         if state == MCPState.CLOSED and server_id in self._clients:
             self._clients.pop(server_id, None)
+        self._invalidate_catalogue(server_id)
+        old_client = self._clients.pop(server_id, None)
+        if old_client is not None:
+            try:
+                await old_client.close()
+            except Exception:
+                pass
         secret = self.credentials.get(config.credential_ref)
         last_error = "unavailable"
         attempts = max(1, config.max_retries + 1)
-        for attempt in range(attempts):
+        for _ in range(attempts):
+            client = None
             try:
-                client = self._clients.get(server_id) or self._factory(config, secret)
+                client = self._factory(config, secret)
                 await client.initialize()
+            except asyncio.CancelledError:
+                if client is not None:
+                    await client.close()
+                raise
             except Exception as exc:  # noqa: BLE001 - degrade, never crash the workflow
                 last_error = self.credentials.redact(f"{type(exc).__name__}: {exc}")
                 self._states[server_id] = MCPState.DEGRADED
                 self.last_errors[server_id] = last_error
+                if client is not None:
+                    self._close_client(client)
                 continue
+            if self._configs.get(server_id) is not config:
+                await client.close()
+                raise MCPUnavailable("mcp_server_changed", server_id)
             self._clients[server_id] = client
+            session = getattr(client, "session", None)
+            if session is not None:
+                session.on_list_changed = lambda: self._catalogue_changed(server_id, client)
+                session.on_disconnect = lambda: self._connection_lost(server_id, client)
             self._states[server_id] = MCPState.CONNECTED
             self.last_errors.pop(server_id, None)
             return MCPState.CONNECTED
         raise MCPUnavailable("mcp_connect_failed", f"{server_id} ({attempts} attempts, {last_error})")
 
     async def close(self, server_id: str) -> None:
+        self._invalidate_catalogue(server_id)
+        self._cancel_refresh(server_id)
         client = self._clients.pop(server_id, None)
         if client is not None:
             try:
@@ -677,6 +723,7 @@ class MCPClientManager:
                 self._states[server_id] = MCPState.CONNECTED
                 return MCPHealth(server_id=server_id, state=MCPState.CONNECTED, healthy=True, attempts=attempts)
         self._states[server_id] = MCPState.DEGRADED
+        self._invalidate_catalogue(server_id)
         self.last_errors[server_id] = "ping_failed"
         return MCPHealth(server_id=server_id, state=MCPState.DEGRADED, healthy=False, attempts=attempts,
                          detail="ping_failed")
@@ -688,53 +735,119 @@ class MCPClientManager:
         return self._clients[server_id]
 
     # -- discovery ---------------------------------------------------------------------
-    async def discover_tools(self, server_id: str) -> MCPDiscoveryReport:
-        client = await self._connected_client(server_id)
-        config = self.config(server_id)
-        try:
-            raw_tools = await client.list_tools()
-        except Exception as exc:  # noqa: BLE001
+    def catalogue_current(self, server_id: str) -> bool:
+        return server_id in self._catalogue_current and self.state(server_id) == MCPState.CONNECTED
+
+    def _invalidate_catalogue(self, server_id: str) -> None:
+        self._catalogue_current.discard(server_id)
+        self._catalogue_epochs[server_id] = self._catalogue_epochs.get(server_id, 0) + 1
+
+    def _cancel_refresh(self, server_id: str) -> None:
+        task = self._refresh_tasks.pop(server_id, None)
+        if task is not None:
+            task.cancel()
+
+    def _connection_lost(self, server_id: str, client: MCPClient) -> None:
+        if self._clients.get(server_id) is client:
+            self._invalidate_catalogue(server_id)
             self._states[server_id] = MCPState.DEGRADED
-            raise MCPUnavailable("mcp_list_tools_failed", self.credentials.redact(str(exc))) from exc
+            self.last_errors[server_id] = "mcp_connection_lost"
 
-        registered: List[str] = []
-        blocked: List[str] = []
-        reasons: Dict[str, str] = {}
-        definitions: List[MCPToolDefinition] = []
-        allowlist = {name.strip() for name in config.allowed_tools if name.strip()}
+    def _catalogue_changed(self, server_id: str, client: MCPClient) -> None:
+        if self._clients.get(server_id) is not client or self.state(server_id) != MCPState.CONNECTED:
+            return
+        self._invalidate_catalogue(server_id)
+        if server_id not in self._refresh_tasks:
+            self._refresh_tasks[server_id] = asyncio.create_task(self._refresh_notified(server_id, client))
 
-        for raw in raw_tools or ():
-            name = str((raw or {}).get("name") or "").strip()
-            if not name or not _TOOL_NAME.match(name):
-                blocked.append(name or "<unnamed>")
-                reasons[name or "<unnamed>"] = "invalid_tool_name"
+    async def _refresh_notified(self, server_id: str, client: MCPClient) -> None:
+        try:
+            if self._clients.get(server_id) is client:
+                await self.ensure_tools(server_id)
+        except MCPError:
+            pass  # discover_tools records availability and invalidates exposure
+        finally:
+            if self._refresh_tasks.get(server_id) is asyncio.current_task():
+                self._refresh_tasks.pop(server_id, None)
+
+    async def ensure_tools(self, server_id: str) -> None:
+        if not self.catalogue_current(server_id):
+            await self._refresh_tools(server_id, force=False)
+
+    async def discover_tools(self, server_id: str) -> MCPDiscoveryReport:
+        return await self._refresh_tools(server_id, force=True)
+
+    async def _refresh_tools(self, server_id: str, *, force: bool) -> MCPDiscoveryReport:
+        config = self.config(server_id)
+        async with self._refresh_locks.setdefault(server_id, asyncio.Lock()):
+            if not force and self.catalogue_current(server_id):
+                return MCPDiscoveryReport(server_id=server_id)
+            self._invalidate_catalogue(server_id)
+            try:
+                client = await self._connected_client(server_id)
+                for _ in range(4):
+                    epoch = self._catalogue_epochs[server_id]
+                    raw_tools = await client.list_tools()
+                    definitions, specs, blocked = self._normalize_tools(server_id, config, raw_tools)
+                    if self._clients.get(server_id) is not client or self._configs.get(server_id) is not config:
+                        raise MCPUnavailable("mcp_server_changed", server_id)
+                    if self.state(server_id) != MCPState.CONNECTED:
+                        raise MCPUnavailable("mcp_connection_lost", server_id)
+                    if self._catalogue_epochs[server_id] != epoch:
+                        continue
+                    self.registry.replace_mcp_catalogue(server_id, specs)
+                    self._tools[server_id] = definitions
+                    self._catalogue_current.add(server_id)
+                    self.last_errors.pop(server_id, None)
+                    return MCPDiscoveryReport(server_id=server_id,
+                                              registered=tuple(spec.qualified_name for spec in specs),
+                                              blocked=tuple(blocked), reasons=blocked)
+                raise MCPUnavailable("mcp_catalogue_changing", server_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if self._configs.get(server_id) is config:
+                    self._catalogue_current.discard(server_id)
+                    self.last_errors[server_id] = self.credentials.redact(str(exc))[:240]
+                raise MCPUnavailable("mcp_list_tools_failed", server_id) from exc
+
+    def _normalize_tools(self, server_id, config, raw_tools):
+        definitions, specs, blocked, seen = [], [], {}, set()
+        for raw in raw_tools:
+            if not isinstance(raw, Mapping):
+                raise ValueError("Invalid MCP tools/list entry")
+            name = str(raw.get("name") or "").strip()
+            if not name or not _TOOL_NAME.fullmatch(name):
+                blocked[name or "<unnamed>"] = "invalid_tool_name"
                 continue
-            if name not in allowlist:
-                blocked.append(name)
-                reasons[name] = "not_in_allowlist"
+            if name in seen:
+                raise ValueError("Duplicate MCP tool name")
+            seen.add(name)
+            if name not in config.allowed_tools:
+                blocked[name] = "not_in_allowlist"
                 continue
             description = str(raw.get("description") or "")
-            # Tool poisoning: an instruction-shaped description would enter the prompt
-            # through the schema, so it is quarantined instead of registered.
             if self._guard.is_suspicious(description):
-                blocked.append(name)
-                reasons[name] = "suspicious_tool_description"
+                blocked[name] = "suspicious_tool_description"
                 continue
+            input_schema = raw.get("inputSchema", raw.get("input_schema", {"type": "object"}))
+            output_schema = raw.get("outputSchema")
+            schema_validator(input_schema)
+            if "outputSchema" in raw:
+                schema_validator(output_schema)
             definition = MCPToolDefinition(
-                name=name,
-                description=self._guard.neutralize(description),
-                input_schema=dict(raw.get("inputSchema") or raw.get("input_schema") or {"type": "object"}),
-                annotations=dict(raw.get("annotations") or {}),
+                name=name, description=self._guard.neutralize(description), input_schema=input_schema,
+                output_schema=output_schema, annotations=raw.get("annotations") or {},
             )
             definitions.append(definition)
             spec = self._to_spec(server_id, definition, config)
-            self.registry.register(spec, replace=True)
-            registered.append(spec.qualified_name)
-
-        self._tools[server_id] = definitions
-        return MCPDiscoveryReport(
-            server_id=server_id, registered=tuple(registered), blocked=tuple(blocked), reasons=reasons,
-        )
+            previous = self.registry.get(spec.qualified_name)
+            if previous is not None and previous.model_copy(update={"mcp_revision": None}) == spec:
+                specs.append(previous)
+            else:
+                self._next_revision += 1
+                specs.append(spec.model_copy(update={"mcp_revision": self._next_revision}))
+        return definitions, specs, blocked
 
     def _to_spec(self, server_id: str, definition: MCPToolDefinition, config: MCPServerConfig) -> UnifiedToolSpec:
         """Translate a discovered tool into the unified catalogue.
@@ -785,8 +898,9 @@ class MCPClientManager:
             namespace=f"mcp.{server_id}",
             version="1.0.0",
             description=definition.description,
-            input_schema=definition.input_schema or {"type": "object", "properties": {}},
-            output_schema={"type": "object"},
+            input_schema=definition.input_schema,
+            output_schema=definition.output_schema,
+            mcp_annotations=definition.annotations,
             capability=f"mcp.{server_id}.{definition.name}",
             permission=permission,  # type: ignore[arg-type]
             side_effect=side_effect,  # type: ignore[arg-type]
@@ -894,33 +1008,51 @@ class MCPClientManager:
         *,
         user_approved: bool = False,
         context: Optional[ExecutionContext] = None,
+        expected_spec: Optional[UnifiedToolSpec] = None,
     ) -> MCPToolResult:
         config = self.config(server_id)
         allowlist = {name.strip() for name in config.allowed_tools if name.strip()}
+        if context is not None and not isinstance(context, ExecutionContext):
+            raise MCPConfigError("invalid_execution_context")
         assert_server_access(config.access, context, server_id=server_id)
         if tool_name not in allowlist:
             raise MCPToolDenied("mcp_tool_not_allowlisted", f"{server_id}:{tool_name}")
         qualified = f"mcp.{server_id}.{tool_name}"
+        await self.ensure_tools(server_id)
         spec = self.registry.get(qualified)
-        if spec is None:
+        if spec is None or not self.catalogue_current(server_id):
             raise MCPToolDenied("mcp_tool_not_discovered", qualified)
+        if expected_spec is not None and spec != expected_spec:
+            raise MCPToolDenied("capability_contract_stale", qualified)
         if spec.approval_required and not user_approved:
             raise MCPApprovalRequired("mcp_user_approval_required", qualified)
-        if context is not None and not isinstance(context, ExecutionContext):
-            raise MCPConfigError("invalid_execution_context")
-
-        client = await self._connected_client(server_id)
+        args = dict(arguments or {})
+        if schema_error(args, spec.input_schema):
+            raise MCPToolDenied("invalid_arguments", qualified)
+        client = self._clients[server_id]
+        raw_call = getattr(client, "call_tool_result", None)
         try:
-            payload = await client.call_tool(tool_name, dict(arguments or {}))
-        except Exception as exc:  # noqa: BLE001
-            self._states[server_id] = MCPState.DEGRADED
-            raise MCPUnavailable("mcp_tool_call_failed", self.credentials.redact(f"{qualified}: {exc}")) from exc
+            payload = await (raw_call or client.call_tool)(tool_name, args)
+        except Exception as exc:
+            self._connection_lost(server_id, client)
+            raise MCPUnavailable("mcp_tool_call_failed", qualified) from exc
 
+        from app.workflow.transport import _text_content
+
+        wire = dict(payload) if raw_call is not None and isinstance(payload, Mapping) else None
+        is_error = bool(isinstance(payload, Mapping) and payload.get("isError") is True)
+        if not is_error and spec.output_schema is not None:
+            structured = payload.get("structuredContent") if isinstance(payload, Mapping) else None
+            mismatch = (schema_error(structured, spec.output_schema) if isinstance(structured, dict)
+                        else "structuredContent must be a JSON object")
+            if mismatch:
+                raise MCPToolDenied("mcp_output_schema_mismatch", f"{qualified}: {mismatch}")
         text = _text_of(payload)
         guarded = self._guard.guard(text, source=f"mcp:{server_id}:{tool_name}")
+        content = _text_content(wire) if wire is not None and not is_error else payload
         return MCPToolResult(
-            server_id=server_id, tool=tool_name, content=payload, tagged=guarded.tagged,
-            suspicious=guarded.scan.is_suspicious, injection_matches=guarded.scan.matches,
+            server_id=server_id, tool=tool_name, content=content, wire_result=wire, is_error=is_error,
+            tagged=guarded.tagged, suspicious=guarded.scan.is_suspicious, injection_matches=guarded.scan.matches,
         )
 
     # -- diagnostics -------------------------------------------------------------------

@@ -29,6 +29,7 @@ import os
 import shlex
 import signal
 from collections import deque
+from contextlib import asynccontextmanager
 from typing import Any, Deque, Dict, Iterable, List, Mapping, Optional, Sequence
 
 from app.workflow.isolation import (
@@ -61,7 +62,8 @@ __all__ = [
     "CLIENT_INFO",
 ]
 
-PROTOCOL_VERSION = "2025-06-18"
+PROTOCOL_VERSION = "2025-11-25"
+_SUPPORTED_VERSIONS = {"2024-11-05", "2025-03-26", "2025-06-18", PROTOCOL_VERSION}
 CLIENT_INFO: Dict[str, str] = {"name": "agcore-r3-workflow", "version": "1.0.0"}
 
 
@@ -90,6 +92,8 @@ class JsonRpcSession:
         self.server_info: Dict[str, Any] = {}
         self.server_capabilities: Dict[str, Any] = {}
         self.protocol_version: Optional[str] = None
+        self.on_list_changed = None
+        self.on_disconnect = None
 
     def next_id(self) -> int:
         self._next_id += 1
@@ -107,9 +111,25 @@ class JsonRpcSession:
         if not isinstance(result, Mapping):
             raise MCPTransportError("invalid_initialize_result", type(result).__name__)
         self.protocol_version = str(result.get("protocolVersion") or PROTOCOL_VERSION)
+        if self.protocol_version not in _SUPPORTED_VERSIONS:
+            raise MCPTransportError("mcp_protocol_version_unsupported", self.protocol_version)
         self.server_info = dict(result.get("serverInfo") or {})
         self.server_capabilities = dict(result.get("capabilities") or {})
         self.initialized = True
+
+    @property
+    def tool_notifications(self) -> bool:
+        tools = self.server_capabilities.get("tools")
+        return isinstance(tools, Mapping) and tools.get("listChanged") is True
+
+    def receive(self, message: Mapping[str, Any]) -> None:
+        if ("id" not in message and message.get("method") == "notifications/tools/list_changed"
+                and self.tool_notifications and self.on_list_changed is not None):
+            self.on_list_changed()
+
+    def disconnected(self) -> None:
+        if self.on_disconnect is not None:
+            self.on_disconnect()
 
     @staticmethod
     def raise_for_error(message: Mapping[str, Any]) -> None:
@@ -122,6 +142,25 @@ class JsonRpcSession:
         else:  # pragma: no cover - nonconforming server
             code, detail = "mcp_server_error", str(error)[:400]
         raise MCPTransportError(f"mcp_rpc_{code}", detail)
+
+
+async def _list_all_tools(request) -> Sequence[Mapping[str, Any]]:
+    tools = []
+    params = {}
+    seen = set()
+    while True:
+        page = await request("tools/list", params)
+        entries = page.get("tools")
+        if not isinstance(entries, list):
+            raise MCPTransportError("mcp_invalid_tool_catalogue", "missing tools array")
+        tools.extend(entries)
+        if "nextCursor" not in page:
+            return tools
+        cursor = page["nextCursor"]
+        if not isinstance(cursor, str) or not cursor or cursor in seen or len(seen) >= 1024:
+            raise MCPTransportError("mcp_invalid_tool_catalogue", "invalid pagination cursor")
+        seen.add(cursor)
+        params = {"cursor": cursor}
 
 
 def _text_content(payload: Any) -> Any:
@@ -233,6 +272,9 @@ class StdioMCPClient:
         self._stderr: Deque[str] = deque(maxlen=max_stderr_lines)
         self._stderr_task: Optional[asyncio.Task] = None
         self._write_lock = asyncio.Lock()
+        self._start_lock = asyncio.Lock()
+        self._reader_task: Optional[asyncio.Task] = None
+        self._pending: Dict[int, asyncio.Future] = {}
         self.resolved_command: Optional[str] = None
         #: The private working directory the child runs in (created on first start).
         self.workdir: Optional[str] = None
@@ -419,6 +461,10 @@ class StdioMCPClient:
     async def close(self) -> None:
         process = self._process
         self._process = None
+        if self._reader_task is not None:
+            self._reader_task.cancel()
+            await asyncio.gather(self._reader_task, return_exceptions=True)
+            self._reader_task = None
         if process is None:
             return
         try:
@@ -454,7 +500,10 @@ class StdioMCPClient:
 
     # -- frames ------------------------------------------------------------------------
     async def _write(self, payload: Mapping[str, Any]) -> None:
-        process = await self._ensure_process()
+        async with self._start_lock:
+            process = await self._ensure_process()
+            if self._reader_task is None:
+                self._reader_task = asyncio.create_task(self._read_replies(process))
         if process.stdin is None:  # pragma: no cover - subprocess without stdin
             raise MCPTransportError("mcp_stdin_unavailable")
         blob = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
@@ -465,43 +514,50 @@ class StdioMCPClient:
             except (BrokenPipeError, ConnectionResetError) as exc:
                 raise MCPTransportError("mcp_stdin_closed", type(exc).__name__) from exc
 
-    async def _read_message(self) -> Dict[str, Any]:
-        process = await self._ensure_process()
-        if process.stdout is None:  # pragma: no cover
-            raise MCPTransportError("mcp_stdout_unavailable")
-        while True:
-            line = await process.stdout.readline()
-            if not line:
-                returncode = process.returncode
-                raise MCPTransportError("mcp_stream_closed", f"exit={returncode}")
-            text = line.decode("utf-8", "replace").strip()
-            if not text:
-                continue
-            try:
-                message = json.loads(text)
-            except json.JSONDecodeError as exc:
-                raise MCPTransportError("mcp_invalid_frame", text[:200]) from exc
-            if isinstance(message, Mapping):
-                return dict(message)
+    async def _read_replies(self, process: asyncio.subprocess.Process) -> None:
+        failure = MCPTransportError("mcp_stream_closed")
+        try:
+            while line := await process.stdout.readline():
+                if not line.strip():
+                    continue
+                message = _decode_frame(line)
+                if message is None:
+                    failure = MCPTransportError("mcp_invalid_frame")
+                    break
+                self.session.receive(message)
+                reply_id = message.get("id")
+                pending = self._pending.get(reply_id) if type(reply_id) is int else None
+                if pending is not None and not pending.done():
+                    pending.set_result(message)
+        except (OSError, ValueError):
+            failure = MCPTransportError("mcp_invalid_frame")
+        finally:
+            for pending in self._pending.values():
+                if not pending.done():
+                    pending.set_exception(failure)
+            self.session.disconnected()
 
     async def _send(self, payload: Mapping[str, Any], *, expect_id: Optional[int]) -> Dict[str, Any]:
-        await self._write(payload)
         if expect_id is None:
+            await self._write(payload)
             return {}
-        deadline = asyncio.get_running_loop().time() + self.timeout
-        while True:
-            remaining = deadline - asyncio.get_running_loop().time()
-            if remaining <= 0:
-                raise MCPTransportTimeout(f"{payload.get('method')} after {self.timeout}s")
-            try:
-                message = await asyncio.wait_for(self._read_message(), timeout=remaining)
-            except asyncio.TimeoutError as exc:
-                raise MCPTransportTimeout(f"{payload.get('method')} after {self.timeout}s") from exc
-            if message.get("id") != expect_id:
-                # Server-initiated notification or a stale answer: ignore and keep reading.
-                continue
+        pending = asyncio.get_running_loop().create_future()
+        self._pending[expect_id] = pending
+        try:
+            await self._write(payload)
+            message = await asyncio.wait_for(pending, timeout=self.timeout)
             self.session.raise_for_error(message)
-            return dict(message.get("result") or {})
+            result = message.get("result")
+            if not isinstance(result, dict):
+                raise MCPTransportError("mcp_invalid_frame", "expected JSON-RPC result object")
+            return result
+        except asyncio.TimeoutError as exc:
+            raise MCPTransportTimeout(f"{payload.get('method')} after {self.timeout}s") from exc
+        finally:
+            self._pending.pop(expect_id, None)
+            # A broken write can race EOF before the request starts waiting.
+            if pending.done() and not pending.cancelled():
+                pending.exception()
 
     async def _request(self, method: str, params: Mapping[str, Any]) -> Any:
         request_id = self.session.next_id()
@@ -516,8 +572,7 @@ class StdioMCPClient:
 
     # -- MCP surface -------------------------------------------------------------------
     async def list_tools(self) -> Sequence[Mapping[str, Any]]:
-        result = await self._request("tools/list", {})
-        return list((result or {}).get("tools") or ())
+        return await _list_all_tools(self._request)
 
     async def list_resources(self) -> Sequence[Mapping[str, Any]]:
         result = await self._request("resources/list", {})
@@ -535,8 +590,10 @@ class StdioMCPClient:
         return await self._request("prompts/get", {"name": name, "arguments": dict(arguments or {})})
 
     async def call_tool(self, name: str, arguments: Mapping[str, Any]) -> Any:
-        result = await self._request("tools/call", {"name": name, "arguments": dict(arguments or {})})
-        return _text_content(result)
+        return _text_content(await self.call_tool_result(name, arguments))
+
+    async def call_tool_result(self, name: str, arguments: Mapping[str, Any]) -> Any:
+        return await self._request("tools/call", {"name": name, "arguments": dict(arguments or {})})
 
     async def ping(self) -> bool:
         try:
@@ -613,6 +670,7 @@ class StreamableHTTPMCPClient:
         self._validate_target = bool(validate_target)
         self._pin_resolved_address = bool(pin_resolved_address)
         self.session_id: Optional[str] = None
+        self._notification_task: Optional[asyncio.Task] = None
         #: The IP the last request was actually dialled at (diagnostics / tests).
         self.last_pinned_ip: Optional[str] = None
 
@@ -675,9 +733,15 @@ class StreamableHTTPMCPClient:
         await self._post(
             {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}, request_id=None,
         )
+        if self.session.tool_notifications:
+            self._notification_task = asyncio.create_task(self._listen_for_notifications())
         return self.session.server_info
 
     async def close(self) -> None:
+        if self._notification_task is not None:
+            self._notification_task.cancel()
+            await asyncio.gather(self._notification_task, return_exceptions=True)
+            self._notification_task = None
         try:
             # A session teardown is an outbound call too: same egress policy, same 3xx ban.
             await self._send("DELETE")
@@ -729,20 +793,79 @@ class StreamableHTTPMCPClient:
             return {}, response.headers
         content_type = (response.headers.get("content-type") or "").lower()
         if "text/event-stream" in content_type:
-            result = _parse_sse_result(response.text, request_id)
+            result = _parse_sse_result(response.text, request_id, self.session)
             return result, response.headers
         try:
             message = response.json()
         except ValueError as exc:
             raise MCPTransportError("mcp_invalid_frame", response.text[:200]) from exc
         if isinstance(message, list):
+            for item in message:
+                if isinstance(item, Mapping):
+                    self.session.receive(item)
             message = next((item for item in message if isinstance(item, Mapping) and item.get("id") == request_id), None)
-        if not isinstance(message, Mapping):
+        if not isinstance(message, Mapping) or message.get("id") != request_id:
             raise MCPTransportError("mcp_invalid_frame", "response_without_matching_id")
         self.session.raise_for_error(message)
-        return dict(message.get("result") or {}), response.headers
+        result = message.get("result")
+        if not isinstance(result, dict):
+            raise MCPTransportError("mcp_invalid_frame", "expected JSON-RPC result object")
+        return result, response.headers
+
+    async def _listen_for_notifications(self) -> None:
+        import httpx
+
+        try:
+            pinned = await self._egress_plan()
+            headers = {**self._request_headers(), "accept": "text/event-stream"}
+            if pinned:
+                stream = self._pinned_stream("GET", pinned, None, headers, read_timeout=None)
+            else:
+                client = await self._http()
+                stream = client.stream("GET", self.url, headers=headers,
+                                       timeout=httpx.Timeout(self.timeout, read=None))
+            async with stream as response:
+                status = response.status if pinned else response.status_code
+                if status == 405:
+                    return  # POST response streams remain supported on servers without GET
+                headers = dict(response.headers) if pinned else response.headers
+                media_type = headers.get(b"content-type", b"").decode() if pinned else headers.get("content-type", "")
+                if status != 200 or "text/event-stream" not in media_type.lower():
+                    raise MCPTransportError("mcp_notification_stream_unavailable")
+                chunks = response.aiter_stream() if pinned else response.aiter_bytes()
+                buffer = b""
+                data = []
+                async for chunk in chunks:
+                    buffer += chunk
+                    while b"\n" in buffer:
+                        line, buffer = buffer.split(b"\n", 1)
+                        line = line.rstrip(b"\r")
+                        if not line and data:
+                            message = _decode_frame(b"\n".join(data))
+                            data.clear()
+                            if message is not None:
+                                self.session.receive(message)
+                        elif line.startswith(b"data:"):
+                            data.append(line[5:].lstrip())
+                    if len(buffer) + sum(map(len, data)) > 1024 * 1024:
+                        raise MCPTransportError("mcp_notification_frame_too_large")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self.session.disconnected()
+        else:
+            self.session.disconnected()
 
     async def _pinned_request(self, method: str, pinned_ip: str, payload: Optional[Mapping[str, Any]], headers: Mapping[str, str]) -> Any:
+        import httpx
+
+        async with self._pinned_stream(method, pinned_ip, payload, headers, read_timeout=self.timeout) as response:
+            raw = await response.aread()
+            return httpx.Response(response.status, headers=response.headers, content=raw,
+                                  request=httpx.Request(method, self.url))
+
+    @asynccontextmanager
+    async def _pinned_stream(self, method, pinned_ip, payload, headers, *, read_timeout):
         """Send one request over a connection pinned to ``pinned_ip`` (hostname kept)."""
         import httpcore
         import httpx
@@ -769,23 +892,12 @@ class StreamableHTTPMCPClient:
         backend = _PinnedNetworkBackend(pinned_ip, port)
         pool = httpcore.AsyncConnectionPool(ssl_context=ssl_context, network_backend=backend)
         try:
-            request = httpcore.Request(
-                method=method,
-                url=httpcore.URL(
-                    scheme=parts.scheme.encode(), host=host.encode(), port=port, target=target.encode(),
-                ),
-                headers=request_headers,
-                content=body,
-            )
-            response = await asyncio.wait_for(pool.handle_async_request(request), timeout=self.timeout)
-            raw = await response.aread()
-            await response.aclose()
-            return httpx.Response(
-                status_code=response.status,
-                headers=response.headers,
-                content=raw,
-                request=httpx.Request(method, self.url),
-            )
+            url = httpcore.URL(scheme=parts.scheme.encode(), host=host.encode(), port=port, target=target.encode())
+            timeouts = {"connect": self.timeout, "pool": self.timeout,
+                        "write": self.timeout, "read": read_timeout}
+            async with pool.stream(method, url, headers=request_headers, content=body,
+                                   extensions={"timeout": timeouts}) as response:
+                yield response
         finally:
             try:
                 await pool.aclose()
@@ -810,7 +922,7 @@ class StreamableHTTPMCPClient:
 
     # -- MCP surface -------------------------------------------------------------------
     async def list_tools(self) -> Sequence[Mapping[str, Any]]:
-        return list((await self._request("tools/list", {}) or {}).get("tools") or ())
+        return await _list_all_tools(self._request)
 
     async def list_resources(self) -> Sequence[Mapping[str, Any]]:
         return list((await self._request("resources/list", {}) or {}).get("resources") or ())
@@ -825,7 +937,10 @@ class StreamableHTTPMCPClient:
         return await self._request("prompts/get", {"name": name, "arguments": dict(arguments or {})})
 
     async def call_tool(self, name: str, arguments: Mapping[str, Any]) -> Any:
-        return _text_content(await self._request("tools/call", {"name": name, "arguments": dict(arguments or {})}))
+        return _text_content(await self.call_tool_result(name, arguments))
+
+    async def call_tool_result(self, name: str, arguments: Mapping[str, Any]) -> Any:
+        return await self._request("tools/call", {"name": name, "arguments": dict(arguments or {})})
 
     async def ping(self) -> bool:
         try:
@@ -842,35 +957,31 @@ def _header(headers: Mapping[str, str], name: str) -> Optional[str]:
     return None
 
 
-def _parse_sse_result(text: str, request_id: int) -> Dict[str, Any]:
-    """Read a ``text/event-stream`` body up to the frame answering ``request_id``."""
-    data_lines: List[str] = []
-    for raw in (text or "").splitlines():
-        line = raw.rstrip("\r")
-        if not line.strip():
-            if data_lines:
-                payload = "\n".join(data_lines)
-                data_lines = []
-                message = _decode_frame(payload)
-                if message is not None and message.get("id") == request_id:
-                    JsonRpcSession.raise_for_error(message)
-                    return dict(message.get("result") or {})
-            continue
-        if line.startswith(":"):
-            continue
+def _parse_sse_result(text: str, request_id: int, session: Optional[JsonRpcSession] = None) -> Dict[str, Any]:
+    """Read the answer and dispatch notifications from the same finite SSE response."""
+    data: List[str] = []
+    result = None
+    for line in [*text.splitlines(), ""]:
         if line.startswith("data:"):
-            data_lines.append(line[5:].lstrip())
-    if data_lines:
-        message = _decode_frame("\n".join(data_lines))
-        if message is not None and message.get("id") == request_id:
-            JsonRpcSession.raise_for_error(message)
-            return dict(message.get("result") or {})
-    raise MCPTransportError("mcp_stream_without_result", f"id={request_id}")
+            data.append(line[5:].lstrip())
+        elif not line and data:
+            message = _decode_frame("\n".join(data))
+            data.clear()
+            if message is None:
+                continue
+            if session is not None:
+                session.receive(message)
+            if message.get("id") == request_id:
+                JsonRpcSession.raise_for_error(message)
+                result = message.get("result")
+    if not isinstance(result, dict):
+        raise MCPTransportError("mcp_stream_without_result", f"id={request_id}")
+    return result
 
 
 def _decode_frame(payload: str) -> Optional[Dict[str, Any]]:
     try:
         value = json.loads(payload)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, UnicodeDecodeError):
         return None
     return dict(value) if isinstance(value, Mapping) else None

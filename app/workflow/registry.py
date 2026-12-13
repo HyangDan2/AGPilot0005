@@ -127,7 +127,9 @@ class UnifiedToolSpec(BaseModel):
     version: str = "1.0.0"
     description: str = ""
     input_schema: Dict[str, Any] = Field(default_factory=dict)
-    output_schema: Dict[str, Any] = Field(default_factory=dict)
+    output_schema: Optional[Dict[str, Any]] = Field(default_factory=dict)
+    mcp_annotations: Optional[Dict[str, Any]] = None
+    mcp_revision: Optional[int] = None
     capability: str
     permission: Permission = "read"
     side_effect: SideEffect = "none"
@@ -323,6 +325,29 @@ class UnifiedToolRegistry:
         self._handlers.pop(qualified_name, None)
         if spec is not None and self._capability_owner.get(spec.capability) is spec:
             self._capability_owner.pop(spec.capability, None)
+
+    def replace_mcp_catalogue(self, server_id: str, specs: Sequence[UnifiedToolSpec]) -> None:
+        """Publish one fully validated server snapshot on the registry's event loop."""
+        namespace = f"mcp.{server_id}"
+        incoming = {spec.qualified_name: spec for spec in specs}
+        if len(incoming) != len(specs) or self._namespaces.get(namespace, "mcp") != "mcp":
+            raise ToolSpecError("invalid_mcp_catalogue")
+        before = {name for name, spec in self._specs.items()
+                  if spec.namespace == namespace and spec.source == "mcp"}
+        for name, spec in incoming.items():
+            owner = self._capability_owner.get(spec.capability)
+            if (spec.namespace != namespace or spec.source != "mcp" or spec.capability != name
+                    or (name in self._specs and name not in before)
+                    or (owner is not None and owner.qualified_name not in before)):
+                raise ToolSpecError("mcp_catalogue_collision")
+        removed = before - incoming.keys()
+        owners = {name: owner for name, owner in self._capability_owner.items()
+                  if owner.qualified_name not in before}
+        self._capability_owner = {**owners, **incoming}
+        self._handlers = {name: handler for name, handler in self._handlers.items() if name not in removed}
+        if incoming:
+            self._namespaces.setdefault(namespace, "mcp")
+        self._specs = {**{name: spec for name, spec in self._specs.items() if name not in removed}, **incoming}
 
     # -- lookup ------------------------------------------------------------------------
     def get(self, qualified_name: str) -> Optional[UnifiedToolSpec]:

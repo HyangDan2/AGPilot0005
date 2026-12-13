@@ -1226,7 +1226,7 @@ class AgentRunner:
                 )
                 shared_runtime.pending_approval = pending_approval
                 spec = shared_runtime.registry.get(pending_approval.tool_name)
-                session.approval_tool_contract = spec.model_dump() if spec is not None else None
+                session.approval_tool_contract = pending_approval.tool_contract or (spec.model_dump() if spec is not None else None)
                 ttl = getattr(getattr(shared_runtime, "approvals", None), "default_ttl_seconds", 300)
                 session.approval_expires_at = time.time() + ttl
                 session.finished_at = None
@@ -1555,6 +1555,13 @@ class AgentRunner:
             spec = reg.get(pending.tool_name)
             if spec is None:
                 raise ValueError(f"capability_unavailable:{pending.tool_name}")
+            if spec.source == "mcp":
+                from app.workflow.omni_tools import OmniToolError
+
+                try:
+                    await shared.ensure_mcp_contract(spec)
+                except OmniToolError as exc:
+                    raise ValueError(f"{exc.code}:{pending.tool_name}") from exc
             if session.approval_tool_contract is not None and spec.model_dump() != session.approval_tool_contract:
                 raise ValueError("contract_revision_changed")
             if spec.source == "agtools":

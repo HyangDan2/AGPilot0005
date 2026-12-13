@@ -222,6 +222,7 @@ class ApprovalPause:
     contract_revision: Optional[str] = None
     target_file_id: Optional[str] = None
     target_revision: Optional[int] = None
+    tool_contract: Optional[Dict[str, Any]] = None
 
 
 def _rule_names(name: str, spec: Optional[UnifiedToolSpec]) -> Tuple[str, ...]:
@@ -295,6 +296,7 @@ class OmniToolRuntime:
         self._loaded_tool_specs: Dict[str, UnifiedToolSpec] = {}
         self.pending_approval: Optional[ApprovalPause] = None
         self.written_artifacts: List[Dict[str, Any]] = []
+        self._offered_mcp_specs: Dict[str, UnifiedToolSpec] = {}
         self.hook_events: List[str] = []
         self.dispatched_calls: List[Dict[str, Any]] = []
 
@@ -334,12 +336,8 @@ class OmniToolRuntime:
             return
         servers = self._accessible_servers() or set()
         for server in sorted(servers):
-            prefix = f"mcp.{server}."
-            if any(spec.qualified_name.startswith(prefix) for spec in self.registry.list_specs()):
-                continue
             try:
-                await asyncio.wait_for(self.mcp.connect(server), timeout=timeout)
-                await asyncio.wait_for(self.mcp.discover_tools(server), timeout=timeout)
+                await asyncio.wait_for(self.mcp.ensure_tools(server), timeout=timeout)
             except Exception:  # noqa: BLE001 - an unavailable server exposes nothing
                 continue
 
@@ -421,6 +419,9 @@ class OmniToolRuntime:
             if spec.source == "mcp":
                 server = self._server_of(spec)
                 if server is None or (servers is not None and server not in servers):
+                    continue
+                current = getattr(self.mcp, "catalogue_current", None)
+                if current is not None and not current(server):
                     continue
             if not self._policy_allows(spec):
                 self.denied[spec.qualified_name] = "not_permitted_for_scope"
@@ -555,7 +556,9 @@ class OmniToolRuntime:
     def definitions(self) -> List[Dict[str, Any]]:
         """OpenAI-compatible function schemas for the currently visible tools."""
         scope_values = self._authoritative_scope_values()
-        definitions = [self._model_definition(spec, scope_values) for spec in self._model_specs()]
+        model_specs = self._model_specs()
+        self._offered_mcp_specs = {spec.qualified_name: spec for spec in model_specs if spec.source == "mcp"}
+        definitions = [self._model_definition(spec, scope_values) for spec in model_specs]
         if self._catalog_enabled() and self._extension_specs(self.exposed_specs()):
             definitions.append({"type": "function", "function": {
                 "name": CATALOG_DISCOVER_TOOL,
@@ -682,6 +685,7 @@ class OmniToolRuntime:
                     tool_name=name,
                     arguments=dict(arguments),
                     args_hash=digest,
+                    tool_contract=(spec.model_dump() if (spec := self._spec_for(name)) and spec.source == "mcp" else None),
                 )
             raise OmniToolError(
                 "approval_required",
@@ -927,9 +931,12 @@ class OmniToolRuntime:
             return out
 
         spec = self._spec_for(name)
+        if spec is not None and spec.source == "mcp":
+            await self.ensure_mcp_contract(spec)
+            spec = self._spec_for(name)
         if spec is None:
             raise OmniToolError("capability_unavailable", f"{name} is disabled or not registered", retryable=False)
-        loaded_contract = self._loaded_tool_specs.get(name)
+        loaded_contract = self._loaded_tool_specs.get(name) or self._offered_mcp_specs.get(name)
         if loaded_contract is not None and loaded_contract != spec:
             raise OmniToolError("capability_contract_stale", "Load the current tool schema before execution.", retryable=False)
 
@@ -947,7 +954,7 @@ class OmniToolRuntime:
         schema_props = (spec.input_schema or {}).get("properties") or {}
         bound_keys = list(dict.fromkeys([
             *tuple(getattr(spec, "context_inputs", ()) or ()),
-            *(("workspace_id",) if "workspace_id" in schema_props else ()),
+            *(("workspace_id",) if spec.source != "mcp" and "workspace_id" in schema_props else ()),
         ]))
         for key in bound_keys:
             auth_val = scope_vals.get(key)
@@ -970,13 +977,18 @@ class OmniToolRuntime:
 
         # U2.6-HF01 FIX-03: the model-facing schema of this tool is closed, so an argument it does not
         # declare is refused (canonical invalid_request) before dispatch, never silently dropped.
-        unknown = _undeclared_arguments(spec, args, bound_keys, tool_name=name)
+        unknown = _undeclared_arguments(spec, args, bound_keys, tool_name=name) if spec.source != "mcp" else ()
         if unknown:
             raise OmniToolError("invalid_request", f"{name} does not accept argument(s): {', '.join(unknown)}",
                                 context={"reason": "unknown_argument", "arguments": unknown,
                                          "accepted": sorted(schema_props)}, retryable=False)
         # Schema validation derived strictly from UnifiedToolSpec.input_schema
-        schema_err = _validate_args_against_schema(args, spec.input_schema)
+        if spec.source == "mcp":
+            from app.workflow.mcp_schema import schema_error
+
+            schema_err = schema_error(args, spec.input_schema)
+        else:
+            schema_err = _validate_args_against_schema(args, spec.input_schema)
         if schema_err:
             raise OmniToolError("invalid_arguments", schema_err, retryable=False)
 
@@ -1105,6 +1117,20 @@ class OmniToolRuntime:
             )
         return value
 
+    async def ensure_mcp_contract(self, spec: UnifiedToolSpec) -> None:
+        """Check the same server snapshot for discovery, approval resume and dispatch."""
+        server = self._server_of(spec)
+        if server is None or self.mcp is None or server not in (self._accessible_servers() or ()):
+            raise OmniToolError("capability_not_permitted", spec.qualified_name, retryable=False)
+        from app.workflow.mcp import MCPError
+
+        try:
+            await self.mcp.ensure_tools(server)
+        except MCPError as exc:
+            raise OmniToolError(exc.code, spec.qualified_name, retryable=False) from exc
+        if self.registry.get(spec.qualified_name) != spec or not self.mcp.catalogue_current(server):
+            raise OmniToolError("capability_contract_stale", spec.qualified_name, retryable=False)
+
     async def _call_mcp(self, spec: UnifiedToolSpec, args: Mapping[str, Any]) -> Any:
         server = self._server_of(spec)
         if server is None or self.mcp is None:
@@ -1115,15 +1141,20 @@ class OmniToolRuntime:
         # declares no approval is never claimed as approved on the user's behalf.
         approved = spec.qualified_name in self.approved_calls
         result = await self.mcp.call_tool(
-            server, tool, dict(args), user_approved=approved, context=self.context,
+            server, tool, dict(args), user_approved=approved, context=self.context, expected_spec=spec,
         )
         # MCP output is untrusted data: tag it so the prompt-injection guard's work is kept.
-        return {
+        value = {
             "untrusted": True,
             "source": f"mcp:{server}:{tool}",
             "suspicious": bool(getattr(result, "suspicious", False)),
             "content": getattr(result, "content", result),
         }
+        if getattr(result, "wire_result", None) is not None:
+            value["mcp_result"] = result.wire_result
+        if getattr(result, "is_error", False):
+            value.update(status="error", error={"code": "mcp_tool_error", "message": "MCP tool reported failure"})
+        return value
 
     async def _call_registry(self, spec: UnifiedToolSpec, args: Mapping[str, Any]) -> Any:
         if self.registry is None:
