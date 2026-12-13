@@ -1,0 +1,30 @@
+name: S04 HF02 Linux sandbox evidence
+on:
+  push:
+    branches: [qa/b01-s04-hf02-sandbox]
+permissions:
+  contents: read
+jobs:
+  confinement:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 12
+    env:
+      AGCORE_ENV: production
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: b34bca0196d765d3f08ea2e79b1891623b827b99
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+      - name: Install locked test dependencies and the host sandbox
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          python -m pip install -r requirements.lock
+      - name: Require real host confinement
+        run: |
+          python -c 'from app.workflow.isolation import probe_sandbox; capability = probe_sandbox(refresh=True); print(capability); assert capability.confines_reads and capability.process_isolation'
+          python -m pytest -q -rs tests/test_r32_sandbox_confinement.py
