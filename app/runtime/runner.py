@@ -307,6 +307,7 @@ class AgentRunSession:
         self.children: dict[str, dict] = {}
         self.delegation_batches: dict[str, tuple[str, Optional[dict]]] = {}
         self.delegated_count = 0
+        self.child_slots: Optional[asyncio.Semaphore] = None
         self.event_bus = RunEventBus(run_id=state.run_id)
         self.fence = TerminalStateFence()
         self.task: Optional[asyncio.Task] = None
@@ -925,6 +926,12 @@ class AgentRunner:
             # The summary is reference data in the user turn (never a system message: override routes drop those).
             summary_prefix = (summary_block + "\n\n") if summary_block else ""
             workflow_guidance = getattr(effective_shared_services, "workflow_guidance", "")
+            workflow_status = shared_context.get("workflow_status") or {}
+            if workflow_status.get("status") == "rejected":
+                messages.append(GatewayMessage(
+                    role="system", content=f"Workflow guide unavailable ({workflow_status['reason']}). "
+                                           "Use current capabilities and plan from the user's request.",
+                ))
             messages.append(GatewayMessage(role="user", content=summary_prefix + req.message + examples_context(examples)
                                            + memory_block + skill_block + workflow_guidance))
             if memory_used:
@@ -1055,6 +1062,9 @@ class AgentRunner:
         reservations = pool.allocate(proposal.tasks)
         parent.delegated_count += len(proposal.tasks)
         parent.delegation_batches[proposal.id] = (signature, None)
+        if parent.child_slots is None:
+            parent.child_slots = asyncio.Semaphore(PARALLELISM)
+        slots = parent.child_slots
         finished: dict[str, dict] = {}
         remaining = {item.id: item for item in proposal.tasks}
 
@@ -1062,7 +1072,8 @@ class AgentRunner:
             if any(finished[key]["status"] != "completed" for key in item.depends_on):
                 return {"task_id": item.id, "status": "blocked", "error": "child_dependency_failed"}
             contracts = {name: offered[name] for name in item.capabilities}
-            return await self._run_delegated_child(parent, item, contracts, reservations[item.id])
+            async with slots:
+                return await self._run_delegated_child(parent, item, contracts, reservations[item.id])
 
         try:
             width = PARALLELISM if proposal.mode == "parallel" else 1

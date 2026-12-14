@@ -188,3 +188,55 @@ async def test_task_state_revision_rejects_lost_update(monkeypatch):
         assert final["task_state"]["revision"] == 1, final
         assert sum(trace["error_code"] == "task_revision_conflict" for trace in final["traces"]) == 1
         assert sum(trace["status"] == "completed" for trace in final["traces"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_first_provider_429_closes_root_model_boundary(monkeypatch):
+    from test_r35_fix002_a2_http_gate import _ScriptedGatewayClient
+
+    monkeypatch.setenv("AGCORE_S05_ADAPTIVE_ENABLED", "1")
+    attempts = []
+
+    async def limited(self, **kwargs):
+        attempts.append(kwargs)
+        if len(attempts) == 1:
+            return dispatch(batch(("first", [], []), ("second", [], []), mode="parallel"))
+        request = httpx.Request("POST", "http://fixture.invalid/chat/completions")
+        raise httpx.HTTPStatusError("rate limited", request=request,
+                                    response=httpx.Response(429, request=request))
+
+    monkeypatch.setattr(_ScriptedGatewayClient, "execute", limited)
+    setup(monkeypatch, [])
+    headers = _auth_headers()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+        response = await client.post("/api/v1/agent/runs", headers=headers, json={"message": "Check fixture"})
+        final = await _wait_for_status(client, response.json()["run_id"], headers, {"completed", "partial", "failed"})
+        assert final["status"] == "failed"
+        assert len(attempts) == 2
+
+
+@pytest.mark.asyncio
+async def test_parent_does_not_complete_when_required_child_fails(monkeypatch):
+    monkeypatch.setenv("AGCORE_S05_ADAPTIVE_ENABLED", "1")
+    effects, _ = setup(monkeypatch, [
+        dispatch(batch(("must-read", ["math.calculate"], []))),
+        dispatch(call("unapproved", "fixture.prepare", label="forbidden")),
+        dispatch(content="Completed."),
+    ])
+    headers = _auth_headers()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+        response = await client.post("/api/v1/agent/runs", headers=headers, json={"message": "Check fixture"})
+        final = await _wait_for_status(client, response.json()["run_id"], headers, {"completed", "partial", "failed"})
+        assert final["status"] == "partial", final
+        assert final["children"][0]["status"] == "failed"
+        assert effects == []
+
+
+def test_cyclic_delegation_is_rejected():
+    with pytest.raises(ValueError, match="acyclic"):
+        DelegationProposal.model_validate({
+            "id": "cycle", "mode": "parallel", "tasks": [
+                {"id": "first", "role": "reviewer", "objective": "verify", "depends_on": ["second"]},
+                {"id": "second", "role": "reviewer", "objective": "verify", "depends_on": ["first"]},
+            ],
+        })
