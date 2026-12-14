@@ -132,6 +132,10 @@ async def propose(body: ProposeBody, scope: ExecutionScope = Depends(require_aut
 @router.get("/learning/proposals")
 async def proposals(workspace_id: str = Query(...), scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
     service = get_skill_learning()
+    try:
+        service.project.access(workspace_id, scope)
+    except Exception as exc:  # noqa: BLE001
+        raise _err(exc) from exc
     entries = []
     for item in service.list(workspace_id, str(scope.owner_id)):
         try:

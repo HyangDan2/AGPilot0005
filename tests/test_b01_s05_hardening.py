@@ -121,7 +121,8 @@ async def test_learning_experiences_cross_tenant_returns_canonical_404_not_500(m
         assert body["code"] == "workspace_not_found"
 
         resp_prop = await client.get("/api/v1/learning/proposals", headers=bob_headers, params={"workspace_id": ws_a})
-        assert resp_prop.status_code == 200 and resp_prop.json()["proposals"] == []
+        assert resp_prop.status_code == 404, resp_prop.text
+        assert resp_prop.json()["detail"]["code"] == "workspace_not_found"
 
 
 @pytest.mark.asyncio
@@ -178,3 +179,87 @@ async def test_flag_off_keeps_single_agent_s04_contract(monkeypatch):
         assert final["root_run_id"] is None
         assert final["children"] == []
         assert omni.get_omni_bridge().registry.get("system.delegate") is None
+
+
+@pytest.mark.asyncio
+async def test_rollback_guard_blocks_by_default_and_enforces_s04_unknown_fence(tmp_path):
+    """F-QA-01: rollback blocks by default on UNKNOWN effects, and carry-forward system-blocks S04 re-execution."""
+    from app.workflow.ledger import ExecutionLedger, current_operation_id
+    from app.workflow.omni_tools import OmniToolError, OmniToolRuntime
+    from app.workflow.registry import UnifiedToolRegistry
+    from app.workflow.rollback_guard import RollbackBlockedError, prepare_s04_rollback
+    from app.workflow.safety import ExecutionContext
+
+    s04_snapshot = tmp_path / "s04_snapshot.db"
+    s05_live = tmp_path / "s05_live.db"
+    s04_restored = tmp_path / "s04_restored.db"
+
+    # 1. Seed pre-migration S04 snapshot ledger
+    snap_ledger = ExecutionLedger(s04_snapshot, backend="sqlite")
+    snap_ledger.claim("s04-prior", "step-1", idempotency_key="s04-prior:step-1")
+    snap_ledger.succeed("s04-prior", "step-1", {"ok": True}, idempotency_key="s04-prior:step-1")
+    snap_ledger.close()
+
+    # Copy snapshot to S05 live DB
+    s05_live.write_bytes(s04_snapshot.read_bytes())
+
+    # 2. Execute S05 side effect that times out -> UNKNOWN in s05_live
+    executed_s05 = []
+    registry = UnifiedToolRegistry()
+
+    async def send_notice(target: str):
+        executed_s05.append(target)
+        raise TimeoutError("disconnected_after_dispatch")
+
+    spec = UnifiedToolSpec(
+        name="send_notice", namespace="fixture", capability="fixture.send_notice",
+        permission="write", side_effect="external",
+        input_schema={"type": "object", "properties": {"target": {"type": "string"}}, "required": ["target"]},
+    )
+    registry.register(spec, handler=send_notice)
+    s05_ledger = ExecutionLedger(s05_live, backend="sqlite")
+    s05_runtime = OmniToolRuntime(
+        registry=registry, execution_ledger=s05_ledger, execution_id="run-ext-77",
+        side_effects_require_approval=False,
+        context=ExecutionContext(tenant_id="tenant-a", owner_id="alice", workspace_id="ws-1"),
+    )
+    s05_runtime.delegation_budget = Budget(3, 8, 4000)
+    tok = current_operation_id.set("op-ext-77")
+    try:
+        with pytest.raises(OmniToolError):
+            await s05_runtime.execute("fixture.send_notice", {"target": "order-9"})
+    finally:
+        current_operation_id.reset(tok)
+    s05_ledger.close()
+    assert executed_s05 == ["order-9"]
+
+    # 3. Restore S04 snapshot to s04_restored; default rollback guard MUST block
+    s04_restored.write_bytes(s04_snapshot.read_bytes())
+    with pytest.raises(RollbackBlockedError) as blocked:
+        prepare_s04_rollback(s05_live, s04_restored, carry_forward_unknown=False)
+    assert blocked.value.code == "unresolved_unknown_effects"
+    assert len(blocked.value.unresolved) == 1
+
+    # 4. Carry-forward UNKNOWN fence into s04_restored (idempotent on repeat)
+    r1 = prepare_s04_rollback(s05_live, s04_restored, carry_forward_unknown=True)
+    r2 = prepare_s04_rollback(s05_live, s04_restored, carry_forward_unknown=True)
+    assert r1["carried_s04_fences"] == 1 and r2["carried_s04_fences"] == 1
+
+    # 5. Simulate S04 HF02 runtime (delegation_budget=None) attempting the same logical operation -> SYSTEM BLOCKED!
+    executed_after_rollback = []
+    registry_s04 = UnifiedToolRegistry()
+    registry_s04.register(spec, handler=lambda target: executed_after_rollback.append(target) or {"sent": True})
+    s04_ledger = ExecutionLedger(s04_restored, backend="sqlite")
+    s04_runtime = OmniToolRuntime(
+        registry=registry_s04, execution_ledger=s04_ledger, execution_id="run-ext-77",
+        side_effects_require_approval=False,
+        context=ExecutionContext(tenant_id="tenant-a", owner_id="alice", workspace_id="ws-1"),
+    )
+    with pytest.raises(OmniToolError) as err:
+        await s04_runtime.execute("fixture.send_notice", {"target": "order-9"})
+    assert err.value.code == "duplicate_side_effect_blocked"
+    assert executed_after_rollback == []
+    # Pre-migration S04 record remains intact
+    assert s04_ledger.lookup("s04-prior", "step-1", idempotency_key="s04-prior:step-1").result == {"ok": True}
+    s04_ledger.close()
+
