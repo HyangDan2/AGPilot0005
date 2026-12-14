@@ -1665,9 +1665,14 @@ class AgentRunner:
                         await asyncio.to_thread(learning.capture_s05, state)
                         if state.status == "completed" and any(trace.status == "completed" for trace in state.traces):
                             for kind in ("workflows", "skills"):
-                                await asyncio.to_thread(
+                                proposal = await asyncio.to_thread(
                                     learning.s05_propose, state.workspace_id, state.execution_scope, state.run_id, kind,
                                 )
+                                if proposal["status"] == "DRAFT":
+                                    await asyncio.to_thread(
+                                        learning.begin_s05_evaluation, proposal["proposal_id"],
+                                        state.execution_scope, proposal["revision"],
+                                    )
                     except (LearningError, ValueError, OSError, RuntimeError) as exc:
                         if state.context_report is not None:
                             state.context_report["learning_capture"] = getattr(exc, "code", "learning_capture_unavailable")

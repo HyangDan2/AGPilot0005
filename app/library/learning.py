@@ -292,6 +292,9 @@ class SkillLearning:
         return proposal
 
     def begin_s05_evaluation(self, proposal_id, scope, revision) -> dict:
+        from app.library.learning_s05 import candidate_checksum, digest
+        from app.workflow.omni import get_omni_bridge
+
         with self._lock:
             proposal = self.get_scoped(proposal_id, scope)
             if proposal.get("policy") != "s05" or proposal.get("revision") != revision:
@@ -300,7 +303,23 @@ class SkillLearning:
                 raise LearningError("proposal_not_open", status=409)
             storage = self._state(strict=True)
             record = storage["proposals"][proposal_id]
-            record["status"] = "EVALUATING"
+            kind, text = record["kind"], record["text"]
+            path = self.project.item_path(kind, proposal_id)
+            structural = validate_item(kind, proposal_id, {path.rsplit("/", 1)[-1]: text})
+            source = storage.get("experiences", {}).get(record["run_id"]) or {}
+            source_snapshot = {key: value for key, value in source.items() if key not in {"digest", "status"}}
+            bridge = get_omni_bridge(create=True)
+            checks = {
+                "schema": structural.ok,
+                "candidate_integrity": revision == candidate_checksum(kind, proposal_id, text) and not find_secrets(text),
+                "provenance": digest(source_snapshot) == source.get("digest") == record["evidence"]["source_digest"],
+                "contracts": bool(bridge and all(
+                    (spec := bridge.registry.get(name)) is not None and spec.revision_digest() == expected
+                    for name, expected in record["evidence"]["tool_revisions"].items()
+                )),
+            }
+            record["preflight"] = checks
+            record["status"] = "EVALUATING" if all(checks.values()) else "REJECTED"
             self._save(storage)
             return record
 
@@ -312,7 +331,8 @@ class SkillLearning:
 
         with self._lock:
             proposal = self.get_scoped(proposal_id, scope)
-            if proposal.get("status") != "EVALUATING" or proposal.get("revision") != revision:
+            if (proposal.get("status") != "EVALUATING" or proposal.get("revision") != revision
+                    or not proposal.get("preflight") or not all(proposal["preflight"].values())):
                 raise LearningError("learning_revision_conflict", status=409)
             storage = self._state(strict=True)
             record = storage["proposals"][proposal_id]

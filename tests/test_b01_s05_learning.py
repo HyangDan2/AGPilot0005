@@ -68,3 +68,48 @@ def test_s05_candidate_cannot_bypass_evaluation_and_activation(project_api, tmp_
     restored = learner.approve_s05(proposal_id, scope, expected_revision=revision, restore_previous=True)
     assert restored["status"] == "ACTIVE" and restored["promotion"]["restored"]
     assert len(restored["promotion_history"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_product_run_captures_scoped_candidates_in_evaluation_queue(monkeypatch, tmp_path):
+    import asyncio
+
+    import httpx
+
+    from app.core.auth import ExecutionScope
+    from app.library.project import ProjectCustomizations
+    from app.main import app
+    from app.runtime.runner import runner
+    from app.workspace.runtime import get_runtime
+    from test_b01_s04_control import call, setup
+    from test_b01_s05_delegation import dispatch
+    from test_r35_fix002_a2_http_gate import _auth_headers
+
+    monkeypatch.setenv("AGCORE_S05_ADAPTIVE_ENABLED", "1")
+    monkeypatch.setenv("AGCORE_WORKSPACE_ENABLED", "true")
+    monkeypatch.setenv("AGCORE_WORKSPACE_ALLOWED_SERVICES", "*")
+    setup(monkeypatch, [
+        dispatch(call("calculate", "math.calculate", expression="3+4")),
+        dispatch(content="The verified result is 7."),
+    ])
+    manager = get_runtime().manager
+    auth = ExecutionScope("tenant-a", "alice", "agcore-test", "user", True, "trusted_proxy", principal_kind="user")
+    workspace = manager.create_workspace(auth, "learning-fixture").workspace_id
+    learner = SkillLearning(ProjectCustomizations(lambda: manager), state_path=str(tmp_path / "learning.json"))
+    monkeypatch.setattr("app.library.learning.get_skill_learning", lambda: learner)
+
+    headers = _auth_headers()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+        started = await client.post("/api/v1/agent/runs", headers=headers, json={
+            "message": "Calculate and verify.", "workspace_id": workspace,
+        })
+        assert started.status_code == 202, started.text
+        run_id = started.json()["run_id"]
+        await asyncio.wait_for(runner.get_session(run_id).terminal.wait(), 5)
+        status = (await client.get(f"/api/v1/agent/runs/{run_id}", headers=headers)).json()
+        assert status["status"] == "completed", status
+        assert {(item["kind"], item["status"]) for item in status["learning_candidates"]} == {
+            ("skills", "EVALUATING"), ("workflows", "EVALUATING"),
+        }
+        denied = await client.get(f"/api/v1/agent/runs/{run_id}", headers=_auth_headers(tenant="outside"))
+        assert denied.status_code == 404
