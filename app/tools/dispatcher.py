@@ -254,6 +254,10 @@ class ToolDispatcher:
                     json.dumps({"error": True, "code": "permission_denied"}, ensure_ascii=False),
                     trace, is_error=True,
                 )
+        if getattr(shared, "delegation_budget", None) is not None and getattr(shared, "registry", None) is not None:
+            spec = shared.registry.get(func_name)
+            if spec is not None:
+                trace.tool_revision = spec.revision_digest()
         return await self._execute_shared(shared, call_id, func_name, args, trace, timeout_sec)
 
     async def _execute_shared(
@@ -273,7 +277,13 @@ class ToolDispatcher:
         start_time = time.monotonic()
         try:
             async with asyncio.timeout(timeout_sec):
-                value = await shared.execute(func_name, args, timeout=timeout_sec)
+                from app.workflow.ledger import current_operation_id
+
+                operation = current_operation_id.set(call_id)
+                try:
+                    value = await shared.execute(func_name, args, timeout=timeout_sec)
+                finally:
+                    current_operation_id.reset(operation)
         except asyncio.TimeoutError:
             trace.status = "failed"
             trace.duration_ms = int((time.monotonic() - start_time) * 1000)

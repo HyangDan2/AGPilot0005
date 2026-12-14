@@ -29,6 +29,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Literal, Optional, Sequence, Tuple
@@ -64,6 +65,31 @@ def default_ledger_path() -> Path:
     return Path(__file__).resolve().parents[2] / "data" / "workflow_ledger.db"
 
 
+current_operation_id: ContextVar[Optional[str]] = ContextVar("current_operation_id", default=None)
+
+
+class EffectIdentity(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    root_run_id: str
+    child_run_id: Optional[str] = None
+    logical_operation_id: str
+    tenant_id: str
+    workspace_id: Optional[str] = None
+    tool: str
+    revision: str
+    arguments_digest: str
+    resource_digest: Optional[str] = None
+    approval_reference: Optional[str] = None
+
+    def conflicts_with(self, other: "EffectIdentity") -> bool:
+        if self.tenant_id != other.tenant_id or self.workspace_id != other.workspace_id:
+            return False
+        if self.resource_digest and other.resource_digest:
+            return self.resource_digest == other.resource_digest
+        return self.tool == other.tool
+
+
 class StepLedgerRecord(BaseModel):
     """Durable record of one claimed execution."""
 
@@ -77,10 +103,16 @@ class StepLedgerRecord(BaseModel):
     status: LedgerStatus = "claimed"
     side_effect: str = "write"
     claimed_by: Optional[str] = None
+    effect: Optional[EffectIdentity] = None
     result: Any = None
     error: Optional[str] = None
     claimed_at: datetime = Field(default_factory=_utcnow)
     updated_at: datetime = Field(default_factory=_utcnow)
+
+    @property
+    def effect_status(self) -> str:
+        return {"claimed": "EXECUTING", "succeeded": "CONFIRMED",
+                "failed": "FAILED", "uncertain": "UNKNOWN"}[self.status]
 
     @property
     def replayable(self) -> bool:
@@ -202,7 +234,10 @@ class ExecutionLedger:
             (
                 key[0], key[1], key[2], key[3],
                 record.attempt, record.status, record.side_effect, record.claimed_by,
-                json.dumps(record.model_dump(mode="json"), ensure_ascii=False, default=str),
+                json.dumps(
+                    record.model_dump(mode="json", exclude={"effect"} if record.effect is None else set()),
+                    ensure_ascii=False, default=str,
+                ),
                 record.claimed_at.isoformat(), record.updated_at.isoformat(),
             ),
         )
@@ -231,6 +266,7 @@ class ExecutionLedger:
         attempt: int = 1,
         claimed_by: Optional[str] = None,
         now: Optional[datetime] = None,
+        effect: Optional[EffectIdentity] = None,
     ) -> LedgerClaim:
         """Reserve the right to execute one side effect.
 
@@ -247,11 +283,21 @@ class ExecutionLedger:
         now = now or _utcnow()
         with self._transaction():
             existing = self._read_row(key)
+            if effect is not None and existing is not None and existing.effect is not None:
+                left = effect.model_dump(exclude={"approval_reference"})
+                right = existing.effect.model_dump(exclude={"approval_reference"})
+                if left != right:
+                    return LedgerClaim(granted=False, status="operation_conflict")
+            if effect is not None and existing is None:
+                for unresolved in self._unresolved_effects():
+                    if unresolved.effect is not None and effect.conflicts_with(unresolved.effect):
+                        return LedgerClaim(granted=False, status="recovery_required",
+                                           detail="related_effect_unconfirmed")
             if existing is None:
                 record = StepLedgerRecord(
                     run_id=key[0], step_id=key[1], idempotency_key=key[2], scope_key=key[3],
                     attempt=max(1, int(attempt)), status="claimed", side_effect=side_effect,
-                    claimed_by=token, claimed_at=now, updated_at=now,
+                    claimed_by=token, claimed_at=now, updated_at=now, effect=effect,
                 )
                 self._write_row(key, record)
                 return LedgerClaim(granted=True, status="claimed", record=record, attempt=record.attempt)
@@ -292,6 +338,14 @@ class ExecutionLedger:
             })
             self._write_row(key, record)
             return LedgerClaim(granted=True, status="claimed", record=record, attempt=record.attempt)
+
+    def _unresolved_effects(self) -> List[StepLedgerRecord]:
+        if self._conn is None:
+            return [row for row in self._rows.values() if row.status in ("claimed", "uncertain")]
+        rows = self._conn.execute(
+            "SELECT payload FROM workflow_step_ledger WHERE status IN ('claimed', 'uncertain')",
+        ).fetchall()
+        return [StepLedgerRecord.model_validate_json(row[0]) for row in rows]
 
     def _lease_expired(self, record: StepLedgerRecord, now: datetime) -> bool:
         try:

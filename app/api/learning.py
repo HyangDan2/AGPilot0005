@@ -5,7 +5,7 @@ user can only learn from runs they could open, and only into a workspace they ca
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
@@ -72,12 +72,21 @@ class SuggestBody(BaseModel):
 
 class ProposeBody(SuggestBody):
     hint: str = Field(default="", max_length=400)
+    kind: Literal["skills", "workflows"] = "skills"
 
 
 class ApproveBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     text: Optional[str] = None
+    expected_revision: Optional[str] = None
+    restore_previous: bool = False
+
+
+class EvaluateBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_revision: str
 
 
 class DismissBody(BaseModel):
@@ -107,6 +116,10 @@ async def propose(body: ProposeBody, scope: ExecutionScope = Depends(require_aut
     record = run_record(body.run_id, scope)
     _same_workspace(record, body.workspace_id)
     try:
+        from app.runtime.delegation import enabled
+
+        if enabled():
+            return get_skill_learning().s05_propose(body.workspace_id, scope, body.run_id, body.kind)
         return await get_skill_learning().propose(workspace_id=body.workspace_id, scope=scope, run=record,
                                                   hint=body.hint, existing_skills=existing_skills(body.workspace_id, scope))
     except Exception as exc:  # noqa: BLE001
@@ -115,13 +128,20 @@ async def propose(body: ProposeBody, scope: ExecutionScope = Depends(require_aut
 
 @router.get("/learning/proposals")
 async def proposals(workspace_id: str = Query(...), scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
-    return {"proposals": get_skill_learning().list(workspace_id, str(scope.owner_id))}
+    service = get_skill_learning()
+    entries = []
+    for item in service.list(workspace_id, str(scope.owner_id)):
+        try:
+            entries.append(service.get_scoped(item["proposal_id"], scope, workspace_id=workspace_id))
+        except LearningError:
+            continue
+    return {"proposals": entries}
 
 
 @router.get("/learning/proposals/{proposal_id}")
 async def proposal(proposal_id: str, scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
     try:
-        return get_skill_learning().get(proposal_id, str(scope.owner_id))
+        return get_skill_learning().get_scoped(proposal_id, scope)
     except Exception as exc:  # noqa: BLE001
         raise _err(exc) from exc
 
@@ -130,7 +150,36 @@ async def proposal(proposal_id: str, scope: ExecutionScope = Depends(require_aut
 async def approve(proposal_id: str, body: ApproveBody,
                   scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
     try:
-        return get_skill_learning().approve(proposal_id, scope, text=body.text, refresh=refresh_registry)
+        service = get_skill_learning()
+        record = service.get_scoped(proposal_id, scope)
+        if record.get("policy") == "s05":
+            if body.text is not None:
+                raise LearningError("learning_revision_conflict", status=409)
+            from app.workflow.safety import ApprovalError
+
+            try:
+                return service.approve_s05(proposal_id, scope, expected_revision=body.expected_revision,
+                                           restore_previous=body.restore_previous)
+            except ApprovalError as exc:
+                raise LearningError(exc.code, status=403) from exc
+        return service.approve(proposal_id, scope, text=body.text, refresh=refresh_registry)
+    except Exception as exc:  # noqa: BLE001
+        raise _err(exc) from exc
+
+
+@router.get("/learning/experiences")
+async def experiences(workspace_id: str, scope: ExecutionScope = Depends(require_authenticated_caller)) -> dict:
+    try:
+        return {"experiences": get_skill_learning().list_s05_experiences(workspace_id, scope)}
+    except Exception as exc:  # noqa: BLE001
+        raise _err(exc) from exc
+
+
+@router.post("/learning/proposals/{proposal_id}/evaluate")
+async def evaluate(proposal_id: str, body: EvaluateBody,
+                   scope: ExecutionScope = Depends(require_authenticated_caller)) -> dict:
+    try:
+        return get_skill_learning().begin_s05_evaluation(proposal_id, scope, body.expected_revision)
     except Exception as exc:  # noqa: BLE001
         raise _err(exc) from exc
 

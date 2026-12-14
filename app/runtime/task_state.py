@@ -28,9 +28,10 @@ class TaskPlan(BaseModel):
 
     plan: str = Field(min_length=1, max_length=1500)
     todos: list[Todo] = Field(max_length=16)
+    expected_revision: int | None = Field(default=None, ge=0)
 
 
-def update_task_plan(plan: str, todos: list[dict]) -> dict:
+def update_task_plan(plan: str, todos: list[dict], expected_revision: int | None = None) -> dict:
     from app.library.secret_scan import scan_values
     from app.runtime.conversation_archive import archive
     from app.workflow.omni_tools import OmniToolError
@@ -38,7 +39,11 @@ def update_task_plan(plan: str, todos: list[dict]) -> dict:
     state = active_task_run.get()
     if state is None:
         raise OmniToolError("task_run_unavailable", "An active agent run is required.")
-    proposal = TaskPlan(plan=plan, todos=todos)
+    proposal = TaskPlan(plan=plan, todos=todos, expected_revision=expected_revision)
+    current_revision = int((state.task_state or {}).get("revision", 0))
+    if state.delegation_budget is not None and expected_revision != current_revision:
+        raise OmniToolError("task_revision_conflict", "Use the current task revision or 0 for a new plan.",
+                            context={"current_revision": current_revision}, retryable=True)
     if scan_values([proposal.plan, *(todo.title for todo in proposal.todos)]):
         raise OmniToolError("task_state_sensitive_data", "Remove credentials from the task plan.")
     ids = [todo.id for todo in proposal.todos]
@@ -54,7 +59,9 @@ def update_task_plan(plan: str, todos: list[dict]) -> dict:
                     and evidence == set(prior.get("evidence_call_ids", [])))
         if (evidence - observed and not retained) or (todo.status == "completed" and not evidence):
             raise OmniToolError("task_evidence_required", "Use completed tool-call IDs for task evidence.")
-    projection = proposal.model_dump(mode="json")
+    projection = proposal.model_dump(mode="json", exclude={"expected_revision"})
+    if state.delegation_budget is not None:
+        projection["revision"] = current_revision + 1
     projection["run_id"] = state.run_id
     ref = state.archive_ref
     if ref:

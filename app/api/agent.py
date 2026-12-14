@@ -397,8 +397,29 @@ async def get_agent_run(run_id: str, request: Request):
     elif status == "awaiting_approval" and getattr(session.event_bus, "_paused_seq", None) is None:
         status = "running"
     coverage = state.evidence.for_report() if state.evidence is not None else None
+    learning_candidates = []
+    learning_pending = False
+    if state.delegate is not None and state.workspace_id is not None:
+        from app.library.learning import LearningError, get_skill_learning
+
+        learning_pending = session.event_bus.is_finalized and not session.terminal.is_set()
+        service = get_skill_learning()
+        for item in service.list(state.workspace_id, scope.owner_id):
+            if item.get("policy") != "s05" or item.get("run_id") != state.run_id:
+                continue
+            try:
+                proposal = service.get_scoped(item["proposal_id"], scope, workspace_id=state.workspace_id)
+            except LearningError:
+                continue
+            learning_candidates.append({key: proposal[key] for key in ("proposal_id", "kind", "status", "revision")})
     return AgentRunResponse(
         run_id=state.run_id,
+        root_run_id=state.root_run_id,
+        parent_run_id=state.parent_run_id,
+        children=list(session.children.values()),
+        workflow_status=state.shared_context.get("workflow_status"),
+        learning_candidates=learning_candidates,
+        learning_pending=learning_pending,
         agent_id="general-agent",
         session_id=state.session_id,
         status=status,

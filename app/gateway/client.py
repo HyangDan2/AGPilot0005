@@ -192,7 +192,10 @@ class AIGatewayClient:
                     raise  # with a metered budget there is no simulated fallback
             if not isinstance(exc, (httpx.HTTPError, OSError)):
                 raise
-            if self.require_real or not settings.ALLOW_MOCK_FALLBACK or isinstance(exc, httpx.HTTPStatusError):
+            from app.runtime.delegation import require_provider_result
+
+            if (self.require_real or require_provider_result.get()
+                    or not settings.ALLOW_MOCK_FALLBACK or isinstance(exc, httpx.HTTPStatusError)):
                 raise
             # Fallback to simulated execution if mock mode or explicitly allowed in local dev/test environment
             result = await self._mock_completion(messages, tools, on_content_delta)

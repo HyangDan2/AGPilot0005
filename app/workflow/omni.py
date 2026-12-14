@@ -11,7 +11,7 @@ import inspect
 import logging
 import os
 import secrets
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from app.workflow.hooks import HookEvent, HookRegistry
 from app.workflow.ledger import ExecutionLedger, default_ledger_path
@@ -53,6 +53,7 @@ class OmniSharedServices:
         self._hooks = hooks
         self.tool_runtime = tool_runtime
         self.workflow_guidance = ""
+        self.workflow_selection: Optional[Tuple[Mapping[str, Any], Optional[str], Any]] = None
 
     @property
     def runtime_available(self) -> bool:
@@ -69,6 +70,40 @@ class OmniSharedServices:
             await ensure()
         except Exception:  # noqa: BLE001 - fail-closed in registry
             return
+        finally:
+            if self.workflow_selection is not None:
+                selection, workspace_id, scope = self.workflow_selection
+                self.apply_workflow(selection, workspace_id, scope, adaptive=True)
+
+    def apply_workflow(self, selection: Mapping[str, Any], workspace_id: Optional[str], scope: Any,
+                       *, adaptive: bool) -> None:
+        from app.api.workflows_library import workflow_guidance
+        from app.library.workflows import WorkflowInputError
+        from app.workflow.authorization import RuleEnforcer, _as_list
+
+        try:
+            guidance, reference, approvals = workflow_guidance(
+                selection, workspace_id, scope, runtime=self.tool_runtime if adaptive else None,
+            )
+        except WorkflowInputError as exc:
+            if not adaptive:
+                raise
+            self.workflow_guidance = ""
+            self.context.pop("workflow_ref", None)
+            self.context["workflow_status"] = {"status": "rejected", "reason": exc.code, "guidance_reused": False}
+            return
+        self.workflow_guidance = guidance
+        self.context["workflow_ref"] = reference
+        if adaptive:
+            self.context["workflow_status"] = {"status": "applied", "guidance_reused": True, **reference}
+        if approvals:
+            key = "tools.approval_required"
+            rules = self.context["rules"]
+            if key in rules:
+                rules[key] = list(dict.fromkeys([*_as_list(rules[key]), *approvals]))
+            else:
+                rules[key] = approvals
+            self.tool_runtime.rules = RuleEnforcer(dict(rules))
 
     @property
     def capabilities(self) -> List[str]:
@@ -364,20 +399,16 @@ class OmniRuntimeBridge:
         except Exception:  # noqa: BLE001
             context["hooks"] = 0
 
-        guidance = ""
-        workflow = getattr(agent_request, "workflow", None)
-        if workflow and "definition_id" in workflow:
-            from app.api.workflows_library import workflow_guidance
-            from app.workflow.authorization import _as_list
+        from app.runtime.delegation import enabled
 
-            guidance, reference, approvals = workflow_guidance(workflow, workspace_id, scope)
-            context["workflow_ref"] = reference
-            if approvals:
-                key = "tools.approval_required"
-                context["rules"][key] = [*_as_list(context["rules"].get(key)), *approvals]
+        workflow = getattr(agent_request, "workflow", None)
         tool_runtime = self.build_tool_runtime(agent_request, scope, context, skills=skills_engine)
         services = OmniSharedServices(context=context, hooks=self.hooks, tool_runtime=tool_runtime)
-        services.workflow_guidance = guidance
+        if workflow and "definition_id" in workflow:
+            if enabled():
+                services.workflow_selection = (workflow, workspace_id, scope)
+            else:
+                services.apply_workflow(workflow, workspace_id, scope, adaptive=False)
         return services
 
     def build_tool_runtime(

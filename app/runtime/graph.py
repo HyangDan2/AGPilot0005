@@ -352,7 +352,6 @@ async def model_node(
                 accumulated_usage[key] = accumulated_usage.get(key, 0) + val
 
     async def _invoke_client(msgs, *, tools_arg, choice_arg, delta_cb, response_format=None):
-        state.usage["model_dispatches"] = state.usage.get("model_dispatches", 0) + 1
         state.usage["estimated_message_tokens"] = state.usage.get("estimated_message_tokens", 0) + (
             context_manager.estimate_messages_tokens(msgs, route=calibration_key))
         if tools_arg:
@@ -364,17 +363,59 @@ async def model_node(
             kw[structured_kw] = True
         if response_format:
             kw['response_format'] = response_format
-        raw = await client.execute(
-            messages=msgs,
-            tools=tools_arg,
-            tool_choice=choice_arg,
-            stream=state.stream,
-            reasoning_effort=effective_effort,
-            on_reasoning_delta=on_reasoning_delta,
-            on_content_delta=delta_cb,
-            **kw,
-        )
+        budget = state.delegation_budget
+        reservation = 0
+
+        async def invoke():
+            state.usage["model_dispatches"] = state.usage.get("model_dispatches", 0) + 1
+            return await client.execute(
+                messages=msgs,
+                tools=tools_arg,
+                tool_choice=choice_arg,
+                stream=state.stream,
+                reasoning_effort=effective_effort,
+                on_reasoning_delta=on_reasoning_delta,
+                on_content_delta=delta_cb,
+                **kw,
+            )
+
+        if budget is None:
+            raw = await invoke()
+        else:
+            from app.runtime.delegation import BudgetRefused, require_provider_result
+
+            boundary = budget.model_boundary
+            async with boundary.capacity:
+                if boundary.throttled:
+                    raise BudgetRefused("The Provider stopped accepting requests for this run.")
+                input_limit = effective_input_budget or context_manager.budget_tokens
+                output_limit = min(2048, budget.tokens - input_limit)
+                if output_limit <= 0:
+                    raise BudgetRefused("The remaining run budget cannot accommodate this model request.")
+                reservation = input_limit + output_limit
+                budget.consume(model_calls=1, tokens=reservation)
+                kw["max_tokens"] = output_limit
+                fallback_token = require_provider_result.set(True)
+                try:
+                    raw = await invoke()
+                except Exception as exc:
+                    if (getattr(getattr(exc, "response", None), "status_code", None) == 429
+                            or getattr(exc, "code", None) in {"rate_limited", "provider_rate_limited", "rate_limit_exceeded"}):
+                        boundary.throttled = True
+                    raise
+                finally:
+                    require_provider_result.reset(fallback_token)
         if isinstance(raw, ModelReply):
+            if budget is not None and raw.usage is not None:
+                actual = raw.usage.prompt_tokens + raw.usage.completion_tokens
+                if actual <= reservation:
+                    budget.tokens += reservation - actual
+                else:
+                    try:
+                        budget.consume(tokens=actual - reservation)
+                    except BudgetRefused:
+                        budget.model_boundary.throttled = True
+                        raise
             _merge_usage(raw.usage)
             if raw.model_label:
                 capture_label(raw.model_label)
@@ -585,8 +626,9 @@ async def tool_node(
     approvals_token = current_run_approvals.set(frozenset(state.approvals or ()))
     conv_token = current_run_conversation_id.set(state.conversation_id)
     workspace_token = current_run_workspace_binding.set(state.workspace_binding)
-    from app.workspace.pins import Pin, current_run_reference_pins
+    from app.workspace.pins import Pin, current_delegated_files, current_run_reference_pins
 
+    delegated_token = current_delegated_files.set(state.delegated_reference_ids)
     pins_token = current_run_reference_pins.set({
         file_id: Pin(int(pin["revision"]), str(pin.get("content_hash") or ""), str(pin.get("origin") or "resolution"))
         for file_id, pin in (state.reference_pins or {}).items()
@@ -619,6 +661,7 @@ async def tool_node(
         )
     finally:
         current_run_reference_pins.reset(pins_token)
+        current_delegated_files.reset(delegated_token)
         current_run_workspace_binding.reset(workspace_token)
         current_run_conversation_id.reset(conv_token)
         current_run_approvals.reset(approvals_token)
@@ -752,6 +795,8 @@ async def tool_node(
         if getattr(runtime, "pending_approval", None) is not None else [],
     }
     if tracker is not None:
+        for coverage in state.delegated_coverage.values():
+            tracker.merge_delegated_coverage(coverage)
         updates["evidence"] = tracker.coverage()
     return updates
 

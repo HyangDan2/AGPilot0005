@@ -301,6 +301,12 @@ class HarnessInitializationError(RuntimeError):
 class AgentRunSession:
     def __init__(self, state: AgentState, *, shared_services: Optional[Any] = None):
         self.state = state
+        self.parent: Optional[AgentRunSession] = None
+        self.deadline: Optional[HardDeadline] = None
+        self.terminal = asyncio.Event()
+        self.children: dict[str, dict] = {}
+        self.delegation_batches: dict[str, tuple[str, Optional[dict]]] = {}
+        self.delegated_count = 0
         self.event_bus = RunEventBus(run_id=state.run_id)
         self.fence = TerminalStateFence()
         self.task: Optional[asyncio.Task] = None
@@ -319,7 +325,35 @@ class AgentRunSession:
         self.approval_expires_at = None
         self.approval_tool_contract = None
 
+    async def project_child(self, approval: Optional[dict] = None) -> None:
+        if self.parent is None:
+            return
+        projection = self.parent.children.get(self.state.run_id)
+        if projection is None:
+            return
+        projection.update(status=self.state.status)
+        if approval is not None:
+            projection["approval"] = approval
+        else:
+            projection.pop("approval", None)
+        if self.state.status in {"completed", "partial", "failed", "cancelled"}:
+            from app.tracing.sanitizer import sanitize_value
+
+            projection["result"] = sanitize_value((self.state.final_answer or "")[:600])
+            projection["error"] = (self.state.error or {}).get("code")
+        await self.parent.emit("run.child", {
+            "child_run_id": projection["run_id"],
+            "child_status": projection["status"],
+            "task_id": projection["task_id"],
+            "role": projection["role"],
+            "approval": projection.get("approval"),
+            "result": projection.get("result"),
+            "error": projection.get("error"),
+        })
+
     async def emit(self, event_name: str, data: Dict[str, Any]):
+        if event_name == "run.started":
+            await self.project_child()
         if event_name in ("run.completed", "run.failed", "run.cancelled"):
             self.event_bus.publish_terminal(event_name, self.state.status, data)
             return
@@ -482,6 +516,7 @@ class AgentRunner:
         backing_store: Optional[Any] = None,
         required_artifacts: Optional[List[Dict[str, Any]]] = None,
         skip_workspace_open: bool = False,
+        parent: Optional[AgentRunSession] = None,
     ) -> AgentRunSession:
         # FIX-202 & CR-02: Fail-closed authentication check & immutable ExecutionScope propagation
         if caller_scope is not None:
@@ -519,6 +554,15 @@ class AgentRunner:
 
         committed = False
         try:
+            from app.runtime.delegation import Budget, enabled
+
+            root_adaptive = parent is None and caller_scope is not None and enabled()
+            if root_adaptive and context_budget_override is None:
+                # Set after resolving the provider contract so the product never exceeds its input limit.
+                adaptive_context_cap = 8000
+            else:
+                adaptive_context_cap = None
+
             # G-02: Provider Contract Precedence — resolve provider /limits & budget BEFORE Context Assembly!
             from app.core.runtime_config import ProviderContractUnavailableError, resolve_provider_context_budget
             from app.gateway.client import gateway_client as _default_gateway_client
@@ -532,6 +576,8 @@ class AgentRunner:
             )
             provider_contract_ms = round((time.perf_counter() - _t_contract) * 1000, 2)
             confirmed_input_budget = int(provider_budget["input_budget_tokens"])
+            if adaptive_context_cap is not None:
+                context_budget_override = min(adaptive_context_cap, confirmed_input_budget)
             if context_budget_override is not None:
                 if provider_budget.get("confirmed") and int(context_budget_override) > confirmed_input_budget:
                     raise ProviderContractUnavailableError(
@@ -703,6 +749,8 @@ class AgentRunner:
                     )
                 except WorkspaceFailure as exc:
                     raise DocumentReferenceError(exc.error.code.value) from exc
+                if parent is not None:
+                    workspace_inventory = [item for item in workspace_inventory if item.document_id in refs]
                 known_file_ids = {item.document_id for item in workspace_inventory}
                 # WO-B01-S02 U2.2: fix every Workspace file's revision and hash for this run.
                 from app.workspace.pins import build_pins
@@ -731,6 +779,8 @@ class AgentRunner:
             # WO-B01-S02 U2.3: registry attachments are available without resent ids.
             registry_attachments = _attachment_inventory(
                 caller_scope, (req.conversation_id or "").strip() or None, reference_scope)
+            if parent is not None:
+                registry_attachments = [ref for ref in registry_attachments if ref.document_id in refs]
             available_attachment_ids = [ref.document_id for ref in registry_attachments]
             unified_available: List[DocumentReference] = list(workspace_inventory)
             for ref in (item for item in refs if is_session_attachment(item)):
@@ -777,7 +827,7 @@ class AgentRunner:
                 )
             )
             # WO-UAT-01 WP-04: server-side reading position and pending continuation, re-validated.
-            continuity_line = _conversation_continuity(
+            continuity_line = None if parent is not None else _conversation_continuity(
                 tenant_id, owner_id, service_id, (req.conversation_id or "").strip() or None,
                 workspace_id, caller_scope, req.message,
             )
@@ -834,7 +884,7 @@ class AgentRunner:
             # routes drop system messages); only entries relevant to this message, inside a budget.
             memory_block = ""
             memory_used: Dict[str, Any] = {}
-            if os.environ.get("AGCORE_PROJECT_MEMORY_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off"):
+            if parent is None and os.environ.get("AGCORE_PROJECT_MEMORY_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off"):
                 try:
                     from app.library.project import get_project_customizations, turn_memory_context
 
@@ -853,7 +903,7 @@ class AgentRunner:
             # workspace's own, never another workspace's) on the user turn; tools stay policy-gated.
             skill_block = ""
             skill_match = re.match(r"^/skill\s+([a-z0-9][a-z0-9\-_]{1,63})\b", (req.message or "").strip())
-            if skill_match:
+            if parent is None and skill_match:
                 engine = getattr(getattr(shared_services, "tool_runtime", None), "skills", None)
                 skill_name = skill_match.group(1)
                 try:
@@ -942,11 +992,33 @@ class AgentRunner:
                     "exclusive_definitions": bool(getattr(effective_shared_runtime, "exclusive_definitions", False)),
                 },
             )
-            if initial_state.conversation_id:
+            if parent is not None:
+                initial_state.root_run_id = parent.state.run_id
+                initial_state.parent_run_id = parent.state.run_id
+                initial_state.delegated_reference_ids = frozenset(refs)
+                for file_id, pin in initial_state.reference_pins.items():
+                    expected = parent.state.reference_pins.get(file_id)
+                    if not expected or any(pin[key] != expected[key] for key in ("revision", "content_hash")):
+                        raise DocumentReferenceError("revision_conflict", file_id=file_id)
+            if initial_state.conversation_id and parent is None:
                 from app.runtime.tool_evidence import recent
 
                 initial_state.durable_evidence = list(reversed(await asyncio.to_thread(recent, initial_state)))
             session = AgentRunSession(initial_state, shared_services=effective_shared_services)
+            session.parent = parent
+            if root_adaptive:
+                initial_state.root_run_id = initial_state.run_id
+                initial_state.delegation_budget = Budget(
+                    model_calls=min(8, initial_state.max_steps),
+                    tool_calls=initial_state.max_tool_calls,
+                    tokens=32_000,
+                )
+                effective_shared_runtime.delegation_budget = initial_state.delegation_budget
+
+                async def submit_delegation(proposal):
+                    return await self._delegate(session, proposal)
+
+                initial_state.delegate = submit_delegation
             async with self._lock:
                 self.sessions[run_id] = session
                 self._reserved_run_ids.discard(run_id)
@@ -955,6 +1027,122 @@ class AgentRunner:
         finally:
             if not committed:
                 self._reserved_run_ids.discard(run_id)
+
+    async def _delegate(self, parent: AgentRunSession, proposal) -> dict:
+        from app.runtime.delegation import MAX_CHILDREN, PARALLELISM
+        from app.workflow.omni_tools import OmniToolError
+
+        state = parent.state
+        signature = proposal.model_dump_json()
+        previous = parent.delegation_batches.get(proposal.id)
+        if previous is not None:
+            if previous[0] != signature or previous[1] is None:
+                raise OmniToolError("delegation_conflict", "This delegation ID is already in use.")
+            return previous[1]
+        if parent.fence.is_terminal or parent.deadline is None or parent.deadline.is_expired():
+            raise OmniToolError("delegation_expired", "The parent run has ended.")
+        if parent.delegated_count + len(proposal.tasks) > MAX_CHILDREN:
+            raise OmniToolError("delegation_limit", "The root run has reached its child limit.")
+
+        runtime = state.shared_runtime
+        offered = {spec.qualified_name: spec for spec in runtime.exposed_specs() if runtime.permits_delegated_read(spec)}
+        provided_refs = set(state.context_refs) | set(state.available_attachment_ids)
+        for task in proposal.tasks:
+            if set(task.capabilities) - offered.keys() or set(task.reference_ids) - provided_refs:
+                raise OmniToolError("delegation_scope_exceeded", "Use the parent's read-only capabilities and references.")
+
+        pool = state.delegation_budget
+        reservations = pool.allocate(proposal.tasks)
+        parent.delegated_count += len(proposal.tasks)
+        parent.delegation_batches[proposal.id] = (signature, None)
+        finished: dict[str, dict] = {}
+        remaining = {item.id: item for item in proposal.tasks}
+
+        async def run_child(item):
+            if any(finished[key]["status"] != "completed" for key in item.depends_on):
+                return {"task_id": item.id, "status": "blocked", "error": "child_dependency_failed"}
+            contracts = {name: offered[name] for name in item.capabilities}
+            return await self._run_delegated_child(parent, item, contracts, reservations[item.id])
+
+        try:
+            width = PARALLELISM if proposal.mode == "parallel" else 1
+            while remaining:
+                ready = [item for item in remaining.values() if set(item.depends_on) <= finished.keys()][:width]
+                async with asyncio.TaskGroup() as group:
+                    running = [group.create_task(run_child(item)) for item in ready]
+                for item, result in zip(ready, (job.result() for job in running)):
+                    finished[item.id] = result
+                    remaining.pop(item.id)
+            result = {"children": [finished[task.id] for task in proposal.tasks]}
+            parent.delegation_batches[proposal.id] = (signature, result)
+            return result
+        finally:
+            for reservation in reservations.values():
+                pool.refund(reservation)
+
+    async def _run_delegated_child(self, parent, item, contracts, allocation) -> dict:
+        from app.runtime.delegation import BudgetRefused
+        from app.workflow.omni import get_omni_bridge
+        from app.tracing.sanitizer import sanitize_value
+
+        state = parent.state
+        request = AgentRunRequest(
+            message=f"Role: {item.role}\nSubtask: {item.objective}\nReturn findings and supporting evidence. "
+                    "If an external change is needed, return a proposal for the parent.",
+            workspace_id=state.workspace_id,
+            conversation_id=state.conversation_id,
+            session_id=state.session_id,
+            bind_workspace=state.workspace_bound,
+            context_refs=item.reference_ids,
+        )
+        child = None
+        try:
+            bridge = get_omni_bridge(create=True)
+            services = bridge.shared_services(request, state.execution_scope)
+            child_runtime = services.tool_runtime
+            child_runtime.delegated_contracts = contracts
+            child_runtime.allowed_capabilities = tuple(contracts)
+            child_runtime.caller_permission = "read"
+            child_runtime.skills = None
+            child_runtime.delegation_budget = allocation
+            # Preserve the root constraints, with an independent read budget and no parent grants.
+            await services.prepare()
+            cap = min(
+                state.context_report["effective_input_budget_tokens"],
+                allocation.tokens // (2 * item.model_calls),
+            )
+            child = await self.create_run(
+                request, caller_scope=state.execution_scope, shared_services=services,
+                require_provider_contract=state.require_provider_contract,
+                custom_client=state.custom_client, context_budget_override=cap,
+                parent=parent,
+            )
+            child.state.delegation_budget = allocation
+            child.state.max_steps = item.model_calls
+            child.state.max_tool_calls = item.tool_calls
+            parent.children[child.state.run_id] = {"run_id": child.state.run_id, "task_id": item.id,
+                                                  "role": item.role, "status": "queued"}
+            await self.start_run(child)
+            await child.terminal.wait()
+            child_state = child.state
+            if child_state.evidence is not None and child_state.status in {"completed", "partial"}:
+                parent.state.delegated_coverage[child_state.run_id] = child_state.evidence
+            trace_refs = [
+                {"run_id": child_state.run_id, "tool_call_id": trace.tool_call_id, "tool": trace.tool_name}
+                for trace in child_state.traces if trace.status == "completed"
+            ]
+            return {"run_id": child_state.run_id, "task_id": item.id, "status": child_state.status,
+                    "answer": sanitize_value((child_state.final_answer or "")[:3000]),
+                    "evidence": trace_refs, "error": (child_state.error or {}).get("code")}
+        except BudgetRefused:
+            return {"task_id": item.id, "status": "failed", "error": "delegation_budget_exceeded"}
+        except (RuntimeError, PermissionError, DocumentReferenceError):
+            return {"task_id": item.id, "status": "failed", "error": "child_run_unavailable"}
+        finally:
+            if child is not None and not child.terminal.is_set():
+                await self.cancel_run(child.state.run_id)
+                if child.task is not None:
+                    await asyncio.gather(child.task, return_exceptions=True)
 
     async def start_run(self, session: AgentRunSession):
         """Spawns the LangGraph execution task in the background."""
@@ -984,6 +1172,8 @@ class AgentRunner:
                 )
                 _archive_assistant(session.state, "cancelled", "")
                 await self._finish_run_hooks(session)
+                await session.project_child()
+                session.terminal.set()
             return True
         if not session.task or session.task.done():
             return False
@@ -992,6 +1182,8 @@ class AgentRunner:
             session.state.status = "cancelled"
             session.finished_at = time.time()
             await session.emit("run.cancelled", {"message": "User requested cancellation"})
+        if session.children:
+            await asyncio.gather(session.task, return_exceptions=True)
         return True
 
     async def queue_steering(self, session: AgentRunSession, caller_scope: Any, instruction: str) -> Dict[str, Any]:
@@ -1063,6 +1255,8 @@ class AgentRunner:
         archived = _archive_assistant(state, "failed", "")
         await session.emit("run.failed", {**state.error, **({"conversation": archived} if archived else {})})
         await self._finish_run_hooks(session)
+        await session.project_child()
+        session.terminal.set()
 
     async def _dispatch_shared_hook(self, session: AgentRunSession, event: Any, payload: Dict[str, Any]) -> None:
         """FIX-02 P1: fire a common lifecycle hook on the Omni path (fail-open)."""
@@ -1089,11 +1283,17 @@ class AgentRunner:
             "max_steps": state.max_steps,
             "max_tool_calls": state.max_tool_calls,
         })
+        workflow_status = state.shared_context.get("workflow_status")
+        if workflow_status is not None:
+            await session.emit("run.workflow", workflow_status)
         if state.task_state is not None:
             await session.emit("run.task_state", {"run_id": state.run_id, "task_state": state.task_state})
         
         timeout_seconds = get_runtime_config().run_timeout_seconds
-        run_deadline = HardDeadline(timeout_seconds)
+        run_deadline = (session.parent.deadline if session.parent is not None else session.deadline)
+        if run_deadline is None:
+            run_deadline = HardDeadline(min(timeout_seconds, 180) if state.delegation_budget is not None else timeout_seconds)
+        session.deadline = run_deadline
         start_time = time.time()
         parked = False
 
@@ -1239,7 +1439,7 @@ class AgentRunner:
                     "reasons": ["awaiting_approval"],
                     "verified_artifacts": [],
                 }
-                session.event_bus.publish_pause(
+                pause_event = session.event_bus.publish_pause(
                     "run.awaiting_approval",
                     "awaiting_approval",
                     {
@@ -1257,6 +1457,8 @@ class AgentRunner:
                         "runtime_engine": "langgraph_r1",
                     },
                 )
+                if pause_event is not None:
+                    await session.project_child(pause_event.data)
                 session.approval_expiry = asyncio.get_running_loop().call_later(
                     ttl, lambda: asyncio.create_task(self._expire_approval(session, pending_approval.approval_id)),
                 )
@@ -1297,6 +1499,15 @@ class AgentRunner:
                     }
                 elif verdict.partial:
                     state.status = "partial"
+
+            if state.status == "completed" and any(
+                batch is None or any(item["status"] != "completed" for item in batch["children"])
+                for _, batch in session.delegation_batches.values()
+            ):
+                state.status = "partial"
+                if state.delivery_verdict is not None:
+                    state.delivery_verdict.update(status="partial", partial=True, outcome="delegation_incomplete")
+                    state.delivery_verdict["reasons"].append("delegation_incomplete")
 
             claim_finding = None
             if state.status in ("completed", "partial"):
@@ -1435,7 +1646,23 @@ class AgentRunner:
             if not parked and not session.event_bus.is_finalized:
                 session.event_bus.publish_terminal("run.failed", state.status, state.error or {"code": "terminated", "message": "실행이 종료되었습니다."})
             if not parked and session.event_bus.is_finalized:
+                if state.delegate is not None and state.workspace_id is not None:
+                    from app.library.learning import LearningError, get_skill_learning
+
+                    learning = get_skill_learning()
+                    try:
+                        await asyncio.to_thread(learning.capture_s05, state)
+                        if state.status == "completed" and any(trace.status == "completed" for trace in state.traces):
+                            for kind in ("workflows", "skills"):
+                                await asyncio.to_thread(
+                                    learning.s05_propose, state.workspace_id, state.execution_scope, state.run_id, kind,
+                                )
+                    except (LearningError, ValueError, OSError, RuntimeError) as exc:
+                        if state.context_report is not None:
+                            state.context_report["learning_capture"] = getattr(exc, "code", "learning_capture_unavailable")
                 await self._finish_run_hooks(session)
+                await session.project_child()
+                session.terminal.set()
             self.evict_expired_sessions()
 
     async def deny_approval(
@@ -1494,6 +1721,8 @@ class AgentRunner:
         )
         _archive_assistant(state, "cancelled", "")
         await self._finish_run_hooks(session)
+        await session.project_child()
+        session.terminal.set()
         return session
 
     async def resume_run(

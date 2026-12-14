@@ -94,7 +94,8 @@ def _find(workflow_id: str, workspace_id: Optional[str], scope: Any, source: Opt
     return candidates[0]
 
 
-def workflow_guidance(selection: Mapping[str, Any], workspace_id: Optional[str], scope: Any
+def workflow_guidance(selection: Mapping[str, Any], workspace_id: Optional[str], scope: Any,
+                      *, runtime: Any = None
                       ) -> Tuple[str, Dict[str, str], List[str]]:
     """Build bounded guidance, a revision reference and additive approval requirements."""
     if "definition_id" not in selection:
@@ -116,6 +117,28 @@ def workflow_guidance(selection: Mapping[str, Any], workspace_id: Optional[str],
     if item["validation"]["errors"]:
         raise WorkflowInputError("workflow_validation_failed", workflow_id)
     definition = item["definition"]
+    if runtime is not None:
+        from app.library.workflows import VIRTUAL_CAPABILITIES
+
+        exposed = runtime.exposed_specs()
+        by_name = {spec.qualified_name: spec for spec in exposed}
+        capabilities = set(by_name) | {spec.capability for spec in exposed} | VIRTUAL_CAPABILITIES
+        if set(item["validation"]["capabilities"]) - capabilities:
+            raise WorkflowInputError("workflow_capability_unavailable")
+        revisions = definition.get("tool_revisions", {})
+        if not isinstance(revisions, Mapping):
+            raise WorkflowInputError("workflow_tool_contract_invalid")
+        for tool_name, digest in revisions.items():
+            spec = by_name.get(tool_name)
+            if spec is None or spec.revision_digest() != digest:
+                raise WorkflowInputError("workflow_tool_revision_conflict")
+        required_services = definition.get("services")
+        if required_services is not None and (
+            not isinstance(required_services, list) or scope.service_id not in required_services
+        ):
+            raise WorkflowInputError("workflow_environment_mismatch")
+        if definition.get("workspace_required") and not workspace_id:
+            raise WorkflowInputError("workflow_workspace_required")
     reference = {"id": workflow_id, "source": source, "checksum": checksum}
     payload = json.dumps({
         "definition": definition, "inputs": resolve_inputs(definition, inputs), "reference": reference,

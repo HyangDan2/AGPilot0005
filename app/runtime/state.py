@@ -8,6 +8,12 @@ from app.knowledge.references import EvidenceCoverage, ReferenceResolution
 
 class AgentState(BaseModel):
     run_id: str
+    root_run_id: Optional[str] = None
+    parent_run_id: Optional[str] = None
+    delegation_budget: Optional[Any] = Field(default=None, exclude=True)
+    delegate: Optional[Any] = Field(default=None, exclude=True)
+    delegated_reference_ids: Optional[frozenset[str]] = Field(default=None, exclude=True)
+    delegated_coverage: Dict[str, EvidenceCoverage] = Field(default_factory=dict, exclude=True)
     session_id: Optional[str] = None
     conversation_id: Optional[str] = None
     #: WO-R34 WP-01: archive position of this run's user turn ``{"key", "branch_id", "message_id"}``

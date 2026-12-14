@@ -174,6 +174,10 @@ class LibraryStore:
         return dict(files) if files is not None else None
 
     def effective_files(self, kind: str, item_id: str) -> Optional[Dict[str, str]]:
+        from app.library.learning_s05 import PREFIX
+
+        if item_id.startswith(PREFIX):
+            return None
         entry = self._state()["items"].get(self._key(kind, item_id)) or {}
         published = entry.get("published")
         if published:
@@ -370,6 +374,10 @@ class LibraryStore:
                                 submitted_by=actor, submitted_at=time.time())
 
     def approve(self, kind: str, item_id: str, revision: int, *, actor: str) -> Dict[str, Any]:
+        from app.library.learning_s05 import PREFIX
+
+        if item_id.startswith(PREFIX):
+            raise LibraryError("learning_workspace_required", item_id, status=409)
         return self._transition(kind, item_id, revision, actor=actor, frm=("pending_approval",), to="published",
                                 approved_by=actor, approved_at=time.time())
 

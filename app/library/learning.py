@@ -62,7 +62,7 @@ def run_evidence(trace_rows: List[Mapping[str, Any]]) -> Dict[str, Any]:
     sequence = []
     for row in ok:
         entry = {"tool": str(row.get("tool_name") or row.get("capability") or ""),
-                 "argument_names": sorted(str(key) for key in (row.get("arguments") or {}).keys())[:12]}
+                 "argument_names": sorted(str(key) for key in (row.get("arguments") or {}))[:12]}
         if entry["tool"] and (not sequence or sequence[-1] != entry):
             sequence.append(entry)
     return {"successful_calls": len(ok), "failed_calls": len(trace_rows) - len(ok), "sequence": sequence}
@@ -77,15 +77,17 @@ class SkillLearning:
             state_path = str(Path(STATE_DIR) / "learning" / "state.json")
         self.path = Path(state_path)
         self._gateway_factory = gateway_factory
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
 
     # -- state --------------------------------------------------------------------------
-    def _state(self) -> Dict[str, Any]:
+    def _state(self, *, strict: bool = False) -> Dict[str, Any]:
         if not self.path.is_file():
             return {"proposals": {}, "seen": {}}
         try:
             return json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, json.JSONDecodeError) as exc:
+            if strict:
+                raise LearningError("learning_state_unavailable", status=503) from exc
             return {"proposals": {}, "seen": {}}
 
     def _save(self, state: Mapping[str, Any]) -> None:
@@ -204,6 +206,188 @@ class SkillLearning:
         return {"name": hint or request[:40], "description": (hint or request)[:200], "when_to_use": request[:200],
                 "steps": steps, "checks": ["결과 파일이나 답변이 요청을 충족하는지 확인합니다."]}, "deterministic"
 
+    def capture_s05(self, state) -> None:
+        from app.library.learning_s05 import digest, experience
+
+        if state.execution_scope is None or not state.workspace_id or state.parent_run_id is not None:
+            return
+        if state.status not in {"completed", "partial", "failed", "cancelled"}:
+            return
+        self.project.access(state.workspace_id, state.execution_scope)
+        captured = experience(state)
+        captured["digest"] = digest(captured)
+        captured["status"] = "CAPTURED"
+        with self._lock:
+            storage = self._state(strict=True)
+            experiences = storage.setdefault("experiences", {})
+            if state.run_id not in experiences:
+                experiences[state.run_id] = captured
+                self._save(storage)
+
+    def list_s05_experiences(self, workspace_id, scope) -> list[dict]:
+        from app.library.learning_s05 import identity
+
+        self.project.access(workspace_id, scope)
+        expected = identity(scope, workspace_id)
+        return [item for item in self._state(strict=True).get("experiences", {}).values() if item["scope"] == expected]
+
+    def s05_propose(self, workspace_id, scope, run_id, kind="skills") -> dict:
+        from app.library.learning_s05 import PREFIX, candidate_checksum, digest, workflow_candidate
+
+        source = next((item for item in self.list_s05_experiences(workspace_id, scope) if item["run_id"] == run_id), None)
+        if source is None or source["outcome"] not in {"completed", "recovered"}:
+            raise LearningError("nothing_verified_to_learn", status=409)
+        provided = {key: val for key, val in source.items() if key not in {"digest", "status"}}
+        if digest(provided) != source["digest"]:
+            raise LearningError("learning_source_tampered", status=409)
+        evidence = run_evidence(source["traces"])
+        if not evidence["successful_calls"] or not source["tool_revisions"]:
+            raise LearningError("nothing_verified_to_learn", status=409)
+        fingerprint = digest({
+            "scope": source["scope"], "kind": kind, "revisions": source["tool_revisions"],
+            "sequence": [(row["tool"], row["arguments"], row["status"], row["error"]) for row in source["traces"]],
+        })
+        name = f"{PREFIX}{fingerprint[:16]}"
+        family = digest({"scope": source["scope"], "kind": kind,
+                         "tools": [row["tool"] for row in source["traces"] if row["status"] == "completed"]})
+        with self._lock:
+            storage = self._state(strict=True)
+            proposals = storage.setdefault("proposals", {})
+            if name in proposals:
+                return self.get_scoped(name, scope, workspace_id=workspace_id)
+            if kind == "workflows":
+                text = json.dumps(workflow_candidate(name, source), ensure_ascii=False, indent=2)
+                filename = f"{name}.json"
+            else:
+                outline = {"steps": [f"Review the current inputs and contract of {item['tool']}."
+                                     for item in evidence["sequence"]],
+                           "checks": ["Verify actual results and their provenance."]}
+                text = render_skill(name, "Scoped procedure from observed tool contracts.", outline, evidence,
+                                    request="", run_id=run_id)
+                filename = "SKILL.md"
+            report = validate_item(kind, name, {filename: text})
+            if not report.ok or find_secrets(text):
+                raise LearningError("learning_candidate_invalid", status=422)
+            record = {
+                "proposal_id": name, "name": name, "kind": kind, "policy": "s05",
+                **source["scope"], "status": "DRAFT", "run_id": run_id, "text": text,
+                "evidence": {"source_digest": source["digest"], "tool_revisions": source["tool_revisions"]},
+                "extractor": "trajectory_metadata", "validation": dict(report),
+                "revision": candidate_checksum(kind, name, text), "family": family, "created_at": time.time(),
+                "evaluation": None, "promotion": None,
+            }
+            proposals[name] = record
+            self._save(storage)
+            return record
+
+    def get_scoped(self, proposal_id, scope, *, workspace_id=None) -> dict:
+        from app.library.learning_s05 import identity
+
+        proposal = self.get(proposal_id, str(scope.owner_id))
+        if proposal.get("policy") == "s05":
+            expected = identity(scope, workspace_id or proposal["workspace_id"])
+            if any(proposal.get(key) != value for key, value in expected.items()):
+                raise LearningError("proposal_not_found", status=404)
+            self.project.access(proposal["workspace_id"], scope)
+        return proposal
+
+    def begin_s05_evaluation(self, proposal_id, scope, revision) -> dict:
+        with self._lock:
+            proposal = self.get_scoped(proposal_id, scope)
+            if proposal.get("policy") != "s05" or proposal.get("revision") != revision:
+                raise LearningError("learning_revision_conflict", status=409)
+            if proposal["status"] not in {"DRAFT", "EVALUATING"}:
+                raise LearningError("proposal_not_open", status=409)
+            storage = self._state(strict=True)
+            record = storage["proposals"][proposal_id]
+            record["status"] = "EVALUATING"
+            self._save(storage)
+            return record
+
+    def record_s05_evaluation(self, proposal_id, scope, revision, cases) -> dict:
+        """Trusted evaluator result intake. No HTTP endpoint accepts an externally supplied verdict."""
+        from dataclasses import asdict
+
+        from app.library.learning_s05 import digest, eligible_evaluation
+
+        with self._lock:
+            proposal = self.get_scoped(proposal_id, scope)
+            if proposal.get("status") != "EVALUATING" or proposal.get("revision") != revision:
+                raise LearningError("learning_revision_conflict", status=409)
+            storage = self._state(strict=True)
+            record = storage["proposals"][proposal_id]
+            if not all(case.real_provider for case in cases):
+                return record
+            observed = [asdict(case) for case in cases]
+            record["evaluation"] = {"revision": revision, "digest": digest(observed), "cases": observed}
+            record["status"] = "APPROVAL_PENDING" if eligible_evaluation(cases) else "REJECTED"
+            self._save(storage)
+            return record
+
+    def s05_item_active(self, workspace_id, scope, kind, item_id, checksum) -> bool:
+        from app.library.learning_s05 import identity
+
+        proposal = self._state(strict=True).get("proposals", {}).get(item_id)
+        if not (proposal and proposal.get("kind") == kind and proposal.get("status") == "ACTIVE"
+                and proposal.get("revision") == checksum and proposal.get("promotion")
+                and all(proposal.get(key) == val for key, val in identity(scope, workspace_id).items())):
+            return False
+        from app.workflow.omni import get_omni_bridge
+
+        bridge = get_omni_bridge()
+        return bool(bridge and all(
+            (spec := bridge.registry.get(name)) is not None and spec.revision_digest() == expected
+            for name, expected in proposal["evidence"]["tool_revisions"].items()
+        ))
+
+    def approve_s05(self, proposal_id, scope, *, expected_revision, restore_previous=False) -> dict:
+        from app.library.learning_s05 import EvaluationCase, candidate_checksum, digest, eligible_evaluation
+        from app.workflow.omni import get_omni_bridge
+        from app.workflow.safety import ensure_human_approver
+
+        ensure_human_approver(scope)
+        with self._lock:
+            proposal = self.get_scoped(proposal_id, scope)
+            permitted_status = "RETIRED" if restore_previous else "APPROVAL_PENDING"
+            if proposal.get("policy") != "s05" or proposal.get("status") != permitted_status:
+                raise LearningError("learning_evaluation_required", status=409)
+            if restore_previous and not proposal.get("promotion"):
+                raise LearningError("learning_evaluation_required", status=409)
+            kind, revision = proposal["kind"], proposal["revision"]
+            if revision != expected_revision or revision != candidate_checksum(kind, proposal_id, proposal["text"]):
+                raise LearningError("learning_revision_conflict", status=409)
+            evidence = proposal.get("evaluation") or {}
+            observed = evidence.get("cases", [])
+            if (evidence.get("revision") != revision or evidence.get("digest") != digest(observed)
+                    or not eligible_evaluation([EvaluationCase(**case) for case in observed])):
+                raise LearningError("learning_evaluation_required", status=409)
+            bridge = get_omni_bridge(create=True)
+            for name, expected in proposal["evidence"]["tool_revisions"].items():
+                spec = bridge.registry.get(name)
+                if spec is None or spec.revision_digest() != expected:
+                    raise LearningError("learning_tool_contract_stale", status=409)
+            workspace_id = proposal["workspace_id"]
+            project = self.project
+            path = project.item_path(kind, proposal_id)
+            existing = project.read(workspace_id, scope, path)
+            saved = project.save_item(workspace_id, scope, kind, proposal_id, proposal["text"], draft=True,
+                                      expected_content_hash=existing["content_hash"] if existing else None)
+            project.set_item_enabled(workspace_id, scope, kind, proposal_id, enabled=True,
+                                     expected_content_hash=saved["content_hash"], learning_promotion=True)
+            storage = self._state(strict=True)
+            record = storage["proposals"][proposal_id]
+            for previous in storage["proposals"].values():
+                if previous.get("family") == record["family"] and previous.get("status") == "ACTIVE":
+                    previous["status"] = "RETIRED"
+                    previous["retired_at"] = time.time()
+            record["status"] = "ACTIVE"
+            promotion = {"revision": revision, "evaluation": evidence["digest"],
+                         "owner": scope.owner_id, "time": time.time(), "restored": restore_previous}
+            record.setdefault("promotion_history", []).append(promotion)
+            record["promotion"] = promotion
+            self._save(storage)
+            return record
+
     # -- decisions ----------------------------------------------------------------------
     def get(self, proposal_id: str, owner: str) -> Dict[str, Any]:
         proposal = self._state()["proposals"].get(proposal_id)
@@ -217,7 +401,9 @@ class SkillLearning:
 
     def approve(self, proposal_id: str, scope: Any, *, text: Optional[str] = None, refresh: Any = None) -> Dict[str, Any]:
         owner = str(getattr(scope, "owner_id", "") or "")
-        proposal = self.get(proposal_id, owner)
+        proposal = self.get_scoped(proposal_id, scope)
+        if proposal.get("policy") == "s05":
+            raise LearningError("learning_evaluation_required", status=409)
         if proposal["status"] != "proposed":
             raise LearningError("proposal_not_open", proposal["status"], status=409)
         final = text if text is not None else proposal["text"]
@@ -240,10 +426,18 @@ class SkillLearning:
 
     def reject(self, proposal_id: str, scope: Any) -> Dict[str, Any]:
         owner = str(getattr(scope, "owner_id", "") or "")
-        self.get(proposal_id, owner)
+        proposal = self.get_scoped(proposal_id, scope)
+        if proposal.get("policy") == "s05":
+            from app.workflow.safety import ApprovalError, ensure_human_approver
+
+            try:
+                ensure_human_approver(scope)
+            except ApprovalError as exc:
+                raise LearningError(exc.code, status=403) from exc
         with self._lock:
-            state = self._state()
-            state["proposals"][proposal_id].update(status="rejected", rejected_at=time.time())
+            state = self._state(strict=proposal.get("policy") == "s05")
+            status = "RETIRED" if proposal["status"] == "ACTIVE" else "REJECTED" if proposal.get("policy") == "s05" else "rejected"
+            state["proposals"][proposal_id].update(status=status, rejected_at=time.time())
             self._save(state)
             return state["proposals"][proposal_id]
 

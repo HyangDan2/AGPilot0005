@@ -1150,7 +1150,9 @@ class WorkspaceManager:
         record = self._workspace_record(workspace_id, scope)
         provider = WorkspaceStorageProvider(record.get("storage_provider") or "server_managed")
         rows = self.store.list_files(workspace_id, parent_id, recursive, include_deleted)
-        return [self.file_identity(row, provider) for row in rows]
+        from app.workspace.pins import permits_file
+
+        return [identity for row in rows if permits_file((identity := self.file_identity(row, provider)).file_id)]
 
     list_workspace_files = list_files
 
@@ -1165,6 +1167,10 @@ class WorkspaceManager:
         return self.list_files(workspace_id, scope, parent_id=parent_id, recursive=recursive)
 
     def get_file_metadata(self, workspace_id: str, file_id: str, scope: ScopeView) -> FileIdentity:
+        from app.workspace.pins import permits_file
+
+        if not permits_file(file_id):
+            raise WorkspaceFailure(WorkspaceErrorCode.FILE_NOT_FOUND, "File is outside the delegated scope.")
         record = self._file_record(workspace_id, file_id, scope)
         workspace = self.store.get_workspace(workspace_id) or {}
         return self.file_identity(

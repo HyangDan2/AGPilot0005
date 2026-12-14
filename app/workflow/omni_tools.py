@@ -281,6 +281,8 @@ class OmniToolRuntime:
         self.execution_id = str(execution_id or "")
         self.approved_calls: Dict[str, str] = {}
         self.executed: List[str] = []
+        self.delegated_contracts: Optional[Dict[str, UnifiedToolSpec]] = None
+        self.delegation_budget: Optional[Any] = None
         self.allowed_capabilities: Optional[Tuple[str, ...]] = (
             tuple(dict.fromkeys(allowed_capabilities)) if allowed_capabilities is not None else None
         )
@@ -379,7 +381,20 @@ class OmniToolRuntime:
             "conversation_id": str(conv_id) if conv_id else None,
         }
 
+    def permits_delegated_read(self, spec: UnifiedToolSpec) -> bool:
+        policy = self.policy_for(spec.qualified_name, spec=spec)
+        return (
+            spec.permission == "read"
+            and policy.permission == "read"
+            and policy.side_effect in {"none", "read"}
+            and "run_state_mutation" not in spec.tags
+        )
+
     def _policy_allows(self, spec: UnifiedToolSpec) -> bool:
+        if self.delegated_contracts is not None and (
+            self.delegated_contracts.get(spec.qualified_name) != spec or not self.permits_delegated_read(spec)
+        ):
+            return False
         if spec.allowed_services and (not self.service_id or self.service_id not in spec.allowed_services):
             return False
         if self.tool_policy is None:
@@ -746,6 +761,13 @@ class OmniToolRuntime:
     async def before_tool_call(
         self, name: str, arguments: Optional[Mapping[str, Any]] = None, *, executor: str = "omni",
     ) -> None:
+        if self.delegation_budget is not None:
+            from app.runtime.delegation import BudgetRefused
+
+            try:
+                self.delegation_budget.consume(tool_calls=1)
+            except BudgetRefused as exc:
+                raise OmniToolError(exc.code, str(exc), retryable=False) from exc
         await self._dispatch_hook(
             HookEvent.BEFORE_TOOL_CALL,
             {"tool_name": name, "arguments": dict(arguments or {}), "executor": executor,
@@ -1009,14 +1031,40 @@ class OmniToolRuntime:
         idem_key = f"{run_key}:{name}:{args_digest}"
         step_key = f"{name}:{args_digest[:12]}"
         irreversible = side_effect in ("external", "destructive")
+        effect = None
         if side_effect in SIDE_EFFECT_STEPS:
+            if self.delegation_budget is not None:
+                from app.workflow.ledger import EffectIdentity, current_operation_id
+
+                op = current_operation_id.get()
+                if not op or self.context is None:
+                    raise OmniToolError("effect_operation_missing", "The validated call needs a scoped operation ID.")
+                target = self._approval_target(args)
+                provider_key = spec.input_schema.get("x-idempotency-key")
+                if isinstance(provider_key, str) and isinstance(args.get(provider_key), str) and args[provider_key]:
+                    op = approval_args_hash({"provider_key": args[provider_key], "tool": name})
+                target_value = target.split(":", 1)[-1].strip().lstrip("/") if target else None
+                effect = EffectIdentity(
+                    root_run_id=run_key, logical_operation_id=op,
+                    tenant_id=self.context.tenant_id, workspace_id=self.context.workspace_id,
+                    tool=name, revision=spec.revision_digest(), arguments_digest=args_digest,
+                    resource_digest=approval_args_hash({"target": target_value}) if target_value else None,
+                    approval_reference=self.approved_calls.get(name),
+                )
+                step_key = approval_args_hash({"operation": op})
+                idem_key = f"{run_key}:{step_key}"
             claim = self.execution_ledger.claim(
-                run_key, step_key, idempotency_key=idem_key, scope_key=scope_key, side_effect=side_effect, attempt=1,
+                run_key, step_key, idempotency_key=idem_key, scope_key=scope_key, side_effect=side_effect,
+                attempt=1, effect=effect,
             )
             if not claim.granted:
                 if claim.status == "replay":
                     return claim.replay_result
-                raise OmniToolError("duplicate_side_effect_blocked", claim.detail or "already claimed", retryable=False)
+                code = (
+                    "side_effect_outcome_unconfirmed" if effect is not None and claim.status == "recovery_required"
+                    else "duplicate_side_effect_blocked"
+                )
+                raise OmniToolError(code, claim.detail or "already claimed", retryable=False)
 
         try:
             self.dispatched_calls.append({"capability": name, "arguments": dict(args)})
@@ -1056,7 +1104,7 @@ class OmniToolRuntime:
             raise
         except (HookValidationError, RuleViolation, OmniToolError) as exc:
             if side_effect in SIDE_EFFECT_STEPS:
-                if irreversible and isinstance(exc, OmniToolError) and exc.code != "approval_required":
+                if (effect is not None or irreversible) and isinstance(exc, OmniToolError) and exc.code != "approval_required":
                     self.execution_ledger.mark_uncertain(
                         run_key, step_key, "side_effect_outcome_unconfirmed",
                         idempotency_key=idem_key, scope_key=scope_key,
@@ -1072,7 +1120,7 @@ class OmniToolRuntime:
                 self.execution_ledger.fail(run_key, step_key, f"{exc.code}: {exc}", idempotency_key=idem_key, scope_key=scope_key)
             raise OmniToolError(exc.code, str(exc), retryable=False) from exc
         except Exception as exc:  # noqa: BLE001 - classified by the dispatcher
-            if irreversible:
+            if effect is not None or irreversible:
                 self.execution_ledger.mark_uncertain(
                     run_key, step_key, "side_effect_outcome_unconfirmed",
                     idempotency_key=idem_key, scope_key=scope_key,

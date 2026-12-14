@@ -727,6 +727,13 @@ class ProjectCustomizations:
 
     def item_enabled(self, workspace_id: str, scope: Any, kind: str, item_id: str,
                      files: Mapping[str, str]) -> bool:
+        from app.library.learning_s05 import PREFIX
+
+        if item_id.startswith(PREFIX):
+            from app.library.learning import get_skill_learning
+
+            if not get_skill_learning().s05_item_active(workspace_id, scope, kind, item_id, checksum_files(files)):
+                return False
         state = self.read(workspace_id, scope, self._activation_path(kind, item_id))
         if state is None:
             return True  # preserve existing file-based authoring for legacy project bundles
@@ -775,7 +782,11 @@ class ProjectCustomizations:
             return {**result, "validation": report}
 
     def set_item_enabled(self, workspace_id: str, scope: Any, kind: str, item_id: str, *,
-                         enabled: bool, expected_content_hash: str) -> Dict[str, Any]:
+                         enabled: bool, expected_content_hash: str, learning_promotion: bool = False) -> Dict[str, Any]:
+        from app.library.learning_s05 import PREFIX
+
+        if enabled and item_id.startswith(PREFIX) and not learning_promotion:
+            raise ProjectError("learning_evaluation_required", "Use the evaluated learning approval.", status=409)
         rel = self.item_path(kind, item_id)
         activation_path = self._activation_path(kind, item_id)
         manager = self.manager()

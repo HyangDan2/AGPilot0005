@@ -143,6 +143,14 @@ class UnifiedToolSpec(BaseModel):
     context_inputs: Tuple[str, ...] = ()
     evidence: Optional[Dict[str, Any]] = None
 
+    def revision_digest(self) -> str:
+        """Fingerprint the complete published capability contract."""
+        from hashlib import sha256
+        import json
+
+        canonical = json.dumps(self.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+        return sha256(canonical.encode()).hexdigest()
+
     @property
     def parameters(self) -> Dict[str, Any]:
         """Compatibility alias for callers expecting OpenAI-style ``parameters``."""
@@ -728,6 +736,7 @@ class UnifiedToolRegistry:
 
 def register_native_builtins(registry: UnifiedToolRegistry) -> List[str]:
     """Register AGCore-owned native builtin capabilities directly into UnifiedToolRegistry."""
+    from app.runtime.delegation import DELEGATE, DelegationProposal, delegate, enabled
     from app.runtime.task_state import TaskPlan, update_task_plan
     from app.runtime.tool_evidence import RESTORE, restore_evidence
     from app.tools.builtin.math import calculate
@@ -745,6 +754,7 @@ def register_native_builtins(registry: UnifiedToolRegistry) -> List[str]:
                 input_schema=TaskPlan.model_json_schema(),
                 output_schema={"type": "object", "properties": {"task_state": {"type": "object"}}},
                 capability="system.task_plan_update",
+                tags=("run_state_mutation",),
                 permission="read",
                 side_effect="none",
                 source="builtin",
@@ -831,6 +841,19 @@ def register_native_builtins(registry: UnifiedToolRegistry) -> List[str]:
             calculate,
         ),
     ]
+    if enabled():
+        specs.append((
+            UnifiedToolSpec(
+                name="delegate", namespace="system", capability=DELEGATE,
+                description="Delegate bounded independent or dependent subtasks. List exact tool identities from the "
+                            "current catalogue and only the references each child requires. Children can execute read-only "
+                            "tools only. Evaluate child evidence and propose any required changes from the parent.",
+                input_schema=DelegationProposal.model_json_schema(),
+                output_schema={"type": "object"},
+                tags=("run_state_mutation",),
+            ),
+            delegate,
+        ))
     for spec, handler in specs:
         registry.register(spec, handler=handler, supersede=True)
         registered.append(spec.qualified_name)

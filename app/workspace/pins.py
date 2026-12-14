@@ -36,6 +36,16 @@ current_run_reference_pins: ContextVar[Optional[Mapping[str, Pin]]] = ContextVar
 )
 
 
+current_delegated_files: ContextVar[Optional[frozenset[str]]] = ContextVar(
+    "current_delegated_files", default=None,
+)
+
+
+def permits_file(file_id: str) -> bool:
+    selected = current_delegated_files.get()
+    return selected is None or file_id in selected
+
+
 def pin_for(file_id: str) -> Optional[Pin]:
     pins = current_run_reference_pins.get()
     return pins.get(file_id) if pins else None
@@ -45,6 +55,8 @@ def check_read(file_id: str, requested_revision: Optional[int], current_revision
     """Before reading: refuse a pinned file whose revision moved, or a request for another revision."""
     from app.workspace.manager import WorkspaceFailure
 
+    if not permits_file(file_id):
+        raise WorkspaceFailure(WorkspaceErrorCode.FILE_NOT_FOUND, "File is outside the delegated scope.")
     pin = pin_for(file_id)
     if pin is None:
         return None
@@ -83,6 +95,8 @@ def check_bytes(file_id: str, pin: Optional[Pin], revision: int, data: bytes) ->
 
 def chunk_is_stale(file_id: str, chunk_revision: int, sink: Optional[List[Dict[str, Any]]] = None) -> bool:
     """A chunk of a pinned file from another revision is dropped (and reported), never cited."""
+    if not permits_file(file_id):
+        return True
     pin = pin_for(file_id)
     if pin is None or int(chunk_revision) == pin.revision:
         return False

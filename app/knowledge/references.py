@@ -945,6 +945,21 @@ class EvidenceTracker:
             self._mark(key, CoverageStatus.MISSING, "empty_result", "empty_result")
         return True
 
+    def merge_delegated_coverage(self, coverage: EvidenceCoverage) -> None:
+        """Admit verified child coverage only for the same scoped, pinned reference."""
+        reported = {entry.key: entry for entry in coverage.entries if entry.status is CoverageStatus.COVERED}
+        for entry in self._entries:
+            child = reported.get(entry.key)
+            if child is None or entry.status is CoverageStatus.COVERED:
+                continue
+            if (child.reference.scope != entry.reference.scope
+                    or child.reference.revision != entry.reference.revision
+                    or child.reference.metadata.get("content_hash") != entry.reference.metadata.get("content_hash")):
+                continue
+            self._set(entry.key, status=CoverageStatus.COVERED, reads=child.reads,
+                      citation_refs=child.citation_refs, chunks=child.chunks, pages=child.pages,
+                      missing_reason=None, last_error_code=None)
+
     def record_tool_result(
         self,
         tool_name: str,

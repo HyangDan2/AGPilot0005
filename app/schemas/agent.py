@@ -139,10 +139,17 @@ class ToolExecutionTrace(BaseModel):
     status: Literal["running", "completed", "failed"]
     duration_ms: Optional[int] = None
     result_size_bytes: Optional[int] = None
+    tool_revision: Optional[str] = None
     error_code: Optional[str] = None
     error_message: Optional[str] = None
 
 class AgentRunResponse(BaseModel):
+    root_run_id: Optional[str] = None
+    parent_run_id: Optional[str] = None
+    children: List[Dict[str, Any]] = Field(default_factory=list)
+    workflow_status: Optional[Dict[str, Any]] = None
+    learning_candidates: List[Dict[str, Any]] = Field(default_factory=list)
+    learning_pending: bool = False
     model_label: Optional[str] = None
     run_id: str
     agent_id: str

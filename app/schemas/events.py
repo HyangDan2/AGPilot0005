@@ -19,6 +19,8 @@ EventType = Literal[
     "run.awaiting_approval",
     "run.steering",
     "run.task_state",
+    "run.child",
+    "run.workflow",
     "run.failed",
     "run.cancelled",
     # R2 Canvas artifact events (additive; WO-C06)
