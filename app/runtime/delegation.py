@@ -96,6 +96,9 @@ class Budget:
         self.model_calls += allocation.model_calls
         self.tool_calls += allocation.tool_calls
         self.tokens += allocation.tokens
+        allocation.model_calls = 0
+        allocation.tool_calls = 0
+        allocation.tokens = 0
 
 
 async def delegate(id: str, mode: str, tasks: list[dict]) -> dict:

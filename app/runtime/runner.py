@@ -332,6 +332,8 @@ class AgentRunSession:
         projection = self.parent.children.get(self.state.run_id)
         if projection is None:
             return
+        if projection.get("status") in {"completed", "partial", "failed", "cancelled"}:
+            return
         projection.update(status=self.state.status)
         if approval is not None:
             projection["approval"] = approval
@@ -1134,7 +1136,13 @@ class AgentRunner:
             parent.children[child.state.run_id] = {"run_id": child.state.run_id, "task_id": item.id,
                                                   "role": item.role, "status": "queued"}
             await self.start_run(child)
-            await child.terminal.wait()
+            if parent.deadline is not None:
+                remaining = parent.deadline.remaining_seconds()
+                if remaining <= 0:
+                    raise TimeoutError("parent_deadline_exceeded")
+                await asyncio.wait_for(child.terminal.wait(), timeout=remaining)
+            else:
+                await child.terminal.wait()
             child_state = child.state
             if child_state.evidence is not None and child_state.status in {"completed", "partial"}:
                 parent.state.delegated_coverage[child_state.run_id] = child_state.evidence
@@ -1145,6 +1153,8 @@ class AgentRunner:
             return {"run_id": child_state.run_id, "task_id": item.id, "status": child_state.status,
                     "answer": sanitize_value((child_state.final_answer or "")[:3000]),
                     "evidence": trace_refs, "error": (child_state.error or {}).get("code")}
+        except TimeoutError:
+            return {"task_id": item.id, "status": "cancelled", "error": "parent_deadline_exceeded"}
         except BudgetRefused:
             return {"task_id": item.id, "status": "failed", "error": "delegation_budget_exceeded"}
         except (RuntimeError, PermissionError, DocumentReferenceError):
@@ -1775,6 +1785,11 @@ class AgentRunner:
         ):
             raise PermissionError("resume_scope_mismatch")
         if session.fence.terminal_state == "cancelled" or state.status == "cancelled":
+            raise ValueError("run_cancelled")
+        if session.parent is not None and (
+            session.parent.fence.is_terminal
+            or (session.parent.deadline is not None and session.parent.deadline.is_expired())
+        ):
             raise ValueError("run_cancelled")
         if state.status != "awaiting_approval":
             raise ValueError(f"run_not_awaiting_approval:{state.status}")

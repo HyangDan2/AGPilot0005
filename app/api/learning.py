@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.core.auth import ExecutionScope, require_authenticated_caller
 from app.library.learning import LearningError, get_skill_learning
 from app.library.project import ProjectError, get_project_customizations
+from app.workspace.manager import WorkspaceFailure
 
 router = APIRouter(tags=["learning"])
 
@@ -21,6 +22,8 @@ def _err(exc: Exception) -> HTTPException:
     if isinstance(exc, (LearningError, ProjectError)):
         return HTTPException(exc.status, detail={"code": exc.code, "message": str(exc), "retryable": False,
                                                  "context": getattr(exc, "context", {})})
+    if isinstance(exc, WorkspaceFailure):
+        return HTTPException(status_code=exc.status_code, detail=exc.error.model_dump(mode="json"))
     raise exc
 
 
@@ -133,7 +136,7 @@ async def proposals(workspace_id: str = Query(...), scope: ExecutionScope = Depe
     for item in service.list(workspace_id, str(scope.owner_id)):
         try:
             entries.append(service.get_scoped(item["proposal_id"], scope, workspace_id=workspace_id))
-        except LearningError:
+        except (LearningError, WorkspaceFailure):
             continue
     return {"proposals": entries}
 
