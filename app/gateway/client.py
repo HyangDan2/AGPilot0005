@@ -76,6 +76,86 @@ def _separate_think_tags(text: Optional[str]) -> Tuple[str, str]:
     return cleaned, "".join(reasoning_parts)
 
 
+class _ThinkTagStreamSplitter:
+    """Stateful real-time splitter for `<think>...</think>` blocks across SSE chunks.
+
+    Prevents internal reasoning from leaking into `on_content_delta` (WO-B01-S04-NATIVE-HF01 / UAT-011).
+    """
+
+    _OPEN = "<think>"
+    _CLOSE = "</think>"
+
+    def __init__(self) -> None:
+        self._in_think = False
+        self._buf = ""
+
+    @staticmethod
+    def _partial_tag_tail(text: str, tag: str) -> int:
+        lower = text.lower()
+        max_len = min(len(tag) - 1, len(lower))
+        for n in range(max_len, 0, -1):
+            if lower.endswith(tag[:n]):
+                return n
+        return 0
+
+    def feed(self, chunk: str) -> Tuple[str, str]:
+        """Return `(visible_content, reasoning_content)` safe to emit immediately."""
+        if not chunk:
+            return "", ""
+        self._buf += chunk
+        vis: List[str] = []
+        reas: List[str] = []
+        while self._buf:
+            lower = self._buf.lower()
+            if self._in_think:
+                idx = lower.find(self._CLOSE)
+                if idx != -1:
+                    if idx > 0:
+                        reas.append(self._buf[:idx])
+                    self._buf = self._buf[idx + len(self._CLOSE):]
+                    self._in_think = False
+                    continue
+                keep = self._partial_tag_tail(self._buf, self._CLOSE)
+                emit_len = len(self._buf) - keep
+                if emit_len > 0:
+                    reas.append(self._buf[:emit_len])
+                    self._buf = self._buf[emit_len:]
+                break
+            else:
+                idx = lower.find(self._OPEN)
+                if idx != -1:
+                    if idx > 0:
+                        vis.append(self._buf[:idx])
+                    self._buf = self._buf[idx + len(self._OPEN):]
+                    self._in_think = True
+                    continue
+                keep = self._partial_tag_tail(self._buf, self._OPEN)
+                emit_len = len(self._buf) - keep
+                if emit_len > 0:
+                    vis.append(self._buf[:emit_len])
+                    self._buf = self._buf[emit_len:]
+                break
+        return "".join(vis), "".join(reas)
+
+    def flush(self) -> Tuple[str, str]:
+        """Flush buffered tail at stream end; unclosed `<think>` tail stays in reasoning."""
+        tail = self._buf
+        self._buf = ""
+        if not tail:
+            return "", ""
+        return ("", tail) if self._in_think else (tail, "")
+
+
+def _is_loopback_url(url: str) -> bool:
+    """True when URL targets local loopback (bypass host HTTP_PROXY via trust_env=False)."""
+    lower = (url or "").strip().lower()
+    return (
+        lower.startswith("http://127.0.0.1")
+        or lower.startswith("http://localhost")
+        or lower.startswith("http://[::1]")
+    )
+
+
 def safe_model_label(value):
     if isinstance(value, str) and '://' not in value and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}', value):
         return value
@@ -177,7 +257,11 @@ class AIGatewayClient:
         # U2.6 PRE-GATE FIX-05: checked and charged before the request leaves AGCore (no-op unless configured)
         reservation = dispatch_budget.reserve(req_body) if dispatch_budget.active() else None
         try:
-            async with httpx.AsyncClient(transport=transport, timeout=httpx.Timeout(timeout_seconds or settings.RUN_TIMEOUT_SECONDS, connect=5)) as client:
+            async with httpx.AsyncClient(
+                transport=transport,
+                timeout=httpx.Timeout(timeout_seconds or settings.RUN_TIMEOUT_SECONDS, connect=5),
+                trust_env=not _is_loopback_url(self.base_url),
+            ) as client:
                 if stream:
                     result = await self._stream_request(client, url, req_body, on_content_delta, codec, on_reasoning_delta, _structured, on_model_label)
                 else:
@@ -268,6 +352,7 @@ class AIGatewayClient:
         on_model_label=None,
     ) -> Tuple[Optional[str], List[ToolCall], str]:
         accumulator = ToolCallAccumulator()
+        think_splitter = _ThinkTagStreamSplitter()
         full_content = ""
         finish_reason = "stop"
         context_truncated = False
@@ -317,11 +402,18 @@ class AIGatewayClient:
                 if "content" in delta and isinstance(delta["content"], str) and delta["content"]:
                     chunk = delta["content"]
                     full_content += chunk
-                    if on_content_delta and callable(on_content_delta):
+                    vis_chunk, reas_chunk = think_splitter.feed(chunk)
+                    if reas_chunk:
+                        reasoning_length += len(reas_chunk)
+                        if on_reasoning_delta:
+                            result = on_reasoning_delta(reas_chunk)
+                            if asyncio.iscoroutine(result):
+                                await result
+                    if vis_chunk and on_content_delta and callable(on_content_delta):
                         if asyncio.iscoroutinefunction(on_content_delta):
-                            await on_content_delta(chunk)
+                            await on_content_delta(vis_chunk)
                         else:
-                            on_content_delta(chunk)
+                            on_content_delta(vis_chunk)
 
                 if "tool_calls" in delta and delta["tool_calls"]:
                     accumulator.feed_delta(delta["tool_calls"])
@@ -329,13 +421,20 @@ class AIGatewayClient:
                 if "finish_reason" in choice and choice["finish_reason"]:
                     finish_reason = choice["finish_reason"]
 
-        clean_content, tag_reasoning = _separate_think_tags(full_content)
-        if tag_reasoning:
-            reasoning_length += len(tag_reasoning)
+        vis_tail, reas_tail = think_splitter.flush()
+        if reas_tail:
+            reasoning_length += len(reas_tail)
             if on_reasoning_delta:
-                result = on_reasoning_delta(tag_reasoning)
+                result = on_reasoning_delta(reas_tail)
                 if asyncio.iscoroutine(result):
                     await result
+        if vis_tail and on_content_delta and callable(on_content_delta):
+            if asyncio.iscoroutinefunction(on_content_delta):
+                await on_content_delta(vis_tail)
+            else:
+                on_content_delta(vis_tail)
+
+        clean_content, _ = _separate_think_tags(full_content)
         final_text = clean_content if clean_content.strip() else None
 
         tool_calls = codec.decode_calls(accumulator.get_tool_calls())
@@ -439,7 +538,11 @@ class AIGatewayClient:
         url = f"{self.base_url}/internal/{target}/status"
         transport = self._get_transport()
         try:
-            async with httpx.AsyncClient(transport=transport, timeout=5.0) as client:
+            async with httpx.AsyncClient(
+                transport=transport,
+                timeout=5.0,
+                trust_env=not _is_loopback_url(self.base_url),
+            ) as client:
                 resp = await client.get(url, headers=self._get_headers())
                 if resp.status_code == 404 and target == "provider-adapter":
                     # Desktop Provider Adapter separates process /health from /limits (no Gateway /status).
@@ -542,7 +645,11 @@ class AIGatewayClient:
             payload["top_n"] = int(top_n)
         url = f"{self.base_url}/internal/{target}/rerank"
         transport = self._get_transport()
-        async with httpx.AsyncClient(transport=transport, timeout=httpx.Timeout(30.0, connect=5.0)) as client:
+        async with httpx.AsyncClient(
+            transport=transport,
+            timeout=httpx.Timeout(30.0, connect=5.0),
+            trust_env=not _is_loopback_url(self.base_url),
+        ) as client:
             resp = await client.post(url, json=payload, headers=self._get_headers())
             resp.raise_for_status()
             data = resp.json()
@@ -558,7 +665,11 @@ class AIGatewayClient:
         url = f"{self.base_url}/internal/{target}/limits"
         transport = self._get_transport()
         try:
-            async with httpx.AsyncClient(transport=transport, timeout=5.0) as client:
+            async with httpx.AsyncClient(
+                transport=transport,
+                timeout=5.0,
+                trust_env=not _is_loopback_url(self.base_url),
+            ) as client:
                 resp = await client.get(url, headers=self._get_headers())
                 if resp.status_code != 200:
                     return None

@@ -295,7 +295,18 @@ class DocumentKnowledgeService:
             used += cost
             if hit.citation:
                 citations.append(hit.citation)
-        status = "ok" if blocks else ("insufficient_documents" if search.results else "empty_workspace")
+        if blocks:
+            status = "ok"
+        elif search.results:
+            status = "insufficient_documents"
+        else:
+            unreadable = 0
+            try:
+                if request.workspace_id:
+                    unreadable = self.workspace.store.count_unreadable_files(request.workspace_id)
+            except Exception:  # noqa: BLE001
+                unreadable = 0
+            status = "source_access_error" if unreadable > 0 else "empty_workspace"
         return KnowledgeContextResponse(
             query=request.query,
             status=status,

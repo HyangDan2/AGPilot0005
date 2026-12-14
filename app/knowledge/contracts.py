@@ -924,6 +924,7 @@ class ContextStatus(str, Enum):
     OK = "ok"
     INSUFFICIENT_DOCUMENTS = "insufficient_documents"
     EMPTY_WORKSPACE = "empty_workspace"
+    SOURCE_ACCESS_ERROR = "source_access_error"
 
 
 class ProviderKind(str, Enum):

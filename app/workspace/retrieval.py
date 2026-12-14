@@ -369,14 +369,20 @@ class WorkspaceRetriever:
                         # U3.2: chunks exist but no vector under the active fingerprint yet -> the
                         # index is (re)building; never fall back to vectors of another fingerprint.
                         building = self.store.count_chunks(workspace_id) > 0
-                        provider_status.embedding = "index_building" if building else "empty_index"
+                        unreadable = 0 if building else self.store.count_unreadable_files(workspace_id)
+                        if building:
+                            provider_status.embedding = "index_building"
+                        elif unreadable > 0:
+                            provider_status.embedding = "content_unavailable"
+                        else:
+                            provider_status.embedding = "empty_index"
                         from app.workspace.index_identity import reindex_required
                         if building and reindex_required(self.embedder, self.store, workspace_id):
                             # HF01 WP-04: identity unprovable after a restart; waits for an explicit reindex
                             provider_status.embedding = "reindex_required"
                         effective = SearchMode.KEYWORD
                         degraded = True
-                        reason = reason or "vector_index_empty"  # reason contract unchanged; state is in provider_status
+                        reason = reason or ("source_bytes_unavailable" if unreadable > 0 else "vector_index_empty")
         except EmbeddingUnavailable:
             if keyword_future is not None:
                 keyword_results = keyword_future.result()

@@ -441,19 +441,57 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
             if run_deadline.is_expired():
                 raise TimeoutError("run_deadline_exceeded")
 
+            is_safe_respond = action == ActionType.SAFE_RESPOND.value
             effective_effort = (
-                params.get("reasoning_effort", constraints_spec.default_reasoning_effort)
-                if action in (ActionType.DEFAULT_CONFIG.value, ActionType.CALL_MODEL.value)
-                else st.reasoning_effort
+                "off"
+                if is_safe_respond
+                else (
+                    params.get("reasoning_effort", constraints_spec.default_reasoning_effort)
+                    if action in (ActionType.DEFAULT_CONFIG.value, ActionType.CALL_MODEL.value)
+                    else st.reasoning_effort
+                )
             )
             effective_ctx_budget = params.get("context_budget_tokens")
-            is_safe_respond = action == ActionType.SAFE_RESPOND.value
             if action == ActionType.VERIFY.value:
                 params['evidence_strategy'] = EvidenceStrategy.SELECTIVE_VERIFICATION.value
             if action in (ActionType.DIRECT_ANSWER.value,ActionType.VERIFY.value):
                 effective_ctx_budget = constraints_spec.context_budget_tokens
             if is_safe_respond:
+                # WO-B01-S04-NATIVE-HF01 (UAT-011): close any dangling assistant(tool_calls)
+                # before synthesizing the Safe Response, and instruct the model to emit only
+                # a clean final user answer with completed scope (zero internal reasoning monologue).
+                dangling_calls = list(st.pending_tool_calls or [])
+                if not dangling_calls and st.messages and getattr(st.messages[-1], "tool_calls", None):
+                    dangling_calls = list(st.messages[-1].tool_calls or [])
+                for pending_tc in dangling_calls:
+                    tc_id = getattr(pending_tc, "id", None) or (pending_tc.get("id") if isinstance(pending_tc, dict) else None)
+                    tc_fn = getattr(pending_tc, "function", None)
+                    tc_name = getattr(tc_fn, "name", None) if tc_fn is not None else (
+                        (pending_tc.get("function") or {}).get("name") if isinstance(pending_tc, dict) else "tool"
+                    )
+                    if tc_id:
+                        st.messages.append(
+                            GatewayMessage(
+                                role="tool",
+                                content=json.dumps(
+                                    {"error": True, "code": gstate.get("last_fallback_reason") or "tool_budget_exhausted"},
+                                    ensure_ascii=False,
+                                ),
+                                tool_call_id=str(tc_id),
+                                name=str(tc_name or "tool"),
+                            )
+                        )
                 st.pending_tool_calls = []
+                st.messages.append(
+                    GatewayMessage(
+                        role="system",
+                        content=(
+                            "도구 호출 예산 또는 실행 시간 제한에 도달하여 추가 도구 호출이 중단되었습니다. "
+                            "내부 추론이나 계획 독백 없이, 지금까지 확보한 근거만을 바탕으로 "
+                            "완료된 범위와 미확인 범위를 구분하여 사용자에게 전달할 최종 답변만 간결하게 작성하세요."
+                        ),
+                    )
+                )
 
             await _emit_with_fence(ctx, "step.started", {"step": st.step_count + 1})
             await _emit_with_fence(
@@ -550,7 +588,10 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
                         st.messages.append(GatewayMessage(role="user", content=esc_prompt))
                         escalated = True
                 if not escalated:
-                    answer = st.final_answer or "".join(answer_parts)
+                    from app.gateway.client import _separate_think_tags
+                    raw_answer = st.final_answer if st.final_answer is not None else "".join(answer_parts)
+                    answer, _ = _separate_think_tags(raw_answer)
+                    st.final_answer = answer if answer.strip() else ""
                     if answer and re.search(r"<\s*(?:tool_call|function\b)", answer, re.I):
                         if run_fence.try_finalize("failed"):
                             st.status = "failed"
@@ -589,7 +630,15 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
                 if (st.final_answer or "").strip():
                     safe_state = (
                         "partial"
-                        if st.evidence is not None and st.evidence.incomplete
+                        if (
+                            params.get("terminal_status") == "partial"
+                            or (st.evidence is not None and st.evidence.incomplete)
+                            or gstate.get("last_fallback_reason") in {
+                                "tool_call_budget_exceeded",
+                                "step_budget_exceeded",
+                                "timeout_exceeded",
+                            }
+                        )
                         else "completed"
                     )
                     if run_fence.try_finalize(safe_state):

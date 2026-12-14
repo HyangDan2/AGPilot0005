@@ -187,7 +187,7 @@ class ActionValidator:
                 ),
             )
 
-        # 5. Execution time budget -> TERMINATE
+        # 5. Execution time budget -> wind down to SAFE_RESPOND before hard expiry, else TERMINATE
         if state_view.remaining_time_budget_seconds <= 0.0 and proposal.chosen_action not in (
             ActionType.TERMINATE.value,
             ActionType.DENY.value,
@@ -198,6 +198,25 @@ class ActionValidator:
                 FallbackAction(
                     action=ActionType.TERMINATE.value,
                     parameters=MappingProxyType({"terminal_status": "timeout"}),
+                    reason_code=RejectionCategory.TIMEOUT_EXCEEDED.value,
+                ),
+            )
+        wind_down_reserve = min(25.0, float(constraints.time_budget_seconds) * 0.15)
+        if (
+            proposal.chosen_action == ActionType.CALL_TOOLS.value
+            and 0.0 < state_view.remaining_time_budget_seconds <= wind_down_reserve
+            and state_view.fallback_count < constraints.max_fallback_depth
+        ):
+            return self._reject(
+                RejectionCategory.TIMEOUT_EXCEEDED,
+                ["time_budget_seconds"],
+                FallbackAction(
+                    action=ActionType.SAFE_RESPOND.value,
+                    parameters=MappingProxyType({
+                        "disable_tools": True,
+                        "reasoning_effort": "off",
+                        "terminal_status": "partial",
+                    }),
                     reason_code=RejectionCategory.TIMEOUT_EXCEEDED.value,
                 ),
             )
@@ -431,6 +450,24 @@ class ActionValidator:
 
         elif proposal.chosen_action == ActionType.CALL_MODEL.value:
             if state_view.step_count >= constraints.max_steps:
+                if (
+                    state_view.tool_call_count > 0
+                    and state_view.fallback_count < constraints.max_fallback_depth
+                    and state_view.remaining_time_budget_seconds > 0.0
+                ):
+                    return self._reject(
+                        RejectionCategory.STEP_BUDGET_EXCEEDED,
+                        ["max_steps"],
+                        FallbackAction(
+                            action=ActionType.SAFE_RESPOND.value,
+                            parameters=MappingProxyType({
+                                "disable_tools": True,
+                                "reasoning_effort": "off",
+                                "terminal_status": "partial",
+                            }),
+                            reason_code=RejectionCategory.STEP_BUDGET_EXCEEDED.value,
+                        ),
+                    )
                 return self._reject(
                     RejectionCategory.STEP_BUDGET_EXCEEDED,
                     ["max_steps"],
@@ -582,9 +619,16 @@ class ActionValidator:
                 ),
             )
 
-        # Non-terminal fallbacks that invoke model MUST also satisfy step & context budget (R1-FIX-07.2)
+        # Non-terminal fallbacks that invoke model MUST also satisfy step & context budget (R1-FIX-07.2).
+        # Allow a single bounded SAFE_RESPOND wrap-up when step_count == max_steps and evidence was gathered.
         if fallback.action in (ActionType.SAFE_RESPOND.value, ActionType.DEFAULT_CONFIG.value):
-            if state_view.step_count >= constraints.max_steps:
+            allow_step_wrapup = (
+                fallback.action == ActionType.SAFE_RESPOND.value
+                and state_view.step_count == constraints.max_steps
+                and state_view.tool_call_count > 0
+                and state_view.fallback_count < constraints.max_fallback_depth
+            )
+            if state_view.step_count >= constraints.max_steps and not allow_step_wrapup:
                 return self._reject(
                     RejectionCategory.STEP_BUDGET_EXCEEDED,
                     ["max_steps"],

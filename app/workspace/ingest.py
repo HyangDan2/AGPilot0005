@@ -272,7 +272,7 @@ class AGToolsIngestor:
         items: List[Dict[str, Any]] = []
         cursor: Optional[str] = None
         while True:
-            params: Dict[str, Any] = {"limit": 100}
+            params: Dict[str, Any] = {"limit": 100, "include_content": "true"}
             if cursor:
                 params["cursor"] = cursor
             response = client.get(f"/documents/{document_id}/chunks", params=params, headers=self._headers())
@@ -347,12 +347,16 @@ class AGToolsIngestor:
                     metadata={"document_id": document_id},
                 )
 
-            # Chunk list deliberately omits content; fetch details with bounded concurrency.
+            # WP-08: use inline content returned by include_content=true when available;
+            # fall back to per-chunk GET for older AGTools servers.
             def fetch(item: Dict[str, Any]) -> SourceChunk:
                 chunk_id = str(item.get("chunk_id"))
-                detail = client.get(f"/documents/{document_id}/chunks/{chunk_id}", headers=self._headers())
-                detail.raise_for_status()
-                payload = detail.json()
+                if isinstance(item.get("content"), str):
+                    payload = item
+                else:
+                    detail = client.get(f"/documents/{document_id}/chunks/{chunk_id}", headers=self._headers())
+                    detail.raise_for_status()
+                    payload = detail.json()
                 source = payload.get("source") or item.get("source") or {}
                 section_id = str(payload.get("parent_section_id") or item.get("section_id") or "")
                 content = str(payload.get("content") or "")

@@ -661,10 +661,40 @@ class DynamicCapabilityDiscovery:
                     placeholder = "{" + key + "}"
                     if placeholder in ep_path:
                         ep_path = ep_path.replace(placeholder, quote(str(remaining.pop(key)), safe=""))
+                # WO-B01-S04-NATIVE-HF01 (UAT-002): JSON-body document ID fields must also honor
+                # attachment_tool_target (derived tenant + private scope + readability guard).
+                _BODY_DOC_ID_KEYS = ("document_id", "doc_id", "source_doc_id", "target_doc_id")
                 if method not in ("GET", "HEAD", "DELETE"):
+                    from app.core.session_attachments import is_session_attachment
+                    from app.adapters.document import attachment_tool_target
+                    from app.core.attachment_registry import AttachmentUnavailable, attachment_error
+                    from app.workflow.omni_tools import OmniToolError
+
+                    for body_key in _BODY_DOC_ID_KEYS:
+                        raw_val = remaining.get(body_key)
+                        if isinstance(raw_val, str) and is_session_attachment(raw_val):
+                            if document_id is None:
+                                document_id = raw_val
+                            try:
+                                resolved_id, att_hdrs = attachment_tool_target(raw_val)
+                            except AttachmentUnavailable as exc:
+                                code, retryable = attachment_error(exc.reason)
+                                raise OmniToolError(
+                                    code,
+                                    "attachment is not readable in this conversation",
+                                    context={"reason": exc.reason, "document_id": raw_val},
+                                    retryable=retryable,
+                                ) from exc
+                            remaining[body_key] = resolved_id
+                            attachment_headers = att_hdrs
                     _attach_declared_workspace_refs(name, remaining, context)
                 ep_url = resolved_base + "/" + ep_path.lstrip("/")
-                req_kwargs: Dict[str, Any] = {"headers": attachment_headers or _scope_headers(context)}
+                if attachment_headers is not None:
+                    req_headers = dict(attachment_headers)
+                    req_headers["X-Access-Scope"] = "private"
+                else:
+                    req_headers = _scope_headers(context)
+                req_kwargs: Dict[str, Any] = {"headers": req_headers}
                 if method in ("GET", "HEAD", "DELETE"):
                     if remaining:
                         req_kwargs["params"] = remaining

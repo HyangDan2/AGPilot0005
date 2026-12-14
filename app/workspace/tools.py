@@ -1208,9 +1208,11 @@ class WorkspaceToolAdapter:
     def _normalize_paths(self, arguments: Dict[str, Any], context: ToolInvocationContext):
         """Tools display paths as "/reports/a.pdf" (workspace-rooted); accept that form back.
 
-        A leading "/" means the workspace root, and the workspace's own absolute root prefix is
-        removed. Anything else is left for validate_relative_path, which still rejects "..",
-        drive letters and paths that leave the root.
+        Handles leading "/", "./", trailing "/", Windows backslashes, and the workspace's own
+        absolute root prefix (POSIX or Windows). Root references ("", "/", ".") map to "" for
+        root listing instead of "." (which validate_relative_path rejects). Anything outside the
+        workspace root, "..", foreign drive letters, UNC paths, and control chars are left for
+        validate_relative_path to reject fail-closed.
         """
 
         notes: List[Dict[str, str]] = []
@@ -1218,21 +1220,44 @@ class WorkspaceToolAdapter:
         root = None
         for key in self._PATH_KEYS:
             value = arguments.get(key)
-            if not isinstance(value, str) or not value.startswith("/") or value.startswith("//"):
+            if not isinstance(value, str):
+                continue
+            if value.startswith("//") or value.startswith("\\\\"):
                 continue
             if root is None and workspace_id:
                 try:
                     record = self.manager.store.get_workspace(workspace_id) or {}
-                    root = (record.get("root_path") or "").rstrip("/")
+                    root = (record.get("root_path") or "").replace("\\", "/").rstrip("/")
                 except Exception:
                     root = ""
-            fixed = value
-            if root and (value == root or value.startswith(root + "/")):
-                fixed = value[len(root):]
-            fixed = fixed.lstrip("/") or "."
-            if fixed != value:
-                arguments = {**arguments, key: fixed}
-                notes.append({"argument": key, "given": value, "used": fixed})
+            fixed = value.strip()
+            # Normalize Windows backslashes when relative or matching workspace root
+            fixed_slash = fixed.replace("\\", "/")
+            if root:
+                if fixed_slash == root or fixed_slash.lower() == root.lower():
+                    fixed_slash = ""
+                elif fixed_slash.startswith(root + "/") or fixed_slash.lower().startswith(root.lower() + "/"):
+                    fixed_slash = fixed_slash[len(root):]
+            # Do not rewrite foreign Windows drive paths (e.g. "D:/outside") — let validate_relative_path reject
+            if len(fixed_slash) >= 2 and fixed_slash[1] == ":" and fixed_slash[0].isalpha():
+                continue
+            # Only normalize if the input had slash/dot/trailing-slash quirks
+            if fixed_slash in {"", "/", "."}:
+                fixed_slash = ""
+            else:
+                if fixed_slash.startswith("/"):
+                    fixed_slash = fixed_slash.lstrip("/")
+                while fixed_slash.startswith("./"):
+                    fixed_slash = fixed_slash[2:]
+                # Collapse interior "/./" segments without touching ".."
+                while "/./" in fixed_slash:
+                    fixed_slash = fixed_slash.replace("/./", "/")
+                fixed_slash = fixed_slash.rstrip("/")
+                if fixed_slash == ".":
+                    fixed_slash = ""
+            if fixed_slash != value:
+                arguments = {**arguments, key: fixed_slash}
+                notes.append({"argument": key, "given": value, "used": fixed_slash})
         return arguments, notes
 
     # -- WO-R3.1 WO-04: office artifact lifecycle -------------------------------------------
@@ -1674,6 +1699,8 @@ def install_workspace_tools(tool_registry: Any) -> List[str]:
                 ctx = ToolInvocationContext(scope=scope)
                 from app.verification.service import artifact_verification_applies, get_verification_service
 
+                if tname in {"workspace_create_document", "workspace_update_document"}:
+                    safe_args, _ = rt.tools._normalize_paths(safe_args, ctx)
                 path = str(safe_args.get("path") or "")
                 verification = None
                 if tname in {"workspace_create_document", "workspace_update_document"}:

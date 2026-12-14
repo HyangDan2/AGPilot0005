@@ -16,6 +16,7 @@ dimension change starts a separate index instead of reusing incompatible vectors
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import math
@@ -33,6 +34,12 @@ _HANGUL = r"\uac00-\ud7a3"
 _TOKEN_RE = re.compile(rf"[0-9A-Za-z{_HANGUL}]+(?:[._-][0-9A-Za-z{_HANGUL}]+)*")
 GATEWAY_EMBEDDING_ENDPOINT_VERIFIED = True
 GATEWAY_MAX_BATCH = 64
+
+
+@functools.lru_cache(maxsize=65536)
+def _cached_feature_bucket(key: str, dimension: int) -> Tuple[int, float]:
+    digest = hashlib.blake2b(key.encode("utf-8"), digest_size=8).digest()
+    return int.from_bytes(digest[:4], "little") % dimension, (1.0 if (digest[4] & 1) == 0 else -1.0)
 
 
 class EmbeddingUnavailable(RuntimeError):
@@ -86,20 +93,17 @@ class LocalHashEmbeddingProvider:
         cleaned = re.sub(r"\s+", " ", (text or "").casefold()).strip()
         if not cleaned:
             return vector
+        dim = self.dimension
         for token in _TOKEN_RE.findall(cleaned):
-            digest = hashlib.blake2b(f"w:{token}".encode("utf-8"), digest_size=8).digest()
-            index = int.from_bytes(digest[:4], "little") % self.dimension
-            sign = 1.0 if (digest[4] & 1) == 0 else -1.0
+            index, sign = _cached_feature_bucket(f"w:{token}", dim)
             vector[index] += sign * 2.0
-            if len(token) >= 2:
+            tlen = len(token)
+            if tlen >= 2:
                 for size in (2, 3):
-                    if len(token) < size:
+                    if tlen < size:
                         continue
-                    for start in range(len(token) - size + 1):
-                        gram = token[start : start + size]
-                        gram_digest = hashlib.blake2b(f"g{size}:{gram}".encode("utf-8"), digest_size=8).digest()
-                        gram_index = int.from_bytes(gram_digest[:4], "little") % self.dimension
-                        gram_sign = 1.0 if (gram_digest[4] & 1) == 0 else -1.0
+                    for start in range(tlen - size + 1):
+                        gram_index, gram_sign = _cached_feature_bucket(f"g{size}:{token[start : start + size]}", dim)
                         vector[gram_index] += gram_sign
         return _l2(vector)
 
