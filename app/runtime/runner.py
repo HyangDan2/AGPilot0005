@@ -1120,10 +1120,13 @@ class AgentRunner:
             session.parent = parent
             if root_adaptive:
                 initial_state.root_run_id = initial_state.run_id
+                # FIX-06: Separate product Adaptive budget headroom from tight eval caps (overrideable via env)
+                env_model_calls = int(os.environ.get("AGCORE_ADAPTIVE_MAX_MODEL_CALLS", "0") or 0)
+                env_tokens = int(os.environ.get("AGCORE_ADAPTIVE_MAX_TOKENS", "0") or 0)
                 initial_state.delegation_budget = Budget(
-                    model_calls=min(8, initial_state.max_steps),
+                    model_calls=env_model_calls if env_model_calls > 0 else max(initial_state.max_steps, 16),
                     tool_calls=initial_state.max_tool_calls,
-                    tokens=32_000,
+                    tokens=env_tokens if env_tokens > 0 else max(128_000, effective_context_budget * 8),
                 )
                 effective_shared_runtime.delegation_budget = initial_state.delegation_budget
 

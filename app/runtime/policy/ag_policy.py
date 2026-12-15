@@ -143,9 +143,34 @@ class PolicyProposal:
     behavior_policy_version: str = "agpolicy-r1-v1"
     action_probability: Optional[float] = None  # None when deterministic/unknown (FIX-R1-03)
 
-    def signature(self) -> str:
+    def signature(
+        self,
+        *,
+        pending_tool_calls: Optional[Sequence[Any]] = None,
+        state_view: Optional[StateView] = None,
+    ) -> str:
+        """FIX-06: Include canonical tool arguments and execution condition so corrected proposals do not falsely collide."""
+        import hashlib
+        import json as _json
+
         tool_names = tuple(self.proposed_parameters.get("tool_names", ()))
-        return f"{self.decision_type}:{self.chosen_action}:{','.join(tool_names)}"
+        base = f"{self.decision_type}:{self.chosen_action}:{','.join(tool_names)}"
+        if pending_tool_calls:
+            arg_parts = []
+            for tc in pending_tool_calls:
+                fn = getattr(tc, "function", None)
+                tname = str(getattr(fn, "name", "") or "")
+                raw_args = getattr(fn, "arguments", "")
+                if isinstance(raw_args, dict):
+                    raw_str = _json.dumps(raw_args, sort_keys=True, ensure_ascii=False)
+                else:
+                    raw_str = str(raw_args or "").strip()
+                arg_parts.append(f"{tname}={raw_str}")
+            arg_digest = hashlib.sha256("|".join(arg_parts).encode("utf-8")).hexdigest()[:16]
+            return f"{base}:args={arg_digest}"
+        if self.chosen_action == ActionType.CALL_MODEL.value and state_view is not None:
+            return f"{base}:compacted={int(state_view.context_compacted)}:tools={state_view.tool_call_count}"
+        return base
 
 
 class AGPolicy(Protocol):

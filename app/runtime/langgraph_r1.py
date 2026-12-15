@@ -136,6 +136,8 @@ def _constraint_termination_message(reason_code: Optional[str]) -> str:
         "step_limit_exceeded": "최대 실행 단계 한도에 도달하여 작업을 중단했습니다.",
         "workspace_required": "이 작업에는 연결된 Workspace가 필요합니다.",
         "schema_validation_failed": "도구 입력 형식이 유효하지 않아 작업을 중단했습니다.",
+        "invalid_tool_arguments": "도구 입력 인자 형식이 반복적으로 유효하지 않아 복구를 중단했습니다.",
+        "retry_loop_prevented": "동일한 실패 요청이 반복되어 안전하게 실행을 중단했습니다.",
         "repeated_rejection": "동일한 요청이 반복 거부되어 작업을 중단했습니다.",
         "provider_error": "모델 제공자 응답 오류로 작업을 중단했습니다.",
     }
@@ -355,10 +357,14 @@ async def _validate_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[s
             va = term_res.validated_action
         else:
             va = fb_vres.validated_action
-        # Only record rejected signature when fallback is NOT a state-mutating context compaction;
-        # context_compacted=True already bounds COMPACT_CONTEXT to a single attempt (REG-POL-14).
+        # Record argument- & condition-aware rejected signature (FIX-06)
         if va is None or va.action != ActionType.COMPACT_CONTEXT.value:
-            rejected_sigs.append(proposal.signature())
+            rejected_sigs.append(
+                proposal.signature(
+                    pending_tool_calls=st.pending_tool_calls if proposal.chosen_action == ActionType.CALL_TOOLS.value else None,
+                    state_view=sv,
+                )
+            )
         last_fb_reason = (va.reason_code if va else None) or fb.reason_code or vres.reason_code
 
     assert va is not None, "ActionValidator must always produce a ValidatedAction"
@@ -972,6 +978,39 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
                     compact_history,budget_tokens=target_budget,route=st.service_id,preserve_mandatory=True,
                 )
             context_compacted = True
+
+        elif action == ActionType.RECOVER_TOOL_ARGS.value:
+            # FIX-06: Feed structured recoverable validation error back to LLM so existing recovery cycle can correct arguments
+            rejected_by_id = {
+                str(item.get("tool_call_id") or ""): item
+                for item in (params.get("rejected_calls") or ())
+            }
+            for tc in list(st.pending_tool_calls):
+                err_info = rejected_by_id.get(tc.id)
+                err_msg = (
+                    str(err_info.get("error") or "Invalid tool arguments JSON")
+                    if err_info
+                    else "Sibling tool call in batch had invalid arguments; retry with valid JSON arguments."
+                )
+                st.messages.append(
+                    GatewayMessage(
+                        role="tool",
+                        tool_call_id=tc.id,
+                        name=tc.function.name,
+                        content=json.dumps(
+                            {
+                                "error": True,
+                                "recoverable": True,
+                                "code": "invalid_tool_arguments",
+                                "message": err_msg,
+                                "guidance": "Correct the tool arguments to valid JSON matching the schema and try again.",
+                            },
+                            ensure_ascii=False,
+                        ),
+                    )
+                )
+            st.pending_tool_calls = []
+            outcome = "recovered"
 
         elif action == ActionType.DENY.value:
             outcome = "denied"

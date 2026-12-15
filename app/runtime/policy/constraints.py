@@ -13,6 +13,7 @@ from app.tools.policy import tool_policy
 class ActionType(str, Enum):
     CALL_MODEL = "CALL_MODEL"
     CALL_TOOLS = "CALL_TOOLS"
+    RECOVER_TOOL_ARGS = "RECOVER_TOOL_ARGS"
     COMPACT_CONTEXT = "COMPACT_CONTEXT"
     SAFE_RESPOND = "SAFE_RESPOND"
     DEFAULT_CONFIG = "DEFAULT_CONFIG"
@@ -46,7 +47,7 @@ class ConstraintSpec:
     max_tool_calls: int = 16
     time_budget_seconds: float = 180.0
     context_budget_tokens: int = 12000
-    max_fallback_depth: int = 1
+    max_fallback_depth: int = 3
     safety_blocked: bool = False
     safety_reason: Optional[str] = None
     default_reasoning_effort: str = "default"

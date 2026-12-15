@@ -414,3 +414,95 @@ async def test_close02_enterprise_write_approval_reject_blocks_write(monkeypatch
         assert final["status"] in {"failed", "cancelled"}
         # Zero files written on disk!
         assert not any(f.name == "blocked.md" for f in manager.list_files(ws_id, alice, recursive=True))
+
+
+@pytest.mark.asyncio
+async def test_fix06_recoverable_tool_arg_error_recovers_and_identical_repeat_stops(monkeypatch):
+    import httpx
+    from types import SimpleNamespace
+    from app.main import app
+    from app.runtime.policy.constraints import ConstraintSpec
+    from app.schemas.gateway import FunctionCall, ToolCall
+    from app.workflow.authorization import RuleEnforcer
+    from app.workflow.hooks import HookRegistry
+    from app.workflow.ledger import ExecutionLedger
+    from app.workflow.omni import OmniRuntimeBridge
+    from app.workflow.safety import ApprovalAuthority
+    from app.workspace.tools import install_workspace_tools
+    from tests.test_b01_s04_control import _auth_headers, _install_gateway, _ScriptedGatewayClient, _wait_for_status, call, reply
+
+    assert ConstraintSpec(service_id="hd2ai-beta", owner_id="alice").max_fallback_depth == 3
+
+    monkeypatch.setenv("AGCORE_WORKSPACE_ENABLED", "true")
+    monkeypatch.setenv("AGCORE_WORKSPACE_ALLOWED_SERVICES", "*")
+    manager = get_workspace_runtime().manager
+    alice = ExecutionScope("tenant-a", "alice", "hd2ai-beta", "user", True, "trusted_proxy", principal_kind="user")
+    ws_id = manager.create_workspace(alice, "fix06-recovery-ws").workspace_id
+    project = ProjectCustomizations(lambda: manager)
+    monkeypatch.setattr("app.library.managed_authoring.get_project_customizations", lambda: project)
+    monkeypatch.setattr("app.library.project.get_project_customizations", lambda: project)
+
+    reg = UnifiedToolRegistry()
+    register_native_builtins(reg)
+    install_workspace_tools(reg)
+    service = SimpleNamespace(
+        tool_policy=None,
+        office_availability=lambda: {},
+        runtime=SimpleNamespace(
+            registry=reg, mcp=None, hooks=HookRegistry(), skills=None, rules=RuleEnforcer({}),
+            office=None, approvals=ApprovalAuthority("fix06-secret", default_ttl_seconds=300),
+            execution_ledger=ExecutionLedger(),
+        ),
+    )
+    bridge = OmniRuntimeBridge(service)
+    monkeypatch.setattr("app.workflow.omni.get_omni_bridge", lambda create=False: bridge)
+
+    bad_call = ToolCall(id="call_bad_1", function=FunctionCall(name="project.skill_draft_save", arguments="{malformed_json"))
+    good_md = "---\nname: recovered-skill\nversion: 1.0.0\ndescription: Recovered\n---\nRespond Yay!.\n"
+    gateway = _ScriptedGatewayClient([
+        reply(bad_call),
+        reply(call("call_good_2", "project.skill_draft_save", skill_id="recovered-skill", text=good_md)),
+        reply(content="인자 교정 후 recovered-skill 초안을 저장했습니다."),
+    ])
+    _install_gateway(monkeypatch, gateway)
+
+    headers = _auth_headers(tenant="tenant-a", user="alice", service="hd2ai-beta")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+        started = await client.post("/api/v1/agent/runs", headers=headers, json={
+            "message": "Hello! -> Yay! Skill 만들어 줘.",
+            "workspace_id": ws_id,
+            "conversation_id": "conv-fix06-recover",
+        })
+        assert started.status_code == 202
+        run_id = started.json()["run_id"]
+        # Turn 1 malformed JSON recovers -> Turn 2 corrected args -> pauses in awaiting_approval (NOT TERMINATE!)
+        paused = await _wait_for_status(client, run_id, headers, {"awaiting_approval", "completed", "failed"})
+        assert paused["status"] == "awaiting_approval", paused
+        pa = paused["pending_approval"]
+        assert pa["target_path"] == "recovered-skill"
+
+        approved = await client.post(f"/api/v1/agent/runs/{run_id}/approve", headers=headers, json={
+            "decision": "approve",
+            "expected_approval_id": pa["approval_id"],
+            "expected_args_hash": pa["args_hash"],
+        })
+        assert approved.status_code == 200
+        done = await _wait_for_status(client, run_id, headers, {"completed", "failed"})
+        assert done["status"] == "completed", done
+        assert project.read(ws_id, alice, ".agcore/skills/recovered-skill/SKILL.md") is not None
+
+        # Identical repeated malformed arguments MUST still be blocked (RETRY_LOOP_PREVENTED -> failed)
+        dup_gw = _ScriptedGatewayClient([
+            reply(ToolCall(id="dup_1", function=FunctionCall(name="project.skill_draft_save", arguments="{same_bad"))),
+            reply(ToolCall(id="dup_2", function=FunctionCall(name="project.skill_draft_save", arguments="{same_bad"))),
+        ])
+        _install_gateway(monkeypatch, dup_gw)
+        started2 = await client.post("/api/v1/agent/runs", headers=headers, json={
+            "message": "Repeat bad args",
+            "workspace_id": ws_id,
+            "conversation_id": "conv-fix06-loop",
+        })
+        assert started2.status_code == 202
+        loop_res = await _wait_for_status(client, started2.json()["run_id"], headers, {"completed", "failed"})
+        assert loop_res["status"] == "failed", loop_res
+        assert loop_res["error"]["code"] == "retry_loop_prevented"

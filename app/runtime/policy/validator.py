@@ -175,8 +175,12 @@ class ActionValidator:
                 ),
             )
 
-        # 4. Prevent repeated identical rejected proposals (REG-POL-14)
-        if proposal.signature() in state_view.rejected_signatures:
+        # 4. Prevent repeated identical rejected proposals (REG-POL-14 / FIX-06: argument- & condition-aware signature)
+        prop_sig = proposal.signature(
+            pending_tool_calls=pending_tool_calls if proposal.chosen_action == ActionType.CALL_TOOLS.value else None,
+            state_view=state_view,
+        )
+        if prop_sig in state_view.rejected_signatures:
             return self._reject(
                 RejectionCategory.RETRY_LOOP_PREVENTED,
                 ["no_infinite_retry"],
@@ -346,47 +350,42 @@ class ActionValidator:
                         ),
                     )
 
-                # Freeze validated tool calls & arguments (R1-FIX-01.8)
+                # Freeze validated tool calls & arguments (R1-FIX-01.8 / FIX-06: recoverable arg errors -> RECOVER_TOOL_ARGS)
                 frozen_list: List[ValidatedToolCall] = []
+                recoverable_arg_errors: List[Dict[str, str]] = []
                 for tc in selected_tcs:
                     raw_args = tc.function.arguments
                     if isinstance(raw_args, str):
                         try:
                             parsed = json.loads(raw_args) if raw_args.strip() else {}
-                        except Exception:
-                            return self._reject(
-                                RejectionCategory.INVALID_POLICY_PARAMETERS,
-                                [f"invalid_tool_arguments_json:{tc.id}"],
-                                FallbackAction(
-                                    action=ActionType.TERMINATE.value,
-                                    parameters=MappingProxyType({"terminal_status": "failed"}),
-                                    reason_code=RejectionCategory.INVALID_POLICY_PARAMETERS.value,
-                                ),
-                            )
+                        except Exception as parse_exc:
+                            recoverable_arg_errors.append({
+                                "tool_call_id": tc.id,
+                                "tool_name": tc.function.name,
+                                "violation": f"invalid_tool_arguments_json:{tc.id}",
+                                "error": f"Invalid JSON in tool arguments: {parse_exc}",
+                            })
+                            continue
                         args_json = raw_args
                     elif isinstance(raw_args, dict):
                         parsed = dict(raw_args)
                         args_json = json.dumps(parsed, ensure_ascii=False, sort_keys=True)
                     else:
-                        return self._reject(
-                            RejectionCategory.INVALID_POLICY_PARAMETERS,
-                            [f"invalid_tool_arguments_type:{tc.id}"],
-                            FallbackAction(
-                                action=ActionType.TERMINATE.value,
-                                parameters=MappingProxyType({"terminal_status": "failed"}),
-                                reason_code=RejectionCategory.INVALID_POLICY_PARAMETERS.value,
-                            ),
-                        )
+                        recoverable_arg_errors.append({
+                            "tool_call_id": tc.id,
+                            "tool_name": tc.function.name,
+                            "violation": f"invalid_tool_arguments_type:{tc.id}",
+                            "error": "Tool arguments must be a JSON object or string.",
+                        })
+                        continue
                     if not isinstance(parsed, dict):
-                        return self._reject(
-                            RejectionCategory.INVALID_POLICY_PARAMETERS,
-                            [f"tool_arguments_must_be_object:{tc.id}"],
-                            FallbackAction(
-                                action=ActionType.TERMINATE.value,
-                                parameters=MappingProxyType({"terminal_status": "failed"}),
-                                reason_code=RejectionCategory.INVALID_POLICY_PARAMETERS.value,
-                            ),
-                        )
+                        recoverable_arg_errors.append({
+                            "tool_call_id": tc.id,
+                            "tool_name": tc.function.name,
+                            "violation": f"tool_arguments_must_be_object:{tc.id}",
+                            "error": "Tool arguments JSON must decode to an object.",
+                        })
+                        continue
                     frozen_list.append(
                         ValidatedToolCall(
                             tool_call_id=tc.id,
@@ -394,6 +393,34 @@ class ActionValidator:
                             arguments_json=args_json,
                             parsed_arguments=MappingProxyType(parsed),
                         )
+                    )
+                if recoverable_arg_errors:
+                    can_recover = (
+                        state_view.fallback_count < constraints.max_fallback_depth
+                        and state_view.step_count < constraints.max_steps
+                        and state_view.remaining_time_budget_seconds > 0.0
+                    )
+                    if can_recover:
+                        return self._reject(
+                            RejectionCategory.INVALID_POLICY_PARAMETERS,
+                            [item["violation"] for item in recoverable_arg_errors],
+                            FallbackAction(
+                                action=ActionType.RECOVER_TOOL_ARGS.value,
+                                parameters=MappingProxyType({
+                                    "rejected_calls": tuple(recoverable_arg_errors),
+                                    "all_pending_ids": tuple(tc.id for tc in selected_tcs),
+                                }),
+                                reason_code="invalid_tool_arguments",
+                            ),
+                        )
+                    return self._reject(
+                        RejectionCategory.INVALID_POLICY_PARAMETERS,
+                        [item["violation"] for item in recoverable_arg_errors],
+                        FallbackAction(
+                            action=ActionType.TERMINATE.value,
+                            parameters=MappingProxyType({"terminal_status": "failed"}),
+                            reason_code="invalid_tool_arguments",
+                        ),
                     )
                 validated_calls = tuple(frozen_list)
                 budget_reservation = actual_count
@@ -646,6 +673,18 @@ class ActionValidator:
                         action=ActionType.TERMINATE.value,
                         parameters=MappingProxyType({"terminal_status": "failed"}),
                         reason_code=RejectionCategory.CONTEXT_BUDGET_INSUFFICIENT.value,
+                    ),
+                )
+
+        if fallback.action == ActionType.RECOVER_TOOL_ARGS.value:
+            if state_view.step_count >= constraints.max_steps:
+                return self._reject(
+                    RejectionCategory.STEP_BUDGET_EXCEEDED,
+                    ["max_steps"],
+                    FallbackAction(
+                        action=ActionType.TERMINATE.value,
+                        parameters=MappingProxyType({"terminal_status": "failed"}),
+                        reason_code=RejectionCategory.STEP_BUDGET_EXCEEDED.value,
                     ),
                 )
 
