@@ -44,6 +44,16 @@
 - 기존 Sole AgentRunner, UnifiedToolRegistry, OmniToolRuntime, ApprovalAuthority 및 관리형 Authoring API를 재사용한다. 범용 파일 Tool의 `.agcore/**` 보호, 인증·권한·scope 검증, 읽기 전용 Child 제한, revision 검증, secret 차단, 중복 효과 및 UNKNOWN 효과 재실행 금지를 유지한다. 승인 UI 또는 권한 연결이 실패하면 이를 명시적으로 보고하며 우회 실행하거나 저장 성공으로 처리하지 않는다.
 - 실제 제품 Acceptance는 사용자 요청 → Agent 작성·검증 → 명시적 저장 승인 → Agent 실제 저장·read-back → (요청된 경우) 별도 활성화 승인 → Agent 활성화·Registry 갱신 → 실제 재사용으로 검증한다. 초안 텍스트 출력, 사용자의 수동 저장, Fixture만의 성공은 Autonomous 실기 완료 증적이 아니다.
 
+## Non-blocking Workspace & Indexing (PO 정책, 2026-12-15)
+
+**색인은 Agent 업무를 보조하는 기능이지, 업무 시작을 허가하는 Gate가 아니다.**
+
+- Workspace 연결은 인증·root/scope·실제 접근 가능성 검증 후 반환하며, 전체 재귀 스캔·파일 해시·텍스트 추출·Embedding 완료를 기다리지 않는다. 기존 Worker/Queue를 재사용하여 이를 백그라운드에서 수행한다.
+- 색인 중에도 채팅, 파일 탐색, 권한과 revision이 확인된 직접 읽기 및 승인된 쓰기를 제공한다. 아직 색인되지 않은 범위는 검색 결과에서 명시하며 미확인 파일·증적을 완료로 표시하지 않는다.
+- 전체 스캔 동안 Workspace mutation lock을 점유하지 않는다. 짧은 commit 구간에서 scope·파일 identity·revision을 재검증한다. Hash 미확정 항목은 verified로 표시하지 않으며, 부분 스캔을 삭제 근거로 사용하지 않는다.
+- 변경분 색인, 기존 캐시, 제한된 동시성, foreground 우선순위, 작업 취소·재개·재기동 복구를 지원한다. OS 이벤트는 지원 환경에서 활용하고, UNC/미지원 환경의 polling은 bounded·격리·backoff 계약을 따른다.
+- 상태바/Workspace Chip에 실제 진행 상태 및 오류를 표시하되 전역 UI/Composer를 잠그지 않는다. 진행률은 측정값만 표시한다. 로컬 정상 경로 연결 p95 1초 이내는 실측 전 성능 목표이며 보안 검증을 생략해서 달성하지 않는다.
+
 ## HDAI Architecture Review Gate
 
 모든 HDAI Work Order는 코드 리뷰 전에 아래 항목을 같은 Work Order 기록과 그림에 연결한다.
