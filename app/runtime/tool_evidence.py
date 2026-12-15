@@ -53,7 +53,9 @@ def _dependencies(state, ids: list[str]) -> dict:
             if heads.get(file_id) != [pin["revision"], pin.get("content_hash")]:
                 raise ValueError("evidence_revision_changed")
     snapshot = {}
-    if ids and (not binding or not attachments_enabled(scope.service_id)):
+    # FIX-08 §4.3: a session attachment is verified by its own owner/conversation scope and hash.
+    # A workspace binding is not required (and never widens workspace-file access).
+    if ids and (not state.conversation_id or not attachments_enabled(scope.service_id)):
         raise ValueError("evidence_attachment_scope_changed")
     for attachment_id in ids:
         row = attachments().require_readable(scope, state.conversation_id, attachment_id)
@@ -128,50 +130,146 @@ def restore_evidence(reference: str, revision: int, sha256: str, offset: int = 0
     runtime = state.shared_runtime if state else None
     if key is None or runtime is None or not reference:
         raise OmniToolError("evidence_unavailable", "A verified agent scope is required.")
+    reason = "The original evidence cannot be restored in this scope."
     try:
         rows = archive().tool_evidence(key, reference, turn_id=(state.archive_ref or {}).get("message_id", ""))
         if not rows:
+            reason = ("The original evidence cannot be restored in this scope: unknown reference. "
+                      "Use only a reference listed in the current evidence receipts.")
             raise ValueError("unknown evidence")
         metadata, payload = rows[0]
         if revision != metadata["revision"] or sha256 != metadata["sha256"]:
+            reason = ("The original evidence cannot be restored in this scope: revision/sha256 do not match "
+                      f"the receipt (current revision={metadata['revision']}, sha256={metadata['sha256']}).")
             raise ValueError("stale evidence reference")
         spec = runtime.evidence_source(metadata["tool"])
         if spec is None or _contract(spec) != metadata["contract"]:
             raise ValueError("source capability unavailable")
         expected = metadata["dependencies"]
         if _dependencies(state, list(expected["attachments"])) != expected:
+            reason = ("The original evidence cannot be restored in this scope: its source file, attachment "
+                      "or workspace changed after it was recorded. Read the current source instead.")
             raise ValueError("source scope or revision changed")
         if len(payload) != metadata["size_bytes"] or _digest(payload) != sha256:
             raise ValueError("invalid evidence bytes")
         text = payload.decode("utf-8")
         if not 0 <= offset <= len(text) or not 1 <= limit <= 4000:
+            reason = (f"The original evidence cannot be restored in this scope: invalid range; offset must be "
+                      f"0..{len(text)} and limit 1..4000.")
             raise ValueError("invalid evidence range")
     except STORAGE_ERRORS as exc:
-        raise OmniToolError("evidence_unavailable", "The original evidence cannot be restored in this scope.") from exc
+        raise OmniToolError("evidence_unavailable", reason) from exc
     end = min(len(text), offset + limit)
+    held = _guard_progress(state, reference, offset, end)
+    if held is not None:
+        # Not a failure: the text is already in the conversation, so no bytes are sent again.
+        return {"evidence": _receipt(metadata), "offset": offset, "already_in_context": True,
+                "held_by_tool_call_id": held, "next_offset": end if end < len(text) else None}
     return {"evidence": _receipt(metadata), "offset": offset, "next_offset": end if end < len(text) else None,
             "text": text[offset:end]}
 
 
-def project(messages, receipts, *, retain_latest_slice: bool = True):
-    """Retain the original internal evidence and expose only durable receipts to prompts."""
+# FIX-08: an identical range may be fetched again only once it has left the prompt; a range that
+# keeps being requested without progress is bounded instead of looping until the budget runs out.
+MAX_SAME_RANGE_RESTORES = 3
+
+
+def _restored_ranges(messages) -> dict[tuple[str, int, int], str]:
+    found = {}
+    for message in messages or ():
+        if message.role != "tool" or message.name != RESTORE or not message.content:
+            continue
+        try:
+            body = json.loads(message.content)
+        except ValueError:
+            continue
+        if not isinstance(body, dict) or not isinstance(body.get("evidence"), dict) or "text" not in body:
+            continue
+        start = int(body.get("offset") or 0)
+        found[(body["evidence"].get("reference"), start, start + len(body.get("text") or ""))] = message.tool_call_id
+    return found
+
+
+def _guard_progress(state, reference: str, offset: int, end: int) -> str | None:
+    """Returns the tool_call_id already holding this range in the prompt, else records the restore."""
+    report = state.context_report if isinstance(state.context_report, dict) else None
+    if report is None:
+        return None
+    progress = report.setdefault("evidence_restores", {})
+    entry = progress.setdefault(reference, {"ranges": {}, "next_offset": None})
+    span = f"{offset}:{end}"
+    count = int(entry["ranges"].get(span, 0))
+    offloaded = set((report.get("evidence_prompt") or {}).get("offloaded_restore_calls") or ())
+    held = _restored_ranges(state.messages).get((reference, offset, end))
+    if held is not None and held not in offloaded:
+        return held
+    if count >= MAX_SAME_RANGE_RESTORES:
+        raise OmniToolError("evidence_restore_no_progress",
+                            f"Range {span} of {reference} was already restored {count} times without progress.")
+    entry["ranges"][span] = count + 1
+    entry["next_offset"] = max(int(entry.get("next_offset") or 0), end)
+    return None
+
+
+def _restore_stub(content: str):
+    try:
+        restored = json.loads(content)
+    except ValueError:
+        return None
+    receipt = restored.get("evidence") if isinstance(restored, dict) else None
+    if not isinstance(receipt, dict):
+        return None
+    start = int(restored.get("offset") or 0)
+    # Keep the pagination position so a later page continues instead of restarting.
+    return {"original_evidence": receipt, "restored_range": [start, start + len(restored.get("text") or "")],
+            "next_offset": restored.get("next_offset")}
+
+
+def project(messages, receipts, *, retain_latest_slice: bool = True, fits=None, report: dict | None = None):
+    """Expose durable receipts instead of large tool results only when the prompt needs the room.
+
+    ``fits`` (FIX-08) is a predicate over a candidate prompt. Without it every candidate is offloaded
+    (legacy behaviour). With it, originals are kept while the prompt fits; under pressure the oldest
+    originals are offloaded first, then older restored slices; the latest call's slice is kept.
+    """
     by_call = {(item["tool_call_id"], item["sha256"]): item for item in receipts}
     latest = next((message for message in reversed(messages) if message.tool_calls), None)
     active_calls = {call.id for call in latest.tool_calls} if latest and retain_latest_slice else set()
-    output = []
-    for message in messages:
+    originals, slices = [], []
+    for index, message in enumerate(messages):
         if message.role != "tool" or not message.content:
-            output.append(message)
             continue
         receipt = (by_call.get((message.tool_call_id, _digest(message.content.encode("utf-8"))))
                    if len(message.content) >= OFFLOAD_BYTES // 4 else None)
-        if message.name == RESTORE and message.tool_call_id not in active_calls:
-            try:
-                restored = json.loads(message.content)
-                receipt = restored.get("evidence") if isinstance(restored, dict) else None
-            except ValueError:
-                pass
         if receipt:
-            message = message.model_copy(update={"content": json.dumps({"original_evidence": receipt})})
-        output.append(message)
+            originals.append((index, {"original_evidence": receipt}, receipt))
+        elif message.name == RESTORE and message.tool_call_id not in active_calls:
+            stub = _restore_stub(message.content)
+            if stub:
+                slices.append((index, stub, None))
+    output = list(messages)
+    offloaded_receipts, offloaded_restores = [], []
+
+    def apply(item):
+        index, stub, receipt = item
+        output[index] = output[index].model_copy(update={"content": json.dumps(stub, ensure_ascii=False)})
+        if receipt is not None:
+            offloaded_receipts.append(receipt)
+        else:
+            offloaded_restores.append(output[index].tool_call_id)
+
+    if fits is None:
+        for item in originals + slices:
+            apply(item)
+    elif not fits(output):
+        for item in originals + slices:
+            apply(item)
+            if fits(output):
+                break
+    if report is not None:
+        retained = {(m.tool_call_id, _digest(m.content.encode("utf-8"))) for m in output
+                    if m.role == "tool" and m.content and len(m.content) >= OFFLOAD_BYTES // 4}
+        report["offloaded_references"] = [r["reference"] for r in offloaded_receipts]
+        report["offloaded_restore_calls"] = offloaded_restores
+        report["hidden_receipts"] = [r for r in receipts if (r["tool_call_id"], r["sha256"]) not in retained]
     return output

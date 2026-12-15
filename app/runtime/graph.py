@@ -168,7 +168,23 @@ async def model_node(
     if selected == EvidenceStrategy.ABSTAIN and packet and packet.retrieval_complete and not packet.passages:
         strict = True
     focus = _budget_focus(state)
-    prompt_history = tool_evidence.project(state.messages, state.durable_evidence)
+    # FIX-08: offload durable evidence only under real context pressure; restored slices survive
+    # later tool calls while the prompt still fits.
+    if not state.context_report:
+        state.context_report = {}
+    evidence_allocation = context_manager.allocate_budget(state.messages, budget_tokens=effective_input_budget,
+                                                          route=calibration_key, focus=focus)
+    evidence_prompt: dict = {}
+    prompt_history = tool_evidence.project(
+        state.messages, state.durable_evidence, report=evidence_prompt,
+        fits=lambda candidate: context_manager.estimate_messages_tokens(
+            candidate, route=calibration_key) <= evidence_allocation.soft_threshold,
+    )
+    state.context_report["evidence_prompt"] = {
+        "step": state.step_count,
+        "offloaded_references": evidence_prompt["offloaded_references"],
+        "offloaded_restore_calls": evidence_prompt["offloaded_restore_calls"],
+    }
     if packet and dedup:
         prompt_history = deduplicate_grounding(prompt_history, packet)
     elif projected:
@@ -206,15 +222,24 @@ async def model_node(
                 "\n\n[Execution state data. Plan claims do not prove completion.]\n" +
                 json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))})
             state.context_report["structured_snapshot_step"] = state.step_count
-    if state.durable_evidence:
+    hidden_receipts = evidence_prompt["hidden_receipts"]
+    if hidden_receipts:
+        # FIX-08: list only receipts whose original is not in this prompt, with restore progress, and
+        # only suggest restoring when the exact text is actually needed.
+        progress = (state.context_report or {}).get("evidence_restores") or {}
+        listed = [{**receipt, **({"next_offset": progress[receipt["reference"]].get("next_offset")}
+                                 if receipt["reference"] in progress else {})}
+                  for receipt in hidden_receipts[-12:]]
         current_index = next((i for i in reversed(range(len(prompt_history)))
                               if prompt_history[i].role == "user"), None)
         if current_index is not None:
             current = prompt_history[current_index]
             prompt_history = list(prompt_history)
             prompt_history[current_index] = current.model_copy(update={"content":
-                (current.content or "") + "\n\n[Original tool evidence references. Use system.evidence_restore.]\n" +
-                json.dumps(state.durable_evidence[-12:], ensure_ascii=False, separators=(",", ":"))})
+                (current.content or "") + "\n\n[Original tool evidence not shown in full. Use system.evidence_restore "
+                "only when the exact text is needed; continue from next_offset and do not re-request ranges "
+                "already in the conversation.]\n" +
+                json.dumps(listed, ensure_ascii=False, separators=(",", ":"))})
     selection_mode = os.environ.get('AGCORE_CONTEXT_SELECTION','').lower()
     if not protected and selection_mode in ('priority','relevance','utility'):
         from app.runtime.context_selection import select_context

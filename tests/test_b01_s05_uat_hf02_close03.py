@@ -14,6 +14,7 @@ from app.core.auth import ExecutionScope
 from app.runtime.event_bus import RunEventBus
 from app.schemas.events import SSEEvent
 from app.workspace.runtime import get_runtime as get_workspace_runtime
+from tests.test_b01_s02_u21_attachment_registry import agtools  # noqa: F401
 
 REPO = Path(__file__).resolve().parents[1]
 FE_ROOT = Path(os.environ.get("HDAI_FE_ROOT") or REPO.parent / "AGPilot0011")
@@ -217,3 +218,185 @@ async def test_fix07_expired_approval_cannot_be_approved_and_writes_nothing(monk
             "expected_args_hash": pa["args_hash"]})
         assert late.status_code == 409 and "approval_expired" in late.text
     assert not any(f.name == "late.md" for f in manager.list_files(ws_id, alice, recursive=True))
+
+
+# --- FIX-08: Evidence restore stabilisation ------------------------------------------------
+
+def _tool_msg(call_id, name, content):
+    from app.schemas.gateway import GatewayMessage
+    return GatewayMessage(role="tool", name=name, tool_call_id=call_id, content=content)
+
+
+def _assistant_calls(*ids):
+    from app.schemas.gateway import FunctionCall, GatewayMessage, ToolCall
+    return GatewayMessage(role="assistant", content="", tool_calls=[
+        ToolCall(id=i, function=FunctionCall(name="system.echo", arguments="{}")) for i in ids])
+
+
+def _receipt_for(call_id, content, reference):
+    import hashlib
+    return {"reference": reference, "sha256": hashlib.sha256(content.encode()).hexdigest(), "revision": 1,
+            "size_bytes": len(content.encode()), "tool": "system.echo", "tool_call_id": call_id}
+
+
+def test_fix08_projection_keeps_originals_and_restored_slices_when_context_fits():
+    from app.runtime import tool_evidence
+    big = "x" * 20000
+    restored = json.dumps({"evidence": _receipt_for("c1", big, "ev-1"), "offset": 0, "next_offset": 4000,
+                           "text": big[:4000]})
+    messages = [_assistant_calls("c1"), _tool_msg("c1", "system.echo", big),
+                _assistant_calls("r1"), _tool_msg("r1", tool_evidence.RESTORE, restored),
+                _assistant_calls("c2"), _tool_msg("c2", "math.calculate", "4")]
+    receipts = [_receipt_for("c1", big, "ev-1")]
+    report = {}
+    out = tool_evidence.project(messages, receipts, fits=lambda _m: True, report=report)
+    assert [m.content for m in out] == [m.content for m in messages]   # nothing offloaded
+    assert report["hidden_receipts"] == [] and report["offloaded_restore_calls"] == []
+
+
+def test_fix08_projection_under_pressure_offloads_oldest_original_first_and_keeps_pagination():
+    from app.runtime import tool_evidence
+    a, b = "a" * 20000, "b" * 20000
+    page = json.dumps({"evidence": _receipt_for("c1", a, "ev-a"), "offset": 0, "next_offset": 4000, "text": a[:4000]})
+    messages = [_assistant_calls("c1"), _tool_msg("c1", "system.echo", a),
+                _assistant_calls("c2"), _tool_msg("c2", "system.echo", b),
+                _assistant_calls("r1"), _tool_msg("r1", tool_evidence.RESTORE, page),
+                _assistant_calls("c3"), _tool_msg("c3", "math.calculate", "4")]
+    receipts = [_receipt_for("c1", a, "ev-a"), _receipt_for("c2", b, "ev-b")]
+    size = lambda msgs: sum(len(m.content or "") for m in msgs)  # noqa: E731
+    report = {}
+    out = tool_evidence.project(messages, receipts, fits=lambda m: size(m) <= 30000, report=report)
+    assert json.loads(out[1].content) == {"original_evidence": receipts[0]}  # oldest original offloaded
+    assert out[3].content == b                                              # newer original kept
+    assert out[5].content == page                                           # restored slice kept
+    assert [r["reference"] for r in report["hidden_receipts"]] == ["ev-a"]
+    # Severe pressure: the slice is offloaded too, keeping its range and next_offset.
+    report = {}
+    out = tool_evidence.project(messages, receipts, fits=lambda m: size(m) <= 1000, report=report)
+    stub = json.loads(out[5].content)
+    assert stub["restored_range"] == [0, 4000] and stub["next_offset"] == 4000
+    assert report["offloaded_restore_calls"] == ["r1"]
+
+
+async def test_fix08_multi_page_restore_survives_intermediate_calls_and_blocks_redundant_range(monkeypatch, tmp_path):
+    import httpx
+    from app.main import app
+    from app.runtime import tool_evidence
+    from tests.test_b01_s04_control import call, reply, setup
+    from tests.test_r35_fix002_a2_http_gate import _auth_headers, _wait_for_status
+    import hashlib
+
+    monkeypatch.setenv("AGCORE_CONVERSATION_ARCHIVE_DB", str(tmp_path / "session.sqlite3"))
+    original = "".join(f"line {i:05d} evidence body for paging checks\n" for i in range(1500))  # ~66 KB
+
+    async def echo(text):
+        return {"message": original}
+
+    monkeypatch.setattr("app.tools.builtin.system.echo", echo)
+    monkeypatch.setattr(tool_evidence, "uuid", SimpleNamespace(uuid4=lambda: SimpleNamespace(hex="fix08fixed")))
+    envelope = json.dumps({"message": original}, ensure_ascii=False)
+    digest = hashlib.sha256(envelope.encode()).hexdigest()
+    ref = dict(reference="ev-fix08fixed", revision=1, sha256=digest)
+    _, prompts = setup(monkeypatch, [
+        reply(call("orig", "system.echo", text="fixture")),
+        reply(call("p1", tool_evidence.RESTORE, **ref, offset=0, limit=4000)),
+        reply(call("calc", "math.calculate", expression="2+2")),
+        reply(call("p1again", tool_evidence.RESTORE, **ref, offset=0, limit=4000)),
+        reply(call("p2", tool_evidence.RESTORE, **ref, offset=4000, limit=4000)),
+        reply(content="Two pages summarised."),
+    ])
+    headers = _auth_headers()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+        started = await client.post("/api/v1/agent/runs", headers=headers,
+                                    json={"message": "Read the large result page by page.", "conversation_id": "fix08"})
+        assert started.status_code == 202, started.text
+        final = await _wait_for_status(client, started.json()["run_id"], headers, {"completed", "failed"}, timeout=20)
+    assert final["status"] == "completed", (final.get("error"), final.get("traces"))
+    traces = {t["tool_call_id"]: t for t in final["traces"]}
+    assert traces["p1"]["status"] == "completed" and traces["p2"]["status"] == "completed"
+    assert traces["p1again"]["status"] == "completed"
+    last = prompts[-1]["messages"]
+    tool_texts = {m.tool_call_id: m.content for m in last if m.role == "tool"}
+    # The original is offloaded under pressure, but both restored pages are still in the prompt.
+    assert json.loads(tool_texts["orig"])["original_evidence"]["reference"] == "ev-fix08fixed"
+    assert json.loads(tool_texts["p1"])["text"] == envelope[:4000]
+    assert json.loads(tool_texts["p2"])["text"] == envelope[4000:8000]
+    again = json.loads(tool_texts["p1again"])
+    assert again["already_in_context"] is True and again["held_by_tool_call_id"] == "p1" and "text" not in again
+
+
+def test_fix08_invalid_receipt_reason_is_specific_and_bounded(monkeypatch, tmp_path):
+    from app.runtime import tool_evidence
+    from app.runtime.state import AgentState
+    from app.runtime.task_state import active_task_run
+    from app.workflow.omni_tools import OmniToolError, OmniToolRuntime
+    from app.workflow.registry import UnifiedToolRegistry, register_native_builtins
+
+    monkeypatch.setenv("AGCORE_CONVERSATION_ARCHIVE_DB", str(tmp_path / "s.sqlite3"))
+    registry = UnifiedToolRegistry()
+    register_native_builtins(registry)
+    scope = ExecutionScope("tenant-a", "alice", "agent-test", "user", True, "trusted_proxy")
+    state = AgentState(run_id="r", conversation_id="c", execution_scope=scope,
+                       shared_runtime=OmniToolRuntime(registry=registry), context_report={})
+    content = "z" * 20000
+    result = SimpleNamespace(name="system.echo", tool_call_id="call1", content=content, is_error=False)
+    receipt = tool_evidence.persist(state, result, tool_evidence.snapshot(state, []))
+    token = active_task_run.set(state)
+    try:
+        with pytest.raises(OmniToolError, match="unknown reference"):
+            tool_evidence.restore_evidence("ev-missing", 1, receipt["sha256"])
+        with pytest.raises(OmniToolError, match="revision/sha256 do not match"):
+            tool_evidence.restore_evidence(receipt["reference"], 1, "0" * 64)
+        with pytest.raises(OmniToolError, match="invalid range"):
+            tool_evidence.restore_evidence(receipt["reference"], 1, receipt["sha256"], offset=999999)
+        for _ in range(tool_evidence.MAX_SAME_RANGE_RESTORES):
+            tool_evidence.restore_evidence(receipt["reference"], 1, receipt["sha256"], 0, 100)
+        with pytest.raises(OmniToolError) as exc:
+            tool_evidence.restore_evidence(receipt["reference"], 1, receipt["sha256"], 0, 100)
+        assert exc.value.code == "evidence_restore_no_progress"
+    finally:
+        active_task_run.reset(token)
+
+
+def test_fix08_non_workspace_session_attachment_evidence_persists_and_restores(agtools, monkeypatch, tmp_path):
+    from app.core.attachment_registry import registry as attachment_registry
+    from app.runtime import tool_evidence
+    from app.runtime.state import AgentState
+    from app.runtime.task_state import active_task_run
+    from app.workflow.omni_tools import OmniToolError, OmniToolRuntime
+    from app.workflow.registry import UnifiedToolRegistry, register_native_builtins
+    import hashlib
+
+    monkeypatch.setenv("AGCORE_CONVERSATION_ARCHIVE_DB", str(tmp_path / "s.sqlite3"))
+    registry = UnifiedToolRegistry()
+    register_native_builtins(registry)
+    scope = ExecutionScope("tenant-a", "alice", "hd2ai-beta", "user", True, "trusted_proxy")
+    conversation = "fix08-nonworkspace"          # no workspace binding at all
+    store = attachment_registry()
+    body = b"attachment bytes"
+    pending = store.begin_upload(scope, conversation, display_name="a.pdf", size_bytes=len(body),
+                                 detected_type="application/pdf", sha256=hashlib.sha256(body).hexdigest())
+    row = store.finish_upload(pending, upstream_document_id="doc_fix08", parse_status="completed")
+    ident = row["attachment_id"]
+    state = AgentState(run_id="r", conversation_id=conversation, execution_scope=scope, context_report={},
+                       shared_runtime=OmniToolRuntime(registry=registry), available_attachment_ids=[ident])
+    text = "page text " * 3000
+    result = SimpleNamespace(name="system.echo", tool_call_id="read1", content=text, is_error=False)
+    receipt = tool_evidence.persist(state, result, tool_evidence.snapshot(state, [ident]))
+    assert receipt, "non-workspace attachment evidence must be persisted"
+    token = active_task_run.set(state)
+    try:
+        assert tool_evidence.restore_evidence(receipt["reference"], 1, receipt["sha256"], 0, 50)["text"] == text[:50]
+        # Another conversation of the same user cannot use it; a detached attachment fails closed.
+        other = state.model_copy(update={"conversation_id": "other-conv"})
+        inner = active_task_run.set(other)
+        try:
+            with pytest.raises(OmniToolError):
+                tool_evidence.restore_evidence(receipt["reference"], 1, receipt["sha256"], 0, 50)
+        finally:
+            active_task_run.reset(inner)
+        store.set_lifecycle(scope, conversation, ident, "detached")
+        with pytest.raises(OmniToolError):
+            tool_evidence.restore_evidence(receipt["reference"], 1, receipt["sha256"], 50, 50)
+    finally:
+        active_task_run.reset(token)
