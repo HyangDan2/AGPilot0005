@@ -11,6 +11,7 @@ delegated subagents are automatically denied and existing Approval + Effect Ledg
 """
 from __future__ import annotations
 
+import functools
 import json
 import re
 from typing import Any, Dict, Optional
@@ -18,6 +19,26 @@ from typing import Any, Dict, Optional
 from app.core.auth import current_execution_scope
 from app.library.project import ProjectError, get_project_customizations
 from app.workflow.omni_tools import OmniToolError
+
+
+def _managed_state(fn):
+    """CLOSE-04 F03: managed authoring reads/writes its own `.agcore` control files.
+
+    A run pins the revisions of workspace files it may cite as evidence (``pins.py``). Those pins must
+    not apply to the managed authoring control plane: every change there is already bound by
+    ``expected_content_hash`` / the full activation checksum under the workspace lock. Without this, the
+    agent could not update or activate any draft that existed before the run started.
+    """
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        from app.workspace.pins import current_run_reference_pins
+
+        token = current_run_reference_pins.set(None)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            current_run_reference_pins.reset(token)
+    return wrapper
 
 
 def _require_scope() -> Any:
@@ -61,6 +82,7 @@ def _verified_readback(project: Any, workspace_id: str, scope: Any, rel: str, te
     return readback
 
 
+@_managed_state
 def project_memory_save(
     workspace_id: str,
     title: str,
@@ -93,6 +115,7 @@ def project_memory_save(
         raise _map_project_error(exc) from exc
 
 
+@_managed_state
 def project_skill_draft_save(
     workspace_id: str,
     skill_id: str,
@@ -126,6 +149,7 @@ def project_skill_draft_save(
         raise _map_project_error(exc, "skills") from exc
 
 
+@_managed_state
 def project_workflow_draft_save(
     workspace_id: str,
     workflow_id: str,
@@ -170,12 +194,14 @@ def project_workflow_draft_save(
         raise _map_project_error(exc, "workflows") from exc
 
 
+@_managed_state
 def project_item_activate(
     workspace_id: str,
     kind: str,
     item_id: str,
     expected_content_hash: str,
     enabled: bool = True,
+    configuration_checksum: Optional[str] = None,
 ) -> Dict[str, Any]:
     """FIX-10: thin Agent path over the existing managed activation (ProjectCustomizations.set_item_enabled).
 
@@ -191,16 +217,32 @@ def project_item_activate(
         raise OmniToolError("human_author_required", "Activation must be approved by a human user.", retryable=False)
     if kind not in ("skills", "workflows"):
         raise OmniToolError("invalid_arguments", "kind must be 'skills' or 'workflows'.", retryable=True)
+    from app.library.learning_s05 import PREFIX
+
+    if enabled and item_id.startswith(PREFIX):
+        # Learning candidates keep their evaluated promotion path (checked before any approval binding).
+        raise OmniToolError("learning_evaluation_required", "Learning candidates use the evaluated promotion path.",
+                            retryable=False)
     project = get_project_customizations()
+    bound = _approved_activation_checksum() if enabled else None
+    if enabled and configuration_checksum and bound and configuration_checksum != bound:
+        raise OmniToolError("activation_content_changed", "The approved content differs from configuration_checksum.",
+                            retryable=True, context={"effect": "not_applied", "stage": "approval_binding"})
+    if enabled and not bound:
+        raise OmniToolError("activation_binding_missing",
+                            "This activation approval is not bound to the full content that would go live. "
+                            "Request the activation again so the human can approve the current content.",
+                            retryable=True, context={"effect": "not_applied", "stage": "approval_binding"})
     try:
         result = project.set_item_enabled(workspace_id, scope, kind, item_id, enabled=bool(enabled),
-                                          expected_content_hash=expected_content_hash)
+                                          expected_content_hash=expected_content_hash,
+                                          expected_active_checksum=bound)
         rel = project.item_path(kind, item_id)
         current = project.read(workspace_id, scope, rel)
-        files = (project.skill_files(workspace_id, scope).get(item_id, {}) if kind == "skills"
-                 else ({rel.rsplit("/", 1)[-1]: current["text"]} if current else {}))
+        files = _activation_files(project, workspace_id, scope, kind, item_id, current)
         active = bool(files) and project.item_enabled(workspace_id, scope, kind, item_id, files)
-        if active != bool(enabled) or current is None or current["content_hash"] != expected_content_hash:
+        if (active != bool(enabled) or current is None or current["content_hash"] != expected_content_hash
+                or (bound and checksum_files(files) != bound)):
             raise OmniToolError("readback_mismatch", f"{kind}/{item_id} activation state did not read back.",
                                 retryable=False)
         refreshed = _refresh_runtime_catalogue(workspace_id, scope, kind, item_id)
@@ -208,7 +250,33 @@ def project_item_activate(
                 "content_hash": result.get("content_hash"), "active_checksum": checksum_files(files) if active else None,
                 "runtime_visible": refreshed}
     except ProjectError as exc:
+        if exc.code == "activation_content_changed":
+            raise _content_changed(workspace_id, scope, kind, item_id) from exc
         raise _map_project_error(exc, kind) from exc
+
+
+def _content_changed(workspace_id: str, scope: Any, kind: str, item_id: str) -> OmniToolError:
+    current = activation_binding(workspace_id, scope, kind, item_id)
+    return OmniToolError(
+        "activation_content_changed",
+        f"{kind}/{item_id} changed after the human approved its activation (for example a reference file). "
+        "Nothing was activated. Re-read and verify the current files, then call project.item_activate again "
+        "with configuration_checksum set to current_configuration_checksum, so the human approves what will "
+        "actually go live.",
+        retryable=True,
+        context={"effect": "not_applied", "stage": "approval_binding",
+                 "current_configuration_checksum": current["checksum"] if current else None,
+                 "current_files": sorted(current["files"]) if current else []})
+
+
+def _approved_activation_checksum() -> Optional[str]:
+    """The full-configuration checksum recorded when the human was shown this activation (server-side)."""
+    from app.runtime.task_state import active_task_run
+
+    state = active_task_run.get()
+    runtime = getattr(state, "shared_runtime", None) if state is not None else None
+    bindings = getattr(runtime, "approval_content_checksums", None) or {}
+    return bindings.get("project.item_activate")
 
 
 def _refresh_runtime_catalogue(workspace_id: str, scope: Any, kind: str, item_id: str) -> Optional[bool]:
@@ -271,15 +339,18 @@ def _preflight_item(kind: str, args: Dict[str, Any], item_id: str, text: str) ->
                       "expected_content_hash to update it.", kind, current_content_hash=current["content_hash"])
 
 
+@_managed_state
 def _preflight_skill(args: Dict[str, Any]) -> None:
     _preflight_item("skills", args, str(args.get("skill_id") or ""), str(args.get("text") or ""))
 
 
+@_managed_state
 def _preflight_workflow(args: Dict[str, Any]) -> None:
     workflow_id = str(args.get("workflow_id") or "")
     _preflight_item("workflows", args, workflow_id, _workflow_text(workflow_id, args.get("definition")))
 
 
+@_managed_state
 def _preflight_memory(args: Dict[str, Any]) -> None:
     from app.library.project import MEMORY_CATEGORIES
     from app.library.secret_scan import find_secrets
@@ -292,6 +363,7 @@ def _preflight_memory(args: Dict[str, Any]) -> None:
         raise _refuse("credential_not_allowed", "Remove credentials or secrets before saving to memory.")
 
 
+@_managed_state
 def _preflight_activate(args: Dict[str, Any]) -> None:
     from app.library.definitions import validate_item
     from app.library.learning_s05 import PREFIX
@@ -316,11 +388,17 @@ def _preflight_activate(args: Dict[str, Any]) -> None:
         raise _refuse("edit_conflict", f"{kind}/{item_id} changed since it was saved; save (and verify) it again "
                       "and use the content_hash that save returns.")
     if args.get("enabled", True):
-        files = (project.skill_files(workspace_id, scope).get(item_id, {}) if kind == "skills"
-                 else {project.item_path(kind, item_id).rsplit("/", 1)[-1]: current["text"]})
+        from app.library.definitions import checksum_files
+
+        files = _activation_files(project, workspace_id, scope, kind, item_id, current)
         report = validate_item(kind, item_id, files)
         if not report.ok:
             raise _refuse("validation_failed", "; ".join(report["errors"][:5]), kind)
+        wanted = args.get("configuration_checksum")
+        if wanted and wanted != checksum_files(files):
+            raise _refuse("activation_content_changed", f"{kind}/{item_id} changed again since that checksum; "
+                          "re-read and verify the current files first.",
+                          current_files=sorted(files))
 
 
 PREFLIGHT = {
@@ -331,13 +409,40 @@ PREFLIGHT = {
 }
 
 
-def activation_preview(workspace_id: str, scope: Any, kind: str, item_id: str) -> Optional[str]:
-    """The exact content an activation approval binds, for the approval card."""
+def _activation_files(project: Any, workspace_id: str, scope: Any, kind: str, item_id: str,
+                      current: Optional[Dict[str, Any]]) -> Dict[str, str]:
+    """Every file that goes live when this item is activated (the set ``set_item_enabled`` checksums)."""
+    if kind == "skills":
+        return dict(project.skill_files(workspace_id, scope).get(item_id, {}))
+    return {project.item_path(kind, item_id).rsplit("/", 1)[-1]: current["text"]} if current else {}
+
+
+@_managed_state
+def activation_binding(workspace_id: str, scope: Any, kind: str, item_id: str) -> Optional[Dict[str, Any]]:
+    """CLOSE-04 F03: the full configuration an activation approval binds (``checksum_files`` of every file)."""
+    from app.library.definitions import checksum_files
+
     try:
-        current = get_project_customizations().read(workspace_id, scope, get_project_customizations().item_path(kind, item_id))
-    except (ProjectError, Exception):  # noqa: BLE001 - preview only
+        project = get_project_customizations()
+        current = project.read(workspace_id, scope, project.item_path(kind, item_id))
+        files = _activation_files(project, workspace_id, scope, kind, item_id, current)
+    except Exception:  # noqa: BLE001 - no binding means the activation is refused (fail closed)
         return None
-    return current["text"] if current else None
+    if not files:
+        return None
+    return {"checksum": checksum_files(files), "files": files}
+
+
+def activation_preview(workspace_id: str, scope: Any, kind: str, item_id: str) -> Optional[str]:
+    """The exact content an activation approval binds, for the approval card (every file, not only SKILL.md)."""
+    binding = activation_binding(workspace_id, scope, kind, item_id)
+    if binding is None:
+        return None
+    files = binding["files"]
+    order = sorted(files, key=lambda name: (name != "SKILL.md", name))
+    if len(order) == 1:
+        return files[order[0]]
+    return "\n\n".join(f"── {name} ──\n{files[name]}" for name in order)
 
 
 MANAGED_AUTHORING_TOOL_NAMES = (

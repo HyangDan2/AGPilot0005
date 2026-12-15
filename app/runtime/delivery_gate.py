@@ -367,6 +367,24 @@ def _preflight_refused(trace: Any, content: Any, shared_runtime: Any) -> bool:
     return isinstance(context, dict) and context.get("stage") == "preflight" and context.get("effect") == "not_applied"
 
 
+def _restore_stall_recovered(trace: Any, content: Any, subsequent: List[Any]) -> bool:
+    """CLOSE-04 F01: a bounded evidence-restore refusal sent nothing and changed nothing. It does not fail
+    the run when the requested text was already in the provider prompt, or when a later restore of the
+    same evidence reference completed (the model moved on to new pages)."""
+    if trace.error_code != "evidence_restore_no_progress":
+        return False
+    try:
+        context = (json.loads(content) or {}).get("context") or {} if isinstance(content, str) else {}
+    except (TypeError, ValueError, AttributeError):
+        context = {}
+    if isinstance(context, dict) and context.get("held_by_tool_call_id"):
+        return True
+    reference = (trace.arguments or {}).get("reference")
+    return bool(reference) and any(
+        s.status == "completed" and s.tool_name == trace.tool_name and (s.arguments or {}).get("reference") == reference
+        for s in subsequent)
+
+
 def _same_recovery_target(
     failed_args: Mapping[str, Any],
     succeeded_args: Mapping[str, Any],
@@ -579,7 +597,8 @@ def verify_actual_delivery(
                 fallback_artifact_recovered = True
                 break
         if not (same_tool_recovered or fallback_artifact_recovered
-                or _read_recovered(tr, subsequent, shared_runtime, tool_results)):
+                or _read_recovered(tr, subsequent, shared_runtime, tool_results)
+                or _restore_stall_recovered(tr, tool_results.get(tr.tool_call_id), subsequent)):
             return DeliveryVerdict(
                 status="failed",
                 partial=False,

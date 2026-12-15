@@ -953,6 +953,11 @@ def register_native_builtins(registry: UnifiedToolRegistry) -> List[str]:
                         "kind": {"type": "string", "enum": ["skills", "workflows"]},
                         "item_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$"},
                         "expected_content_hash": {"type": "string", "minLength": 1},
+                        "configuration_checksum": {
+                            "type": "string", "minLength": 1,
+                            "description": ("Optional. Only after an activation_content_changed refusal: the "
+                                            "current_configuration_checksum it reported, after you re-read and "
+                                            "verified the changed files. Binds the new approval to that content.")},
                         "enabled": {"type": "boolean", "default": True},
                     },
                     "required": ["kind", "item_id", "expected_content_hash"],

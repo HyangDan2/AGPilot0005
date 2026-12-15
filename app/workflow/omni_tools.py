@@ -225,6 +225,8 @@ class ApprovalPause:
     target_file_id: Optional[str] = None
     target_revision: Optional[int] = None
     tool_contract: Optional[Dict[str, Any]] = None
+    # CLOSE-04 F03: checksum of the full content shown on the approval card (activation approvals).
+    content_checksum: Optional[str] = None
 
 
 def _rule_names(name: str, spec: Optional[UnifiedToolSpec]) -> Tuple[str, ...]:
@@ -283,6 +285,8 @@ class OmniToolRuntime:
         self.approval_grants: Dict[str, Any] = dict(approval_grants or {})
         self.execution_id = str(execution_id or "")
         self.approved_calls: Dict[str, str] = {}
+        # CLOSE-04 F03: server-recorded content binding of an approved call (set by the resume path only).
+        self.approval_content_checksums: Dict[str, Optional[str]] = {}
         self.executed: List[str] = []
         self.delegated_contracts: Optional[Dict[str, UnifiedToolSpec]] = None
         self.delegation_budget: Optional[Any] = None
@@ -492,8 +496,15 @@ class OmniToolRuntime:
         return [spec for spec in specs if spec.source not in ("agtools", "mcp")
                 or (eligible.get(spec.qualified_name) == spec and self._loaded_tool_specs.get(spec.qualified_name) == spec)]
 
-    def _catalog_enabled(self) -> bool:
-        if not self.progressive_discovery or self.registry is None or self.registry.get(CATALOG_DISCOVER_TOOL):
+    def _catalog_enabled(self, *, for_authority: bool = False) -> bool:
+        """Is the discovery tool usable now (default), or could it become so in this run (``for_authority``)?
+
+        CLOSE-04 F02: a run fixes its authorized tool set at start. With Direct Exposure and auto-fallback
+        the run may switch to discovery later, so the discovery tool must already be authorized; it is still
+        offered to the model and executed only while discovery is active.
+        """
+        active = self.progressive_discovery or (for_authority and self.discovery_auto_fallback)
+        if not active or self.registry is None or self.registry.get(CATALOG_DISCOVER_TOOL):
             return False
         try:
             self.rules.check_tool(CATALOG_DISCOVER_TOOL)
@@ -601,7 +612,7 @@ class OmniToolRuntime:
     def tool_names(self) -> List[str]:
         specs = self.exposed_specs()
         names = [spec.qualified_name for spec in specs]
-        if self._catalog_enabled() and self._extension_specs(specs):
+        if self._catalog_enabled(for_authority=True) and self._extension_specs(specs):
             names.append(CATALOG_DISCOVER_TOOL)
         if self.skills is not None:
             try:
@@ -1177,7 +1188,12 @@ class OmniToolRuntime:
             raise
         except (HookValidationError, RuleViolation, OmniToolError) as exc:
             if side_effect in SIDE_EFFECT_STEPS:
-                if (effect is not None or irreversible) and isinstance(exc, OmniToolError) and exc.code != "approval_required":
+                # CLOSE-04 F03: a builtin that refused before writing anything (checked under its own lock)
+                # reports effect=not_applied; that outcome is known, so it is a plain failure, not "unconfirmed".
+                not_applied = (isinstance(exc, OmniToolError) and spec.source == "builtin"
+                               and (exc.context or {}).get("effect") == "not_applied")
+                if (not not_applied and (effect is not None or irreversible) and isinstance(exc, OmniToolError)
+                        and exc.code != "approval_required"):
                     self.execution_ledger.mark_uncertain(
                         run_key, step_key, "side_effect_outcome_unconfirmed",
                         idempotency_key=idem_key, scope_key=scope_key,
@@ -1221,6 +1237,7 @@ class OmniToolRuntime:
             raise OmniToolError(code, f"{name}: {exc}", retryable=retryable) from exc
         finally:
             self.approved_calls.pop(name, None)
+            self.approval_content_checksums.pop(name, None)
             self.note_tool_call(name)
 
         if side_effect in SIDE_EFFECT_STEPS:

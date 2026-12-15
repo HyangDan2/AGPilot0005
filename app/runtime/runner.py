@@ -97,8 +97,10 @@ def _build_approval_preview_payload(pending_approval: Any, state: Any, session: 
         content = activation_preview(str(args.get("workspace_id") or getattr(state, "workspace_id", "") or ""),
                                      getattr(state, "execution_scope", None), str(args.get("kind") or ""),
                                      str(args.get("item_id") or ""))
+        bound = getattr(pending_approval, "content_checksum", None)
         preview_diff = (f"{state_word} 대상: {target_str}\n승인된 내용 해시: {args.get('expected_content_hash')}\n"
-                        "이 해시와 다른 내용이면 활성화되지 않습니다.\n\n"
+                        + (f"승인 대상 전체 구성 체크섬: {bound}\n" if bound else "")
+                        + "이 내용(참조 파일 포함)과 다르면 활성화되지 않습니다.\n\n"
                         + _redact_approval_preview(content or "(내용을 읽을 수 없음)"))
     if tool == "project.skill_draft_save":
         preview_diff = _redact_approval_preview(args.get("text") or "")
@@ -1358,6 +1360,7 @@ class AgentRunner:
             session.clear_approval_deadline()
             shared.pending_approval = None
             shared.approval_grants.clear()
+            shared.approval_content_checksums.clear()
             state.pending_tool_calls = state.paused_tool_calls
             state.paused_tool_calls = []
             state.delivery_verdict = None
@@ -1560,9 +1563,21 @@ class AgentRunner:
                         recorded_target_rev = int(ws_ident.revision)
                     except Exception:  # noqa: BLE001 - preserve a verified target supplied by the runtime
                         pass
+                bound_checksum = None
+                if (pending_approval.tool_name == "project.item_activate"
+                        and (pending_approval.arguments or {}).get("enabled", True)):
+                    # CLOSE-04 F03: bind the approval to every file that would go live, as shown on the card.
+                    from app.library.managed_authoring import activation_binding
+
+                    binding = activation_binding(
+                        str((pending_approval.arguments or {}).get("workspace_id") or state.workspace_id or ""),
+                        state.execution_scope, str((pending_approval.arguments or {}).get("kind") or ""),
+                        str((pending_approval.arguments or {}).get("item_id") or ""))
+                    bound_checksum = binding["checksum"] if binding else None
                 pol_dec = shared_runtime.policy_for(pending_approval.tool_name, arguments=pending_approval.arguments)
                 pending_approval = _dc_replace(
                     pending_approval,
+                    content_checksum=bound_checksum,
                     approval_id="apreq_" + uuid.uuid4().hex,
                     capability=pol_dec.capability or pending_approval.tool_name,
                     contract_revision=str(recorded_contract_rev) if recorded_contract_rev is not None else None,
@@ -2061,6 +2076,8 @@ class AgentRunner:
         # All pre-execution revalidations passed -> inject token and resume on the exact same run_id
         session.clear_approval_deadline()
         shared.approval_grants[pending.tool_name] = supplied_token
+        # CLOSE-04 F03: hand the tool the content checksum recorded when the human was shown the card.
+        shared.approval_content_checksums[pending.tool_name] = getattr(pending, "content_checksum", None)
         shared.pending_approval = None
 
         # Strip the temporary awaiting_approval tool error message & failed trace so the paused call executes cleanly

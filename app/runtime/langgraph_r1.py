@@ -1091,6 +1091,12 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
                 st.final_answer = None
                 st.error = {"code": "dispatch_budget_exceeded", "message": "승인된 호출·토큰 예산을 초과하여 실행을 중단했습니다.",
                             "retryable": False, "context": {"reason": exc.reason, **exc.context}}
+        elif getattr(exc, "code", None) == "provider_contract_unsatisfiable":
+            # CLOSE-04 F02: exact, non-sensitive diagnostic (token counts only); nothing was sent.
+            if run_fence.try_finalize("failed"):
+                st.status = "failed"
+                st.final_answer = None
+                st.error = {"code": exc.code, "message": str(exc).split(": ", 1)[-1], "retryable": False}
         elif run_fence.try_finalize("failed"):
             st.status = "failed"
             from app.runtime.public_errors import public_error

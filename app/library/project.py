@@ -782,7 +782,8 @@ class ProjectCustomizations:
             return {**result, "validation": report}
 
     def set_item_enabled(self, workspace_id: str, scope: Any, kind: str, item_id: str, *,
-                         enabled: bool, expected_content_hash: str, learning_promotion: bool = False) -> Dict[str, Any]:
+                         enabled: bool, expected_content_hash: str, learning_promotion: bool = False,
+                         expected_active_checksum: Optional[str] = None) -> Dict[str, Any]:
         from app.library.learning_s05 import PREFIX
 
         if enabled and item_id.startswith(PREFIX) and not learning_promotion:
@@ -805,6 +806,10 @@ class ProjectCustomizations:
                 if not report.ok:
                     raise ProjectError("validation_failed", "; ".join(report["errors"][:5]), status=422, report=dict(report))
                 checksum = checksum_files(files)
+                if expected_active_checksum is not None and checksum != expected_active_checksum:
+                    # CLOSE-04 F03: the approval bound every file that goes live, not only the item file.
+                    raise ProjectError("activation_content_changed",
+                                       "the item's files changed after the activation was approved", status=409)
             self.write(workspace_id, scope, activation_path, json.dumps({"active_checksum": checksum}) + "\n")
             return {"enabled": enabled, "content_hash": current["content_hash"]}
 

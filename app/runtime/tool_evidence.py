@@ -174,16 +174,28 @@ def restore_evidence(reference: str, revision: int, sha256: str, offset: int = 0
 MAX_SAME_RANGE_RESTORES = 3
 
 
+def _restore_body(message):
+    if message.role != "tool" or message.name != RESTORE or not message.content:
+        return None
+    try:
+        body = json.loads(message.content)
+    except ValueError:
+        return None
+    if not isinstance(body, dict) or not isinstance(body.get("evidence"), dict) or "text" not in body:
+        return None
+    return body
+
+
+def restore_calls_with_text(messages) -> list[str]:
+    """tool_call_ids of restored slices whose text is present in this (final, sent) prompt."""
+    return [m.tool_call_id for m in messages or () if _restore_body(m) is not None]
+
+
 def _restored_ranges(messages) -> dict[tuple[str, int, int], str]:
     found = {}
     for message in messages or ():
-        if message.role != "tool" or message.name != RESTORE or not message.content:
-            continue
-        try:
-            body = json.loads(message.content)
-        except ValueError:
-            continue
-        if not isinstance(body, dict) or not isinstance(body.get("evidence"), dict) or "text" not in body:
+        body = _restore_body(message)
+        if body is None:
             continue
         start = int(body.get("offset") or 0)
         found[(body["evidence"].get("reference"), start, start + len(body.get("text") or ""))] = message.tool_call_id
@@ -191,7 +203,13 @@ def _restored_ranges(messages) -> dict[tuple[str, int, int], str]:
 
 
 def _guard_progress(state, reference: str, offset: int, end: int) -> str | None:
-    """Returns the tool_call_id already holding this range in the prompt, else records the restore."""
+    """Returns the tool_call_id already holding this range in the prompt, else records the restore.
+
+    CLOSE-04 F01: "in the prompt" means in the last prompt the provider actually received
+    (``evidence_prompt.restore_calls_in_prompt``), not merely in the run's message history, so a slice
+    removed by compaction can be restored again. A request whose whole range is already in that prompt
+    (same or narrower/shifted sub-range) sends no bytes, and repeating it without progress is bounded.
+    """
     report = state.context_report if isinstance(state.context_report, dict) else None
     if report is None:
         return None
@@ -199,9 +217,25 @@ def _guard_progress(state, reference: str, offset: int, end: int) -> str | None:
     entry = progress.setdefault(reference, {"ranges": {}, "next_offset": None})
     span = f"{offset}:{end}"
     count = int(entry["ranges"].get(span, 0))
-    offloaded = set((report.get("evidence_prompt") or {}).get("offloaded_restore_calls") or ())
-    held = _restored_ranges(state.messages).get((reference, offset, end))
-    if held is not None and held not in offloaded:
+    prompt = report.get("evidence_prompt") or {}
+    if "restore_calls_in_prompt" in prompt:
+        visible = set(prompt.get("restore_calls_in_prompt") or ())
+        in_prompt = lambda call_id: call_id in visible  # noqa: E731
+    else:  # before the first recorded model call: projection report only (legacy)
+        offloaded = set(prompt.get("offloaded_restore_calls") or ())
+        in_prompt = lambda call_id: call_id not in offloaded  # noqa: E731
+    held = next((call_id for (ref, start, stop), call_id in _restored_ranges(state.messages).items()
+                 if ref == reference and start <= offset and end <= stop and in_prompt(call_id)), None)
+    if held is not None:
+        stalled = int(entry.get("stalled", 0)) + 1
+        entry["stalled"] = stalled
+        if stalled > MAX_SAME_RANGE_RESTORES:
+            raise OmniToolError(
+                "evidence_restore_no_progress",
+                f"Range {span} of {reference} is already in the conversation (tool call {held}) and was "
+                f"requested {stalled} times without progress. Use that text, or continue from next_offset "
+                f"{entry.get('next_offset')}.",
+                context={"effect": "not_applied", "held_by_tool_call_id": held}, retryable=True)
         return held
     if count >= MAX_SAME_RANGE_RESTORES:
         raise OmniToolError("evidence_restore_no_progress",

@@ -350,6 +350,54 @@ async def model_node(
     # otherwise wrote the "next page" from its earlier answers (WO-UAT-01 live UAT-02).
     first_continuation_step = bool(state.continuation_required) and state.tool_call_count == 0
     call_choice = ("required" if first_continuation_step else "auto") if allow_tools else "none"
+    provider_max_tools = getattr(contract, "max_tools", None) if contract else None
+    if call_tools and provider_max_tools and len(call_tools) > int(provider_max_tools):
+        # CLOSE-04 F02: a provider-declared hard tool-count limit wins (never invented when undeclared).
+        from app.core.runtime_config import ProviderContractUnavailableError
+        raise ProviderContractUnavailableError(
+            "provider_contract_unsatisfiable",
+            f"{len(call_tools)} model-visible tools exceed the provider tool-count limit of "
+            f"{int(provider_max_tools)}; the request was not sent.")
+    if call_tools and has_contract and effective_input_budget:
+        # CLOSE-04 F02: verify the final request (prompt + every model-visible schema, including schemas
+        # loaded during discovery) against the confirmed provider input contract. Messages are compacted to
+        # make room (the same compaction used on provider overflow); tools are never dropped silently. When
+        # the contract cannot be met the run stops with an exact diagnostic instead of sending the request.
+        schema_tokens = context_manager.estimate_tokens(
+            json.dumps([t.model_dump(mode="json") for t in call_tools], ensure_ascii=False), route=calibration_key)
+        request_prompt_tokens = context_manager.estimate_messages_tokens(pruned_msgs, route=calibration_key)
+        if request_prompt_tokens + schema_tokens > int(effective_input_budget):
+            room = int(effective_input_budget) - schema_tokens
+            fitted = None
+            if room > 0:
+                keep_system = [m for m in pruned_msgs if m.role == 'system' and m._conversation_state_records is None]
+                keep_current = next((m for m in reversed(pruned_msgs) if m.role == 'user'), None)
+                candidate, _fit_report = context_manager.compact_with_report(
+                    pruned_msgs, budget_tokens=room, route=calibration_key, force_ratio=0.95, focus=focus,
+                    preserve_mandatory=True)
+                if (context_manager.estimate_messages_tokens(candidate, route=calibration_key) + schema_tokens
+                        <= int(effective_input_budget)
+                        and [m for m in candidate if m.role == 'system' and m._conversation_state_records is None]
+                        == keep_system and (keep_current is None or keep_current in candidate)):
+                    fitted = candidate
+            exposure_report = state.context_report.get("tool_exposure") if state.context_report is not None else None
+            diagnostic = {"step": state.step_count, "input_budget_tokens": int(effective_input_budget),
+                          "prompt_tokens": request_prompt_tokens, "tool_schema_tokens": schema_tokens,
+                          "model_visible_tools": len(call_tools),
+                          "exposure_mode": (exposure_report or {}).get("mode"),
+                          "prompt_compacted_to_fit": fitted is not None}
+            if state.context_report is not None:
+                state.context_report.setdefault("provider_contract_checks", []).append(diagnostic)
+            if fitted is None:
+                from app.core.runtime_config import ProviderContractUnavailableError
+                raise ProviderContractUnavailableError(
+                    "provider_contract_unsatisfiable",
+                    f"{len(call_tools)} model-visible tool schemas ({schema_tokens} tokens, "
+                    f"{diagnostic['exposure_mode'] or 'direct'} exposure) and the prompt ({request_prompt_tokens} "
+                    f"tokens, which cannot be compacted into the remaining {max(0, room)} tokens without losing "
+                    f"mandatory content) exceed the provider input contract of {int(effective_input_budget)} "
+                    f"tokens; the request was not sent.")
+            pruned_msgs = fitted
     effective_effort = reasoning_effort_override if reasoning_effort_override is not None else state.reasoning_effort
 
     import inspect
@@ -558,6 +606,11 @@ async def model_node(
                 state.context_report['context_retry_count'] = context_attempt + 1
             model_label = None
 
+    if state.context_report is not None:
+        # CLOSE-04 F01: record which restored slices the provider actually received, after every
+        # projection/compaction/overflow-retry stage, so the restore guard judges the real prompt.
+        state.context_report.setdefault("evidence_prompt", {})["restore_calls_in_prompt"] = \
+            tool_evidence.restore_calls_with_text(pruned_msgs)
     enrichment_keys: list[str] = []
     note_attempts = int(state.enrichment_attempts or 0)
     note_limit = int(settings.EVIDENCE_ENRICHMENT_LIMIT)
