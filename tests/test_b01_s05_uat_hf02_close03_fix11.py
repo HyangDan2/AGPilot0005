@@ -5,6 +5,7 @@ so every assertion below observes the product WHILE the background scan is still
 """
 from __future__ import annotations
 
+import os
 import threading
 import time
 from pathlib import Path
@@ -274,3 +275,27 @@ def test_search_results_state_incomplete_index_coverage(tmp_path, gate):
         manager.shutdown_background()
     managed = manager.create_workspace(scope, "managed")
     assert manager.scan_status(managed.workspace_id)["state"] == "ready"
+
+
+def test_concurrent_probes_of_one_path_share_a_single_flight(tmp_path, monkeypatch):
+    """A background scan and a foreground write probing the same root never fail each other."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.workspace import rootfs
+
+    calls = []
+    real = os.lstat
+    started = threading.Event()
+
+    def slow_lstat(path, *a, **k):
+        calls.append(str(path))
+        started.set()
+        time.sleep(0.2)
+        return real(path, *a, **k)
+
+    monkeypatch.setattr(rootfs.os, "lstat", slow_lstat)
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(lambda _i: rootfs.bounded_stat_probe(tmp_path, timeout_seconds=2.0), range(6)))
+    assert all(r.st_ino == results[0].st_ino for r in results)
+    assert calls.count(str(tmp_path)) < 6          # deduplicated: shared in-flight probe(s)
+    assert not rootfs._INFLIGHT_PROBES              # released afterwards

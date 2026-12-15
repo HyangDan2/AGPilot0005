@@ -20,7 +20,7 @@ import stat
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterable, List, Optional, Sequence, Tuple, TypeVar
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, TypeVar
 
 from app.workspace.contracts import AllowedRootInfo, InvalidRelativePath, validate_relative_path
 
@@ -30,7 +30,7 @@ _PROBE_MAX_PENDING = max(_PROBE_MAX_WORKERS, int(os.environ.get("AGCORE_WORKSPAC
 _PROBE_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=_PROBE_MAX_WORKERS, thread_name_prefix="ws-probe")
 _PROBE_SEMAPHORE = threading.BoundedSemaphore(_PROBE_MAX_PENDING)
 _PROBE_LOCK = threading.Lock()
-_INFLIGHT_PROBES: set[str] = set()
+_INFLIGHT_PROBES: Dict[str, concurrent.futures.Future[Any]] = {}
 DEFAULT_PROBE_TIMEOUT_SECONDS = float(os.environ.get("AGCORE_WORKSPACE_PROBE_TIMEOUT_SECONDS", "5.0"))
 
 _WIN_EXT_UNC = re.compile(r"^\\\\\?\\UNC\\([^\\]+)\\([^\\]+)(.*)$", re.IGNORECASE)
@@ -58,32 +58,33 @@ def classify_windows_path(raw: str) -> Tuple[str, str]:
 
 
 def _submit_bounded_probe(key: str, fn: Callable[..., _T], *args: Any) -> concurrent.futures.Future[_T]:
-    """Reserve a bounded queue slot and per-path dedup key before submitting blocking I/O."""
-    if not _PROBE_SEMAPHORE.acquire(blocking=False):
-        raise RootPolicyError(
-            "root_probe_busy",
-            "Too many concurrent filesystem/network probes in progress.",
-        )
-    with _PROBE_LOCK:
-        if key in _INFLIGHT_PROBES:
-            _PROBE_SEMAPHORE.release()
-            raise RootPolicyError(
-                "root_probe_in_progress",
-                "A network/filesystem probe is already running for this path.",
-            )
-        _INFLIGHT_PROBES.add(key)
+    """Reserve a bounded queue slot and per-path dedup key before submitting blocking I/O.
 
-    try:
-        fut = _PROBE_POOL.submit(fn, *args)
-    except Exception:
-        with _PROBE_LOCK:
-            _INFLIGHT_PROBES.discard(key)
-        _PROBE_SEMAPHORE.release()
-        raise
+    CLOSE-03 FIX-11: single-flight. A second caller probing the same path while one probe is in
+    flight shares that probe's future (same result, same timeout) instead of failing: a background
+    scan and a foreground write on one root no longer turn into a user-visible error, and a hung
+    network path still costs exactly one worker.
+    """
+    with _PROBE_LOCK:
+        running = _INFLIGHT_PROBES.get(key)
+        if running is not None:
+            return running  # type: ignore[return-value]
+        if not _PROBE_SEMAPHORE.acquire(blocking=False):
+            raise RootPolicyError(
+                "root_probe_busy",
+                "Too many concurrent filesystem/network probes in progress.",
+            )
+        try:
+            fut = _PROBE_POOL.submit(fn, *args)
+        except Exception:
+            _PROBE_SEMAPHORE.release()
+            raise
+        _INFLIGHT_PROBES[key] = fut
 
     def _release(_f: concurrent.futures.Future[Any]) -> None:
         with _PROBE_LOCK:
-            _INFLIGHT_PROBES.discard(key)
+            if _INFLIGHT_PROBES.get(key) is _f:
+                del _INFLIGHT_PROBES[key]
         _PROBE_SEMAPHORE.release()
 
     fut.add_done_callback(_release)
@@ -113,7 +114,8 @@ async def abounded_stat_probe(candidate: Path, *, timeout_seconds: Optional[floa
     key = f"lstat:{candidate}"
     fut = _submit_bounded_probe(key, os.lstat, candidate)
     try:
-        return await asyncio.wait_for(asyncio.wrap_future(fut), timeout=timeout)
+        # shield: a timed-out waiter never cancels a probe other callers share (single-flight)
+        return await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(fut)), timeout=timeout)
     except (asyncio.TimeoutError, TimeoutError) as exc:
         raise RootPolicyError("root_probe_timeout", f"Path access timed out after {timeout:.1f}s (network drive unreachable).") from exc
     except (FileNotFoundError, NotADirectoryError) as exc:
