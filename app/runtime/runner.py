@@ -38,6 +38,102 @@ from app.knowledge.references import (
 #: run (its REST/telemetry lookups need the conversation id).
 SOURCE_RUN_PREFIX = "run-source-"
 
+_APPROVAL_SECRET_RE = re.compile(
+    r"(?i)(?:sk-[a-z0-9_-]{12,}|gh[pou]_[a-z0-9]{16,}|bearer\s+[a-z0-9._-]{12,}|(?:api[_-]?key|token|secret|password)\s*[:=]\s*[^\s,;\"']+)"
+)
+
+
+def _redact_approval_preview(text: str, *, limit: int = 800) -> str:
+    clean = _APPROVAL_SECRET_RE.sub("[REDACTED]", str(text or "")).strip()
+    if len(clean) > limit:
+        return clean[:limit] + "\n… (일부 생략됨)"
+    return clean
+
+
+def _build_approval_preview_payload(pending_approval: Any, state: Any, session: Any) -> Dict[str, Any]:
+    """FIX-05 §8.4: Build structured, redacted, scope-bound approval payload for SSE & REST restore."""
+    args = dict(getattr(pending_approval, "arguments", None) or {})
+    tool = str(getattr(pending_approval, "tool_name", "") or "")
+    cap = str(getattr(pending_approval, "capability", "") or tool)
+    target_path = (
+        args.get("path")
+        or args.get("output_path")
+        or args.get("new_path")
+        or args.get("target_path")
+        or args.get("skill_id")
+        or args.get("workflow_id")
+        or args.get("title")
+        or pending_approval.target_file_id
+        or ""
+    )
+    target_str = str(target_path or "").strip() or None
+    expected_hash = args.get("expected_content_hash")
+    if expected_hash is not None:
+        expected_hash = str(expected_hash)
+
+    op_map = {
+        "project.memory_save": ("save_memory", "Workspace Memory 저장"),
+        "project.skill_draft_save": ("save_skill_draft", "Skill 초안(Draft) 저장"),
+        "project.workflow_draft_save": ("save_workflow_draft", "Workflow 초안(Draft) 저장"),
+        "workspace.create_file": ("create_file", "파일 생성"),
+        "workspace.create_directory": ("create_directory", "폴더 생성"),
+        "workspace.patch_file": ("patch_file", "파일 수정"),
+        "workspace.move_file": ("move_file", "파일 이동/이름 변경"),
+        "workspace.delete_file": ("delete_file", "파일 삭제"),
+        "workspace.create_document": ("create_document", "문서 생성"),
+        "workspace.update_document": ("update_document", "문서 수정"),
+    }
+    operation, label = op_map.get(tool, ("write", f"{cap} 실행"))
+    preview_summary = f"{label}: {target_str}" if target_str else label
+
+    preview_diff = ""
+    if tool == "project.skill_draft_save":
+        preview_diff = _redact_approval_preview(args.get("text") or "")
+    elif tool == "project.workflow_draft_save":
+        raw_def = args.get("definition")
+        if isinstance(raw_def, dict):
+            steps = raw_def.get("steps") if isinstance(raw_def.get("steps"), list) else []
+            preview_diff = _redact_approval_preview(
+                f"이름: {raw_def.get('name') or target_str}\n설명: {raw_def.get('description') or ''}\n단계 수: {len(steps)}"
+            )
+        else:
+            preview_diff = _redact_approval_preview(str(raw_def or ""))
+    elif tool == "project.memory_save":
+        preview_diff = _redact_approval_preview(f"[{args.get('category') or 'decisions'}] {args.get('title') or ''}\n{args.get('body') or ''}")
+    elif tool in ("workspace.create_file", "workspace.patch_file"):
+        body_preview = args.get("content") or (f"편집 항목 {len(args.get('edits') or [])}건" if args.get("edits") else "")
+        preview_diff = _redact_approval_preview(str(body_preview))
+    elif tool == "workspace.move_file":
+        preview_diff = _redact_approval_preview(f"대상 경로 → {args.get('new_path') or ''}")
+    elif tool == "workspace.delete_file":
+        preview_diff = _redact_approval_preview(f"삭제 대상: {target_str or pending_approval.target_file_id or ''}")
+    elif tool in ("workspace.create_document", "workspace.update_document"):
+        count = len(args.get("blocks") or args.get("operations") or [])
+        preview_diff = f"구조화 블록/연산 {count}건 적용 예정"
+
+    return {
+        "approval_id": pending_approval.approval_id,
+        "run_id": state.run_id,
+        "session_id": state.conversation_id or state.session_id,
+        "tool_name": tool,
+        "capability": cap,
+        "operation": operation,
+        "target_path": target_str,
+        "workspace_id": state.workspace_id,
+        "args_hash": pending_approval.args_hash,
+        "approval_binding_digest": pending_approval.args_hash,
+        "contract_revision": pending_approval.contract_revision,
+        "expected_content_hash": expected_hash,
+        "target_file_id": pending_approval.target_file_id,
+        "target_revision": pending_approval.target_revision,
+        "preview_summary": preview_summary,
+        "preview_diff": preview_diff or None,
+        "reason": pending_approval.reason,
+        "expires_at": session.approval_expires_at,
+        "resumable": True,
+        "runtime_engine": "langgraph_r1",
+    }
+
 
 def _workspace_inventory(runtime, workspace_id: str, scope, reference_scope: ReferenceScope) -> List[DocumentReference]:
     """Files this conversation's workspace holds — names and revisions only, no content."""
@@ -315,6 +411,7 @@ class AgentRunSession:
         self.finished_at: Optional[float] = None
         self.approval_expiry: Optional[asyncio.TimerHandle] = None
         self.approval_expires_at: Optional[float] = None
+        self.pending_approval_payload: Optional[Dict[str, Any]] = None
         self.approval_tool_contract: Optional[Dict[str, Any]] = None
         #: FIX-02 P1: the shared R3 stack (skills/rules/hooks/MCP) for this run, if wired.
         self.shared_services = shared_services
@@ -324,6 +421,7 @@ class AgentRunSession:
             self.approval_expiry.cancel()
         self.approval_expiry = None
         self.approval_expires_at = None
+        self.pending_approval_payload = None
         self.approval_tool_contract = None
 
     async def project_child(self, approval: Optional[dict] = None) -> None:
@@ -1468,23 +1566,12 @@ class AgentRunner:
                     "reasons": ["awaiting_approval"],
                     "verified_artifacts": [],
                 }
+                pause_payload = _build_approval_preview_payload(pending_approval, state, session)
+                session.pending_approval_payload = pause_payload
                 pause_event = session.event_bus.publish_pause(
                     "run.awaiting_approval",
                     "awaiting_approval",
-                    {
-                        "approval_id": pending_approval.approval_id,
-                        "run_id": state.run_id,
-                        "tool_name": pending_approval.tool_name,
-                        "capability": pending_approval.capability,
-                        "args_hash": pending_approval.args_hash,
-                        "contract_revision": pending_approval.contract_revision,
-                        "target_file_id": pending_approval.target_file_id,
-                        "target_revision": pending_approval.target_revision,
-                        "reason": pending_approval.reason,
-                        "expires_at": session.approval_expires_at,
-                        "resumable": True,
-                        "runtime_engine": "langgraph_r1",
-                    },
+                    pause_payload,
                 )
                 if pause_event is not None:
                     await session.project_child(pause_event.data)
@@ -2104,7 +2191,7 @@ class AgentRunner:
         omni_runtime.workspace_id = context.workspace_id
         omni_runtime.exclusive_definitions = True
         omni_runtime.pause_on_missing_approval = True
-        omni_runtime.side_effects_require_approval = False
+        omni_runtime.side_effects_require_approval = True
 
         merged_ctx = dict(shared_svcs.context or {})
         if isinstance(skills, (list, tuple)):

@@ -209,3 +209,208 @@ def test_versioned_policy_migration_runs_once_and_respects_manual_disable(tmp_pa
     reloaded = ToolPolicyStore(path=policy_file).load()
     assert "system.delegate" not in reloaded["profiles"]["admin-full"]["tools"]
     assert reloaded["migration_version"] == POLICY_MIGRATION_VERSION
+
+
+# --- CLOSE-02: Parity, Diagnostics, Hello->Yay Skill E2E & Enterprise Write Approval ---
+
+def test_close02_workspace_capability_parity_and_constraint_diagnostics():
+    from app.runtime.langgraph_r1 import _constraint_termination_message
+    from app.workspace.tools import install_workspace_tools
+
+    reg = UnifiedToolRegistry()
+    register_native_builtins(reg)
+    install_workspace_tools(reg)
+
+    rt_no_ws = OmniToolRuntime(registry=reg, workspace_id=None, service_id="hd2ai-beta", caller_permission="write")
+    rt_ws = OmniToolRuntime(registry=reg, workspace_id="ws-demo-1", service_id="hd2ai-beta", caller_permission="write")
+
+    cat_no_ws = {t["function"]["name"]: t for t in rt_no_ws.definitions()}
+    cat_ws = {t["function"]["name"]: t for t in rt_ws.definitions()}
+
+    # Common tools identical across Non-workspace and Workspace
+    for common in ("math.calculate", "system.delegate", "system.echo", "system.evidence_restore", "system.get_datetime", "system.task_plan_update"):
+        assert common in cat_no_ws and common in cat_ws
+
+    # Workspace-only tools absent in Non-workspace, present in Workspace without exposing workspace_id to LLM
+    for authoring in ("project.memory_save", "project.skill_draft_save", "project.workflow_draft_save"):
+        assert authoring not in cat_no_ws
+        assert authoring in cat_ws
+        props = cat_ws[authoring]["function"]["parameters"]["properties"]
+        assert "workspace_id" not in props
+        assert rt_ws.policy_for(authoring).approval_required is True
+
+    # All workspace write/destructive tools require Enterprise approval
+    for wtool in ("workspace.create_file", "workspace.create_directory", "workspace.patch_file", "workspace.move_file", "workspace.delete_file"):
+        assert rt_ws.policy_for(wtool).approval_required is True
+    # Read-only workspace tools do NOT require approval
+    for rtool in ("workspace.read_file", "workspace.list_files", "workspace.find_files"):
+        assert rt_ws.policy_for(rtool).approval_required is False
+
+    # Constraint termination messages map to accurate Korean diagnostics
+    assert "권한" in _constraint_termination_message("permission_denied")
+    assert "승인" in _constraint_termination_message("approval_required")
+    assert "제한 시간" in _constraint_termination_message("run_timeout")
+    assert "토큰 예산" in _constraint_termination_message("token_budget_exhausted")
+    assert "Workspace" in _constraint_termination_message("workspace_required")
+
+
+@pytest.mark.asyncio
+async def test_close02_hello_yay_skill_authoring_e2e_with_approval_activation_and_restart(monkeypatch, tmp_path):
+    import httpx
+    from types import SimpleNamespace
+    from app.main import app
+    from app.workflow.authorization import RuleEnforcer
+    from app.workflow.ledger import ExecutionLedger
+    from app.workflow.safety import ApprovalAuthority
+    from app.workflow.hooks import HookRegistry
+    from app.workflow.omni import OmniRuntimeBridge
+    from app.workspace.tools import install_workspace_tools
+    from tests.test_b01_s04_control import _auth_headers, _install_gateway, _ScriptedGatewayClient, _wait_for_status, call, reply
+
+    monkeypatch.setenv("AGCORE_WORKSPACE_ENABLED", "true")
+    monkeypatch.setenv("AGCORE_WORKSPACE_ALLOWED_SERVICES", "*")
+    manager = get_workspace_runtime().manager
+    alice = ExecutionScope("tenant-a", "alice", "hd2ai-beta", "user", True, "trusted_proxy", principal_kind="user")
+    ws_id = manager.create_workspace(alice, "close02-hello-yay").workspace_id
+    project = ProjectCustomizations(lambda: manager)
+    monkeypatch.setattr("app.library.managed_authoring.get_project_customizations", lambda: project)
+    monkeypatch.setattr("app.library.project.get_project_customizations", lambda: project)
+
+    reg = UnifiedToolRegistry()
+    register_native_builtins(reg)
+    install_workspace_tools(reg)
+    service = SimpleNamespace(
+        tool_policy=None,
+        office_availability=lambda: {},
+        runtime=SimpleNamespace(
+            registry=reg, mcp=None, hooks=HookRegistry(), skills=None, rules=RuleEnforcer({}),
+            office=None, approvals=ApprovalAuthority("close02-fixture-secret", default_ttl_seconds=300),
+            execution_ledger=ExecutionLedger(),
+        ),
+    )
+    bridge = OmniRuntimeBridge(service)
+    monkeypatch.setattr("app.workflow.omni.get_omni_bridge", lambda create=False: bridge)
+
+    skill_md = "---\nname: hello-yay\nversion: 1.0.0\ndescription: Respond Yay! to Hello!\n---\nWhen the user says Hello!, respond exactly Yay!.\n"
+    gateway = _ScriptedGatewayClient([
+        reply(call("call_skill_1", "project.skill_draft_save", skill_id="hello-yay", text=skill_md)),
+        reply(content="hello-yay Skill 초안(Draft)을 저장했습니다. 활성화는 Skill Manager에서 진행해 주세요."),
+    ])
+    _install_gateway(monkeypatch, gateway)
+
+    headers = _auth_headers(tenant="tenant-a", user="alice", service="hd2ai-beta")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+        # Run A: Request Hello! -> Yay! skill creation -> MUST pause for approval before writing!
+        started = await client.post("/api/v1/agent/runs", headers=headers, json={
+            "message": "Hello!라고 입력하면 Yay!라고 응답하는 Skill을 만들어 줘.",
+            "workspace_id": ws_id,
+            "conversation_id": "conv-hello-yay-a",
+        })
+        assert started.status_code == 202, started.text
+        run_id = started.json()["run_id"]
+        paused = await _wait_for_status(client, run_id, headers, {"awaiting_approval", "completed", "failed"})
+        assert paused["status"] == "awaiting_approval", paused
+
+        # Zero write executed before approval
+        skill_rel = ".agcore/skills/hello-yay/SKILL.md"
+        assert project.read(ws_id, alice, skill_rel) is None
+
+        # Verify authoritative REST snapshot returns pending_approval (Refresh/Reconnect contract)
+        pa = paused.get("pending_approval")
+        assert pa is not None
+        assert pa["operation"] == "save_skill_draft"
+        assert pa["target_path"] == "hello-yay"
+        assert pa["workspace_id"] == ws_id
+        assert "hello-yay" in (pa.get("preview_summary") or "")
+        assert "Yay!" in (pa.get("preview_diff") or "")
+
+        # Approve exact bound write
+        approved = await client.post(f"/api/v1/agent/runs/{run_id}/approve", headers=headers, json={
+            "decision": "approve",
+            "expected_approval_id": pa["approval_id"],
+            "expected_args_hash": pa["args_hash"],
+        })
+        assert approved.status_code == 200, approved.text
+        done = await _wait_for_status(client, run_id, headers, {"completed", "partial", "failed"})
+        assert done["status"] == "completed", done
+
+        # Draft exists on disk and remains INACTIVE until separate user activation
+        saved_doc = project.read(ws_id, alice, skill_rel)
+        assert saved_doc is not None and "Yay!" in saved_doc["text"]
+        assert project.item_enabled(ws_id, alice, "skills", "hello-yay", {"SKILL.md": saved_doc["text"]}) is False
+
+        # Action B: Separate explicit user activation (stale hash rejected, exact content hash activates)
+        with pytest.raises(Exception):
+            project.set_item_enabled(ws_id, alice, "skills", "hello-yay", enabled=True, expected_content_hash="stale-hash")
+        project.set_item_enabled(ws_id, alice, "skills", "hello-yay", enabled=True, expected_content_hash=saved_doc["content_hash"])
+
+        # Run C (Simulated restart via fresh ProjectCustomizations instance): active skill persists & loads
+        fresh_project = ProjectCustomizations(lambda: manager)
+        reloaded_doc = fresh_project.read(ws_id, alice, skill_rel)
+        assert reloaded_doc is not None and "Yay!" in reloaded_doc["text"]
+        assert fresh_project.item_enabled(ws_id, alice, "skills", "hello-yay", {"SKILL.md": reloaded_doc["text"]}) is True
+
+
+@pytest.mark.asyncio
+async def test_close02_enterprise_write_approval_reject_blocks_write(monkeypatch):
+    import httpx
+    from types import SimpleNamespace
+    from app.main import app
+    from app.workflow.authorization import RuleEnforcer
+    from app.workflow.ledger import ExecutionLedger
+    from app.workflow.safety import ApprovalAuthority
+    from app.workflow.hooks import HookRegistry
+    from app.workflow.omni import OmniRuntimeBridge
+    from app.workspace.tools import install_workspace_tools
+    from tests.test_b01_s04_control import _auth_headers, _install_gateway, _ScriptedGatewayClient, _wait_for_status, call, reply
+
+    monkeypatch.setenv("AGCORE_WORKSPACE_ENABLED", "true")
+    monkeypatch.setenv("AGCORE_WORKSPACE_ALLOWED_SERVICES", "*")
+    manager = get_workspace_runtime().manager
+    alice = ExecutionScope("tenant-a", "alice", "hd2ai-beta", "user", True, "trusted_proxy", principal_kind="user")
+    ws_id = manager.create_workspace(alice, "close02-reject-ws").workspace_id
+
+    reg = UnifiedToolRegistry()
+    register_native_builtins(reg)
+    install_workspace_tools(reg)
+    service = SimpleNamespace(
+        tool_policy=None,
+        office_availability=lambda: {},
+        runtime=SimpleNamespace(
+            registry=reg, mcp=None, hooks=HookRegistry(), skills=None, rules=RuleEnforcer({}),
+            office=None, approvals=ApprovalAuthority("close02-reject-secret", default_ttl_seconds=300),
+            execution_ledger=ExecutionLedger(),
+        ),
+    )
+    bridge = OmniRuntimeBridge(service)
+    monkeypatch.setattr("app.workflow.omni.get_omni_bridge", lambda create=False: bridge)
+
+    gateway = _ScriptedGatewayClient([
+        reply(call("call_wf_1", "workspace.create_file", path="blocked.md", content="should not be written")),
+    ])
+    _install_gateway(monkeypatch, gateway)
+
+    headers = _auth_headers(tenant="tenant-a", user="alice", service="hd2ai-beta")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+        started = await client.post("/api/v1/agent/runs", headers=headers, json={
+            "message": "blocked.md 파일을 만들어 줘.",
+            "workspace_id": ws_id,
+            "conversation_id": "conv-reject-1",
+        })
+        assert started.status_code == 202
+        run_id = started.json()["run_id"]
+        paused = await _wait_for_status(client, run_id, headers, {"awaiting_approval", "completed", "failed"})
+        assert paused["status"] == "awaiting_approval", paused
+        pa = paused["pending_approval"]
+        assert pa["operation"] == "create_file" and pa["target_path"] == "blocked.md"
+
+        denied = await client.post(f"/api/v1/agent/runs/{run_id}/approve", headers=headers, json={
+            "decision": "deny",
+            "expected_approval_id": pa["approval_id"],
+            "expected_args_hash": pa["args_hash"],
+        })
+        assert denied.status_code == 200
+        final = await _wait_for_status(client, run_id, headers, {"completed", "failed", "cancelled"})
+        assert final["status"] in {"failed", "cancelled"}
+        # Zero files written on disk!
+        assert not any(f.name == "blocked.md" for f in manager.list_files(ws_id, alice, recursive=True))

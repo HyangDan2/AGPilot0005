@@ -426,6 +426,7 @@ async def get_agent_run(run_id: str, request: Request):
         canonical_outcome=runner.canonical_outcome(state),
         termination_reason=state.termination_reason,
         pending_clarification=state.pending_clarification,
+        pending_approval=(dict(session.pending_approval_payload) if status == "awaiting_approval" and session.pending_approval_payload else None),
         format_verification=state.format_verification,
         answer=state.final_answer if status != "running" or state.archive_ref is None else None,
         model_label=state.model_label if status in ("completed", "partial") else None,

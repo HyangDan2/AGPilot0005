@@ -191,6 +191,7 @@ class AgentRunResponse(BaseModel):
     canonical_outcome: Optional[Literal["COMPLETED", "PARTIAL", "CANCELLED", "INTERRUPTED", "FAILED"]] = None
     termination_reason: Optional[str] = None
     pending_clarification: Optional[Dict[str, Any]] = None
+    pending_approval: Optional[Dict[str, Any]] = None
     format_verification: Optional[Dict[str, Any]] = None
     answer: Optional[str] = None
     sources: List[SourceResult] = Field(default_factory=list)

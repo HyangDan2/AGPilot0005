@@ -444,7 +444,7 @@ class OmniRuntimeBridge:
             caller_permission=("admin" if getattr(scope, "is_admin", False) else "write"),
             exclusive_definitions=True,
             pause_on_missing_approval=True,
-            side_effects_require_approval=False,
+            side_effects_require_approval=True,
             progressive_discovery=True,
             require_declared_mcp_effects=True,
         )

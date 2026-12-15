@@ -82,11 +82,22 @@ async def test_paused_batch_only_executes_approved_remaining_calls(monkeypatch, 
         assert started.status_code == 202, started.text
         run_id = started.json()["run_id"]
         base = f"/api/v1/agent/runs/{run_id}"
+        paused_pre = await _wait_for_status(client, run_id, headers, {"awaiting_approval", "failed"})
+        assert paused_pre["status"] == "awaiting_approval", paused_pre
+        # FIX-05 Intentional Policy Change: fixture.prepare has side_effect="write", so it pauses before execution
+        assert effects == []
+        pa_pre = paused_pre["pending_approval"]
+        assert pa_pre["tool_name"] == "fixture.prepare"
+        acc_pre = await client.post(f"{base}/approve", headers=headers, json={
+            "expected_approval_id": pa_pre["approval_id"], "expected_args_hash": pa_pre["args_hash"],
+        })
+        assert acc_pre.status_code == 200, acc_pre.text
+
         paused = await _wait_for_status(client, run_id, headers, {"awaiting_approval", "failed"})
         assert paused["status"] == "awaiting_approval", paused
         assert effects == [("prepare", "before")]
         replay = await client.get(f"{base}/events", headers=headers)
-        gate = next(event for event in _parse_sse_events(replay.text) if event["event"] == "run.awaiting_approval")
+        gate = [event for event in _parse_sse_events(replay.text) if event["event"] == "run.awaiting_approval"][-1]
         assert gate["data"]["expires_at"] > 0
         approval_id = gate["data"]["approval_id"]
 
@@ -99,6 +110,15 @@ async def test_paused_batch_only_executes_approved_remaining_calls(monkeypatch, 
                 "expected_approval_id": approval_id, "expected_args_hash": gate["data"]["args_hash"],
             })
             assert accepted.status_code == 200, accepted.text
+            # Third write in batch (fixture.prepare label="after") requires its own individual approval (G12)
+            paused_tail = await _wait_for_status(client, run_id, headers, {"awaiting_approval", "completed", "failed"})
+            assert paused_tail["status"] == "awaiting_approval", paused_tail
+            pa_tail = paused_tail["pending_approval"]
+            assert pa_tail["tool_name"] == "fixture.prepare"
+            acc_tail = await client.post(f"{base}/approve", headers=headers, json={
+                "expected_approval_id": pa_tail["approval_id"], "expected_args_hash": pa_tail["args_hash"],
+            })
+            assert acc_tail.status_code == 200, acc_tail.text
             assert accepted.json()["run_id"] == run_id
             duplicate = await client.post(f"{base}/approve", headers=headers, json={"expected_approval_id": approval_id})
             assert duplicate.status_code == 409

@@ -418,8 +418,11 @@ async def model_node(
                             budget.model_boundary.throttled = True
                             raise
                 else:
-                    # Provider omitted token usage; refund conservative reservation instead of leaking budget
-                    budget.tokens += reservation
+                    # FIX-03: Provider omitted usage; charge a conservative estimate rather than refunding 100%
+                    # so budget enforcement cannot be defeated while avoiding premature reservation leaks.
+                    est_actual = max(64, min(reservation, (len(str(raw.content or "")) // 3) + 128))
+                    if est_actual < reservation:
+                        budget.tokens += reservation - est_actual
             _merge_usage(raw.usage)
             if raw.model_label:
                 capture_label(raw.model_label)

@@ -120,6 +120,41 @@ def _planned_reads(state: AgentState, constraints: ConstraintSpec):
     return [], []
 
 
+def _constraint_termination_message(reason_code: Optional[str]) -> str:
+    """FIX-03: Map canonical termination reason codes to accurate, user-facing Korean diagnostics."""
+    code = str(reason_code or "").strip().lower()
+    mapping = {
+        "permission_denied": "권한 또는 접근 범위 제한으로 작업을 실행하지 못했습니다.",
+        "approval_required": "사용자 승인이 필요한 작업입니다.",
+        "approval_denied": "사용자가 실행 승인을 거부하여 작업을 중단했습니다.",
+        "approval_expired": "실행 승인 대기 시간이 만료되어 작업을 중단했습니다.",
+        "run_timeout": "실행 제한 시간에 도달하여 작업을 중단했습니다.",
+        "deadline_exceeded": "실행 제한 시간에 도달하여 작업을 중단했습니다.",
+        "token_budget_exhausted": "허용된 토큰 예산 한도에 도달하여 작업을 중단했습니다.",
+        "model_budget_exhausted": "허용된 모델 호출 한도에 도달하여 작업을 중단했습니다.",
+        "tool_budget_exhausted": "허용된 도구 호출 한도에 도달하여 작업을 중단했습니다.",
+        "step_limit_exceeded": "최대 실행 단계 한도에 도달하여 작업을 중단했습니다.",
+        "workspace_required": "이 작업에는 연결된 Workspace가 필요합니다.",
+        "schema_validation_failed": "도구 입력 형식이 유효하지 않아 작업을 중단했습니다.",
+        "repeated_rejection": "동일한 요청이 반복 거부되어 작업을 중단했습니다.",
+        "provider_error": "모델 제공자 응답 오류로 작업을 중단했습니다.",
+    }
+    if code in mapping:
+        return mapping[code]
+    for prefix, msg in (
+        ("budget", "허용된 실행 예산 한도에 도달하여 작업을 중단했습니다."),
+        ("timeout", "실행 제한 시간에 도달하여 작업을 중단했습니다."),
+        ("deadline", "실행 제한 시간에 도달하여 작업을 중단했습니다."),
+        ("approval", "사용자 승인 절차가 완료되지 않아 작업을 중단했습니다."),
+        ("workspace", "필요한 Workspace가 연결되지 않았거나 접근할 수 없습니다."),
+        ("permission", "권한 제한으로 작업을 실행하지 못했습니다."),
+        ("schema", "입력 형식 검증 실패로 작업을 중단했습니다."),
+    ):
+        if prefix in code:
+            return msg
+    return f"실행 제약 조건({code})에 의해 중단되었습니다." if code else "실행 제약 조건에 의해 중단되었습니다."
+
+
 def _build_state_view(gstate: R1GraphState, ctx: _RunContext) -> StateView:
     st = ctx.agent_state
     constraints = ctx.constraints
@@ -976,9 +1011,10 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
             else:
                 if run_fence.try_finalize("failed"):
                     st.status = "failed"
+                    reason_code = gstate.get("last_fallback_reason") or "terminated"
                     st.error = {
-                        "code": gstate.get("last_fallback_reason") or "terminated",
-                        "message": "실행 제약 조건에 의해 중단되었습니다.",
+                        "code": reason_code,
+                        "message": _constraint_termination_message(reason_code),
                     }
                     outcome = "failed"
             st.pending_tool_calls = []

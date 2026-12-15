@@ -1859,7 +1859,7 @@ def install_workspace_tools(tool_registry: Any) -> List[str]:
             side_effect=mapped_se,
             timeout_seconds=30.0,
             error_contract={"type": "object", "error_codes": ["tool_error", "tool_timeout", "tool_denied"]},
-            approval_required=is_destructive,
+            approval_required=(mapped_se in ("write", "destructive")),
             source="builtin",
             requires_workspace_context=True,
             context_inputs=("workspace_id",),
