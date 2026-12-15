@@ -277,6 +277,20 @@ async def model_node(
     # Legacy ToolRegistry definitions are NEVER exposed to the LLM (exclusive_definitions=True).
     shared_runtime = getattr(state, "shared_runtime", None)
     tools: List[ToolDefinition] = []
+    if shared_runtime is not None and callable(getattr(shared_runtime, "plan_exposure", None)):
+        # FIX-09: decide Direct Exposure vs discovery against the real provider contract before the call.
+        try:
+            exposure = shared_runtime.plan_exposure(
+                estimate_tokens=lambda text: context_manager.estimate_tokens(text, route=calibration_key),
+                context_window_tokens=getattr(contract, "context_tokens", None) if contract else None,
+                input_budget_tokens=effective_input_budget,
+                prompt_tokens=context_manager.estimate_messages_tokens(pruned_msgs, route=calibration_key),
+                max_tools=getattr(contract, "max_tools", None) if contract else None,
+            )
+        except Exception:  # noqa: BLE001 - keep the current exposure when the estimate fails
+            exposure = None
+        if exposure is not None and state.context_report is not None:
+            state.context_report["tool_exposure"] = {**exposure, "step": state.step_count}
     if shared_runtime is not None:
         try:
             shared_definitions = shared_runtime.definitions()
@@ -390,6 +404,10 @@ async def model_node(
             kw['response_format'] = response_format
         budget = state.delegation_budget
         reservation = 0
+        message_tokens = context_manager.estimate_messages_tokens(msgs, route=calibration_key)
+        schema_tokens = (context_manager.estimate_tokens(json.dumps([tool.model_dump(mode="json") for tool in tools_arg],
+                                                                     ensure_ascii=False), route=calibration_key)
+                         if tools_arg else 0)
 
         async def invoke():
             state.usage["model_dispatches"] = state.usage.get("model_dispatches", 0) + 1
@@ -445,9 +463,15 @@ async def model_node(
                 else:
                     # FIX-03: Provider omitted usage; charge a conservative estimate rather than refunding 100%
                     # so budget enforcement cannot be defeated while avoiding premature reservation leaks.
-                    est_actual = max(64, min(reservation, (len(str(raw.content or "")) // 3) + 128))
+                    # FIX-09: the estimate covers input messages, tool schemas and output, and is
+                    # recorded as an estimate (never reported as provider usage).
+                    output_est = (len(str(raw.content or "")) + len(json.dumps(
+                        [c.model_dump(mode="json") for c in (raw.tool_calls or [])], ensure_ascii=False))) // 3 + 128
+                    est_actual = max(64, min(reservation, message_tokens + schema_tokens + output_est))
                     if est_actual < reservation:
                         budget.tokens += reservation - est_actual
+                    state.usage["usage_estimated_dispatches"] = state.usage.get("usage_estimated_dispatches", 0) + 1
+                    state.usage["usage_estimated_tokens"] = state.usage.get("usage_estimated_tokens", 0) + est_actual
             _merge_usage(raw.usage)
             if raw.model_label:
                 capture_label(raw.model_label)

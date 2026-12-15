@@ -661,9 +661,11 @@ class AgentRunner:
             from app.runtime.delegation import Budget, enabled
 
             root_adaptive = parent is None and caller_scope is not None and enabled()
-            if root_adaptive and context_budget_override is None:
-                # Set after resolving the provider contract so the product never exceeds its input limit.
-                adaptive_context_cap = 8000
+            # FIX-09: the product uses the provider-confirmed input budget. A fixed Adaptive context cap
+            # is a benchmark setting only (AGCORE_ADAPTIVE_CONTEXT_CAP); explicit caller limits still apply.
+            env_context_cap = int(os.environ.get("AGCORE_ADAPTIVE_CONTEXT_CAP", "0") or 0)
+            if root_adaptive and context_budget_override is None and env_context_cap > 0:
+                adaptive_context_cap = env_context_cap
             else:
                 adaptive_context_cap = None
 

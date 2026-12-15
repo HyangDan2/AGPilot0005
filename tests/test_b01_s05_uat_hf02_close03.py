@@ -400,3 +400,146 @@ def test_fix08_non_workspace_session_attachment_evidence_persists_and_restores(a
             tool_evidence.restore_evidence(receipt["reference"], 1, receipt["sha256"], 50, 50)
     finally:
         active_task_run.reset(token)
+
+
+# --- FIX-09: Tool exposure & optimisation policy -------------------------------------------
+
+def _product_runtime(monkeypatch, workspace_id=None):
+    from app.workflow.authorization import RuleEnforcer
+    from app.workflow.hooks import HookRegistry
+    from app.workflow.ledger import ExecutionLedger
+    from app.workflow.omni import OmniRuntimeBridge
+    from app.workflow.registry import UnifiedToolRegistry, UnifiedToolSpec, register_native_builtins
+    from app.workflow.safety import ApprovalAuthority
+    from app.workspace.tools import install_workspace_tools
+
+    monkeypatch.delenv("AGCORE_TOOL_EXPOSURE", raising=False)
+    reg = UnifiedToolRegistry()
+    register_native_builtins(reg)
+    install_workspace_tools(reg)
+    calls = []
+    for index in range(3):
+        def handler(query, index=index):
+            calls.append((index, query))
+            return {"hits": [f"web-{index}:{query}"]}
+        reg.register(UnifiedToolSpec(
+            name=f"search_{index}", namespace="web", capability=f"web.search_{index}", source="agtools",
+            side_effect="read", description="Search the web for public pages. " * 8,
+            input_schema={"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+        ), handler=handler)
+    service = SimpleNamespace(tool_policy=None, office_availability=lambda: {}, runtime=SimpleNamespace(
+        registry=reg, mcp=None, hooks=HookRegistry(), skills=None, rules=RuleEnforcer({}), office=None,
+        approvals=ApprovalAuthority("fix09", default_ttl_seconds=60), execution_ledger=ExecutionLedger()))
+    bridge = OmniRuntimeBridge(service)
+    scope = ExecutionScope("tenant-a", "alice", "hd2ai-beta", "user", True, "trusted_proxy", principal_kind="user")
+    request = SimpleNamespace(workspace_id=workspace_id, conversation_id="conv-fix09")
+    return bridge.build_tool_runtime(request, scope, {}), reg, calls
+
+
+def _names(defs):
+    return [d["function"]["name"] for d in defs]
+
+
+async def test_fix09_direct_exposure_parity_between_workspace_and_non_workspace(monkeypatch):
+    plain, reg, calls = _product_runtime(monkeypatch)
+    manager = get_workspace_runtime().manager
+    monkeypatch.setenv("AGCORE_WORKSPACE_ENABLED", "true")
+    monkeypatch.setenv("AGCORE_WORKSPACE_ALLOWED_SERVICES", "*")
+    alice = ExecutionScope("tenant-a", "alice", "hd2ai-beta", "user", True, "trusted_proxy", principal_kind="user")
+    ws_id = manager.create_workspace(alice, "fix09-ws").workspace_id
+    bound, _, _ = _product_runtime(monkeypatch, workspace_id=ws_id)
+    assert plain.progressive_discovery is False and plain.discovery_auto_fallback is True
+    registered = {spec.qualified_name for spec in reg.all()} if hasattr(reg, "all") else None
+    authorized = {s.qualified_name for s in plain.exposed_specs()}, {s.qualified_name for s in bound.exposed_specs()}
+    visible = set(_names(plain.definitions())), set(_names(bound.definitions()))
+    # Extension tools are visible from the very first call (no catalogue indirection).
+    for name in ("web.search_0", "web.search_1", "web.search_2"):
+        assert name in visible[0] and name in visible[1]
+    assert "catalog.discover" not in visible[0] | visible[1]
+    # The only differences are workspace-scoped capabilities.
+    only_bound = visible[1] - visible[0]
+    assert only_bound and all(n.startswith(("workspace.", "project.")) for n in only_bound), only_bound
+    assert visible[0] <= visible[1]
+    assert authorized[0] - authorized[1] == set()
+    if registered is not None:
+        assert visible[0] <= registered
+    # Actually executable in both scopes.
+    assert (await plain.execute("web.search_1", {"query": "q"}))["hits"] == ["web-1:q"]
+    assert (await bound.execute("web.search_1", {"query": "q"}))["hits"] == ["web-1:q"]
+
+
+async def test_fix09_auto_fallback_to_discovery_is_recorded_and_still_executes(monkeypatch):
+    runtime, _, calls = _product_runtime(monkeypatch)
+    estimate = lambda text: len(text) // 4  # noqa: E731
+    direct = runtime.plan_exposure(estimate_tokens=estimate, context_window_tokens=200_000,
+                                   input_budget_tokens=150_000, prompt_tokens=1_000)
+    assert direct["mode"] == "direct" and direct["fallback_reasons"] == []
+    assert direct["model_visible_tools"] == direct["authorized_tools"]
+    # An unknown provider tool-count limit is never invented.
+    assert direct["provider_max_tools"] is None
+    tight = runtime.plan_exposure(estimate_tokens=estimate, context_window_tokens=2_000,
+                                  input_budget_tokens=150_000, prompt_tokens=1_000)
+    assert tight["mode"] == "discovery" and "tool_schema_context_ratio" in tight["fallback_reasons"]
+    assert tight["model_visible_tools"] < tight["authorized_tools"]
+    visible = _names(runtime.definitions())
+    assert "catalog.discover" in visible and "web.search_2" not in visible
+    detail = await runtime.execute("catalog.discover", {"name": "web.search_2"})
+    assert detail["name"] == "web.search_2"
+    assert "web.search_2" in _names(runtime.definitions())
+    assert (await runtime.execute("web.search_2", {"query": "z"}))["hits"] == ["web-2:z"]
+    # Discovery stays for the rest of the run (stable catalogue).
+    again = runtime.plan_exposure(estimate_tokens=estimate, context_window_tokens=200_000,
+                                  input_budget_tokens=150_000, prompt_tokens=1_000)
+    assert again["mode"] == "discovery" and "discovery_retained_for_run" in again["fallback_reasons"]
+    # Declared provider tool-count limit and input contract are separate reasons.
+    other, _, _ = _product_runtime(monkeypatch)
+    assert "provider_tool_count_limit" in other.plan_exposure(
+        estimate_tokens=estimate, context_window_tokens=200_000, input_budget_tokens=150_000,
+        prompt_tokens=1_000, max_tools=3)["fallback_reasons"]
+    other, _, _ = _product_runtime(monkeypatch)
+    assert "provider_input_contract" in other.plan_exposure(
+        estimate_tokens=estimate, context_window_tokens=10_000_000, input_budget_tokens=1_500,
+        prompt_tokens=1_000)["fallback_reasons"]
+
+
+def test_fix09_forced_discovery_mode_is_still_available(monkeypatch):
+    from app.workflow.omni import OmniRuntimeBridge
+    runtime, _, _ = _product_runtime(monkeypatch)
+    bridge_service = SimpleNamespace(tool_policy=None, office_availability=lambda: {}, runtime=SimpleNamespace(
+        registry=runtime.registry, mcp=None, hooks=runtime.hooks, skills=None, rules=runtime.rules, office=None,
+        approvals=runtime.approvals, execution_ledger=runtime.execution_ledger))
+    monkeypatch.setenv("AGCORE_TOOL_EXPOSURE", "discovery")
+    scope = ExecutionScope("tenant-a", "alice", "hd2ai-beta", "user", True, "trusted_proxy", principal_kind="user")
+    forced = OmniRuntimeBridge(bridge_service).build_tool_runtime(
+        SimpleNamespace(workspace_id=None, conversation_id="c"), scope, {})
+    assert forced.progressive_discovery is True and forced.discovery_auto_fallback is False
+    assert "catalog.discover" in _names(forced.definitions())
+
+
+async def test_fix09_product_context_budget_uses_provider_contract_not_fixed_8000(monkeypatch):
+    import httpx
+    from app.main import app
+    from tests.test_b01_s04_control import reply, setup
+    from tests.test_r35_fix002_a2_http_gate import _auth_headers, _wait_for_status
+
+    monkeypatch.delenv("AGCORE_ADAPTIVE_CONTEXT_CAP", raising=False)
+    setup(monkeypatch, [reply(content="ok")])
+    headers = _auth_headers()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+        started = await client.post("/api/v1/agent/runs", headers=headers, json={"message": "hi"})
+        final = await _wait_for_status(client, started.json()["run_id"], headers, {"completed", "failed"})
+        from app.runtime.runner import runner
+        report = runner.get_session(started.json()["run_id"]).state.context_report
+        provider_limit = int(report["provider_contract"]["input_budget_tokens"])
+        assert report["effective_input_budget_tokens"] == provider_limit > 8000, report["effective_input_budget_tokens"]
+        assert report["tool_exposure"]["mode"] == "direct"
+        usage = runner.get_session(started.json()["run_id"]).state.usage
+        # The fixture provider omits usage: the charge is a recorded estimate including input + schemas.
+        assert usage.get("usage_estimated_dispatches", 0) >= 1
+        assert usage["usage_estimated_tokens"] >= usage.get("estimated_tool_schema_tokens", 0)
+        monkeypatch.setenv("AGCORE_ADAPTIVE_CONTEXT_CAP", "8000")
+        setup(monkeypatch, [reply(content="ok")])
+        capped = await client.post("/api/v1/agent/runs", headers=headers, json={"message": "hi"})
+        await _wait_for_status(client, capped.json()["run_id"], headers, {"completed", "failed"})
+        assert runner.get_session(capped.json()["run_id"]).state.context_report["effective_input_budget_tokens"] == 8000
+    assert final["status"] == "completed"

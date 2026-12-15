@@ -25,6 +25,8 @@ inside a workflow.  :class:`OmniToolRuntime` makes the same stack executable on 
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
@@ -262,6 +264,7 @@ class OmniToolRuntime:
         side_effects_require_approval: bool = True,
         progressive_discovery: bool = False,
         require_declared_mcp_effects: bool = False,
+        discovery_auto_fallback: bool = False,
     ) -> None:
         self.registry = registry
         self.mcp = mcp
@@ -295,6 +298,10 @@ class OmniToolRuntime:
         self.side_effects_require_approval = bool(side_effects_require_approval)
         self.progressive_discovery = progressive_discovery
         self.require_declared_mcp_effects = require_declared_mcp_effects
+        # FIX-09: product runs start with Direct Exposure and switch to progressive discovery only
+        # when the provider contract cannot hold every authorized schema (decided before a call).
+        self.discovery_auto_fallback = bool(discovery_auto_fallback)
+        self.exposure_report: Optional[Dict[str, Any]] = None
         self._loaded_tool_specs: Dict[str, UnifiedToolSpec] = {}
         self.pending_approval: Optional[ApprovalPause] = None
         self.written_artifacts: List[Dict[str, Any]] = []
@@ -494,6 +501,64 @@ class OmniToolRuntime:
             return False
         # Keep authorized tools immediately visible when discovery itself cannot proceed.
         return not self.rules.needs_approval(CATALOG_DISCOVER_TOOL)
+
+    def plan_exposure(
+        self,
+        *,
+        estimate_tokens: Callable[[str], int],
+        context_window_tokens: Optional[int],
+        input_budget_tokens: Optional[int],
+        prompt_tokens: int,
+        max_tools: Optional[int] = None,
+        schema_ratio: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """FIX-09: choose Direct Exposure or progressive discovery before a model call.
+
+        Direct is the product default. Discovery is used only when (a) all authorized schemas exceed
+        ``schema_ratio`` of the provider context window, (b) a provider-declared tool-count limit is
+        exceeded, or (c) prompt + schemas do not fit the provider input contract. An unknown limit is
+        never invented. Once a run switches to discovery it stays there (stable catalogue).
+        """
+        if not self.discovery_auto_fallback:
+            return None
+        ratio = float(schema_ratio if schema_ratio is not None
+                      else os.environ.get("AGCORE_TOOL_SCHEMA_CONTEXT_RATIO", "0.25") or 0.25)
+        sticky = bool(self.exposure_report and self.exposure_report.get("mode") == "discovery")
+        self.progressive_discovery = False
+        direct = self.definitions()
+        direct_tokens = int(estimate_tokens(json.dumps(direct, ensure_ascii=False)))
+        reasons: List[str] = []
+        if sticky:
+            reasons.append("discovery_retained_for_run")
+        if context_window_tokens and direct_tokens > ratio * int(context_window_tokens):
+            reasons.append("tool_schema_context_ratio")
+        if max_tools and len(direct) > int(max_tools):
+            reasons.append("provider_tool_count_limit")
+        if input_budget_tokens and int(prompt_tokens) + direct_tokens > int(input_budget_tokens):
+            reasons.append("provider_input_contract")
+        mode = "direct"
+        if reasons:
+            self.progressive_discovery = True
+            if self._catalog_enabled() and self._extension_specs(self.exposed_specs()):
+                mode = "discovery"
+            else:
+                self.progressive_discovery = False
+                reasons.append("discovery_unavailable")
+        visible = self.definitions() if mode == "discovery" else direct
+        self.exposure_report = {
+            "mode": mode,
+            "authorized_tools": len(self.exposed_specs()),
+            "model_visible_tools": len(visible),
+            "fallback_reasons": reasons,
+            "direct_schema_tokens": direct_tokens,
+            "visible_schema_tokens": int(estimate_tokens(json.dumps(visible, ensure_ascii=False)))
+            if mode == "discovery" else direct_tokens,
+            "schema_context_ratio": ratio,
+            "context_window_tokens": context_window_tokens,
+            "input_budget_tokens": input_budget_tokens,
+            "provider_max_tools": max_tools,
+        }
+        return self.exposure_report
 
     def discover_catalog(self, args: Mapping[str, Any]) -> Dict[str, Any]:
         specs = self._extension_specs(self.exposed_specs())

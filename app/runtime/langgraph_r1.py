@@ -609,6 +609,11 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
                     "step": st.step_count,
                     "has_tool_calls": bool(st.pending_tool_calls),
                     "reasoning_effort": st.reasoning_effort or "default",
+                    # FIX-09: user-visible tool exposure state for this call (mode, counts, reasons).
+                    **({"tool_exposure": {key: (st.context_report or {}).get("tool_exposure", {}).get(key) for key in (
+                        "mode", "authorized_tools", "model_visible_tools", "fallback_reasons",
+                        "context_window_tokens", "provider_max_tools", "schema_context_ratio")}}
+                       if (st.context_report or {}).get("tool_exposure") else {}),
                 },
             )
 

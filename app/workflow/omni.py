@@ -445,7 +445,9 @@ class OmniRuntimeBridge:
             exclusive_definitions=True,
             pause_on_missing_approval=True,
             side_effects_require_approval=True,
-            progressive_discovery=True,
+            # FIX-09: Direct Exposure by default; AGCORE_TOOL_EXPOSURE=discovery keeps the old mode.
+            progressive_discovery=os.environ.get("AGCORE_TOOL_EXPOSURE", "").strip().lower() == "discovery",
+            discovery_auto_fallback=os.environ.get("AGCORE_TOOL_EXPOSURE", "").strip().lower() != "discovery",
             require_declared_mcp_effects=True,
         )
 
