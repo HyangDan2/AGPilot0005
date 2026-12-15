@@ -925,6 +925,9 @@ class WorkspaceManager:
 
     def scan_status(self, workspace_id: str) -> Dict[str, Any]:
         status = self.sync_service.scan_status(workspace_id)
+        if status["state"] == "idle" and not self._is_folder_backed(self.store.get_workspace(workspace_id) or {}):
+            status["state"] = "ready"  # no folder to scan: metadata is written directly
+            return status
         if status["state"] == "idle":
             state = self.store.get_watch_state(workspace_id) or {}
             # After a restart the in-memory state is gone: a completed scan is on record as last_scan_at.

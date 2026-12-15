@@ -1033,7 +1033,7 @@ class WorkspaceToolAdapter:
                     "injection_suspected": detect_injection(text),
                 }
             )
-        return {
+        return self._with_coverage(workspace_id, {
             "workspace_id": workspace_id,
             "query": query,
             "matches": matches,
@@ -1044,7 +1044,7 @@ class WorkspaceToolAdapter:
             # not cover them. The reader or workspace_retrieve can still be used.
             "skipped_files": skipped[:50],
             "result": "matches" if matches else ("not_searched" if skipped and not matches and scanned == len(skipped) else "no_matches"),
-        }
+        })
 
     def _search_indexed_text(self, identity, revision, content_hash, needle, case_sensitive, per_file):
         """Exact-string search over the indexed chunks of one revision (None when not indexed)."""
@@ -1122,7 +1122,7 @@ class WorkspaceToolAdapter:
         payload["coverage_note"] = "search_results_are_excerpts"
         if not payload["retrieved"]:
             payload["no_search_results"] = True
-        return payload
+        return self._with_coverage(workspace_id, payload)
 
     def _locate_hits(self, workspace_id, context, hits, neighbors, stale=None):
         """WP-03: give every hit a locator the reader accepts as-is, plus optional neighbours."""
@@ -1553,7 +1553,7 @@ class WorkspaceToolAdapter:
             top_k=int(arguments.get("top_k") or 8),
             file_ids=arguments.get("file_ids"),
         )
-        return response.model_dump(mode="json")
+        return self._with_coverage(workspace_id, response.model_dump(mode="json"))
 
     def _workspace_get_context(self, arguments: Dict[str, Any], context: ToolInvocationContext) -> Dict[str, Any]:
         workspace_id = self._require(arguments, "workspace_id")
@@ -1574,6 +1574,32 @@ class WorkspaceToolAdapter:
         return response.model_dump(mode="json")
 
     # -- helpers ------------------------------------------------------------------
+    def _with_coverage(self, workspace_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """FIX-11 (AGENTS.md non-blocking policy): while the folder scan or the index is incomplete,
+        a search result says so; "no match" then does not cover the unindexed range."""
+
+        try:
+            counts = self.manager.store.status_counts(workspace_id)
+            scan = self.manager.scan_status(workspace_id)
+        except Exception:  # noqa: BLE001 - coverage is advisory; never fail the search over it
+            return payload
+        pending = sum(counts.get(state, 0) for state in ("PENDING", "INDEXING", "STALE"))
+        scanning = scan.get("state") in ("queued", "scanning", "committing", "pending")
+        if not pending and not scanning and not scan.get("partial"):
+            return payload
+        payload["index_coverage"] = {
+            "complete": False,
+            "scan_state": scan.get("state"),
+            "files_discovered": scan.get("discovered"),
+            "files_registered": sum(counts.values()),
+            "files_indexed": counts.get("READY", 0) + counts.get("PARTIAL", 0),
+            "files_pending_index": pending,
+            "scan_partial": bool(scan.get("partial")),
+            "note": "Indexing is still in progress: results cover only indexed files. Read files directly "
+                    "(workspace_read_file by path) for anything not yet indexed.",
+        }
+        return payload
+
     def _find_rel(self, workspace_id: str, scope: ScopeView, rel: str) -> Optional[FileIdentity]:
         for identity in self.manager.list_files(workspace_id, scope, recursive=True):
             if relative_path_of(identity) == rel:

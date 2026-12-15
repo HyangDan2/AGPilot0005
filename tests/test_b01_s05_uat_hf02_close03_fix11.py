@@ -246,3 +246,31 @@ def test_on_demand_registration_keeps_root_and_exclusion_gate(tmp_path):
         with pytest.raises(WorkspaceFailure):
             resolve_file(manager, ws, scope, path=rel)
     assert resolve_file(manager, ws, scope, path="late.md").relative_path == "late.md"
+
+
+def test_search_results_state_incomplete_index_coverage(tmp_path, gate):
+    from app.workspace.tools import WorkspaceToolAdapter
+
+    release, entered = gate
+    settings, manager, indexer = _manager(tmp_path)
+    manager.enable_background_admission()
+    scope = Scope()
+    workspace = manager.open_folder(scope, str(_make_folder(tmp_path / "allowed", "cov", _files(20))))
+    ws = workspace.workspace_id
+    try:
+        assert entered.wait(5)
+        adapter = WorkspaceToolAdapter(manager, None, None, settings=settings)
+        ctx = type("Ctx", (), {"scope": scope, "context_budget": None})()
+        result = adapter._workspace_search_text({"workspace_id": ws, "query": "body"}, ctx)
+        coverage = result["index_coverage"]
+        assert coverage["complete"] is False and coverage["scan_state"] in ("scanning", "committing")
+        assert "workspace_read_file" in coverage["note"]
+        release.set()
+        assert _wait(lambda: manager.scan_status(ws)["state"] == "ready")
+        # Index jobs still pending (no worker in this test): coverage stays explicit.
+        after = adapter._workspace_search_text({"workspace_id": ws, "query": "body"}, ctx)
+        assert after["index_coverage"]["files_pending_index"] == 20
+    finally:
+        manager.shutdown_background()
+    managed = manager.create_workspace(scope, "managed")
+    assert manager.scan_status(managed.workspace_id)["state"] == "ready"
