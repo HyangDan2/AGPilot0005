@@ -75,6 +75,7 @@ def _build_approval_preview_payload(pending_approval: Any, state: Any, session: 
         "project.memory_save": ("save_memory", "Workspace Memory 저장"),
         "project.skill_draft_save": ("save_skill_draft", "Skill 초안(Draft) 저장"),
         "project.workflow_draft_save": ("save_workflow_draft", "Workflow 초안(Draft) 저장"),
+        "project.item_activate": ("activate_item", "Skill/Workflow 활성화"),
         "workspace.create_file": ("create_file", "파일 생성"),
         "workspace.create_directory": ("create_directory", "폴더 생성"),
         "workspace.patch_file": ("patch_file", "파일 수정"),
@@ -87,6 +88,18 @@ def _build_approval_preview_payload(pending_approval: Any, state: Any, session: 
     preview_summary = f"{label}: {target_str}" if target_str else label
 
     preview_diff = ""
+    if tool == "project.item_activate":
+        state_word = "활성화" if args.get("enabled", True) else "비활성화"
+        target_str = f"{args.get('kind')}/{args.get('item_id')}"
+        preview_summary = f"{label}: {target_str} {state_word}"
+        from app.library.managed_authoring import activation_preview
+
+        content = activation_preview(str(args.get("workspace_id") or getattr(state, "workspace_id", "") or ""),
+                                     getattr(state, "execution_scope", None), str(args.get("kind") or ""),
+                                     str(args.get("item_id") or ""))
+        preview_diff = (f"{state_word} 대상: {target_str}\n승인된 내용 해시: {args.get('expected_content_hash')}\n"
+                        "이 해시와 다른 내용이면 활성화되지 않습니다.\n\n"
+                        + _redact_approval_preview(content or "(내용을 읽을 수 없음)"))
     if tool == "project.skill_draft_save":
         preview_diff = _redact_approval_preview(args.get("text") or "")
     elif tool == "project.workflow_draft_save":

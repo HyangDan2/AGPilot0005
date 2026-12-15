@@ -670,8 +670,10 @@ def ensure_agent_writable_path(path: str) -> str:
                 "project.memory_save",
                 "project.skill_draft_save",
                 "project.workflow_draft_save",
+                "project.item_activate",
             ],
-            guidance="Raw file tools cannot modify .agcore/**; propose a managed authoring tool instead.",
+            guidance="Raw file tools cannot modify .agcore/**; use the managed authoring tools instead "
+                     "(they save and activate through their own approval).",
         )
     return normalized
 

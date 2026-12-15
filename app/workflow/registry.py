@@ -737,6 +737,7 @@ class UnifiedToolRegistry:
 def register_native_builtins(registry: UnifiedToolRegistry) -> List[str]:
     """Register AGCore-owned native builtin capabilities directly into UnifiedToolRegistry."""
     from app.library.managed_authoring import (
+        project_item_activate,
         project_memory_save,
         project_skill_draft_save,
         project_workflow_draft_save,
@@ -850,14 +851,17 @@ def register_native_builtins(registry: UnifiedToolRegistry) -> List[str]:
         (
             UnifiedToolSpec(
                 name="memory_save", namespace="project", capability="project.memory_save",
-                description="Create or update a Workspace Memory entry via managed authoring (secret-scanned, scoped).",
+                description="Save a Workspace Memory entry (secret-scanned, scoped). Use it when the user asks to "
+                            "remember or record something; you save it after the user's approval. Never ask the user "
+                            "to copy or save it manually. The result is read back and verified.",
                 input_schema={
                     "type": "object",
                     "properties": {
                         "workspace_id": {"type": "string"},
                         "title": {"type": "string", "minLength": 1, "maxLength": 200},
                         "body": {"type": "string", "minLength": 1, "maxLength": 4000},
-                        "category": {"type": "string", "default": "decisions"},
+                        "category": {"type": "string", "default": "decisions",
+                                     "enum": ["architecture", "decisions", "known-issues", "lessons-learned"]},
                         "entry_id": {"type": "string"},
                         "force": {"type": "boolean", "default": False},
                     },
@@ -876,14 +880,22 @@ def register_native_builtins(registry: UnifiedToolRegistry) -> List[str]:
         (
             UnifiedToolSpec(
                 name="skill_draft_save", namespace="project", capability="project.skill_draft_save",
-                description="Create or update a Workspace Skill Draft via managed authoring. Always saved inactive (draft=true); user approval is required to activate.",
+                description=("Save a Workspace Skill (SKILL.md) as an inactive draft after the user's approval. Use it "
+                             "when the user asks to create or change a skill; never ask the user to copy or save it. "
+                             "text format: '---\\nname: <skill_id>\\nversion: 1.0.0\\ndescription: <one line>\\n---\\n"
+                             "<Markdown instructions>'. Quote YAML values containing ': '. The result returns the "
+                             "verified content_hash; to make the skill usable call project.item_activate with it "
+                             "(a separate approval)."),
                 input_schema={
                     "type": "object",
                     "properties": {
                         "workspace_id": {"type": "string"},
-                        "skill_id": {"type": "string", "minLength": 2, "maxLength": 64},
-                        "text": {"type": "string", "minLength": 1},
-                        "expected_content_hash": {"type": "string"},
+                        "skill_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$",
+                                     "description": "Lowercase id; must equal the frontmatter name."},
+                        "text": {"type": "string", "minLength": 1,
+                                 "description": "Full SKILL.md: YAML frontmatter (name, version, description) + body."},
+                        "expected_content_hash": {"type": "string",
+                                                  "description": "Required when updating an existing skill."},
                     },
                     "required": ["skill_id", "text"],
                 },
@@ -900,14 +912,20 @@ def register_native_builtins(registry: UnifiedToolRegistry) -> List[str]:
         (
             UnifiedToolSpec(
                 name="workflow_draft_save", namespace="project", capability="project.workflow_draft_save",
-                description="Create or update a Workspace Workflow Draft via managed authoring. Always saved inactive (draft=true); user approval is required to activate.",
+                description=("Save a Workspace Workflow (agcore.workflow/1) as an inactive draft after the user's "
+                             "approval; never ask the user to copy or save it. definition: {schema:'agcore.workflow/1', "
+                             "id:<workflow_id>, version:'1.0.0', name, inputs:[{name,type}], steps:[{step_id, name, "
+                             "capability, depends_on?}]}. To make it usable call project.item_activate with the "
+                             "returned content_hash (a separate approval)."),
                 input_schema={
                     "type": "object",
                     "properties": {
                         "workspace_id": {"type": "string"},
-                        "workflow_id": {"type": "string", "minLength": 2, "maxLength": 64},
+                        "workflow_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{1,63}$",
+                                        "description": "Lowercase letters, digits and '-' only."},
                         "definition": {"type": ["object", "string"]},
-                        "expected_content_hash": {"type": "string"},
+                        "expected_content_hash": {"type": "string",
+                                                  "description": "Required when updating an existing workflow."},
                     },
                     "required": ["workflow_id", "definition"],
                 },
@@ -920,6 +938,34 @@ def register_native_builtins(registry: UnifiedToolRegistry) -> List[str]:
                 source="builtin",
             ),
             project_workflow_draft_save,
+        ),
+        (
+            UnifiedToolSpec(
+                name="item_activate", namespace="project", capability="project.item_activate",
+                description=("Activate (or deactivate) a saved Workspace Skill or Workflow so it can be used. Call it "
+                             "only when the user asked to make it usable, with the content_hash returned by the draft "
+                             "save. It runs after its own explicit approval, is bound to that exact content, and the "
+                             "result is read back from the runtime catalogue."),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "workspace_id": {"type": "string"},
+                        "kind": {"type": "string", "enum": ["skills", "workflows"]},
+                        "item_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$"},
+                        "expected_content_hash": {"type": "string", "minLength": 1},
+                        "enabled": {"type": "boolean", "default": True},
+                    },
+                    "required": ["kind", "item_id", "expected_content_hash"],
+                },
+                output_schema={"type": "object"},
+                permission="write",
+                side_effect="write",
+                approval_required=True,
+                requires_workspace_context=True,
+                context_inputs=("workspace_id",),
+                source="builtin",
+            ),
+            project_item_activate,
         ),
     ])
     if enabled():

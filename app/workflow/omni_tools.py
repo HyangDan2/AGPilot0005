@@ -1078,6 +1078,14 @@ class OmniToolRuntime:
             schema_err = _validate_args_against_schema(args, spec.input_schema)
         if schema_err:
             raise OmniToolError("invalid_arguments", schema_err, retryable=False)
+        if spec.source == "builtin":
+            # FIX-10: read-only format/id/hash preflight of managed authoring, before any approval
+            # request or ledger claim (an invalid call never asks a human and has no effect).
+            from app.library.managed_authoring import PREFLIGHT
+
+            preflight = PREFLIGHT.get(name)
+            if preflight is not None:
+                preflight(dict(args))
 
         self.approved_calls.pop(name, None)
         decision = self.check_tool(name, args)

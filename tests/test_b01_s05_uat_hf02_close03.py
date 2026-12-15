@@ -543,3 +543,283 @@ async def test_fix09_product_context_budget_uses_provider_contract_not_fixed_800
         await _wait_for_status(client, capped.json()["run_id"], headers, {"completed", "failed"})
         assert runner.get_session(capped.json()["run_id"]).state.context_report["effective_input_budget_tokens"] == 8000
     assert final["status"] == "completed"
+
+
+# --- FIX-10: Autonomous authoring lifecycle -------------------------------------------------
+
+class _DynamicGateway:
+    """Scripted model whose next turn may depend on the latest tool result (no real provider)."""
+
+    def __init__(self, steps):
+        from tests.test_r35_fix002_a2_http_gate import _ScriptedGatewayClient
+        self._base = _ScriptedGatewayClient([])
+        self.route = self._base.route
+        self.steps = list(steps)
+        self.prompts = []
+
+    async def get_route_limits(self, route=None):
+        return await self._base.get_route_limits(route)
+
+    async def execute(self, **kwargs):
+        from tests.test_b01_s04_control import reply
+        self.prompts.append(kwargs)
+        if not self.steps:
+            return reply(content="Done.")
+        step = self.steps.pop(0)
+        return step(kwargs["messages"]) if callable(step) else step
+
+
+def _last_tool_json(messages, name):
+    import os
+    if os.environ.get("FIX10_DEBUG"):
+        for m in messages:
+            if m.role in ("tool", "assistant"):
+                print("MSG", m.role, m.name, m.tool_call_id, (m.content or "")[:200].replace("\n", " "),
+                      [c.id for c in (m.tool_calls or [])])
+    for message in reversed(messages):
+        if message.role == "tool" and message.name == name:
+            return json.loads(message.content)
+    raise AssertionError(f"no {name} result in prompt")
+
+
+def _authoring_env(monkeypatch, label):
+    from app.library.scoped import get_scoped_catalog
+    from app.workflow.authorization import RuleEnforcer
+    from app.workflow.hooks import HookRegistry
+    from app.workflow.ledger import ExecutionLedger
+    from app.workflow.omni import OmniRuntimeBridge
+    from app.workflow.registry import UnifiedToolRegistry, register_native_builtins
+    from app.workflow.safety import ApprovalAuthority
+    from app.workflow.skills import SkillsEngine
+    from app.workspace.tools import install_workspace_tools
+
+    monkeypatch.setenv("AGCORE_WORKSPACE_ENABLED", "true")
+    monkeypatch.setenv("AGCORE_WORKSPACE_ALLOWED_SERVICES", "*")
+    manager = get_workspace_runtime().manager
+    alice = ExecutionScope("tenant-a", "alice", "hd2ai-beta", "user", True, "trusted_proxy", principal_kind="user")
+    ws_id = manager.create_workspace(alice, f"fix10-{label}").workspace_id
+
+    def install(gateway):
+        from tests.test_r35_fix002_a2_http_gate import _install_gateway
+        reg = UnifiedToolRegistry()
+        register_native_builtins(reg)
+        install_workspace_tools(reg)
+        service = SimpleNamespace(tool_policy=None, office_availability=lambda: {}, runtime=SimpleNamespace(
+            registry=reg, mcp=None, hooks=HookRegistry(), skills=SkillsEngine(register_builtins=False),
+            rules=RuleEnforcer({}), office=None,
+            approvals=ApprovalAuthority(f"fix10-{label}", default_ttl_seconds=300), execution_ledger=ExecutionLedger()))
+        bridge = OmniRuntimeBridge(service)
+        monkeypatch.setattr("app.workflow.omni.get_omni_bridge", lambda create=False: bridge)
+        _install_gateway(monkeypatch, gateway)
+        get_scoped_catalog()._cache.clear()  # a fresh process has no cached scoped engine
+        return bridge
+
+    return manager, alice, ws_id, install
+
+
+async def _approve_next(client, run_id, headers, expect_tool):
+    from tests.test_r35_fix002_a2_http_gate import _wait_for_status
+    paused = await _wait_for_status(client, run_id, headers, {"awaiting_approval", "completed", "failed"}, timeout=10)
+    assert paused["status"] == "awaiting_approval", (paused.get("error"), paused.get("traces"))
+    pa = paused["pending_approval"]
+    assert pa["tool_name"] == expect_tool, pa
+    ok = await client.post(f"/api/v1/agent/runs/{run_id}/approve", headers=headers, json={
+        "decision": "approve", "tool_name": pa["tool_name"], "expected_approval_id": pa["approval_id"],
+        "expected_args_hash": pa["args_hash"]})
+    assert ok.status_code == 200, ok.text
+    return pa
+
+
+async def test_fix10_autonomous_skill_lifecycle_save_activate_and_reuse_after_restart(monkeypatch):
+    import httpx
+    from app.library.project import get_project_customizations
+    from app.main import app
+    from tests.test_b01_s04_control import call, reply
+    from tests.test_r35_fix002_a2_http_gate import _auth_headers, _wait_for_status
+
+    manager, alice, ws_id, install = _authoring_env(monkeypatch, "skill")
+    bad = "Hello!에는 Yay!로 답한다."                       # model's first try: no frontmatter
+    good = ("---\nname: greet-yay\nversion: 1.0.0\ndescription: \"Reply Yay! when the user says Hello!\"\n---\n"
+            "When the user message is exactly Hello!, reply exactly: Yay!\n")
+    gateway = _DynamicGateway([
+        reply(call("s1", "project.skill_draft_save", skill_id="greet-yay", text=bad)),
+        reply(call("s2", "project.skill_draft_save", skill_id="greet-yay", text=good)),
+        lambda msgs: reply(call("a1", "project.item_activate", kind="skills", item_id="greet-yay",
+                                expected_content_hash=_last_tool_json(msgs, "project.skill_draft_save")["content_hash"])),
+        reply(content="greet-yay Skill을 저장하고 활성화했습니다."),
+    ])
+    install(gateway)
+    headers = _auth_headers(tenant="tenant-a", user="alice", service="hd2ai-beta")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+        started = await client.post("/api/v1/agent/runs", headers=headers, json={
+            "message": "Hello!라고 입력하면 Yay!라고 응답하는 Skill을 만들어서 사용할 수 있게 해줘.",
+            "workspace_id": ws_id, "conversation_id": "fix10-a"})
+        run_id = started.json()["run_id"]
+        project = get_project_customizations()
+        rel = ".agcore/skills/greet-yay/SKILL.md"
+        # The invalid first proposal is refused by the preflight before any approval request; the first
+        # approval the user sees is already the corrected, valid draft.
+        save_gate = await _approve_next(client, run_id, headers, "project.skill_draft_save")
+        assert "name: greet-yay" in save_gate["preview_diff"] and "Yay!" in save_gate["preview_diff"]
+        activate_gate = await _approve_next(client, run_id, headers, "project.item_activate")
+        assert activate_gate["operation"] == "activate_item" and "greet-yay" in activate_gate["preview_summary"]
+        assert "reply exactly: Yay!" in activate_gate["preview_diff"]       # the card shows what goes live
+        assert project.item_enabled(ws_id, alice, "skills", "greet-yay",
+                                    {"SKILL.md": project.read(ws_id, alice, rel)["text"]}) is False
+        done = await _wait_for_status(client, run_id, headers, {"completed", "failed", "partial"}, timeout=10)
+        assert done["status"] == "completed", (done.get("error"), done.get("traces"))
+    traces = {t["tool_call_id"]: t for t in done["traces"]}
+    assert traces["s1"]["status"] != "completed" and "validation_failed" in json.dumps(traces["s1"])
+    assert "missing_frontmatter" in json.dumps(traces["s1"]) or "frontmatter" in json.dumps(traces["s1"])
+    assert traces["s2"]["status"] == "completed" and traces["a1"]["status"] == "completed"
+    saved = project.read(ws_id, alice, rel)
+    assert saved["text"] == good
+    assert project.item_enabled(ws_id, alice, "skills", "greet-yay", {"SKILL.md": saved["text"]}) is True
+    activation = _last_tool_json(gateway.prompts[-1]["messages"], "project.item_activate")
+    assert activation["active"] is True and activation["verified"] is True and activation["runtime_visible"] is True
+
+    # "Restart": fresh bridge/engine cache, new conversation; the active skill is discoverable and used.
+    reuse = _DynamicGateway([
+        reply(call("load", "skill.load", name="greet-yay")),
+        lambda msgs: reply(content="Yay!" if "Yay!" in _last_tool_json(msgs, "skill.load").get("instructions", json.dumps(
+            _last_tool_json(msgs, "skill.load"))) else "no skill"),
+    ])
+    install(reuse)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+        again = await client.post("/api/v1/agent/runs", headers=headers, json={
+            "message": "Hello!", "workspace_id": ws_id, "conversation_id": "fix10-b"})
+        final = await _wait_for_status(client, again.json()["run_id"], headers, {"completed", "failed"}, timeout=10)
+    assert final["status"] == "completed", (final.get("error"), final.get("traces"))
+    offered = [t.function for t in (reuse.prompts[0].get("tools") or [])]
+    loader = next((f for f in offered if f.name == "skill.load"), None)
+    assert loader is not None and "greet-yay" in loader.description
+    assert final["answer"] == "Yay!"
+
+
+async def test_fix10_activation_requires_its_own_approval_and_rejects_stale_hash(monkeypatch):
+    import httpx
+    from app.library.project import get_project_customizations
+    from app.main import app
+    from tests.test_b01_s04_control import call, reply
+    from tests.test_r35_fix002_a2_http_gate import _auth_headers, _wait_for_status
+
+    manager, alice, ws_id, install = _authoring_env(monkeypatch, "stale")
+    good = "---\nname: note-skill\nversion: 1.0.0\ndescription: Notes\n---\nTake notes.\n"
+    project = get_project_customizations()
+    saved = project.save_item(ws_id, alice, "skills", "note-skill", good, draft=True)
+    install(_DynamicGateway([
+        reply(call("a1", "project.item_activate", kind="skills", item_id="note-skill", expected_content_hash="sha256:stale")),
+        reply(content="활성화하지 못했습니다."),
+    ]))
+    headers = _auth_headers(tenant="tenant-a", user="alice", service="hd2ai-beta")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+        started = await client.post("/api/v1/agent/runs", headers=headers, json={
+            "message": "note-skill 활성화", "workspace_id": ws_id, "conversation_id": "fix10-stale"})
+        run_id = started.json()["run_id"]
+        final = await _wait_for_status(client, run_id, headers, {"awaiting_approval", "completed", "failed", "partial"},
+                                       timeout=10)
+        # A stale hash is refused before any approval is requested, and nothing is activated.
+        assert final["status"] != "awaiting_approval"
+        trace = next(t for t in final["traces"] if t["tool_call_id"] == "a1")
+        assert "edit_conflict" in json.dumps(trace) and saved["content_hash"] not in json.dumps(trace)
+    assert project.item_enabled(ws_id, alice, "skills", "note-skill", {"SKILL.md": good}) is False
+    # The approved path itself is covered by the lifecycle test; activation always needs its own approval:
+    from app.workflow.registry import UnifiedToolRegistry, register_native_builtins
+    reg = UnifiedToolRegistry()
+    register_native_builtins(reg)
+    assert reg.get("project.item_activate").approval_required is True
+
+
+def test_fix10_activation_tool_contract_security():
+    from app.workflow.registry import UnifiedToolRegistry, register_native_builtins
+    reg = UnifiedToolRegistry()
+    register_native_builtins(reg)
+    spec = reg.get("project.item_activate")
+    assert spec.approval_required and spec.permission == "write" and spec.side_effect == "write"
+    assert spec.requires_workspace_context and spec.context_inputs == ("workspace_id",)
+    assert "workspace_id" not in spec.input_schema["required"]
+    for name in ("project.skill_draft_save", "project.workflow_draft_save"):
+        described = reg.get(name)
+        assert "never ask the user" in described.description and "project.item_activate" in described.description
+    assert reg.get("project.skill_draft_save").input_schema["properties"]["skill_id"]["pattern"]
+    assert reg.get("project.workflow_draft_save").input_schema["properties"]["workflow_id"]["pattern"]
+
+
+def test_fix10_learning_candidate_cannot_be_activated_by_agent_tool(monkeypatch):
+    from app.core.auth import current_execution_scope
+    from app.library.learning_s05 import PREFIX
+    from app.library.managed_authoring import project_item_activate
+    from app.workflow.omni_tools import OmniToolError
+
+    monkeypatch.setenv("AGCORE_WORKSPACE_ENABLED", "true")
+    monkeypatch.setenv("AGCORE_WORKSPACE_ALLOWED_SERVICES", "*")
+    manager = get_workspace_runtime().manager
+    alice = ExecutionScope("tenant-a", "alice", "hd2ai-beta", "user", True, "trusted_proxy", principal_kind="user")
+    ws_id = manager.create_workspace(alice, "fix10-learning").workspace_id
+    token = current_execution_scope.set(alice)
+    try:
+        with pytest.raises(OmniToolError) as exc:
+            project_item_activate(ws_id, "skills", f"{PREFIX}candidate", "sha256:x")
+        assert exc.value.code == "learning_evaluation_required"
+        service = ExecutionScope("tenant-a", "svc", "hd2ai-beta", "service", True, "trusted_proxy", principal_kind="service")
+        inner = current_execution_scope.set(service)
+        try:
+            with pytest.raises(OmniToolError) as exc:
+                project_item_activate(ws_id, "skills", "any-skill", "sha256:x")
+            assert exc.value.code == "human_author_required"
+        finally:
+            current_execution_scope.reset(inner)
+    finally:
+        current_execution_scope.reset(token)
+
+
+async def test_fix10_memory_and_workflow_autonomous_authoring(monkeypatch):
+    import httpx
+    from app.library.project import get_project_customizations
+    from app.main import app
+    from tests.test_b01_s04_control import call, reply
+    from tests.test_r35_fix002_a2_http_gate import _auth_headers, _wait_for_status
+
+    manager, alice, ws_id, install = _authoring_env(monkeypatch, "wf")
+    definition = {"version": "1.0.0", "name": "Daily check",
+                  "steps": [{"step_id": "now", "name": "Get time", "capability": "system.get_datetime"}]}
+    install(_DynamicGateway([
+        reply(call("m1", "project.memory_save", title="배포 규칙", body="금요일에는 배포하지 않는다.", category="decisions")),
+        reply(call("w1", "project.workflow_draft_save", workflow_id="Daily_Check", definition=definition)),
+        reply(call("w2", "project.workflow_draft_save", workflow_id="daily-check", definition=definition)),
+        lambda msgs: reply(call("w3", "project.item_activate", kind="workflows", item_id="daily-check",
+                                expected_content_hash=_last_tool_json(msgs, "project.workflow_draft_save")["content_hash"])),
+        reply(content="메모리와 워크플로를 저장하고 워크플로를 활성화했습니다."),
+    ]))
+    headers = _auth_headers(tenant="tenant-a", user="alice", service="hd2ai-beta")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+        started = await client.post("/api/v1/agent/runs", headers=headers, json={
+            "message": "배포 규칙을 기억하고, 매일 시간을 확인하는 워크플로를 만들어 사용할 수 있게 해줘.",
+            "workspace_id": ws_id, "conversation_id": "fix10-wf"})
+        run_id = started.json()["run_id"]
+        await _approve_next(client, run_id, headers, "project.memory_save")
+        await _approve_next(client, run_id, headers, "project.workflow_draft_save")   # only the valid id asks
+        await _approve_next(client, run_id, headers, "project.item_activate")
+        done = await _wait_for_status(client, run_id, headers, {"completed", "failed", "partial"}, timeout=10)
+    assert done["status"] == "completed", (done.get("error"), done.get("traces"))
+    traces = {t["tool_call_id"]: t for t in done["traces"]}
+    assert "invalid_item_id" in json.dumps(traces["w1"])
+    project = get_project_customizations()
+    entries = project.memory_entries(ws_id, alice)
+    assert any(e["title"] == "배포 규칙" for e in entries)
+    from app.api.workflows_library import project_workflows
+    assert [w["id"] for w in project_workflows(ws_id, alice)] == ["daily-check"]
+
+
+async def test_fix10_non_workspace_authoring_explains_required_workspace(monkeypatch):
+    from tests.test_b01_s04_control import setup  # noqa: F401
+    from app.workflow.omni_tools import OmniToolError, OmniToolRuntime
+    from app.workflow.registry import UnifiedToolRegistry, register_native_builtins
+    reg = UnifiedToolRegistry()
+    register_native_builtins(reg)
+    runtime = OmniToolRuntime(registry=reg)
+    names = [d["function"]["name"] for d in runtime.definitions()]
+    assert not any(n.startswith("project.") for n in names)   # requires_workspace_context boundary kept
+    with pytest.raises(OmniToolError) as exc:
+        await runtime.execute("project.skill_draft_save", {"skill_id": "x-y", "text": "t"})
+    assert exc.value.code in ("workspace_context_required", "capability_unavailable")

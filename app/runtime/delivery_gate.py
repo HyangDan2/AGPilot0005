@@ -259,7 +259,9 @@ def _extract_llm_delivery_contract(state: AgentState) -> Tuple[List[Dict[str, An
     return extracted, errors
 
 
-_RECOVERY_TARGET_KEYS = ("path", "filename", "output_path", "file_id", "doc_id", "base_ref", "target_ref", "query")
+# FIX-10: managed authoring targets (a corrected draft of the same skill/workflow id is a recovery).
+_RECOVERY_TARGET_KEYS = ("path", "filename", "output_path", "file_id", "doc_id", "base_ref", "target_ref", "query",
+                         "skill_id", "workflow_id", "item_id")
 # U2.6 FC-04: argument errors a model corrects by reading the same target differently (another sheet,
 # another section, no stale cursor). Only failed *reads* qualify; a failed write is never recovered by a read.
 _CORRECTABLE_READ_CODES = frozenset({"invalid_arguments", "invalid_request", "section_not_found", "cursor_invalid",
@@ -352,6 +354,17 @@ def _read_recovered(tr: Any, subsequent: List[Any], shared_runtime: Any, results
         if same and _content_read(s, results.get(s.tool_call_id), same, shared_runtime):
             return True
     return False
+
+
+def _preflight_refused(trace: Any, content: Any, shared_runtime: Any) -> bool:
+    spec = _spec(shared_runtime, trace.tool_name)
+    if spec is None or getattr(spec, "source", None) != "builtin" or not isinstance(content, str):
+        return False
+    try:
+        context = (json.loads(content) or {}).get("context") or {}
+    except (TypeError, ValueError, AttributeError):
+        return False
+    return isinstance(context, dict) and context.get("stage") == "preflight" and context.get("effect") == "not_applied"
 
 
 def _same_recovery_target(
@@ -537,10 +550,13 @@ def verify_actual_delivery(
         # (RC-03) AND returning a tool result; a different tool or an empty result never recovers it.
         file_bound = read_fix and (bool(_read_targets(tr.arguments))
                                    or _declares_file_target(_spec(shared_runtime, tr.tool_name)))
+        # FIX-10: a builtin call refused by its read-only preflight had no effect at all, so the same
+        # tool completing later with corrected arguments (even a corrected id) recovers it.
+        preflight_refused = _preflight_refused(tr, tool_results.get(tr.tool_call_id), shared_runtime)
         same_tool_recovered = any(
             s.status == "completed"
             and s.tool_name == tr.tool_name
-            and _same_recovery_target(tr.arguments, s.arguments, error_code=tr.error_code)
+            and (preflight_refused or _same_recovery_target(tr.arguments, s.arguments, error_code=tr.error_code))
             and (not read_fix
                  or (_content_read(s, tool_results.get(s.tool_call_id),
                                    _read_targets(s.arguments) or {"_"}, shared_runtime) if file_bound

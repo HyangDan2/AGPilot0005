@@ -132,6 +132,7 @@ DEFAULT_POLICY: Dict[str, Any] = {
                 "project.memory_save",
                 "project.skill_draft_save",
                 "project.workflow_draft_save",
+                "project.item_activate",
                 # R2 Workspace & Canvas tools (feature-flag gated in is_tool_allowed; CP-03)
                 "workspace_list_files",
                 "workspace_find_files",
@@ -181,6 +182,7 @@ DEFAULT_POLICY: Dict[str, Any] = {
                 "project.memory_save",
                 "project.skill_draft_save",
                 "project.workflow_draft_save",
+                "project.item_activate",
             ],
             "max_tool_calls": 10,
         },
@@ -244,13 +246,19 @@ def auth_headers(auth_preset: str, service_id: Optional[str] = None, owner_id: O
     return {}
 
 
-POLICY_MIGRATION_VERSION = 2
+POLICY_MIGRATION_VERSION = 3
 _S05_HF02_MANAGED_DEFAULT_TOOLS = (
     "system.delegate",
     "project.memory_save",
     "project.skill_draft_save",
     "project.workflow_draft_save",
 )
+# Each migration step adds only its own tools, so a tool a user removed in an earlier version is
+# never re-added by a later step (FIX-10 adds the thin activation tool in v3).
+_MANAGED_TOOLS_BY_VERSION = {
+    2: _S05_HF02_MANAGED_DEFAULT_TOOLS,
+    3: ("project.item_activate",),
+}
 
 
 class ToolPolicyStore:
@@ -275,9 +283,10 @@ class ToolPolicyStore:
             if isinstance(admin_full, dict) and not admin_full.get("custom"):
                 tools = list(admin_full.get("tools") or [])
                 disabled = set(admin_full.get("disabled_tools") or [])
-                for cap in _S05_HF02_MANAGED_DEFAULT_TOOLS:
-                    if cap not in tools and cap not in disabled:
-                        tools.append(cap)
+                for version in range(current_ver + 1, POLICY_MIGRATION_VERSION + 1):
+                    for cap in _MANAGED_TOOLS_BY_VERSION.get(version, ()):
+                        if cap not in tools and cap not in disabled:
+                            tools.append(cap)
                 admin_full["tools"] = tools
         data["migration_version"] = POLICY_MIGRATION_VERSION
         return True
