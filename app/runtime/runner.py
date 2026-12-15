@@ -355,15 +355,18 @@ class AgentRunSession:
         })
 
     async def emit(self, event_name: str, data: Dict[str, Any]):
+        from app.runtime.projection import strip_internal_metadata
+
+        safe_data = strip_internal_metadata(data) if isinstance(data, dict) else data
         if event_name == "run.started":
             await self.project_child()
         if event_name in ("run.completed", "run.failed", "run.cancelled"):
-            self.event_bus.publish_terminal(event_name, self.state.status, data)
+            self.event_bus.publish_terminal(event_name, self.state.status, safe_data)
             return
         if self.fence.is_terminal:
             self.fence.record_late_result()
             return
-        self.event_bus.publish(event_name, self.state.status, data)
+        self.event_bus.publish(event_name, self.state.status, safe_data)
 
 @dataclass(frozen=True)
 class _SessionTombstone:
@@ -1015,6 +1018,7 @@ class AgentRunner:
 
                 initial_state.durable_evidence = list(reversed(await asyncio.to_thread(recent, initial_state)))
             session = AgentRunSession(initial_state, shared_services=effective_shared_services)
+            initial_state.output_format = req.output_format
             session.parent = parent
             if root_adaptive:
                 initial_state.root_run_id = initial_state.run_id
@@ -1176,26 +1180,29 @@ class AgentRunner:
         session = self.get_session(run_id)
         if not session:
             return False
-        # RC-02: Normalize cancellation while paused in AWAITING_APPROVAL (task has exited cleanly)
-        if session.state.status == "awaiting_approval":
+        # RC-02: Normalize cancellation while paused in AWAITING_APPROVAL or AWAITING_CLARIFICATION
+        if session.state.status in ("awaiting_approval", "awaiting_clarification"):
             session.clear_approval_deadline()
             shared = session.state.shared_runtime
             if shared is not None:
                 shared.pending_approval = None
+            session.state.pending_clarification = None
             session.state.paused_tool_calls = []
             session.state.pending_tool_calls = []
             if session.fence.try_finalize("cancelled"):
                 session.state.status = "cancelled"
+                session.state.termination_reason = "user_cancelled"
                 session.finished_at = time.time()
                 session.event_bus.publish_terminal(
                     "run.cancelled",
                     "cancelled",
-                    {"run_id": run_id, "message": "User requested cancellation while awaiting approval"},
+                    {"run_id": run_id, "message": "User requested cancellation while paused"},
                 )
                 _archive_assistant(session.state, "cancelled", "")
                 await self._finish_run_hooks(session)
                 await session.project_child()
                 session.terminal.set()
+                self._pause_queue_if_root(session, "run_cancelled")
             return True
         if not session.task or session.task.done():
             return False
@@ -1531,6 +1538,60 @@ class AgentRunner:
                     state.delivery_verdict.update(status="partial", partial=True, outcome="delegation_incomplete")
                     state.delivery_verdict["reasons"].append("delegation_incomplete")
 
+            if state.status in ("completed", "partial") and state.output_format is not None:
+                from app.runtime.output_format import verify_output_format
+
+                verified_arts = list((state.delivery_verdict or {}).get("verified_artifacts") or [])
+                fmt_res = verify_output_format(
+                    state.final_answer or "", state.output_format, verified_artifacts=verified_arts,
+                )
+                if (
+                    not fmt_res.ok
+                    and state.format_correction_attempts < 1
+                    and not run_deadline.is_expired()
+                    and (state.delegation_budget is None or state.delegation_budget.model_calls >= 1)
+                ):
+                    state.format_correction_attempts += 1
+                    from app.gateway.client import gateway_for_service
+
+                    correction_client = state.custom_client or gateway_for_service(state.service_id)
+                    correction_prompt = (
+                        f"Your previous answer failed structured format verification ({'; '.join(fmt_res.errors)}). "
+                        f"Reformat the existing verified answer strictly as {state.output_format.kind} "
+                        "without calling any tools or inventing new facts."
+                    )
+                    try:
+                        from app.schemas.gateway import GatewayMessage as _GM
+                        from app.schemas.gateway import ModelReply as _MR
+
+                        corr_msgs = [
+                            *state.messages,
+                            _GM(role="assistant", content=state.final_answer or ""),
+                            _GM(role="user", content=correction_prompt),
+                        ]
+                        if state.delegation_budget is not None:
+                            state.delegation_budget.consume(model_calls=1)
+                        corr_raw = await correction_client.execute(
+                            messages=corr_msgs, tools=[], tool_choice="none", stream=False,
+                        )
+                        if isinstance(corr_raw, _MR) and corr_raw.content:
+                            state.final_answer = corr_raw.content
+                        elif isinstance(corr_raw, str) and corr_raw.strip():
+                            state.final_answer = corr_raw
+                        fmt_res = verify_output_format(
+                            state.final_answer or "", state.output_format, verified_artifacts=verified_arts,
+                        )
+                    except Exception:  # noqa: BLE001 - fail-closed on format verification
+                        pass
+                state.format_verification = fmt_res.model_dump(mode="json")
+                if not fmt_res.ok:
+                    state.status = "partial"
+                    state.verification_partial_reasons["output_format_mismatch"] = "; ".join(fmt_res.errors)
+                    if state.delivery_verdict is not None:
+                        state.delivery_verdict.update(status="partial", partial=True, outcome="output_format_mismatch")
+                        if "output_format_mismatch" not in state.delivery_verdict["reasons"]:
+                            state.delivery_verdict["reasons"].append("output_format_mismatch")
+
             claim_finding = None
             if state.status in ("completed", "partial"):
                 # WO-R3.1 WO-03: a claim the tools did not back is corrected, visibly, by the runtime.
@@ -1690,6 +1751,9 @@ class AgentRunner:
                 await self._finish_run_hooks(session)
                 await session.project_child()
                 session.terminal.set()
+                await self._on_root_run_settled(session)
+            elif parked:
+                self._pause_queue_if_root(session, state.status)
             self.evict_expired_sessions()
 
     async def deny_approval(
@@ -2128,5 +2192,180 @@ class AgentRunner:
             return
         async for frame in session.event_bus.stream(last_event_id=last_event_id):
             yield frame
+
+    # -- WO-B01-S05-UAT-HF01: Canonical Termination, Clarification & Session Queue --
+
+    @staticmethod
+    def canonical_outcome(state: AgentState) -> Optional[str]:
+        """WP-E §11.1: Map runtime status + error/termination_reason to canonical outcome."""
+        status = state.status
+        if status == "completed":
+            return "COMPLETED"
+        if status == "partial":
+            return "PARTIAL"
+        if status == "cancelled":
+            return "CANCELLED"
+        if status == "failed":
+            code = str((state.error or {}).get("code") or state.termination_reason or "").lower()
+            interrupted_codes = {
+                "run_timeout", "timeout", "deadline_exceeded", "hard_deadline_exceeded",
+                "delegation_budget_exceeded", "rate_limited", "provider_rate_limited",
+                "rate_limit_exceeded", "terminated", "interrupted", "approval_expired",
+                "clarification_expired",
+            }
+            if code in interrupted_codes:
+                return "INTERRUPTED"
+            return "FAILED"
+        return None
+
+    def has_active_root_run(self, *, scope: Any, session_id: str) -> bool:
+        for sess in self.sessions.values():
+            st = sess.state
+            if (
+                st.parent_run_id is None
+                and st.session_id == session_id
+                and st.tenant_id == scope.tenant_id
+                and st.owner_id == scope.owner_id
+                and st.service_id == scope.service_id
+                and not sess.fence.is_terminal
+                and st.status in ("queued", "planning", "running", "verifying", "awaiting_approval", "awaiting_clarification")
+            ):
+                return True
+        return False
+
+    def _pause_queue_if_root(self, session: AgentRunSession, reason: str) -> None:
+        st = session.state
+        if st.parent_run_id is not None or not st.session_id or st.execution_scope is None:
+            return
+        try:
+            from app.runtime.queue import get_session_queue
+
+            get_session_queue().pause_session(scope=st.execution_scope, session_id=st.session_id, reason=reason)
+        except Exception:  # noqa: BLE001
+            pass
+
+    async def _on_root_run_settled(self, session: AgentRunSession) -> None:
+        st = session.state
+        if st.parent_run_id is not None or not st.session_id or st.execution_scope is None:
+            return
+        outcome = self.canonical_outcome(st)
+        if outcome == "COMPLETED":
+            await self.admit_next_queued(st.execution_scope, st.session_id)
+        else:
+            self._pause_queue_if_root(session, (outcome or st.status).lower())
+
+    async def admit_next_queued(
+        self,
+        scope: Any,
+        session_id: str,
+        *,
+        custom_client: Optional[Any] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """WP-C §9.4/9.5: Claim and admit at most one queued item via Sole AgentRunner."""
+        if self.has_active_root_run(scope=scope, session_id=session_id):
+            return None
+        from app.runtime.queue import get_session_queue
+
+        queue = get_session_queue()
+        item = queue.claim_next(scope=scope, session_id=session_id)
+        if item is None:
+            return None
+        try:
+            # Re-validate workspace access before admission (§9.5/9.7)
+            if item.get("workspace_id"):
+                from app.workspace.runtime import get_runtime as get_workspace_runtime
+
+                get_workspace_runtime().manager.get_workspace(item["workspace_id"], scope)
+            req = AgentRunRequest(
+                message=item["message"],
+                session_id=session_id,
+                conversation_id=session_id,
+                workspace_id=item.get("workspace_id"),
+                bind_workspace=bool(item.get("workspace_id")),
+                context_refs=item.get("context_refs") or [],
+                workflow=item.get("workflow") or {},
+            )
+            sess = await self.create_run(req, caller_scope=scope, custom_client=custom_client)
+            accepted = queue.mark_accepted(item["queue_item_id"], sess.state.run_id)
+            await self.start_run(sess)
+            return accepted
+        except Exception as exc:  # noqa: BLE001
+            code = getattr(exc, "code", None) or type(exc).__name__.lower()
+            failed = queue.mark_failed(item["queue_item_id"], str(code))
+            queue.pause_session(scope=scope, session_id=session_id, reason=str(code))
+            return failed
+
+    async def pause_for_clarification(
+        self,
+        session: AgentRunSession,
+        *,
+        question: str,
+        options: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """WP-H §14.2: Park run in explicit `awaiting_clarification` bounded by run deadline."""
+        state = session.state
+        remaining = session.deadline.remaining_seconds() if session.deadline is not None else 180.0
+        now = time.time()
+        clarification = {
+            "clarification_id": f"clr_{uuid.uuid4().hex[:16]}",
+            "run_id": state.run_id,
+            "session_id": state.session_id,
+            "question": question.strip(),
+            "options": list(options or []),
+            "created_at": now,
+            "expires_at": now + max(1.0, remaining),
+        }
+        state.pending_clarification = clarification
+        state.status = "awaiting_clarification"
+        session.event_bus.publish_pause("run.awaiting_clarification", "awaiting_clarification", clarification)
+        self._pause_queue_if_root(session, "awaiting_clarification")
+        return clarification
+
+    async def reply_clarification(
+        self,
+        run_id: str,
+        *,
+        caller_scope: Any,
+        reply_to_clarification_id: str,
+        answer: str,
+    ) -> AgentRunSession:
+        """WP-H §14.2/14.4/14.5: Accept explicit clarification reply (never an Approval Token)."""
+        session = self.get_session(run_id)
+        if session is None:
+            raise KeyError(f"run_not_found:{run_id}")
+        state = session.state
+        if (
+            getattr(caller_scope, "tenant_id", None) != state.tenant_id
+            or getattr(caller_scope, "owner_id", None) != state.owner_id
+            or getattr(caller_scope, "service_id", None) != state.service_id
+            or not getattr(caller_scope, "authenticated", False)
+        ):
+            raise PermissionError("clarification_scope_mismatch")
+        if session.fence.is_terminal or state.status == "cancelled":
+            raise ValueError("run_cancelled")
+        if state.status != "awaiting_clarification" or not state.pending_clarification:
+            raise ValueError(f"run_not_awaiting_clarification:{state.status}")
+        pending = state.pending_clarification
+        if pending.get("clarification_id") != reply_to_clarification_id:
+            raise ValueError("clarification_id_mismatch")
+        now = time.time()
+        if now >= float(pending.get("expires_at", 0)) or (session.deadline is not None and session.deadline.is_expired()):
+            state.pending_clarification = None
+            state.status = "failed"
+            state.termination_reason = "clarification_expired"
+            state.error = {"code": "clarification_expired", "message": "Clarification request expired.", "retryable": False}
+            session.fence.try_finalize("failed")
+            session.finished_at = now
+            await session.emit("run.failed", state.error)
+            session.terminal.set()
+            raise ValueError("clarification_expired")
+
+        from app.schemas.gateway import GatewayMessage as _GM
+
+        state.messages.append(_GM(role="user", content=f"[Clarification {reply_to_clarification_id}]: {answer.strip()}"))
+        state.pending_clarification = None
+        state.status = "running"
+        await self.start_run(session)
+        return session
 
 runner = AgentRunner()

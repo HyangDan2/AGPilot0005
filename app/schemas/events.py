@@ -17,6 +17,7 @@ EventType = Literal[
     "evidence.coverage",
     "run.completed",
     "run.awaiting_approval",
+    "run.awaiting_clarification",
     "run.steering",
     "run.task_state",
     "run.child",

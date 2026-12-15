@@ -1,6 +1,15 @@
 """Agent Execution REST API Request/Response Schemas."""
 from typing import Any, Dict, List, Literal, Optional
-from pydantic import BaseModel, Field, PrivateAttr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
+
+
+class OutputFormatContract(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["json", "markdown_table", "csv"]
+    required_keys: List[str] = Field(default_factory=list, max_length=32)
+    required_columns: List[str] = Field(default_factory=list, max_length=32)
+    required_artifacts: List[str] = Field(default_factory=list, max_length=16)
 
 class AgentRunOptions(BaseModel):
     reasoning_effort: Optional[Literal['off', 'on', 'low', 'medium', 'high', 'default']] = None
@@ -104,6 +113,8 @@ class AgentRunRequest(BaseModel):
     document_examples: List[DocumentExample] = Field(default_factory=list, max_length=3)
     # -- A2-04: explicit deliverable artifact contract (optional; general chat leaves empty)
     required_artifacts: List[RequiredArtifactSpec] = Field(default_factory=list, max_length=16)
+    # -- WO-B01-S05-UAT-HF01 WP-G: explicit structured output format contract (optional)
+    output_format: Optional[OutputFormatContract] = None
 
     @field_validator("document_examples")
     @classmethod
@@ -143,6 +154,28 @@ class ToolExecutionTrace(BaseModel):
     error_code: Optional[str] = None
     error_message: Optional[str] = None
 
+class ClarificationReplyRequest(BaseModel):
+    """WP-H §14.2: Explicit clarification reply bound to clarification_id."""
+    model_config = ConfigDict(extra="forbid")
+
+    reply_to_clarification_id: str = Field(min_length=1, max_length=128)
+    answer: str = Field(min_length=1, max_length=4000)
+
+
+class QueueEnqueueRequest(BaseModel):
+    """WP-C §9.3: Persistent per-session message queue enqueue request."""
+    model_config = ConfigDict(extra="forbid")
+
+    client_request_id: str = Field(min_length=1, max_length=128)
+    message: str = Field(min_length=1, max_length=16000)
+    workspace_id: Optional[str] = None
+    context_refs: List[str] = Field(default_factory=list, max_length=16)
+    workflow: Optional[Dict[str, Any]] = None
+    skill_selection: Optional[Dict[str, Any]] = None
+    definition_revision: Optional[str] = Field(default=None, max_length=128)
+    output_format: Optional[OutputFormatContract] = None
+
+
 class AgentRunResponse(BaseModel):
     root_run_id: Optional[str] = None
     parent_run_id: Optional[str] = None
@@ -154,7 +187,11 @@ class AgentRunResponse(BaseModel):
     run_id: str
     agent_id: str
     session_id: Optional[str] = None
-    status: Literal["queued", "planning", "running", "verifying", "awaiting_approval", "completed", "needs_input", "partial", "paused", "failed", "cancelled"]
+    status: Literal["queued", "planning", "running", "verifying", "awaiting_approval", "awaiting_clarification", "completed", "needs_input", "partial", "paused", "failed", "cancelled"]
+    canonical_outcome: Optional[Literal["COMPLETED", "PARTIAL", "CANCELLED", "INTERRUPTED", "FAILED"]] = None
+    termination_reason: Optional[str] = None
+    pending_clarification: Optional[Dict[str, Any]] = None
+    format_verification: Optional[Dict[str, Any]] = None
     answer: Optional[str] = None
     sources: List[SourceResult] = Field(default_factory=list)
     traces: List[ToolExecutionTrace] = Field(default_factory=list)

@@ -15,7 +15,7 @@ from app.runtime.event_bus import EventReplayExpiredError
 from app.core.session_attachments import ATTACHMENT_RUN_PREFIX, attachments_enabled, is_session_attachment
 from app.runtime.runner import runner, DocumentReferenceError, SOURCE_RUN_PREFIX
 from app.gateway.client import gateway_client, gateway_for_service
-from app.schemas.agent import AgentRunRequest, AgentRunResponse
+from app.schemas.agent import AgentRunRequest, AgentRunResponse, ClarificationReplyRequest, QueueEnqueueRequest
 from app.tracing.store import get_trajectory_logger
 import hashlib
 import json
@@ -423,6 +423,10 @@ async def get_agent_run(run_id: str, request: Request):
         agent_id="general-agent",
         session_id=state.session_id,
         status=status,
+        canonical_outcome=runner.canonical_outcome(state),
+        termination_reason=state.termination_reason,
+        pending_clarification=state.pending_clarification,
+        format_verification=state.format_verification,
         answer=state.final_answer if status != "running" or state.archive_ref is None else None,
         model_label=state.model_label if status in ("completed", "partial") else None,
         sources=_sources_from_references(state),
@@ -443,6 +447,8 @@ async def get_agent_run(run_id: str, request: Request):
         partial_reasons={
             **(coverage.get("reasons", {}) if coverage else {}),
             **state.verification_partial_reasons,
+            **({"output_format_mismatch": "; ".join(state.format_verification.get("errors") or [])}
+               if state.format_verification and not state.format_verification.get("ok") else {}),
             # WO-R3.1 WO-03: runtime claim checks surface as partial reasons.
             **{check["code"]: "the answer claimed a result this run did not verify" for check in state.claim_checks},
         },
@@ -816,3 +822,110 @@ async def list_agents():
             }
         ]
     }
+
+
+# -- WO-B01-S05-UAT-HF01: Persistent Session Message Queue (WP-C/D) & Explicit Clarification (WP-H) --
+
+@router.post("/sessions/{session_id}/queue", status_code=202)
+async def enqueue_session_message(session_id: str, body: QueueEnqueueRequest, request: Request):
+    from app.runtime.queue import MAX_PENDING_PER_SESSION, QueueError, get_session_queue
+
+    scope = require_authenticated_caller(request)
+    queue = get_session_queue()
+    try:
+        item, created = queue.enqueue(
+            scope=scope,
+            session_id=session_id,
+            client_request_id=body.client_request_id,
+            message=body.message,
+            workspace_id=body.workspace_id,
+            context_refs=body.context_refs,
+            workflow=body.workflow,
+            skill_selection=body.skill_selection,
+            definition_revision=body.definition_revision,
+        )
+    except QueueError as exc:
+        raise HTTPException(
+            status_code=exc.status,
+            detail={"code": exc.code, "message": str(exc), "retryable": False, "context": exc.context},
+        ) from exc
+
+    # If session is idle and queue is runnable, admit immediately via Sole AgentRunner
+    if created and not runner.has_active_root_run(scope=scope, session_id=session_id):
+        admitted = await runner.admit_next_queued(scope, session_id)
+        if admitted and admitted.get("queue_item_id") == item["queue_item_id"]:
+            item = admitted
+    return {"item": item, "created": created, "max_pending": MAX_PENDING_PER_SESSION}
+
+
+@router.get("/sessions/{session_id}/queue")
+async def list_session_queue(session_id: str, request: Request, include_terminal: bool = False):
+    from app.runtime.queue import MAX_PENDING_PER_SESSION, get_session_queue
+
+    scope = require_authenticated_caller(request)
+    items = get_session_queue().list_session(scope=scope, session_id=session_id, include_terminal=include_terminal)
+    return {
+        "session_id": session_id,
+        "items": items,
+        "max_pending": MAX_PENDING_PER_SESSION,
+        "active_root_run": runner.has_active_root_run(scope=scope, session_id=session_id),
+    }
+
+
+@router.post("/sessions/{session_id}/queue/resume")
+async def resume_session_queue(session_id: str, request: Request):
+    from app.runtime.queue import get_session_queue
+
+    scope = require_authenticated_caller(request)
+    resumed = get_session_queue().resume_session(scope=scope, session_id=session_id)
+    admitted = None
+    if not runner.has_active_root_run(scope=scope, session_id=session_id):
+        admitted = await runner.admit_next_queued(scope, session_id)
+    return {"session_id": session_id, "resumed": resumed, "admitted": admitted}
+
+
+@router.delete("/sessions/{session_id}/queue/{queue_item_id}")
+async def delete_session_queue_item(session_id: str, queue_item_id: str, request: Request):
+    from app.runtime.queue import QueueError, get_session_queue
+
+    scope = require_authenticated_caller(request)
+    try:
+        removed = get_session_queue().remove_item(scope=scope, session_id=session_id, queue_item_id=queue_item_id)
+        return {"item": removed}
+    except QueueError as exc:
+        raise HTTPException(
+            status_code=exc.status,
+            detail={"code": exc.code, "message": str(exc), "retryable": False, "context": exc.context},
+        ) from exc
+
+
+@router.delete("/sessions/{session_id}/queue")
+async def clear_session_queue(session_id: str, request: Request):
+    from app.runtime.queue import get_session_queue
+
+    scope = require_authenticated_caller(request)
+    cancelled = get_session_queue().cancel_session_queue(scope=scope, session_id=session_id, reason="session_deleted")
+    return {"session_id": session_id, "cancelled": cancelled}
+
+
+@router.post("/runs/{run_id}/clarify")
+async def reply_run_clarification(run_id: str, body: ClarificationReplyRequest, request: Request):
+    scope = require_authenticated_caller(request)
+    try:
+        session = await runner.reply_clarification(
+            run_id,
+            caller_scope=scope,
+            reply_to_clarification_id=body.reply_to_clarification_id,
+            answer=body.answer,
+        )
+        return {
+            "run_id": session.state.run_id,
+            "status": session.state.status,
+            "reply_to_clarification_id": body.reply_to_clarification_id,
+        }
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail={"code": "run_not_found", "message": str(exc), "retryable": False, "context": {}}) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail={"code": str(exc), "message": str(exc), "retryable": False, "context": {}}) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail={"code": str(exc), "message": str(exc), "retryable": False, "context": {}}) from exc

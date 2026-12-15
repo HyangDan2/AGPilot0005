@@ -1,22 +1,27 @@
 """WO-B01-S05 · Fail-closed Rollback Guard & S04 UNKNOWN Effect Carry-Forward.
 
-Closes F-QA-01:
+Closes F-QA-01 and WO-B01-S05-UAT-HF01 §4.2 / §16.3 residual corrections:
+- Fail-closed on missing S05 ledger path, missing `workflow_step_ledger` table,
+  corrupted SQLite DB, permission errors, or schema mismatch (unless
+  `allow_fresh_install=True` is explicitly passed for a verified empty install).
 - By default (`carry_forward_unknown=False`), blocks rollback whenever S05's
   `workflow_ledger.db` contains any unresolved (`claimed` or `uncertain`) side effects.
-- When operator-authorized carry-forward is enabled (`carry_forward_unknown=True`),
-  atomically merges every unresolved S05 effect into the restored S04 snapshot's
-  `workflow_ledger.db` as BOTH:
+- With `carry_forward_unknown=True`, atomically merges every unresolved S05 effect
+  into the restored S04 snapshot's `workflow_ledger.db` as BOTH:
   1. the original S05 `uncertain` row (audit provenance), and
   2. an S04-compatible `uncertain` fence row keyed by
      `(root_run_id, f"{tool}:{arguments_digest[:12]}", f"{root_run_id}:{tool}:{arguments_digest}", scope_key)`
-     using a strict S04 `StepLedgerRecord` payload so S04 HF02's own `ExecutionLedger.claim()`
-     and `OmniToolRuntime.execute()` system-enforce `recovery_required` /
-     `duplicate_side_effect_blocked` with zero re-execution.
+     using a strict S04 `StepLedgerRecord` payload so S04 Native/Core's own
+     `ExecutionLedger.claim()` + `OmniToolRuntime.execute()` system-enforce
+     `recovery_required` / `duplicate_side_effect_blocked` with zero re-execution.
+- `execute_guarded_s04_rollback()` is the supported single-entrypoint rollback
+  helper that enforces `prepare_s04_rollback()` before completing S04 restoration.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import sqlite3
 import sys
 from datetime import datetime, timezone
@@ -25,36 +30,87 @@ from typing import Any, Dict, List
 
 from app.workflow.ledger import ExecutionLedger, StepLedgerRecord
 
+REQUIRED_LEDGER_COLUMNS = frozenset({
+    "run_id", "step_id", "idempotency_key", "scope_key",
+    "attempt", "status", "side_effect", "claimed_by",
+    "payload", "claimed_at", "updated_at",
+})
+
 
 class RollbackBlockedError(RuntimeError):
-    """Raised when unresolved S05 UNKNOWN/in-flight effects block an unguarded rollback."""
+    """Raised when rollback cannot proceed safely (unresolved effects or invalid/corrupt ledger)."""
 
-    def __init__(self, code: str, message: str, unresolved: List[Dict[str, Any]]):
+    def __init__(self, code: str, message: str, unresolved: List[Dict[str, Any]] | None = None):
         super().__init__(message)
         self.code = code
-        self.unresolved = unresolved
+        self.unresolved = unresolved or []
 
 
 def _utcnow_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def list_unresolved_effects(ledger_path: Path) -> List[Dict[str, Any]]:
-    """Read all `claimed` or `uncertain` rows from an S05 SQLite ledger."""
-    if not ledger_path.is_file():
-        return []
-    with sqlite3.connect(str(ledger_path)) as conn:
-        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-        if "workflow_step_ledger" not in tables:
+def list_unresolved_effects(ledger_path: Path, *, allow_fresh_install: bool = False) -> List[Dict[str, Any]]:
+    """Read all `claimed` or `uncertain` rows from an S05 SQLite ledger.
+
+    Fail-closed on missing file, missing table, schema mismatch, permission error,
+    or corrupted SQLite DB (unless `allow_fresh_install=True` for a confirmed empty install).
+    """
+    if not ledger_path.exists():
+        if allow_fresh_install:
             return []
-        rows = conn.execute(
-            "SELECT run_id, step_id, idempotency_key, scope_key, attempt, status, side_effect, "
-            "claimed_by, payload, claimed_at, updated_at "
-            "FROM workflow_step_ledger WHERE status IN ('claimed', 'uncertain')"
-        ).fetchall()
+        raise RollbackBlockedError(
+            "ledger_missing",
+            f"Rollback blocked: S05 ledger not found at {ledger_path}. Verify path or confirm fresh install.",
+        )
+    if not ledger_path.is_file():
+        raise RollbackBlockedError(
+            "ledger_invalid_path",
+            f"Rollback blocked: S05 ledger path is not a regular file: {ledger_path}",
+        )
+    try:
+        with sqlite3.connect(str(ledger_path)) as conn:
+            integrity = conn.execute("PRAGMA quick_check").fetchone()
+            if not integrity or str(integrity[0]).lower() != "ok":
+                raise RollbackBlockedError(
+                    "ledger_corrupted",
+                    f"Rollback blocked: SQLite integrity check failed for {ledger_path}: {integrity}",
+                )
+            tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if "workflow_step_ledger" not in tables:
+                raise RollbackBlockedError(
+                    "ledger_table_missing",
+                    f"Rollback blocked: required table workflow_step_ledger missing in {ledger_path}.",
+                )
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(workflow_step_ledger)").fetchall()}
+            missing_cols = sorted(REQUIRED_LEDGER_COLUMNS - cols)
+            if missing_cols:
+                raise RollbackBlockedError(
+                    "ledger_schema_mismatch",
+                    f"Rollback blocked: missing ledger columns {', '.join(missing_cols)} in {ledger_path}.",
+                )
+            rows = conn.execute(
+                "SELECT run_id, step_id, idempotency_key, scope_key, attempt, status, side_effect, "
+                "claimed_by, payload, claimed_at, updated_at "
+                "FROM workflow_step_ledger WHERE status IN ('claimed', 'uncertain')"
+            ).fetchall()
+    except RollbackBlockedError:
+        raise
+    except (sqlite3.Error, OSError, PermissionError) as exc:
+        raise RollbackBlockedError(
+            "ledger_unreadable_or_corrupted",
+            f"Rollback blocked: unable to read S05 ledger {ledger_path}: {exc}",
+        ) from exc
+
     result: List[Dict[str, Any]] = []
     for row in rows:
-        record = StepLedgerRecord.model_validate_json(row[8])
+        try:
+            record = StepLedgerRecord.model_validate_json(row[8])
+        except Exception as exc:
+            raise RollbackBlockedError(
+                "ledger_payload_corrupted",
+                f"Rollback blocked: corrupted ledger payload for run {row[0]}/{row[1]}: {exc}",
+            ) from exc
         result.append({
             "run_id": row[0],
             "step_id": row[1],
@@ -76,9 +132,10 @@ def prepare_s04_rollback(
     s04_target_ledger_path: Path,
     *,
     carry_forward_unknown: bool = False,
+    allow_fresh_install: bool = False,
 ) -> Dict[str, Any]:
     """Enforce pre-rollback UNKNOWN effect safety and optionally carry forward S04 fence rows."""
-    unresolved = list_unresolved_effects(s05_ledger_path)
+    unresolved = list_unresolved_effects(s05_ledger_path, allow_fresh_install=allow_fresh_install)
     summary_items = [
         {
             "run_id": item["run_id"],
@@ -112,7 +169,6 @@ def prepare_s04_rollback(
             try:
                 for item in unresolved:
                     rec: StepLedgerRecord = item["record"]
-                    # 1. Preserve original S05 row as `uncertain` for audit provenance
                     s05_rec = rec.model_copy(update={
                         "status": "uncertain",
                         "error": rec.error or "s05_unknown_effect_carry_forward",
@@ -134,7 +190,6 @@ def prepare_s04_rollback(
                     )
                     carried_s05_rows += 1
 
-                    # 2. Materialize exact S04-compatible `uncertain` fence row (strict S04 payload, no `effect` key)
                     if rec.effect is not None:
                         eff = rec.effect
                         s04_run_id = eff.root_run_id
@@ -184,16 +239,56 @@ def prepare_s04_rollback(
     }
 
 
+def execute_guarded_s04_rollback(
+    s05_state_dir: Path,
+    s04_snapshot_dir: Path,
+    rollback_target_dir: Path,
+    *,
+    carry_forward_unknown: bool = False,
+    allow_fresh_install: bool = False,
+) -> Dict[str, Any]:
+    """Supported single-entrypoint rollback that enforces Rollback Guard before finalizing restore."""
+    if not s04_snapshot_dir.is_dir():
+        raise RollbackBlockedError("snapshot_missing", f"S04 snapshot directory not found: {s04_snapshot_dir}")
+    s05_ledger = s05_state_dir / "workflow_ledger.db"
+    # Validate S05 ledger BEFORE touching rollback_target_dir
+    unresolved = list_unresolved_effects(s05_ledger, allow_fresh_install=allow_fresh_install)
+    if unresolved and not carry_forward_unknown:
+        raise RollbackBlockedError(
+            "unresolved_unknown_effects",
+            f"Rollback blocked: {len(unresolved)} unresolved S05 effect(s) require reconciliation or carry-forward.",
+            unresolved=[{"run_id": i["run_id"], "step_id": i["step_id"], "status": i["status"]} for i in unresolved],
+        )
+    if rollback_target_dir.exists():
+        shutil.rmtree(rollback_target_dir)
+    shutil.copytree(s04_snapshot_dir, rollback_target_dir)
+    guard_report = prepare_s04_rollback(
+        s05_ledger,
+        rollback_target_dir / "workflow_ledger.db",
+        carry_forward_unknown=carry_forward_unknown,
+        allow_fresh_install=allow_fresh_install,
+    )
+    return {
+        "rollback_target_dir": str(rollback_target_dir),
+        "s05_state_preserved": str(s05_state_dir),
+        **guard_report,
+    }
+
+
 def main(argv: List[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--s05-ledger", type=Path, required=True)
     parser.add_argument("--s04-ledger", type=Path, required=True)
     parser.add_argument("--carry-forward-unknown", action="store_true",
                         help="Carry forward unresolved S05 UNKNOWN effects as S04-enforced uncertain fence rows.")
+    parser.add_argument("--allow-fresh-install", action="store_true",
+                        help="Explicitly allow rollback when S05 ledger file does not exist (fresh install only).")
     args = parser.parse_args(argv)
     try:
         report = prepare_s04_rollback(
-            args.s05_ledger, args.s04_ledger, carry_forward_unknown=args.carry_forward_unknown,
+            args.s05_ledger, args.s04_ledger,
+            carry_forward_unknown=args.carry_forward_unknown,
+            allow_fresh_install=args.allow_fresh_install,
         )
     except RollbackBlockedError as exc:
         print(json.dumps({"blocked": True, "code": exc.code, "message": str(exc),

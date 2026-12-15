@@ -14,6 +14,11 @@ class AgentState(BaseModel):
     delegate: Optional[Any] = Field(default=None, exclude=True)
     delegated_reference_ids: Optional[frozenset[str]] = Field(default=None, exclude=True)
     delegated_coverage: Dict[str, EvidenceCoverage] = Field(default_factory=dict, exclude=True)
+    output_format: Optional[Any] = Field(default=None, exclude=True)
+    format_correction_attempts: int = 0
+    format_verification: Optional[Dict[str, Any]] = None
+    pending_clarification: Optional[Dict[str, Any]] = None
+    termination_reason: Optional[str] = None
     session_id: Optional[str] = None
     conversation_id: Optional[str] = None
     #: WO-R34 WP-01: archive position of this run's user turn ``{"key", "branch_id", "message_id"}``

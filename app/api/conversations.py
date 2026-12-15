@@ -407,7 +407,15 @@ async def set_conversation_workspace(
 ) -> ConversationWorkspace:
     scope = require_authenticated_caller(request)
     try:
-        return await run_in_threadpool(bind_conversation_workspace, scope, conversation_id, body.workspace_id)
+        previous = find_conversation_workspace(scope, conversation_id)
+        bound = await run_in_threadpool(bind_conversation_workspace, scope, conversation_id, body.workspace_id)
+        if previous is not None and previous.workspace_id != bound.workspace_id:
+            from app.runtime.queue import get_session_queue
+
+            get_session_queue().cancel_session_queue(
+                scope=scope, session_id=conversation_id, reason="workspace_rebound",
+            )
+        return bound
     except ConversationWorkspaceError as exc:
         raise HTTPException(exc.status, exc.code) from exc
 
