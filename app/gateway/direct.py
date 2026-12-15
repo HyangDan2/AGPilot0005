@@ -206,7 +206,10 @@ class DirectLLMClient:
         data = r.json()
         choice = data.get("choices", [{}])[0]
         msg = choice.get("message", {})
-        content = msg.get("content")
+        from app.gateway.client import _separate_think_tags
+        raw_content = msg.get("content")
+        clean_content, _ = _separate_think_tags(raw_content) if isinstance(raw_content, str) else ("", "")
+        content = clean_content if clean_content.strip() else None
         finish_reason = choice.get("finish_reason", "stop")
         
         tool_calls = []
@@ -226,7 +229,9 @@ class DirectLLMClient:
         on_content_delta: Optional[Any],
         wire_to_internal: Optional[Dict[str, str]] = None,
     ) -> Tuple[Optional[str], List[ToolCall], str]:
+        from app.gateway.client import _ThinkTagStreamSplitter, _separate_think_tags
         accumulator = ToolCallAccumulator()
+        think_splitter = _ThinkTagStreamSplitter()
         full_content = ""
         finish_reason = "stop"
 
@@ -255,8 +260,9 @@ class DirectLLMClient:
                 if "content" in delta and delta["content"]:
                     chunk = delta["content"]
                     full_content += chunk
-                    if on_content_delta and callable(on_content_delta):
-                        await on_content_delta(chunk)
+                    vis_chunk, _ = think_splitter.feed(chunk)
+                    if vis_chunk and on_content_delta and callable(on_content_delta):
+                        await on_content_delta(vis_chunk)
 
                 if "tool_calls" in delta and delta["tool_calls"]:
                     accumulator.feed_delta(delta["tool_calls"])
@@ -264,6 +270,10 @@ class DirectLLMClient:
                 if "finish_reason" in choice and choice["finish_reason"]:
                     finish_reason = choice["finish_reason"]
 
+        vis_tail, _ = think_splitter.flush()
+        if vis_tail and on_content_delta and callable(on_content_delta):
+            await on_content_delta(vis_tail)
+        clean_content, _ = _separate_think_tags(full_content)
         tool_calls = accumulator.get_tool_calls()
         if wire_to_internal:
             for tc in tool_calls:
@@ -271,4 +281,4 @@ class DirectLLMClient:
                     tc.function.name = wire_to_internal[tc.function.name]
         if tool_calls and (not finish_reason or finish_reason == "stop"):
             finish_reason = "tool_calls"
-        return full_content if full_content else None, tool_calls, finish_reason
+        return clean_content if clean_content.strip() else None, tool_calls, finish_reason

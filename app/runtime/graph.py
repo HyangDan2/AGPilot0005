@@ -727,11 +727,17 @@ async def tool_node(
             try:
                 data = json.loads(res.content);doc_id=data.get('doc_id') or data.get('document_id')
                 chunk_id=data.get('chunk_id') or data.get('section_id')
-                if doc_id in state.context_refs and chunk_id:
+                if doc_id in document_ids and chunk_id:
                     key=doc_id+'/'+chunk_id
                     if not any(c['key']==key for c in citations):
+                        fallback_title = state.document_titles.get(doc_id)
+                        if not fallback_title and state.references is not None:
+                            for avail in state.references.available_refs:
+                                if avail.document_id == doc_id and avail.name:
+                                    fallback_title = avail.name
+                                    break
                         citations.append({'key':key,'doc_id':doc_id,'chunk_id':chunk_id,
-                                          'title':state.document_titles.get(doc_id,'첨부 문서'),
+                                          'title':fallback_title or '첨부 문서',
                                           # U2.6 FC-04: an XLSX source's page is the sheet index, not a page
                                           'page':(data.get('source') or {}).get('page')
                                           if (data.get('source') or {}).get('type') != 'xlsx' else None,

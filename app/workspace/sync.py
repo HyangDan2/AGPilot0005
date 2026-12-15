@@ -229,9 +229,9 @@ class FolderSyncService:
         workspace_id = workspace["workspace_id"]
         root = Path(workspace["root_path"] or "")
         stamp = self.clock()
-        # Fast path: unchanged size and mtime need no hashing.
+        # Fast path: unchanged size and mtime need no hashing or per-file SQLite write storm
+        # (WO-B01-S04-NATIVE-HF01 / WP-08).
         if row.get("content_hash") and int(row.get("size_bytes") or 0) == entry.size_bytes and row.get("ext_mtime") == entry.mtime:
-            self.store.update_file(workspace_id, row["file_id"], {"synced_at": stamp})
             return "unchanged"
         try:
             digest, size = folder.hash_relative(root, entry.relative_path, max_bytes=self.settings.max_file_bytes)

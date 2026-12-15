@@ -697,6 +697,17 @@ class WorkspaceStore:
         with self.read() as conn:
             return int(conn.execute(sql, params).fetchone()["c"])
 
+    def count_unreadable_files(self, workspace_id: str) -> int:
+        """Count active files whose original bytes were unavailable or failed indexing."""
+        with self.read() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS c FROM workspace_file "
+                "WHERE workspace_id=? AND deleted_at IS NULL AND kind='file' "
+                "AND (index_error='content_not_captured' OR index_status='failed')",
+                (workspace_id,),
+            ).fetchone()
+        return int(row["c"])
+
     def workspace_bytes(self, workspace_id: str) -> int:
         with self.read() as conn:
             row = conn.execute(
@@ -1169,27 +1180,28 @@ class WorkspaceStore:
             ).fetchone()
             if row is None or row["deleted_at"] is not None or int(row["revision"]) != int(revision):
                 return False
-            old = conn.execute("SELECT chunk_id FROM workspace_chunk WHERE file_id=?", (file_id,)).fetchall()
-            for item in old:
-                conn.execute("DELETE FROM workspace_chunk_fts WHERE chunk_id=?", (item["chunk_id"],))
+            conn.execute("DELETE FROM workspace_chunk_fts WHERE file_id=?", (file_id,))
             conn.execute(
                 "DELETE FROM workspace_chunk_vector WHERE chunk_id IN (SELECT chunk_id FROM workspace_chunk WHERE file_id=?)",
                 (file_id,),
             )
             conn.execute("DELETE FROM workspace_chunk WHERE file_id=?", (file_id,))
-            for chunk in chunks:
-                conn.execute(
+            if chunks:
+                conn.executemany(
                     """INSERT INTO workspace_chunk(chunk_id, citation_id, workspace_id, file_id, file_revision, chunk_index, content,
                             content_hash, token_count, page_number, section, offset_start, offset_end, parser_version,
                             chunking_version, created_at)
                        VALUES(:chunk_id, :citation_id, :workspace_id, :file_id, :file_revision, :chunk_index, :content,
                             :content_hash, :token_count, :page_number, :section, :offset_start, :offset_end,
                             :parser_version, :chunking_version, :created_at)""",
-                    chunk,
+                    chunks,
                 )
-                conn.execute(
+                conn.executemany(
                     "INSERT INTO workspace_chunk_fts(chunk_id, workspace_id, file_id, body) VALUES(?,?,?,?)",
-                    (chunk["chunk_id"], chunk["workspace_id"], chunk["file_id"], chunk.get("fts_body") or ""),
+                    [
+                        (chunk["chunk_id"], chunk["workspace_id"], chunk["file_id"], chunk.get("fts_body") or "")
+                        for chunk in chunks
+                    ],
                 )
             return True
 
@@ -1200,22 +1212,23 @@ class WorkspaceStore:
 
         if not rows:
             return 0
-        written = 0
         with self.write() as conn:
-            for chunk_id, workspace_id, index_key, dim, vector in rows:
-                exists = conn.execute(
-                    "SELECT 1 FROM workspace_chunk WHERE chunk_id=? AND file_id=? AND file_revision=?",
-                    (chunk_id, file_id, revision),
-                ).fetchone()
-                if exists is None:
-                    continue
-                conn.execute(
-                    "INSERT INTO workspace_chunk_vector(chunk_id, workspace_id, index_key, dim, vector) "
-                    "VALUES(?,?,?,?,?) ON CONFLICT(chunk_id, index_key) DO UPDATE SET vector=excluded.vector, dim=excluded.dim",
-                    (chunk_id, workspace_id, index_key, dim, vector),
-                )
-                written += 1
-        return written
+            valid_ids = {
+                r["chunk_id"]
+                for r in conn.execute(
+                    "SELECT chunk_id FROM workspace_chunk WHERE file_id=? AND file_revision=?",
+                    (file_id, revision),
+                ).fetchall()
+            }
+            valid_rows = [row for row in rows if row[0] in valid_ids]
+            if not valid_rows:
+                return 0
+            conn.executemany(
+                "INSERT INTO workspace_chunk_vector(chunk_id, workspace_id, index_key, dim, vector) "
+                "VALUES(?,?,?,?,?) ON CONFLICT(chunk_id, index_key) DO UPDATE SET vector=excluded.vector, dim=excluded.dim",
+                valid_rows,
+            )
+            return len(valid_rows)
 
     def delete_chunks(self, file_id: str) -> None:
         with self.write() as conn:

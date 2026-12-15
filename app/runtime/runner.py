@@ -770,10 +770,11 @@ class AgentRunner:
                     if ref not in known_file_ids:
                         # A file outside this conversation's workspace is refused, never guessed.
                         raise DocumentReferenceError("workspace_file_not_found", file_id=ref)
-            if refs:
+            legacy_refs = [r for r in refs if not is_session_attachment(r) and not is_workspace_reference_id(r)]
+            if legacy_refs:
                 messages.append(GatewayMessage(
                     role="system",
-                    content=("사용자가 참조한 AGTools 문서 ID: " + ", ".join(refs) +
+                    content=("사용자가 참조한 AGTools 문서 ID: " + ", ".join(legacy_refs) +
                              ". 문서 내용을 추측하지 말고 document.search, document.get_outline, document.read_chunk 등으로 확인한 후 답하세요. "
                              "문서 도구에는 이 목록의 doc_id만 사용하세요."),
                 ))

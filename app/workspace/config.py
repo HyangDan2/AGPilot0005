@@ -101,7 +101,7 @@ class WorkspaceSettings:
 
     # Indexing queue
     index_max_pending: int = field(default_factory=lambda: _env_int("INDEX_MAX_PENDING", 200))
-    index_max_concurrency: int = field(default_factory=lambda: _env_int("INDEX_MAX_CONCURRENCY", 2))
+    index_max_concurrency: int = field(default_factory=lambda: _env_int("INDEX_MAX_CONCURRENCY", 4))
     index_max_attempts: int = field(default_factory=lambda: _env_int("INDEX_MAX_ATTEMPTS", 3))
     index_job_timeout_seconds: float = field(default_factory=lambda: _env_float("INDEX_JOB_TIMEOUT_SECONDS", 300.0))
     index_max_chunks_per_file: int = field(default_factory=lambda: _env_int("INDEX_MAX_CHUNKS_PER_FILE", 5000))
@@ -119,7 +119,7 @@ class WorkspaceSettings:
     agtools_timeout_seconds: float = field(
         default_factory=lambda: _env_float("AGTOOLS_TIMEOUT_SECONDS", float(os.environ.get("AGCORE_AGTOOLS_TIMEOUT_SECONDS", "20") or 20))
     )
-    parser_poll_interval_seconds: float = field(default_factory=lambda: _env_float("PARSER_POLL_INTERVAL_SECONDS", 0.5))
+    parser_poll_interval_seconds: float = field(default_factory=lambda: _env_float("PARSER_POLL_INTERVAL_SECONDS", 0.15))
     parser_max_wait_seconds: float = field(default_factory=lambda: _env_float("PARSER_MAX_WAIT_SECONDS", 240.0))
     parser_chunk_fetch_concurrency: int = field(default_factory=lambda: _env_int("PARSER_CHUNK_FETCH_CONCURRENCY", 8))
 
