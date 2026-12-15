@@ -197,6 +197,10 @@ class WorkspaceSettings:
     )
     scan_max_entries: int = field(default_factory=lambda: _env_int("SCAN_MAX_ENTRIES", 20000))
     scan_max_depth: int = field(default_factory=lambda: _env_int("SCAN_MAX_DEPTH", 24))
+    # FIX-11: metadata rows committed per short workspace-lock section, and bounded background admission
+    # scans (one per workspace at a time; the pool caps concurrent scans across workspaces).
+    scan_commit_batch: int = field(default_factory=lambda: _env_int("SCAN_COMMIT_BATCH", 50))
+    admission_scan_workers: int = field(default_factory=lambda: _env_int("ADMISSION_SCAN_WORKERS", 2))
     # Disconnecting a workspace must never delete the user's folder unless the operator opts in
     # *and* the request carries an explicit confirmation.
     allow_source_delete: bool = field(default_factory=lambda: _env_bool("ALLOW_SOURCE_DELETE", False))

@@ -583,6 +583,13 @@ class IndexSummary(BaseModel):
     chunks_total: int = 0
     embedder: EmbedderStatus
     retrieval_modes: List[SearchMode] = Field(default_factory=list)
+    # FIX-11: metadata scan state, separate from index completion. `files_discovered` is None until
+    # the scan has actually counted the folder (no fabricated totals).
+    scan_state: str = "ready"
+    files_discovered: Optional[int] = None
+    files_committed: int = 0
+    scan_partial: bool = False
+    scan_error: Optional[str] = None
 
 
 # --------------------------------------------------------------------------------------

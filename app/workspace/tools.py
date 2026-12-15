@@ -564,6 +564,12 @@ def resolve_file(
         rel = validate_relative_path(path)
     except InvalidRelativePath as exc:
         raise WorkspaceFailure(WorkspaceErrorCode.INVALID_PATH, str(exc)) from exc
+    # FIX-11: an exact folder path is one indexed lookup (no full listing of a large workspace);
+    # the same access checks apply through get_file_metadata.
+    manager.get_workspace(workspace_id, scope)
+    exact = manager.store.get_file_by_rel_path(workspace_id, rel)
+    if exact is not None and exact.get("kind") == "file":
+        return manager.get_file_metadata(workspace_id, exact["file_id"], scope)
     rows = manager.list_files(workspace_id, scope, recursive=True)
     lowered = rel.lower()
     for identity in rows:
@@ -572,6 +578,11 @@ def resolve_file(
     for identity in rows:
         if relative_path_of(identity).lower() == lowered:
             return identity
+    # FIX-11 §7.4: a file the background scan has not reached yet is registered on demand through
+    # the same root / path / exclusion gate, so a direct read never waits for the whole scan.
+    registered = manager.register_external_path(workspace_id, scope, rel)
+    if registered:
+        return manager.get_file_metadata(workspace_id, registered, scope)
     raise WorkspaceFailure(WorkspaceErrorCode.FILE_NOT_FOUND, path=rel)
 
 

@@ -567,7 +567,17 @@ class WorkspaceIndexer:
             chunks_total=self.store.count_chunks(workspace_id),
             embedder=embedder_status,
             retrieval_modes=modes,
+            **self._scan_fields(workspace_id),
         )
+
+    def _scan_fields(self, workspace_id: str) -> Dict[str, Any]:
+        record = self.store.get_workspace(workspace_id) or {}
+        if not self.manager._is_folder_backed(record):
+            return {}
+        status = self.manager.scan_status(workspace_id)
+        return {"scan_state": status["state"], "files_discovered": status.get("discovered"),
+                "files_committed": int(status.get("committed") or 0), "scan_partial": bool(status.get("partial")),
+                "scan_error": status.get("error")}
 
     @staticmethod
     def _job_view(row: Dict[str, Any]) -> IndexJob:

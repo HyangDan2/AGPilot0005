@@ -19,7 +19,7 @@ import secrets
 import stat
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, List, Sequence, Set, Tuple
+from typing import Iterable, List, Optional, Sequence, Set, Tuple
 
 from app.workspace.contracts import FileKind, validate_relative_path
 from app.workspace.rootfs import RootPolicyError, _is_inside, _resolve_lenient
@@ -149,6 +149,40 @@ def scan_root(
                     errors.append({"path": rel, "code": "scan_truncated"})
                     return entries, errors
     return entries, errors
+
+
+def stat_relative(root: Path, relative: str, *, excludes: Sequence[str] = DEFAULT_EXCLUDES) -> Optional[FolderEntry]:
+    """FIX-11 on-demand gate for ONE file: the same root confinement, symlink, metadata-name,
+    exclusion and .gitignore rules as `scan_root`. None when the scan would not list it."""
+
+    target, clean = _secure_join(root, relative)
+    parts = clean.split("/")
+    excluded: Set[str] = {name for name in excludes if name}
+    if any(part in excluded or part in METADATA_NAMES for part in parts):
+        return None
+    base = _resolve_lenient(root)
+    policy = ScanPolicy(excludes=tuple(excluded))
+    for depth in range(len(parts)):
+        prefix = "/".join(parts[:depth])
+        ignore = (base / prefix / ".gitignore") if prefix else (base / ".gitignore")
+        try:
+            info = os.lstat(ignore)
+            if stat.S_ISREG(info.st_mode) and info.st_size <= 256 * 1024:
+                with open(ignore, "r", encoding="utf-8", errors="replace") as handle:
+                    policy.add_gitignore(handle.read(), prefix)
+        except OSError:
+            pass
+        if depth and policy.excluded(prefix, is_dir=True):
+            return None
+    if policy.excluded(clean, is_dir=False):
+        return None
+    try:
+        info = os.lstat(target)
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return FolderEntry(relative_path=clean, kind=FileKind.FILE, size_bytes=int(info.st_size), mtime=float(info.st_mtime))
 
 
 def content_hash(path: Path, *, max_bytes: int = 0) -> Tuple[str, int]:
@@ -368,6 +402,7 @@ __all__ = [
     "existing_rel_paths",
     "hash_relative",
     "is_metadata_free",
+    "stat_relative",
     "iter_relative",
     "read_relative",
     "remove_relative",

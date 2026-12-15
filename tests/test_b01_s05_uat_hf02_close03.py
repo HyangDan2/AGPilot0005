@@ -823,3 +823,58 @@ async def test_fix10_non_workspace_authoring_explains_required_workspace(monkeyp
     with pytest.raises(OmniToolError) as exc:
         await runtime.execute("project.skill_draft_save", {"skill_id": "x-y", "text": "t"})
     assert exc.value.code in ("workspace_context_required", "capability_unavailable")
+
+
+async def test_fix11_chat_and_direct_read_while_admission_scan_runs(monkeypatch):
+    """G10: an agent run (chat + approval-free direct read of a not-yet-scanned file) completes while
+    the folder's background admission scan is still blocked mid-scan."""
+    import threading
+
+    import httpx
+    from app.main import app
+    from app.workspace import folder as folderfs
+    from tests.test_b01_s04_control import call, reply
+    from tests.test_r35_fix002_a2_http_gate import _auth_headers, _wait_for_status
+
+    release, entered = threading.Event(), threading.Event()
+    original = folderfs.hash_relative
+
+    def gated(root, relative, *, max_bytes=0):
+        if threading.current_thread().name.startswith("ws-admission"):
+            entered.set()
+            release.wait(10)
+        return original(root, relative, max_bytes=max_bytes)
+
+    monkeypatch.setattr(folderfs, "hash_relative", gated)
+    manager, alice, _ws, install = _authoring_env(monkeypatch, "fix11")
+    allowed = manager.settings.allowed_roots[0]
+    root = Path(allowed.path.replace("{owner}", "alice").replace("{tenant}", "tenant-a")) / "fix11-big"
+    for i in range(60):
+        (root / f"d{i // 20}").mkdir(parents=True, exist_ok=True)
+        (root / f"d{i // 20}" / f"n{i:02d}.md").write_text(f"note {i}: 색인 중에도 읽힘")
+    manager.enable_background_admission()
+    try:
+        headers = _auth_headers(tenant="tenant-a", user="alice", service="hd2ai-beta")
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+            opened = await client.post("/api/v1/workspaces/open-folder", headers=headers, json={"path": str(root)})
+            assert opened.status_code == 201, opened.text
+            ws_id = opened.json()["workspace_id"]
+            assert entered.wait(5)
+            status = await client.get(f"/api/v1/workspaces/{ws_id}/index/status", headers=headers)
+            assert status.status_code == 200 and status.json()["scan_state"] in ("scanning", "committing")
+            install(_DynamicGateway([
+                reply(call("r1", "workspace.read_file", path="d2/n59.md")),
+                reply(content="d2/n59.md 내용: note 59"),
+            ]))
+            started = await client.post("/api/v1/agent/runs", headers=headers, json={
+                "message": "d2/n59.md 파일을 읽어줘", "workspace_id": ws_id, "conversation_id": "fix11-chat"})
+            done = await _wait_for_status(client, started.json()["run_id"], headers, {"completed", "failed", "partial"},
+                                          timeout=10)
+            assert done["status"] == "completed", (done.get("error"), done.get("traces"))
+            read = next(t for t in done["traces"] if t["tool_call_id"] == "r1")
+            assert read["status"] == "completed" and read["tool_name"] == "workspace.read_file"
+            assert manager.scan_status(ws_id)["state"] in ("scanning", "committing")   # still scanning
+            release.set()
+    finally:
+        release.set()
+        manager.shutdown_background()

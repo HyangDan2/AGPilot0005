@@ -479,6 +479,23 @@ class WorkspaceStore:
                 ).fetchone()
             )
 
+    def external_files_by_rel_paths(self, workspace_id: str, rel_paths: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+        """FIX-11: the current rows of a few paths (one short query per scan commit batch)."""
+
+        found: Dict[str, Dict[str, Any]] = {}
+        paths = [rel for rel in dict.fromkeys(rel_paths) if rel]
+        with self.read() as conn:
+            for start in range(0, len(paths), 500):
+                part = paths[start:start + 500]
+                marks = ",".join("?" for _ in part)
+                for r in conn.execute(
+                    f"SELECT * FROM workspace_file WHERE workspace_id=? AND deleted_at IS NULL AND origin='external' "
+                    f"AND rel_path IN ({marks})",
+                    (workspace_id, *part),
+                ).fetchall():
+                    found[r["rel_path"]] = dict(r)
+        return found
+
     def list_external_files(self, workspace_id: str) -> List[Dict[str, Any]]:
         with self.read() as conn:
             return [

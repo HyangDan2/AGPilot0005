@@ -70,12 +70,16 @@ class WorkspaceRuntime:
 
     def start_workers(self) -> None:
         self.indexer.start()
+        # FIX-11: non-blocking admission runs with the workers; unfinished initial scans resume.
+        self.manager.enable_background_admission()
+        self.manager.reconcile_admissions()
         if self.watcher is not None:
             self.watcher.start()
 
     def shutdown(self) -> None:
         if self.watcher is not None:
             self.watcher.stop()
+        self.manager.shutdown_background(wait=False)
         self.indexer.stop()
 
 

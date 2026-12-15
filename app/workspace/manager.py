@@ -10,6 +10,8 @@ import os
 import re
 import secrets
 import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -49,7 +51,7 @@ from app.workspace.contracts import (
 from app.workspace.rootfs import AllowedRootPolicy, RootPolicyError
 from app.workspace.storage import StorageError, WorkspaceStorage
 from app.workspace.store import WorkspaceStore
-from app.workspace.sync import FolderSyncService
+from app.workspace.sync import FolderSyncService, ScanCancelled
 
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 _RESERVED_NAMES = {"", ".", ".."}
@@ -168,6 +170,12 @@ class WorkspaceManager:
         self._file_listeners: List[Callable[[str, Optional[Dict[str, Any]]], None]] = []
         self._policy: Optional[AllowedRootPolicy] = None
         self._sync_service: Optional[FolderSyncService] = None
+        # FIX-11: background admission (enabled with the runtime workers; CLI/test builds keep the
+        # synchronous initial scan, which the dedicated FIX-11 tests switch on explicitly).
+        self._admission_pool: Optional[ThreadPoolExecutor] = None
+        self._admission_guard = threading.Lock()
+        self._admission_running: Dict[str, bool] = {}
+        self._admission_rerun: Dict[str, bool] = {}
 
     # ------------------------------------------------------------------ helpers
     def add_file_listener(self, listener: Callable[[str, Optional[Dict[str, Any]]], None]) -> None:
@@ -503,6 +511,8 @@ class WorkspaceManager:
 
         if self.store.count_workspaces(tenant, owner) >= self.settings.max_workspaces_per_owner:
             raise WorkspaceFailure(WorkspaceErrorCode.QUOTA_EXCEEDED, "workspace limit reached")
+        # FIX-11 §7.3: a root that cannot actually be listed is never admitted as connected.
+        self._probe_root(Path(resolved.path))
 
         clean_name = validate_display_name(
             name or Path(resolved.path).name or resolved.root.root_id,
@@ -534,7 +544,8 @@ class WorkspaceManager:
         }
         self.store.create_workspace(record)
         self._emit(record["workspace_id"], None, "workspace.opened", 1, {"provider": record["storage_provider"], "path": str(resolved.path)})
-        self._initial_sync(record)
+        if not self.schedule_scan(record, initial=True):
+            self._initial_sync(record)
         return self.get_workspace(record["workspace_id"], scope)
 
     def new_workspace(
@@ -841,11 +852,123 @@ class WorkspaceManager:
                 raise
             return winner["file_id"]
 
+    # ------------------------------------------------------------------ FIX-11 admission
+    def _probe_root(self, root: Path) -> None:
+        try:
+            with os.scandir(root) as iterator:
+                next(iterator, None)
+        except OSError as exc:
+            raise self._folder_failure(folderfs.FolderError("root_unavailable", "folder is not readable")) from exc
+
+    @property
+    def background_admission(self) -> bool:
+        return self._admission_pool is not None
+
+    def enable_background_admission(self) -> None:
+        with self._admission_guard:
+            if self._admission_pool is None:
+                workers = max(1, int(getattr(self.settings, "admission_scan_workers", 2) or 2))
+                self._admission_pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ws-admission")
+
+    def shutdown_background(self, wait: bool = True) -> None:
+        with self._admission_guard:
+            pool, self._admission_pool = self._admission_pool, None
+        if pool is not None:
+            for workspace_id in list(self._admission_running):
+                self.sync_service.cancel(workspace_id, "shutdown")
+            pool.shutdown(wait=wait, cancel_futures=True)
+
+    def schedule_scan(self, record: Dict[str, Any], *, initial: bool = False) -> bool:
+        """Queue a background scan of one folder workspace; False when background admission is off.
+
+        One scan per workspace at a time: a request while one runs asks for one rerun afterwards
+        (never a second concurrent job on the same path)."""
+
+        if not self._is_folder_backed(record):
+            return False
+        workspace_id = record["workspace_id"]
+        with self._admission_guard:
+            pool = self._admission_pool
+            if pool is None:
+                return False
+            if self._admission_running.get(workspace_id):
+                self._admission_rerun[workspace_id] = True
+                return True
+            self._admission_running[workspace_id] = True
+        self.sync_service.mark_queued(workspace_id)
+        pool.submit(self._run_admission_scan, workspace_id, initial)
+        return True
+
+    def _run_admission_scan(self, workspace_id: str, initial: bool) -> None:
+        try:
+            while True:
+                record = self.store.get_workspace(workspace_id)
+                if record is None or record.get("lifecycle_state") != WorkspaceLifecycleState.OPEN.value:
+                    return
+                try:
+                    if initial:
+                        self._initial_sync(record)
+                    else:
+                        self.sync_workspace_record(record, full=False)
+                except ScanCancelled:
+                    return
+                except Exception:  # noqa: BLE001 - recorded in scan/watch state and events
+                    return
+                with self._admission_guard:
+                    if not self._admission_rerun.pop(workspace_id, False):
+                        return
+                initial = False
+        finally:
+            with self._admission_guard:
+                self._admission_running.pop(workspace_id, None)
+                self._admission_rerun.pop(workspace_id, None)
+
+    def scan_status(self, workspace_id: str) -> Dict[str, Any]:
+        status = self.sync_service.scan_status(workspace_id)
+        if status["state"] == "idle":
+            state = self.store.get_watch_state(workspace_id) or {}
+            # After a restart the in-memory state is gone: a completed scan is on record as last_scan_at.
+            status["state"] = "ready" if state.get("last_scan_at") and not state.get("last_error") else (
+                "error" if state.get("last_error") else "pending")
+            status["error"] = state.get("last_error")
+        return status
+
+    def reconcile_admissions(self) -> int:
+        """Restart reconciliation: open folder workspaces whose initial scan never completed are
+        scanned again in the background (index jobs are requeued by `recover`)."""
+
+        scheduled = 0
+        for workspace in self.store.list_all_workspaces():
+            if workspace.get("status") == "deleted" or workspace.get("lifecycle_state") != "open":
+                continue
+            if not self._is_folder_backed(workspace):
+                continue
+            state = self.store.get_watch_state(workspace["workspace_id"]) or {}
+            if state.get("last_scan_at"):
+                continue
+            if self.schedule_scan(workspace, initial=True):
+                scheduled += 1
+        return scheduled
+
+    def register_external_path(self, workspace_id: str, scope: ScopeView, rel: str) -> Optional[str]:
+        """On-demand read before the scan reached a file (same root/path/exclusion gate)."""
+
+        record = self._workspace_record(workspace_id, scope)
+        self._require_open(record)
+        if not self._is_folder_backed(record):
+            return None
+        try:
+            return self.sync_service.register_path(record, rel)
+        except folderfs.FolderError as exc:
+            raise self._folder_failure(exc) from exc
+
     def _initial_sync(self, record: Dict[str, Any]) -> None:
         """First scan after open/new. A failure closes the workspace instead of leaving it half-open."""
 
         try:
             result = self.sync_service.sync(record, full=True)
+        except ScanCancelled:
+            raise
         except Exception as exc:  # folder unreadable or race
             stamp = self.clock()
             self.store.update_workspace(
@@ -887,17 +1010,21 @@ class WorkspaceManager:
         if record.get("lifecycle_state") == WorkspaceLifecycleState.CLOSED.value:
             return self.workspace_identity(record)
         stamp = self.clock()
-        for file_row in self.store.list_files(workspace_id, recursive=True, include_deleted=False):
-            self.store.cancel_jobs_for_file(file_row["file_id"], stamp, reason="workspace_closed")
-        self.store.update_workspace(
-            workspace_id,
-            {
-                "lifecycle_state": WorkspaceLifecycleState.CLOSED.value,
-                "closed_at": stamp,
-                "updated_at": stamp,
-                "revision": int(record["revision"]) + 1,
-            },
-        )
+        # FIX-11: an in-flight background scan is superseded and, because its commit sections re-check
+        # the lifecycle under this same lock, can never commit after the close.
+        self.sync_service.cancel(workspace_id, "workspace_closed")
+        with self.sync_service.workspace_lock(workspace_id):
+            for file_row in self.store.list_files(workspace_id, recursive=True, include_deleted=False):
+                self.store.cancel_jobs_for_file(file_row["file_id"], stamp, reason="workspace_closed")
+            self.store.update_workspace(
+                workspace_id,
+                {
+                    "lifecycle_state": WorkspaceLifecycleState.CLOSED.value,
+                    "closed_at": stamp,
+                    "updated_at": stamp,
+                    "revision": int(record["revision"]) + 1,
+                },
+            )
         self.store.upsert_watch_state(workspace_id, {"watching": 0, "updated_at": stamp})
         self._emit(workspace_id, None, "workspace.closed", int(record["revision"]) + 1, {"reason": (reason or "")[:200]})
         return self.get_workspace(workspace_id, scope)
@@ -931,7 +1058,7 @@ class WorkspaceManager:
         )
         self._emit(workspace_id, None, "workspace.reopened", int(record["revision"]) + 1)
         refreshed = self.store.get_workspace(workspace_id) or record
-        if self._is_folder_backed(refreshed):
+        if self._is_folder_backed(refreshed) and not self.schedule_scan(refreshed):
             self.sync_workspace_record(refreshed, full=False)
         return self.get_workspace(workspace_id, scope)
 
@@ -965,10 +1092,12 @@ class WorkspaceManager:
             if self._is_folder_backed(record):
                 source_files_deleted = self._delete_source_tree(record)
         stamp = self.clock()
-        for file_row in self.store.list_files(workspace_id, recursive=True, include_deleted=False):
-            self.store.cancel_jobs_for_file(file_row["file_id"], stamp, reason="workspace_disconnected")
-        purged = self.store.purge_workspace_files(workspace_id)
-        self.store.mark_workspace_deleted(workspace_id, stamp)
+        self.sync_service.cancel(workspace_id, "workspace_disconnected")  # FIX-11: no late scan commit
+        with self.sync_service.workspace_lock(workspace_id):
+            for file_row in self.store.list_files(workspace_id, recursive=True, include_deleted=False):
+                self.store.cancel_jobs_for_file(file_row["file_id"], stamp, reason="workspace_disconnected")
+            purged = self.store.purge_workspace_files(workspace_id)
+            self.store.mark_workspace_deleted(workspace_id, stamp)
         self.store.update_workspace(
             workspace_id,
             {

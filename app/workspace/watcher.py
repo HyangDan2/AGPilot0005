@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional
 
 from app.workspace.config import WorkspaceSettings
 from app.workspace.manager import WorkspaceManager
+from app.workspace.sync import ScanCancelled
 
 
 class WorkspaceWatcher:
@@ -31,6 +32,8 @@ class WorkspaceWatcher:
         cap = int(limit or self.settings.watch_max_workspaces_per_pass)
         for record in self.manager.store.list_watchable_workspaces(cap):
             workspace_id = record["workspace_id"]
+            if self.manager.sync_service.scan_in_progress(workspace_id):
+                continue  # FIX-11: the running admission scan covers it (no duplicate job per path)
             try:
                 result = self.manager.sync_workspace_record(record, full=False)
                 entry = {
@@ -42,6 +45,8 @@ class WorkspaceWatcher:
                     "deleted": result.deleted,
                     "error": None,
                 }
+            except ScanCancelled:
+                continue
             except Exception as exc:  # a broken root must not stop the other workspaces
                 entry = {
                     "workspace_id": workspace_id,
