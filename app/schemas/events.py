@@ -67,4 +67,7 @@ class SSEEvent(BaseModel):
             "status": self.status,
             **self.data
         }
-        return f"event: {self.event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+        # FIX-07: the standard SSE ``id:`` field carries the same cursor as the JSON ``event_id``
+        # so EventSource/fetch clients get Last-Event-ID for replay and approval resume.
+        frame_id = str(self.event_id).replace("\r", "").replace("\n", "")
+        return f"id: {frame_id}\nevent: {self.event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"

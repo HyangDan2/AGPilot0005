@@ -2060,6 +2060,7 @@ class AgentRunner:
         state.paused_tool_calls = []
         state.delivery_verdict = None
         state.status = "running"
+        session.event_bus.resume_pause()
 
         await self.start_run(session)
         return session

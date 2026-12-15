@@ -129,6 +129,15 @@ class RunEventBus:
         self._fanout(evt, is_terminal=True)
         return evt
 
+    def resume_pause(self) -> None:
+        """FIX-07: Re-arms live streaming after a human decision resumes a paused run.
+
+        A client reconnecting with the pause cursor before the resumed run publishes its next
+        event must wait for that event instead of receiving an immediately closed stream.
+        """
+        if self.terminal_event is None:
+            self._paused_seq = None
+
     def publish_terminal(self, event_name: str, status: str, data: Dict[str, Any]) -> Optional[SSEEvent]:
         """Atomically publishes the single terminal event (completed/failed/cancelled)."""
         if self.terminal_event is not None:
