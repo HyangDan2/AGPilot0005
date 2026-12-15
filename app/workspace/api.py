@@ -390,7 +390,7 @@ async def upload_file(
 ) -> Dict[str, Any]:
     from starlette.concurrency import run_in_threadpool
 
-    runtime.manager.get_workspace(workspace_id, scope)  # access check before reading the body
+    await run_in_threadpool(runtime.manager.get_workspace, workspace_id, scope)  # access check off event loop
     content_type = request.headers.get("content-type") or ""
     body = await request.body()
     filename, file_mime, file_bytes, fields = parse_multipart_upload(content_type, body)

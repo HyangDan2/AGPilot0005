@@ -11,6 +11,7 @@ Every server-side folder path that becomes a workspace root passes through this 
 """
 from __future__ import annotations
 
+import asyncio
 import concurrent.futures
 import hashlib
 import os
@@ -19,11 +20,15 @@ import stat
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Iterable, List, Optional, Sequence, Tuple, TypeVar
 
 from app.workspace.contracts import AllowedRootInfo, InvalidRelativePath, validate_relative_path
 
-_PROBE_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="ws-probe")
+_T = TypeVar("_T")
+_PROBE_MAX_WORKERS = max(1, int(os.environ.get("AGCORE_WORKSPACE_PROBE_MAX_WORKERS", "4")))
+_PROBE_MAX_PENDING = max(_PROBE_MAX_WORKERS, int(os.environ.get("AGCORE_WORKSPACE_PROBE_MAX_PENDING", "8")))
+_PROBE_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=_PROBE_MAX_WORKERS, thread_name_prefix="ws-probe")
+_PROBE_SEMAPHORE = threading.BoundedSemaphore(_PROBE_MAX_PENDING)
 _PROBE_LOCK = threading.Lock()
 _INFLIGHT_PROBES: set[str] = set()
 DEFAULT_PROBE_TIMEOUT_SECONDS = float(os.environ.get("AGCORE_WORKSPACE_PROBE_TIMEOUT_SECONDS", "5.0"))
@@ -52,15 +57,44 @@ def classify_windows_path(raw: str) -> Tuple[str, str]:
     return "posix", text
 
 
-def bounded_stat_probe(candidate: Path, *, timeout_seconds: Optional[float] = None) -> os.stat_result:
-    """WP-0 §4.5: Run potentially blocking lstat on a bounded worker pool with timeout and dedup."""
-    timeout = DEFAULT_PROBE_TIMEOUT_SECONDS if timeout_seconds is None else float(timeout_seconds)
-    key = str(candidate)
+def _submit_bounded_probe(key: str, fn: Callable[..., _T], *args: Any) -> concurrent.futures.Future[_T]:
+    """Reserve a bounded queue slot and per-path dedup key before submitting blocking I/O."""
+    if not _PROBE_SEMAPHORE.acquire(blocking=False):
+        raise RootPolicyError(
+            "root_probe_busy",
+            "Too many concurrent filesystem/network probes in progress.",
+        )
     with _PROBE_LOCK:
         if key in _INFLIGHT_PROBES:
-            raise RootPolicyError("root_probe_in_progress", "A network/filesystem probe is already running for this path.")
+            _PROBE_SEMAPHORE.release()
+            raise RootPolicyError(
+                "root_probe_in_progress",
+                "A network/filesystem probe is already running for this path.",
+            )
         _INFLIGHT_PROBES.add(key)
-    fut = _PROBE_POOL.submit(os.lstat, candidate)
+
+    try:
+        fut = _PROBE_POOL.submit(fn, *args)
+    except Exception:
+        with _PROBE_LOCK:
+            _INFLIGHT_PROBES.discard(key)
+        _PROBE_SEMAPHORE.release()
+        raise
+
+    def _release(_f: concurrent.futures.Future[Any]) -> None:
+        with _PROBE_LOCK:
+            _INFLIGHT_PROBES.discard(key)
+        _PROBE_SEMAPHORE.release()
+
+    fut.add_done_callback(_release)
+    return fut
+
+
+def bounded_stat_probe(candidate: Path, *, timeout_seconds: Optional[float] = None) -> os.stat_result:
+    """FIX-04 / WP-0 §4.5: Run potentially blocking lstat on a bounded worker pool with timeout, dedup, and pending cap."""
+    timeout = DEFAULT_PROBE_TIMEOUT_SECONDS if timeout_seconds is None else float(timeout_seconds)
+    key = f"lstat:{candidate}"
+    fut = _submit_bounded_probe(key, os.lstat, candidate)
     try:
         return fut.result(timeout=timeout)
     except concurrent.futures.TimeoutError as exc:
@@ -71,11 +105,42 @@ def bounded_stat_probe(candidate: Path, *, timeout_seconds: Optional[float] = No
         raise RootPolicyError("permission_denied", "OS denied access to the requested folder.") from exc
     except OSError as exc:
         raise RootPolicyError("root_unavailable", f"Path unreachable: {exc}") from exc
-    finally:
-        def _release(_f: concurrent.futures.Future) -> None:
-            with _PROBE_LOCK:
-                _INFLIGHT_PROBES.discard(key)
-        fut.add_done_callback(_release)
+
+
+async def abounded_stat_probe(candidate: Path, *, timeout_seconds: Optional[float] = None) -> os.stat_result:
+    """FIX-04: Non-blocking async variant of bounded_stat_probe() that never blocks the asyncio event loop."""
+    timeout = DEFAULT_PROBE_TIMEOUT_SECONDS if timeout_seconds is None else float(timeout_seconds)
+    key = f"lstat:{candidate}"
+    fut = _submit_bounded_probe(key, os.lstat, candidate)
+    try:
+        return await asyncio.wait_for(asyncio.wrap_future(fut), timeout=timeout)
+    except (asyncio.TimeoutError, TimeoutError) as exc:
+        raise RootPolicyError("root_probe_timeout", f"Path access timed out after {timeout:.1f}s (network drive unreachable).") from exc
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        raise RootPolicyError("root_unavailable", "root does not exist") from exc
+    except PermissionError as exc:
+        raise RootPolicyError("permission_denied", "OS denied access to the requested folder.") from exc
+    except OSError as exc:
+        raise RootPolicyError("root_unavailable", f"Path unreachable: {exc}") from exc
+
+
+def _bounded_resolve_lenient(path: Path | str, *, timeout_seconds: Optional[float] = None) -> Path:
+    """FIX-04: Run Path.resolve() inside the bounded probe pool so UNC/network mounts cannot hang indefinitely."""
+    timeout = DEFAULT_PROBE_TIMEOUT_SECONDS if timeout_seconds is None else float(timeout_seconds)
+    raw = str(path)
+    kind, _ = classify_windows_path(raw)
+    # Local POSIX/drive paths without UNC prefix still run bounded when called from resolve()
+    if kind in {"unc", "extended_unc"}:
+        key = f"resolve:{raw}"
+        fut = _submit_bounded_probe(key, _resolve_lenient, path)
+        try:
+            return fut.result(timeout=timeout)
+        except concurrent.futures.TimeoutError as exc:
+            raise RootPolicyError(
+                "root_probe_timeout",
+                f"Path resolution timed out after {timeout:.1f}s (network drive unreachable).",
+            ) from exc
+    return _resolve_lenient(path)
 
 
 class RootPolicyError(Exception):
@@ -261,8 +326,8 @@ class AllowedRootPolicy:
         _, matched, expanded_root, anchor, candidate_text = text_roots[0]
         if self.deny_symlinks:
             self._assert_no_symlink_components(anchor, candidate_text)
-        root_path = _resolve_lenient(expanded_root)
-        candidate = _resolve_lenient(candidate_text)
+        root_path = _bounded_resolve_lenient(expanded_root)
+        candidate = _bounded_resolve_lenient(candidate_text)
         if not _is_inside(candidate, root_path):
             reason = "symlink_escape" if self.deny_symlinks else "path_outside_allowed_root"
             raise RootPolicyError(reason, "path escapes the allowed root")
@@ -307,11 +372,11 @@ class AllowedRootPolicy:
         for part in relative.parts:
             current = current / part
             try:
-                info = os.lstat(current)
-            except (FileNotFoundError, NotADirectoryError):
-                return
-            except OSError as exc:  # pragma: no cover - hostile filesystem
-                raise RootPolicyError("invalid_path", "unreadable path component") from exc
+                info = bounded_stat_probe(current)
+            except RootPolicyError as exc:
+                if exc.code == "root_unavailable":
+                    return
+                raise
             if stat.S_ISLNK(info.st_mode):
                 raise RootPolicyError("symlink_escape", "symlink component rejected")
 

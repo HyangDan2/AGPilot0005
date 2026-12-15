@@ -1,7 +1,9 @@
 """WO-B01-S05-UAT-HF02 · Native I/O, Managed Write, Adaptive Activation & Policy Migration tests."""
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
 import time
 from pathlib import Path
 
@@ -20,7 +22,13 @@ from app.tools.policy import POLICY_MIGRATION_VERSION, ToolPolicyStore
 from app.workflow.omni_tools import OmniToolError, OmniToolRuntime
 from app.workflow.registry import UnifiedToolRegistry, register_native_builtins
 from app.workspace.manager import WorkspaceFailure
-from app.workspace.rootfs import RootPolicyError, bounded_stat_probe, classify_windows_path
+from app.workspace.rootfs import (
+    RootPolicyError,
+    _bounded_resolve_lenient,
+    abounded_stat_probe,
+    bounded_stat_probe,
+    classify_windows_path,
+)
 from app.workspace.runtime import get_runtime as get_workspace_runtime
 from app.workspace.tools import ensure_agent_writable_path
 
@@ -43,6 +51,50 @@ def test_bounded_stat_probe_times_out_on_hanging_network_path(monkeypatch, tmp_p
     monkeypatch.setattr("app.workspace.rootfs.os.lstat", slow_lstat)
     with pytest.raises(RootPolicyError) as exc:
         bounded_stat_probe(tmp_path / "hung_share", timeout_seconds=0.05)
+    assert exc.value.code == "root_probe_timeout"
+
+
+def test_abounded_stat_probe_does_not_block_async_event_loop(monkeypatch, tmp_path):
+    def slow_lstat(_path):
+        time.sleep(0.25)
+        raise FileNotFoundError("never")
+
+    monkeypatch.setattr("app.workspace.rootfs.os.lstat", slow_lstat)
+    ticks = 0
+
+    async def _run():
+        nonlocal ticks
+        async def _ticker():
+            nonlocal ticks
+            for _ in range(4):
+                await asyncio.sleep(0.01)
+                ticks += 1
+
+        ticker_task = asyncio.create_task(_ticker())
+        with pytest.raises(RootPolicyError) as exc:
+            await abounded_stat_probe(tmp_path / "async_hung_share", timeout_seconds=0.08)
+        assert exc.value.code == "root_probe_timeout"
+        await ticker_task
+
+    asyncio.run(_run())
+    assert ticks >= 2
+
+
+def test_bounded_probe_rejects_when_pending_cap_saturated(monkeypatch, tmp_path):
+    monkeypatch.setattr("app.workspace.rootfs._PROBE_SEMAPHORE", threading.BoundedSemaphore(0))
+    with pytest.raises(RootPolicyError) as exc:
+        bounded_stat_probe(tmp_path / "saturated_share", timeout_seconds=0.05)
+    assert exc.value.code == "root_probe_busy"
+
+
+def test_bounded_resolve_lenient_times_out_on_hanging_unc(monkeypatch):
+    def slow_resolve(_path):
+        time.sleep(0.3)
+        return Path(_path)
+
+    monkeypatch.setattr("app.workspace.rootfs._resolve_lenient", slow_resolve)
+    with pytest.raises(RootPolicyError) as exc:
+        _bounded_resolve_lenient(r"\\dead-server\share\dir", timeout_seconds=0.05)
     assert exc.value.code == "root_probe_timeout"
 
 
