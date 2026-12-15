@@ -299,3 +299,12 @@ def test_concurrent_probes_of_one_path_share_a_single_flight(tmp_path, monkeypat
     assert all(r.st_ino == results[0].st_ino for r in results)
     assert calls.count(str(tmp_path)) < 6          # deduplicated: shared in-flight probe(s)
     assert not rootfs._INFLIGHT_PROBES              # released afterwards
+
+
+def test_quota_skips_are_reported_not_counted_as_registered(tmp_path):
+    settings, manager, indexer = _manager(tmp_path, max_files_per_workspace=12)
+    scope = Scope()
+    workspace = manager.open_folder(scope, str(_make_folder(tmp_path / "allowed", "quota", _files(20))))
+    summary = indexer.status(workspace.workspace_id, scope)
+    assert summary.files_discovered == 20 and summary.files_committed == 12 and summary.files_total == 12
+    assert summary.scan_partial is True                         # shown as partial, never as complete

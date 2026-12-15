@@ -210,6 +210,7 @@ class FolderSyncService:
 
         # 3. Files: hash outside the lock, commit in short batches.
         file_limit = int(self.settings.max_files_per_workspace)
+        registered = 0  # scan entries actually reconciled into metadata (quota / hash skips excluded)
         for start in range(0, len(scan_files), batch):
             chunk = scan_files[start:start + batch]
             hashed: Dict[str, Optional[Tuple[str, int]]] = {}
@@ -233,6 +234,7 @@ class FolderSyncService:
                         fresh = (before is not None and int(before.get("revision") or 0) == int(row.get("revision") or 0))
                         counts[self._refresh_existing(workspace, row, entry,
                                                       precomputed=hashed.get(rel) if fresh else None)] += 1
+                        registered += 1
                         continue
                     if live_files is None:
                         live_files = self.store.count_files(workspace_id, kind=FileKind.FILE.value)
@@ -259,6 +261,7 @@ class FolderSyncService:
                                            int(moved_from["revision"]),
                                            {"change": "moved", "path": rel, "from": moved_from.get("rel_path")})
                         counts["moved"] += 1
+                        registered += 1
                         live.pop(moved_from.get("rel_path") or "", None)
                         snapshot.pop(moved_from.get("rel_path") or "", None)
                         live[rel] = {**moved_from, "rel_path": rel}
@@ -268,9 +271,10 @@ class FolderSyncService:
                                                size=entry.size_bytes, digest=digest, mtime=entry.mtime)
                     live_files += 1
                     counts["created"] += 1
+                    registered += 1
                     live[rel] = {"file_id": file_id, "kind": FileKind.FILE.value, "rel_path": rel,
                                  "parent_id": parent_id, "revision": 1}
-            self._progress(workspace_id, generation, committed=min(len(scan_files), start + len(chunk)))
+            self._progress(workspace_id, generation, committed=registered)
 
         # 4. Deletions: only rows unchanged since the snapshot, absent from a complete scan AND
         #    absent on disk right now (never inferred from a partial scan or from mtime).
