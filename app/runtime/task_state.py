@@ -41,7 +41,7 @@ def update_task_plan(plan: str, todos: list[dict], expected_revision: int | None
         raise OmniToolError("task_run_unavailable", "An active agent run is required.")
     proposal = TaskPlan(plan=plan, todos=todos, expected_revision=expected_revision)
     current_revision = int((state.task_state or {}).get("revision", 0))
-    if state.delegation_budget is not None and expected_revision != current_revision:
+    if state.delegation_budget is not None and expected_revision is not None and expected_revision != current_revision:
         raise OmniToolError("task_revision_conflict", "Use the current task revision or 0 for a new plan.",
                             context={"current_revision": current_revision}, retryable=True)
     if scan_values([proposal.plan, *(todo.title for todo in proposal.todos)]):

@@ -128,6 +128,10 @@ DEFAULT_POLICY: Dict[str, Any] = {
                 "math.calculate",
                 "system.get_datetime",
                 "system.evidence_restore",
+                "system.delegate",
+                "project.memory_save",
+                "project.skill_draft_save",
+                "project.workflow_draft_save",
                 # R2 Workspace & Canvas tools (feature-flag gated in is_tool_allowed; CP-03)
                 "workspace_list_files",
                 "workspace_find_files",
@@ -173,6 +177,10 @@ DEFAULT_POLICY: Dict[str, Any] = {
                 "math.calculate",
                 "system.get_datetime",
                 "system.evidence_restore",
+                "system.delegate",
+                "project.memory_save",
+                "project.skill_draft_save",
+                "project.workflow_draft_save",
             ],
             "max_tool_calls": 10,
         },
@@ -236,11 +244,43 @@ def auth_headers(auth_preset: str, service_id: Optional[str] = None, owner_id: O
     return {}
 
 
+POLICY_MIGRATION_VERSION = 2
+_S05_HF02_MANAGED_DEFAULT_TOOLS = (
+    "system.delegate",
+    "project.memory_save",
+    "project.skill_draft_save",
+    "project.workflow_draft_save",
+)
+
+
 class ToolPolicyStore:
     def __init__(self, path: Path = POLICY_PATH):
         self.path = path
         self._cache: Optional[Dict[str, Any]] = None
         self._mtime: float = -1.0
+
+    @staticmethod
+    def _migrate_policy_once(data: Dict[str, Any]) -> bool:
+        """WP-2 §6.3: Versioned 1-time idempotent migration for managed default profiles.
+
+        Respects custom profiles and explicitly disabled capabilities; never re-adds
+        capabilities on subsequent restarts once migration_version >= POLICY_MIGRATION_VERSION.
+        """
+        current_ver = int(data.get("migration_version") or 0)
+        if current_ver >= POLICY_MIGRATION_VERSION:
+            return False
+        profiles = data.get("profiles")
+        if isinstance(profiles, dict):
+            admin_full = profiles.get("admin-full")
+            if isinstance(admin_full, dict) and not admin_full.get("custom"):
+                tools = list(admin_full.get("tools") or [])
+                disabled = set(admin_full.get("disabled_tools") or [])
+                for cap in _S05_HF02_MANAGED_DEFAULT_TOOLS:
+                    if cap not in tools and cap not in disabled:
+                        tools.append(cap)
+                admin_full["tools"] = tools
+        data["migration_version"] = POLICY_MIGRATION_VERSION
+        return True
 
     def load(self) -> Dict[str, Any]:
         if self.path.exists():
@@ -250,12 +290,18 @@ class ToolPolicyStore:
             try:
                 data = json.loads(self.path.read_text(encoding="utf-8"))
                 if isinstance(data, dict) and "providers" in data and "profiles" in data:
+                    if self._migrate_policy_once(data):
+                        try:
+                            return self.save(data)
+                        except OSError:
+                            pass
                     self._cache = data
                     self._mtime = mtime
                     return data
             except Exception:
                 pass
         data = json.loads(json.dumps(DEFAULT_POLICY, ensure_ascii=False))
+        data["migration_version"] = POLICY_MIGRATION_VERSION
         try:
             self.save(data)
         except OSError:

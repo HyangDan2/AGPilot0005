@@ -736,6 +736,11 @@ class UnifiedToolRegistry:
 
 def register_native_builtins(registry: UnifiedToolRegistry) -> List[str]:
     """Register AGCore-owned native builtin capabilities directly into UnifiedToolRegistry."""
+    from app.library.managed_authoring import (
+        project_memory_save,
+        project_skill_draft_save,
+        project_workflow_draft_save,
+    )
     from app.runtime.delegation import DELEGATE, DelegationProposal, delegate, enabled
     from app.runtime.task_state import TaskPlan, update_task_plan
     from app.runtime.tool_evidence import RESTORE, restore_evidence
@@ -841,6 +846,76 @@ def register_native_builtins(registry: UnifiedToolRegistry) -> List[str]:
             calculate,
         ),
     ]
+    specs.extend([
+        (
+            UnifiedToolSpec(
+                name="memory_save", namespace="project", capability="project.memory_save",
+                description="Create or update a Workspace Memory entry via managed authoring (secret-scanned, scoped).",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "workspace_id": {"type": "string"},
+                        "title": {"type": "string", "minLength": 1, "maxLength": 200},
+                        "body": {"type": "string", "minLength": 1, "maxLength": 4000},
+                        "category": {"type": "string", "default": "decisions"},
+                        "entry_id": {"type": "string"},
+                        "force": {"type": "boolean", "default": False},
+                    },
+                    "required": ["title", "body"],
+                },
+                output_schema={"type": "object"},
+                permission="write",
+                side_effect="write",
+                requires_workspace_context=True,
+                source="builtin",
+            ),
+            project_memory_save,
+        ),
+        (
+            UnifiedToolSpec(
+                name="skill_draft_save", namespace="project", capability="project.skill_draft_save",
+                description="Create or update a Workspace Skill Draft via managed authoring. Always saved inactive (draft=true); user approval is required to activate.",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "workspace_id": {"type": "string"},
+                        "skill_id": {"type": "string", "minLength": 2, "maxLength": 64},
+                        "text": {"type": "string", "minLength": 1},
+                        "expected_content_hash": {"type": "string"},
+                    },
+                    "required": ["skill_id", "text"],
+                },
+                output_schema={"type": "object"},
+                permission="write",
+                side_effect="write",
+                requires_workspace_context=True,
+                source="builtin",
+            ),
+            project_skill_draft_save,
+        ),
+        (
+            UnifiedToolSpec(
+                name="workflow_draft_save", namespace="project", capability="project.workflow_draft_save",
+                description="Create or update a Workspace Workflow Draft via managed authoring. Always saved inactive (draft=true); user approval is required to activate.",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "workspace_id": {"type": "string"},
+                        "workflow_id": {"type": "string", "minLength": 2, "maxLength": 64},
+                        "definition": {"type": ["object", "string"]},
+                        "expected_content_hash": {"type": "string"},
+                    },
+                    "required": ["workflow_id", "definition"],
+                },
+                output_schema={"type": "object"},
+                permission="write",
+                side_effect="write",
+                requires_workspace_context=True,
+                source="builtin",
+            ),
+            project_workflow_draft_save,
+        ),
+    ])
     if enabled():
         specs.append((
             UnifiedToolSpec(

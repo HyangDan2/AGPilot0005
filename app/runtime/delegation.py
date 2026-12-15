@@ -18,7 +18,11 @@ require_provider_result: ContextVar[bool] = ContextVar("require_provider_result"
 
 
 def enabled() -> bool:
-    return os.getenv(FEATURE, "").lower() in {"1", "true", "yes", "on"}
+    """WP-2 §6.2: Enabled by default in S05; strictly honors explicit operator disable (0/false/no/off)."""
+    raw = os.getenv(FEATURE)
+    if raw is None or not raw.strip():
+        return True
+    return raw.strip().lower() not in {"0", "false", "no", "off"}
 
 
 class ChildProposal(BaseModel):

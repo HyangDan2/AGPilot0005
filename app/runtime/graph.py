@@ -406,16 +406,20 @@ async def model_node(
                 finally:
                     require_provider_result.reset(fallback_token)
         if isinstance(raw, ModelReply):
-            if budget is not None and raw.usage is not None:
-                actual = raw.usage.prompt_tokens + raw.usage.completion_tokens
-                if actual <= reservation:
-                    budget.tokens += reservation - actual
+            if budget is not None:
+                if raw.usage is not None:
+                    actual = raw.usage.prompt_tokens + raw.usage.completion_tokens
+                    if actual <= reservation:
+                        budget.tokens += reservation - actual
+                    else:
+                        try:
+                            budget.consume(tokens=actual - reservation)
+                        except BudgetRefused:
+                            budget.model_boundary.throttled = True
+                            raise
                 else:
-                    try:
-                        budget.consume(tokens=actual - reservation)
-                    except BudgetRefused:
-                        budget.model_boundary.throttled = True
-                        raise
+                    # Provider omitted token usage; refund conservative reservation instead of leaking budget
+                    budget.tokens += reservation
             _merge_usage(raw.usage)
             if raw.model_label:
                 capture_label(raw.model_label)

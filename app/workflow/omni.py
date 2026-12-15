@@ -407,6 +407,10 @@ class OmniRuntimeBridge:
         if workflow and "definition_id" in workflow:
             if enabled():
                 services.workflow_selection = (workflow, workspace_id, scope)
+                try:
+                    services.apply_workflow(workflow, workspace_id, scope, adaptive=False)
+                except Exception:  # noqa: BLE001 - deferred adaptive re-check runs in prepare()
+                    pass
             else:
                 services.apply_workflow(workflow, workspace_id, scope, adaptive=False)
         return services

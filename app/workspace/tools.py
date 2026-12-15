@@ -663,7 +663,16 @@ def ensure_agent_writable_path(path: str) -> str:
         raise WorkspaceFailure(WorkspaceErrorCode.INVALID_PATH, str(exc)) from exc
     component = normalized.split("/", 1)[0].split(":", 1)[0].rstrip(" .").casefold()
     if component == ".agcore":
-        raise WorkspaceFailure(WorkspaceErrorCode.FORBIDDEN, reason="project_authoring_requires_manual_review")
+        raise WorkspaceFailure(
+            WorkspaceErrorCode.FORBIDDEN,
+            reason="project_authoring_requires_manual_review",
+            managed_authoring_tools=[
+                "project.memory_save",
+                "project.skill_draft_save",
+                "project.workflow_draft_save",
+            ],
+            guidance="Raw file tools cannot modify .agcore/**; propose a managed authoring tool instead.",
+        )
     return normalized
 
 

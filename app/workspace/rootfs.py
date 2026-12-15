@@ -11,14 +11,71 @@ Every server-side folder path that becomes a workspace root passes through this 
 """
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import os
+import re
 import stat
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, List, Optional, Sequence, Tuple
 
 from app.workspace.contracts import AllowedRootInfo, InvalidRelativePath, validate_relative_path
+
+_PROBE_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="ws-probe")
+_PROBE_LOCK = threading.Lock()
+_INFLIGHT_PROBES: set[str] = set()
+DEFAULT_PROBE_TIMEOUT_SECONDS = float(os.environ.get("AGCORE_WORKSPACE_PROBE_TIMEOUT_SECONDS", "5.0"))
+
+_WIN_EXT_UNC = re.compile(r"^\\\\\?\\UNC\\([^\\]+)\\([^\\]+)(.*)$", re.IGNORECASE)
+_WIN_EXT_DRIVE = re.compile(r"^\\\\\?\\([A-Za-z]:\\.*)$")
+_WIN_UNC = re.compile(r"^\\\\([^\\?]+)\\([^\\]+)(.*)$")
+_WIN_DRIVE = re.compile(r"^([A-Za-z]:)(?:\\|/)(.*)$")
+
+
+def classify_windows_path(raw: str) -> Tuple[str, str]:
+    """WP-0 §4.4: Distinguish Drive, UNC, Extended-length Drive, and Extended-length UNC paths."""
+    text = (raw or "").strip()
+    m = _WIN_EXT_UNC.match(text)
+    if m:
+        return "extended_unc", f"\\\\{m.group(1)}\\{m.group(2)}{m.group(3)}"
+    m = _WIN_EXT_DRIVE.match(text)
+    if m:
+        return "extended_drive", m.group(1)
+    m = _WIN_UNC.match(text)
+    if m:
+        return "unc", text
+    m = _WIN_DRIVE.match(text)
+    if m:
+        return "drive", text
+    return "posix", text
+
+
+def bounded_stat_probe(candidate: Path, *, timeout_seconds: Optional[float] = None) -> os.stat_result:
+    """WP-0 §4.5: Run potentially blocking lstat on a bounded worker pool with timeout and dedup."""
+    timeout = DEFAULT_PROBE_TIMEOUT_SECONDS if timeout_seconds is None else float(timeout_seconds)
+    key = str(candidate)
+    with _PROBE_LOCK:
+        if key in _INFLIGHT_PROBES:
+            raise RootPolicyError("root_probe_in_progress", "A network/filesystem probe is already running for this path.")
+        _INFLIGHT_PROBES.add(key)
+    fut = _PROBE_POOL.submit(os.lstat, candidate)
+    try:
+        return fut.result(timeout=timeout)
+    except concurrent.futures.TimeoutError as exc:
+        raise RootPolicyError("root_probe_timeout", f"Path access timed out after {timeout:.1f}s (network drive unreachable).") from exc
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        raise RootPolicyError("root_unavailable", "root does not exist") from exc
+    except PermissionError as exc:
+        raise RootPolicyError("permission_denied", "OS denied access to the requested folder.") from exc
+    except OSError as exc:
+        raise RootPolicyError("root_unavailable", f"Path unreachable: {exc}") from exc
+    finally:
+        def _release(_f: concurrent.futures.Future) -> None:
+            with _PROBE_LOCK:
+                _INFLIGHT_PROBES.discard(key)
+        fut.add_done_callback(_release)
 
 
 class RootPolicyError(Exception):
@@ -213,13 +270,10 @@ class AllowedRootPolicy:
         if for_write and not matched.writable:
             raise RootPolicyError("read_only_workspace", "allowed root is read-only")
         if must_exist:
-            try:
-                info = os.lstat(candidate)
-            except (FileNotFoundError, NotADirectoryError) as exc:
-                raise RootPolicyError("root_unavailable", "root does not exist") from exc
+            info = bounded_stat_probe(candidate)
             if stat.S_ISLNK(info.st_mode):
                 raise RootPolicyError("symlink_escape", "root is a symlink")
-            if not candidate.is_dir():
+            if not stat.S_ISDIR(info.st_mode):
                 raise RootPolicyError("root_unavailable", "root is not a directory")
         self._assert_metadata_separate(candidate)
         return ResolvedRoot(root=matched, path=candidate, display_path=str(candidate))
