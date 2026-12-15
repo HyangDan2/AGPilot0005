@@ -33,6 +33,17 @@
    - 내부 Chain-of-Thought는 노출하지 않고 명확한 Tool Execution Trace 및 SSE 스트리밍 제공.
    - 사용자 취소 시 안전한 자원 해제.
 
+## Autonomous Execution & Explicit Approval (PO 정책, 2026-12-15)
+
+**명시적 승인(Explicit Approval)과 사용자의 직접 저장·실행(Manual Execution)은 서로 다른 책임이다. 승인 필요성을 이유로 실제 작업을 사용자에게 전가하지 않는다.**
+
+- Human은 목표·요구사항을 제시하고 필요한 권한을 승인 또는 거부한다. LLM은 작업 계획, 내용 작성, Tool 선택 및 오류 교정을 담당하고, System은 기존 Validator, ApprovalAuthority, OmniToolRuntime 및 Effect Ledger로 검증·승인·실행·결과 확인을 담당한다.
+- 사용자가 파일, Memory, Skill, Workflow 등의 생성·편집·저장·활성화를 요청하면 Agent가 기존의 승인된 관리형 Tool을 통해 해당 업무를 수행한다. 승인 이전에는 실제 사용자 데이터 변경을 실행하지 않는다. 승인 이후에는 승인된 대상·인자·revision·scope에 결합된 작업을 Agent Runtime이 실행하고 결과를 read-back하여 보고한다.
+- 저장 승인과 활성화 승인은 별개다. Draft는 비활성으로 저장하며, 활성화가 요청된 경우 별도 명시적 승인을 받아 기존 승인·실행 계약으로 처리한다. Learning 후보의 평가 및 사람 승격 승인 조건을 유지한다. 승인을 얻었다는 이유로 다른 작업이나 후속 변경까지 허용하지 않는다.
+- 사용자에게 편집기로 초안을 복사하거나, Save 버튼을 다시 눌러 저장하거나, Manager를 찾아 별도 작업을 수행하도록 강제하지 않는다. Manager UI의 수동 조회·편집·저장·활성화는 선택적 기능이며 Autonomous 경로의 필수 단계가 아니다. 기존 Work Order의 필수 수동 저장·활성화 지시는 이 PO 정책에 맞게 교정한다.
+- 기존 Sole AgentRunner, UnifiedToolRegistry, OmniToolRuntime, ApprovalAuthority 및 관리형 Authoring API를 재사용한다. 범용 파일 Tool의 `.agcore/**` 보호, 인증·권한·scope 검증, 읽기 전용 Child 제한, revision 검증, secret 차단, 중복 효과 및 UNKNOWN 효과 재실행 금지를 유지한다. 승인 UI 또는 권한 연결이 실패하면 이를 명시적으로 보고하며 우회 실행하거나 저장 성공으로 처리하지 않는다.
+- 실제 제품 Acceptance는 사용자 요청 → Agent 작성·검증 → 명시적 저장 승인 → Agent 실제 저장·read-back → (요청된 경우) 별도 활성화 승인 → Agent 활성화·Registry 갱신 → 실제 재사용으로 검증한다. 초안 텍스트 출력, 사용자의 수동 저장, Fixture만의 성공은 Autonomous 실기 완료 증적이 아니다.
+
 ## HDAI Architecture Review Gate
 
 모든 HDAI Work Order는 코드 리뷰 전에 아래 항목을 같은 Work Order 기록과 그림에 연결한다.
