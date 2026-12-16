@@ -819,14 +819,14 @@ class WorkspaceToolAdapter:
             files = [item for item in files if item.kind.value == kind]
         total = len(files)
         entries = [self._entry(item) for item in files[:limit]]
-        return {
+        return self._with_listing_coverage(workspace_id, {
             "workspace_id": workspace_id,
             "entries": entries,
             "files": entries,  # v1 compatibility
             "total": total,
             "truncated": total > limit,
             "folders": sum(1 for item in files if item.kind is FileKind.FOLDER),
-        }
+        })
 
     def _workspace_find_files(self, arguments: Dict[str, Any], context: ToolInvocationContext) -> Dict[str, Any]:
         workspace_id = self._require(arguments, "workspace_id")
@@ -854,7 +854,8 @@ class WorkspaceToolAdapter:
             scored.append((-score, rel, identity))
         scored.sort(key=lambda item: (item[0], item[1]))
         matches = [self._entry(identity) for _score, _rel, identity in scored[:limit]]
-        return {"workspace_id": workspace_id, "matches": matches, "total": len(scored), "limited": len(scored) > limit}
+        return self._with_listing_coverage(
+            workspace_id, {"workspace_id": workspace_id, "matches": matches, "total": len(scored), "limited": len(scored) > limit})
 
     def _workspace_get_file_info(self, arguments: Dict[str, Any], context: ToolInvocationContext) -> Dict[str, Any]:
         workspace_id = self._require(arguments, "workspace_id")
@@ -1620,18 +1621,57 @@ class WorkspaceToolAdapter:
         scanning = scan.get("state") in ("queued", "scanning", "committing", "pending")
         if not pending and not scanning and not scan.get("partial"):
             return payload
-        payload["index_coverage"] = {
+        payload["index_coverage"] = self._coverage_block(scan, counts, pending, scanning, listing=False)
+        return payload
+
+    def _with_listing_coverage(self, workspace_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """CLOSE-03 ADDENDUM 01 F01: a file listing / name search says when it does not cover the whole
+        folder (files excluded by quota, unreadable, a truncated or unfinished scan), so a missing name is
+        not reported as "does not exist". Index progress alone does not limit a listing."""
+
+        try:
+            scan = self.manager.scan_status(workspace_id)
+            if not scan.get("partial") and scan.get("state") not in ("queued", "scanning", "committing", "pending"):
+                return payload
+            counts = self.manager.store.status_counts(workspace_id)
+        except Exception:  # noqa: BLE001 - coverage is advisory; never fail the listing over it
+            return payload
+        payload["listing_coverage"] = self._coverage_block(scan, counts, 0, scan.get("state") != "ready", listing=True)
+        return payload
+
+    @staticmethod
+    def _coverage_block(scan: Dict[str, Any], counts: Dict[str, int], pending: int, scanning: bool, *, listing: bool):
+        finished = scan.get("state") == "ready" and scan.get("excluded") is not None
+        excluded = int(scan["excluded"]) if finished else None
+        reasons = dict(scan.get("excluded_reasons") or {}) if finished else {}
+        if scanning:
+            note = ("Indexing is still in progress: results cover only indexed files. Read files directly "
+                    "(workspace_read_file by path) for anything not yet indexed. The folder scan is still running, "
+                    "so absence here is not proof that a file does not exist.")
+        elif excluded:
+            why = ", ".join(f"{k} {v}" for k, v in sorted(reasons.items()))
+            note = (f"{excluded} file(s) found in the folder were not registered ({why}); they cannot be listed, "
+                    "searched or read here. A name that is not found may be one of them: say it was not found "
+                    "in the registered/indexed range, not that it does not exist.")
+        elif scan.get("partial"):
+            note = ("The last folder scan was incomplete (depth/entry limit): some files may be missing here. "
+                    "Absence here is not proof that a file does not exist.")
+        else:
+            note = ("Indexing is still in progress: results cover only indexed files. Read files directly "
+                    "(workspace_read_file by path) for anything not yet indexed.")
+        return {
             "complete": False,
             "scan_state": scan.get("state"),
             "files_discovered": scan.get("discovered"),
             "files_registered": sum(counts.values()),
             "files_indexed": counts.get("READY", 0) + counts.get("PARTIAL", 0),
             "files_pending_index": pending,
+            "files_excluded": excluded,
+            "excluded_reasons": reasons,
+            "discovery_complete": scan.get("discovery_complete") if finished else None,
             "scan_partial": bool(scan.get("partial")),
-            "note": "Indexing is still in progress: results cover only indexed files. Read files directly "
-                    "(workspace_read_file by path) for anything not yet indexed.",
+            "note": note,
         }
-        return payload
 
     def _find_rel(self, workspace_id: str, scope: ScopeView, rel: str) -> Optional[FileIdentity]:
         for identity in self.manager.list_files(workspace_id, scope, recursive=True):

@@ -33,6 +33,22 @@ def _dirname(rel: str) -> Optional[str]:
     return rel.rsplit("/", 1)[0] if "/" in rel else None
 
 
+
+# CLOSE-03 ADDENDUM 01 F01: scan error code -> exclusion reason. A discovered file that this pass did
+# not register is counted here (counts only; paths stay in the sync result for the caller's scope).
+_EXCLUSION_REASONS = {"file_limit": "quota_exceeded", "unreadable": "unreadable"}
+
+
+def exclusion_fields(errors: List[Dict[str, Any]]) -> Dict[str, Any]:
+    reasons: Dict[str, int] = {}
+    for error in errors or []:
+        reason = _EXCLUSION_REASONS.get(str(error.get("code") or ""))
+        if reason:
+            reasons[reason] = reasons.get(reason, 0) + 1
+    # a truncated / depth-limited walk did not see every file: the discovered total is a lower bound
+    complete = not any(str(e.get("code")) in {"max_depth", "scan_truncated"} for e in errors or [])
+    return {"excluded": sum(reasons.values()), "excluded_reasons": reasons, "discovery_complete": complete}
+
 class ScanCancelled(Exception):
     """A background scan was superseded, or its workspace was closed / revoked: nothing more is committed."""
 
@@ -108,7 +124,8 @@ class FolderSyncService:
             entry = self._state_entry(workspace_id)
             entry["generation"] += 1
             entry.update({"state": "scanning", "discovered": None, "committed": 0, "partial": False,
-                          "error": None, "started_at": self.clock(), "finished_at": None})
+                          "error": None, "started_at": self.clock(), "finished_at": None,
+                          "excluded": None, "excluded_reasons": {}, "discovery_complete": None})
             return entry["generation"], entry["epoch"]
 
     def _progress(self, workspace_id: str, token: Tuple[int, int], **fields: Any) -> None:
@@ -153,7 +170,7 @@ class FolderSyncService:
             raise
         self._progress(workspace_id, generation, state="ready", partial=bool(result.errors and any(
             e.get("code") in {"max_depth", "scan_truncated", "unreadable", "file_limit"} for e in result.errors)),
-            finished_at=result.finished_at)
+            finished_at=result.finished_at, **exclusion_fields(result.errors))
         return result
 
     def _sync(self, workspace: Dict[str, Any], generation: Tuple[int, int], *, full: bool) -> WorkspaceSyncResult:

@@ -147,6 +147,12 @@ class OmniSharedServices:
             if manifest.get("degraded"):
                 lines.append("[스킬 카탈로그] 이 Workspace의 스킬 목록을 읽지 못했습니다. Workspace 스킬이 없다고 답하지 말고 "
                              "읽지 못했다고 알리세요.")
+        coverage = self.context.get("workspace_coverage") or {}
+        if coverage:
+            why = ", ".join(f"{k} {v}" for k, v in sorted((coverage.get("reasons") or {}).items()))
+            lines.append(f"[Workspace 범위] 폴더에서 발견된 파일 {coverage.get('discovered')}개 중 {coverage['excluded']}개는 "
+                         f"등록되지 않아({why}) 목록·검색·읽기 대상이 아닙니다. 찾는 파일이 없으면 '존재하지 않는다'고 하지 말고 "
+                         "'현재 등록·색인 범위에서 확인되지 않았다'고 답하세요.")
         rules = self.context.get("rules") or {}
         if isinstance(rules, Mapping) and rules:
             rendered_rules = ", ".join(f"{key}={value}" for key, value in list(rules.items())[:8])
@@ -393,6 +399,19 @@ class OmniRuntimeBridge:
                 }
         except Exception:  # noqa: BLE001
             context["skill_manifest"] = {"total": 0, "items": [], "degraded": True}
+        # CLOSE-03 ADDENDUM 01 F01: files found in the folder but not registered (quota, unreadable) are
+        # stated up front so a missing name is not answered as "does not exist". Counts only.
+        if workspace_id:
+            try:
+                from app.workspace.runtime import get_runtime as _ws_runtime
+
+                scan = _ws_runtime().manager.scan_status(workspace_id)
+                if scan.get("state") == "ready" and int(scan.get("excluded") or 0) > 0:
+                    context["workspace_coverage"] = {"discovered": scan.get("discovered"),
+                                                     "excluded": int(scan["excluded"]),
+                                                     "reasons": dict(scan.get("excluded_reasons") or {})}
+            except Exception:  # noqa: BLE001 - advisory only
+                logger.debug("workspace coverage unavailable", exc_info=True)
         # Workflow input is model guidance and cannot supply execution policy.
         context["rules"] = self.resolve_rules(extra_rules=project_rule_items)
         try:

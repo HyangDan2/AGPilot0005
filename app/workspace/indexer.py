@@ -636,6 +636,8 @@ class WorkspaceIndexer:
             retrieval_modes=modes,
             keyword_only=keyword_only,
             waiting_reason=waiting_reason,
+            registered_count=sum(counts.values()),
+            indexed_count=counts.get(IndexState.READY.value, 0) + counts.get(IndexState.PARTIAL.value, 0),
             **self._scan_fields(workspace_id),
         )
 
@@ -644,9 +646,15 @@ class WorkspaceIndexer:
         if not self.manager._is_folder_backed(record):
             return {}
         status = self.manager.scan_status(workspace_id)
+        finished = status["state"] == "ready" and status.get("excluded") is not None
         return {"scan_state": status["state"], "files_discovered": status.get("discovered"),
                 "files_committed": int(status.get("committed") or 0), "scan_partial": bool(status.get("partial")),
-                "scan_error": status.get("error")}
+                "scan_error": status.get("error"),
+                # CLOSE-03 F01: only a finished pass reports counts; otherwise UNKNOWN (None)
+                "discovered_count": status.get("discovered") if finished else None,
+                "excluded_count": int(status["excluded"]) if finished else None,
+                "excluded_reasons": dict(status.get("excluded_reasons") or {}) if finished else {},
+                "discovery_complete": status.get("discovery_complete") if finished else None}
 
     @staticmethod
     def _job_view(row: Dict[str, Any]) -> IndexJob:

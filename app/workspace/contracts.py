@@ -596,6 +596,18 @@ class IndexSummary(BaseModel):
     # why this workspace's pending files are not being indexed right now.
     keyword_only: int = 0
     waiting_reason: Optional[str] = None
+    # CLOSE-03 ADDENDUM 01 F01 (additive): authoritative discovery / registration / index counts.
+    # discovered_count: files the last completed folder scan saw (None = UNKNOWN, e.g. after a restart or
+    # while scanning); a lower bound when discovery_complete is False. registered_count: files in metadata
+    # (= files_total; deleted rows are not counted). indexed_count: READY + PARTIAL. excluded_count: discovered
+    # files the last scan did not register, by reason (e.g. quota_exceeded); None = UNKNOWN. Pending / failed
+    # files are registered, never excluded.
+    discovered_count: Optional[int] = None
+    registered_count: int = 0
+    indexed_count: int = 0
+    excluded_count: Optional[int] = None
+    excluded_reasons: Dict[str, int] = Field(default_factory=dict)
+    discovery_complete: Optional[bool] = None
 
 
 # --------------------------------------------------------------------------------------

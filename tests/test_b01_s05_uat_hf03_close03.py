@@ -285,3 +285,98 @@ async def test_a5_without_a_workspace_a_file_reference_is_refused_but_an_agtools
         assert sent[-1] == {"file_ref": "doc_abc123def456"}
     finally:
         _reset(tokens)
+
+
+# --------------------------------------------------------------------------- ADDENDUM 01 F01: quota exclusions
+def _quota_env(tmp_path, n_files, name="quota"):
+    from app.workspace.tools import ToolInvocationContext, WorkspaceToolAdapter
+    from tests.test_b01_s05_uat_hf02_close03_fix11 import _manager
+    from tests.test_r2_workspace_am01_folder import Scope, _make_folder
+
+    settings, manager, indexer = _manager(tmp_path, max_files_per_workspace=25)
+    scope = Scope()
+    files = {f"notes/note-{i:02d}.md": f"# note {i}\n\nbody {i}" for i in range(n_files - 1)}
+    files["매출 보고서.md"] = "# 매출\n서울 440"  # sorts after notes/: the one a quota cut drops first
+    root = _make_folder(tmp_path / "allowed", name, files)
+    ws = manager.open_folder(scope, str(root))
+    adapter = WorkspaceToolAdapter(manager, None, None, settings=settings)
+    return manager, indexer, scope, ws, adapter, ToolInvocationContext(scope=scope), root
+
+
+@pytest.mark.parametrize("n,registered,excluded", [(24, 24, 0), (25, 25, 0), (26, 25, 1), (43, 25, 18)])
+def test_f01_discovered_registered_indexed_and_excluded_are_separate_counts(tmp_path, n, registered, excluded):
+    manager, indexer, scope, ws, adapter, ctx, _root = _quota_env(tmp_path, n)
+    s = indexer.status(ws.workspace_id, scope)
+    assert (s.discovered_count, s.registered_count, s.excluded_count) == (n, registered, excluded)
+    assert s.files_total == registered and s.discovery_complete is True
+    assert s.excluded_reasons == ({"quota_exceeded": excluded} if excluded else {})
+    assert s.indexed_count == s.ready + s.partial                 # index completion is reported on its own
+    assert s.scan_partial is bool(excluded)
+    listing = adapter._workspace_find_files({"workspace_id": ws.workspace_id, "glob": "*.md"}, ctx)
+    if excluded:
+        cov = listing["listing_coverage"]
+        assert cov["files_excluded"] == excluded and cov["excluded_reasons"] == {"quota_exceeded": excluded}
+        assert "not that it does not exist" in cov["note"]
+    else:
+        assert "listing_coverage" not in listing                  # a complete listing carries no caveat
+
+
+def test_f01_a_quota_excluded_file_is_never_reported_as_absent(tmp_path):
+    manager, indexer, scope, ws, adapter, ctx, root = _quota_env(tmp_path, 43)
+    registered = {f.name for f in manager.list_files(ws.workspace_id, scope, recursive=True)}
+    on_disk = {p.name for p in root.rglob("*.md")}
+    missing = sorted(on_disk - registered)
+    assert len(missing) == 18                                     # quota is kept, not raised
+    found = adapter._workspace_find_files({"workspace_id": ws.workspace_id, "query": missing[0]}, ctx)
+    assert found["total"] == 0
+    assert found["listing_coverage"]["files_excluded"] == 18      # ...and the answer must say so
+    listed = adapter._workspace_list_files({"workspace_id": ws.workspace_id, "recursive": True}, ctx)
+    assert listed["listing_coverage"]["files_discovered"] == 43
+
+
+def test_f01_resync_after_deleting_files_registers_the_excluded_ones(tmp_path):
+    manager, indexer, scope, ws, adapter, ctx, root = _quota_env(tmp_path, 26)
+    assert indexer.status(ws.workspace_id, scope).excluded_count == 1
+    for i in range(3):
+        (root / "notes" / f"note-{i:02d}.md").unlink()
+    (root / "notes" / "note-10.md").write_text("# changed\n\nnew body")
+    manager.sync_workspace(ws.workspace_id, scope)
+    s = indexer.status(ws.workspace_id, scope)
+    # one pass evaluates new files before it commits deletions: whatever it registers, it reports honestly
+    assert s.discovered_count == 23 and s.registered_count + s.excluded_count == 23
+    manager.sync_workspace(ws.workspace_id, scope)                # the next pass converges
+    s = indexer.status(ws.workspace_id, scope)
+    assert (s.discovered_count, s.registered_count, s.excluded_count) == (23, 23, 0)
+    assert s.scan_partial is False and s.excluded_reasons == {}
+    found = adapter._workspace_find_files({"workspace_id": ws.workspace_id, "glob": "*.md"}, ctx)
+    assert found["total"] == 23 and "listing_coverage" not in found
+
+
+def test_f01_counts_are_unknown_until_a_scan_has_finished(tmp_path):
+    manager, indexer, scope, ws, adapter, ctx, _root = _quota_env(tmp_path, 5)
+    manager.sync_service._state_entry(ws.workspace_id).update({"state": "scanning", "excluded": None, "discovered": None})
+    s = indexer.status(ws.workspace_id, scope)
+    assert s.discovered_count is None and s.excluded_count is None and s.discovery_complete is None
+
+
+def test_f01_the_model_is_told_up_front_about_files_outside_the_registered_range(project_env, monkeypatch):
+    from app.core.auth import current_execution_scope
+    from app.workspace.runtime import get_runtime
+
+    manager = get_runtime().manager
+    real = manager.scan_status
+    monkeypatch.setattr(manager, "scan_status", lambda wid: {**real(wid), "state": "ready", "discovered": 43,
+                                                             "excluded": 18, "excluded_reasons": {"quota_exceeded": 18}})
+    services, token = _services(project_env, "매출 보고서.xlsx 분석해줘")
+    try:
+        text = "\n".join(services.guidance_lines())
+        assert "[Workspace 범위]" in text and "18개" in text and "quota_exceeded 18" in text
+        assert "현재 등록·색인 범위에서 확인되지 않았다" in text
+    finally:
+        current_execution_scope.reset(token)
+    monkeypatch.setattr(manager, "scan_status", lambda wid: {**real(wid), "state": "ready", "excluded": 0})
+    services, token = _services(project_env, "안녕")
+    try:
+        assert "[Workspace 범위]" not in "\n".join(services.guidance_lines())
+    finally:
+        current_execution_scope.reset(token)
