@@ -607,7 +607,14 @@ class DynamicCapabilityDiscovery:
                     ref_k = path_keys[-1]
                     field = ".".join(path_keys)
                     raw_ref = holder.get(ref_k)
-                    if raw_ref is None or holder.get(b64_k):
+                    if holder.get(b64_k):
+                        # ADDENDUM 02 R01: inline bytes are the model's own data, never a Workspace file's evidence;
+                        # a reference together with inline bytes would attribute those bytes to the file.
+                        if raw_ref is not None:
+                            raise fail(field, "ambiguous_file_input",
+                                       f"{field} and {b64_k} were both given; give only the file reference")
+                        continue
+                    if raw_ref is None:
                         continue
                     if not isinstance(raw_ref, str) or not raw_ref.strip():
                         raise fail(field, "invalid_reference", f"{field} must name a file")
@@ -626,12 +633,9 @@ class DynamicCapabilityDiscovery:
                                                 context={"reason": exc.reason, "document_id": candidate, "field": field},
                                                 retryable=retryable) from exc
                         continue
-                    if re.fullmatch(r"doc_[A-Za-z0-9]{6,64}", candidate):
-                        continue  # an AGTools document id: AGTools checks the caller owns it
                     try:
                         from app.core.auth import current_execution_scope, current_run_workspace_binding
                         from app.workspace.runtime import get_runtime
-                        from app.workspace.tools import resolve_file
 
                         scope = current_execution_scope.get()
                         binding = current_run_workspace_binding.get()
@@ -641,22 +645,38 @@ class DynamicCapabilityDiscovery:
                         scope, ws_id = None, None
                     if not ws_id or scope is None or not getattr(scope, "authenticated", False):
                         raise fail(field, "workspace_context_required",
-                                   f"{field} names a Workspace file but this conversation has no Workspace")
+                                   f"{field} names a file but this conversation has no Workspace or attachment for it")
                     manager = get_runtime().manager
-                    try:
-                        if re.fullmatch(r"wf_[A-Za-z0-9]{6,64}", candidate):
-                            ident = resolve_file(manager, str(ws_id), scope, file_id=candidate)
-                        else:
-                            ident = resolve_file(manager, str(ws_id), scope, path=candidate)
-                    except Exception as exc:  # noqa: BLE001
-                        code = getattr(getattr(getattr(exc, "error", None), "code", None), "value", "") or "not_found"
-                        reason = {"invalid_path": "outside_workspace"}.get(code, code or "not_found")
-                        raise fail(field, reason, f"{field}: no readable Workspace file matches {candidate!r}") from None
+                    from app.workspace.manager import WorkspaceFailure
+                    from app.workspace.tools import resolve_file
+
+                    # ADDENDUM 02 R01: no name patterns. The reference is a Workspace file id (exact lookup) or a
+                    # Workspace-relative path; anything else is refused here, before any upstream call.
+                    ident = None
+                    for kind in ("file_id", "path"):
+                        try:
+                            ident = resolve_file(manager, str(ws_id), scope, **{kind: candidate})
+                            break
+                        except WorkspaceFailure as exc:
+                            code = getattr(getattr(getattr(exc, "error", None), "code", None), "value", "")
+                            if code not in ("file_not_found", "invalid_path", "invalid_request"):
+                                raise fail(field, code or "not_readable",
+                                           f"{field}: {candidate!r} cannot be read here ({code})") from None
+                        except Exception:  # noqa: BLE001
+                            continue
+                    if ident is None:
+                        raise fail(field, "not_found", f"{field}: no readable Workspace file matches {candidate!r}")
                     cap = int(getattr(getattr(manager, "settings", None), "max_file_bytes", 0) or 0) or 50 * 1024 * 1024
                     if int(getattr(ident, "size_bytes", 0) or 0) > cap:
                         raise fail(field, "file_too_large", f"{field}: the file exceeds {cap} bytes")
                     try:
-                        raw_bytes = b"".join(manager.iter_file(str(ws_id), ident.file_id, scope, revision=ident.revision))
+                        raw_bytes, _rev, _hash = manager.read_file_bytes(
+                            str(ws_id), ident.file_id, scope, revision=ident.revision, max_bytes=cap)
+                    except WorkspaceFailure as exc:
+                        code = getattr(getattr(getattr(exc, "error", None), "code", None), "value", "") or "read_failed"
+                        reason = {"file_too_large": "file_too_large", "content_conflict": "content_changed_since_sync",
+                                  "revision_conflict": "revision_changed", "file_not_found": "not_found"}.get(code, code)
+                        raise fail(field, reason, f"{field}: the file could not be read as resolved ({reason})") from None
                     except Exception:  # noqa: BLE001
                         logger.warning("workspace_ref_read_failed tool=%s field=%s", tool_name, field, exc_info=True)
                         raise fail(field, "read_failed", f"{field}: the file could not be read") from None

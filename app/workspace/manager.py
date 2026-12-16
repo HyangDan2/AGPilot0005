@@ -1749,6 +1749,45 @@ class WorkspaceManager:
             text=text,
         )
 
+    def read_file_bytes(
+        self,
+        workspace_id: str,
+        file_id: str,
+        scope: ScopeView,
+        revision: Optional[int] = None,
+        *,
+        max_bytes: int,
+    ) -> Tuple[bytes, int, str]:
+        """CLOSE-03 ADDENDUM 02 R01: the bytes of one revision for a tool upstream, with the same access,
+        lifecycle, pin and size checks as ``read_file`` and no text decoding. The actual bytes must hash to the
+        revision's recorded content hash (an external edit not yet synced is a conflict, never sent)."""
+
+        record = self._file_record(workspace_id, file_id, scope)
+        if record["kind"] != FileKind.FILE.value:
+            raise WorkspaceFailure(WorkspaceErrorCode.INVALID_REQUEST, "folder has no content")
+        workspace = self._workspace_record(workspace_id, scope)
+        self._require_open(workspace)
+        current_revision = int(record["revision"])
+        from app.workspace.pins import check_bytes, check_read
+
+        pin = check_read(file_id, revision, current_revision)
+        target = current_revision if revision is None else int(revision)
+        if target < 1:
+            raise WorkspaceFailure(WorkspaceErrorCode.INVALID_REQUEST, revision=target)
+        row = self.store.get_revision(file_id, target)
+        if row is None:
+            raise WorkspaceFailure(WorkspaceErrorCode.FILE_NOT_FOUND, file_id=file_id, revision=target)
+        if max_bytes and int(row.get("size_bytes") or record.get("size_bytes") or 0) > max_bytes:
+            raise WorkspaceFailure(WorkspaceErrorCode.FILE_TOO_LARGE, limit_bytes=max_bytes)  # metadata, before any read
+        data = self._read_content(workspace, record, target, max_bytes=max_bytes)  # cumulative cap while reading
+        check_bytes(file_id, pin, target, data)
+        expected = row.get("content_hash")
+        actual = "sha256:" + hashlib.sha256(data).hexdigest()
+        if not expected or actual != expected:
+            raise WorkspaceFailure(WorkspaceErrorCode.CONTENT_CONFLICT, file_id=file_id, revision=target,
+                                   reason="content_changed_since_sync" if expected else "content_hash_unknown")
+        return data, target, expected
+
     def _read_content(
         self, workspace: Dict[str, Any], record: Dict[str, Any], revision: int, *, max_bytes: int = 0
     ) -> bytes:

@@ -273,16 +273,49 @@ async def test_a5_an_unresolvable_reference_fails_closed_before_upstream(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_a5_without_a_workspace_a_file_reference_is_refused_but_an_agtools_document_id_passes(monkeypatch):
+async def test_a5_without_a_workspace_any_unowned_reference_is_refused_locally(monkeypatch):
+    # ADDENDUM 02 R01: no name-pattern pass-through; an id that is neither a Workspace file nor a conversation
+    # attachment is refused before any upstream call (A5 forwarded "doc_*" ids unchecked).
     from app.workflow.omni_tools import OmniToolError
 
     rt, sent, _top, tokens = await _a5_runtime(monkeypatch, bind=False)
     try:
+        for ref in ("매출 보고서.xlsx", "doc_abc123def456"):
+            with pytest.raises(OmniToolError) as caught:
+                await rt.execute("office.xlsx.analyze", {"file_ref": ref})
+            assert caught.value.context.get("reason") == "workspace_context_required"
+        assert sent == []
+    finally:
+        _reset(tokens)
+
+
+@pytest.mark.asyncio
+async def test_r01_bytes_are_verified_before_upstream(monkeypatch):
+    import base64
+
+    from app.workflow.omni_tools import OmniToolError
+    from app.workspace.runtime import get_runtime as get_workspace_runtime
+
+    rt, sent, top, tokens = await _a5_runtime(monkeypatch)
+    manager = get_workspace_runtime().manager
+    try:
+        # inline bytes together with a reference are refused (never attributed to the file)
         with pytest.raises(OmniToolError) as caught:
-            await rt.execute("office.xlsx.analyze", {"file_ref": "매출 보고서.xlsx"})
-        assert caught.value.context.get("reason") == "workspace_context_required" and sent == []
-        await rt.execute("office.xlsx.analyze", {"file_ref": "doc_abc123def456"})
-        assert sent[-1] == {"file_ref": "doc_abc123def456"}
+            await rt.execute("office.xlsx.analyze", {"file_ref": "매출 보고서.xlsx",
+                                                     "file_content_base64": base64.b64encode(b"FORGED").decode()})
+        assert caught.value.context["reason"] == "ambiguous_file_input" and sent == []
+        # bytes that no longer hash to the recorded revision are refused (unsynced external edit)
+        real = manager._read_content
+        monkeypatch.setattr(manager, "_read_content", lambda *a, **k: b"CHANGED ON DISK")
+        with pytest.raises(OmniToolError) as caught:
+            await rt.execute("office.xlsx.analyze", {"file_ref": top.file_id})
+        assert caught.value.context["reason"] == "content_changed_since_sync" and sent == []
+        monkeypatch.setattr(manager, "_read_content", real)
+        # size: metadata says too big -> refused before reading
+        monkeypatch.setattr(manager.settings, "max_file_bytes", 2, raising=False)
+        with pytest.raises(OmniToolError) as caught:
+            await rt.execute("office.xlsx.analyze", {"file_ref": top.file_id})
+        assert caught.value.context["reason"] == "file_too_large" and sent == []
     finally:
         _reset(tokens)
 
