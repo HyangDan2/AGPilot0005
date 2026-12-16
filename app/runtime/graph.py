@@ -272,6 +272,9 @@ async def model_node(
         focus=focus,
         preserve_mandatory=True,
     )
+    # CLOSE-02 R1: what this step leaves for tool results sizes the next read page.
+    record_tool_read_budget(state, input_budget=_report.input_budget if effective_input_budget is not None else None,
+                            prompt_tokens=_report.after_tokens)
     if focus and state.context_report is not None:
         budget = state.context_report.setdefault("adaptive_context_budget", [])
         budget.append({"focus": focus, "before_tokens": _report.before_tokens, "after_tokens": _report.after_tokens,
@@ -932,3 +935,9 @@ async def tool_node(
         updates["evidence"] = tracker.coverage()
     return updates
 
+def record_tool_read_budget(state, *, input_budget, prompt_tokens) -> None:
+    """CLOSE-02 R1: remaining input tokens after this step's prompt; None when no provider contract is known."""
+    if input_budget is None:
+        state.tool_read_budget_tokens = None
+        return
+    state.tool_read_budget_tokens = max(0, int(input_budget) - int(prompt_tokens or 0))

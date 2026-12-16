@@ -516,6 +516,44 @@ def _named_file_scope() -> List[str]:
     return [str(item) for item in (getattr(state, "named_file_scope", None) or [])]
 
 
+#: CLOSE-02 R1: a read page is sized from the run's remaining input budget, not a fixed 2,000 tokens.
+READ_PAGE_MAX_TOKENS = 32_000      # the tool schema's own maximum for max_tokens
+READ_PAGE_DEFAULT_TOKENS = 2_000   # used only when no budget is known (no run, no provider contract)
+READ_PAGE_MIN_TOKENS = 64
+
+
+def _run_read_budget() -> Optional[int]:
+    """Remaining input tokens the current model step left for tool results (``AgentState.tool_read_budget_tokens``)."""
+    try:
+        from app.runtime.task_state import active_task_run
+
+        state = active_task_run.get()
+    except Exception:  # noqa: BLE001 - outside a run there is no budget
+        return None
+    value = getattr(state, "tool_read_budget_tokens", None)
+    return int(value) if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def _read_page_tokens(requested: Any, context_budget: Optional[int]) -> int:
+    """Page size for workspace.read_file. Half of the run's remaining input budget is the default and the cap,
+    so a long file is read in as few pages as the provider allows without crowding out the answer."""
+    cap: Optional[int] = None
+    run_budget = _run_read_budget()
+    if run_budget is not None:
+        cap = max(READ_PAGE_MIN_TOKENS, min(READ_PAGE_MAX_TOKENS, run_budget // 2))
+    if context_budget:
+        cap = min(cap, int(context_budget)) if cap is not None else int(context_budget)
+    if requested:
+        size = int(requested)
+    elif cap is not None:
+        size = cap
+    else:
+        size = READ_PAGE_DEFAULT_TOKENS
+    if cap is not None:
+        size = min(size, cap)
+    return max(1, size)  # an explicit smaller request is honoured as before; the floor applies to the cap only
+
+
 def relative_path_of(identity: FileIdentity) -> str:
     """Workspace-relative path of a file (root-relative, no leading slash)."""
 
@@ -991,9 +1029,7 @@ class WorkspaceToolAdapter:
                 if excluded is not None:
                     raise excluded from None
             raise
-        max_tokens = int(arguments.get("max_tokens") or min(2000, context.context_budget or 2000))
-        if context.context_budget:
-            max_tokens = min(max_tokens, int(context.context_budget))
+        max_tokens = _read_page_tokens(arguments.get("max_tokens"), context.context_budget)
         try:
             content = self.manager.read_file(
                 workspace_id,
