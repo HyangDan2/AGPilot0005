@@ -600,3 +600,72 @@ def test_u03_c_workspace_parsing_asks_agtools_not_to_semantic_index(tmp_path):
         pass
     upload = next(r for r in seen if r.method == "POST")
     assert upload.url.params.get("semantic_index") == "false"            # qa2: no parameter
+
+
+# --------------------------------------------------------------------------- R1 read page sized from the run budget
+def _read_env(tmp_path, chars=200_000):
+    from app.workspace.citations import CitationService
+    from app.workspace.context import ContextAssembler
+    from app.workspace.tools import WorkspaceToolAdapter
+
+    emb, settings = _gateway(tmp_path, _profile())
+    env = _env(tmp_path, emb, settings)
+    body = ("가나다라마바사 아자차카타파하 " * (chars // 16 + 1))[:chars]
+    env.manager.upload_file(env.ws, env.scope, "long.txt", [body.encode()])
+    adapter = WorkspaceToolAdapter(env.manager, env.retriever,
+                                   ContextAssembler(env.store, settings, env.retriever, CitationService(env.store)), settings)
+    return env, adapter
+
+
+def _read(env, adapter, run_budget, **arguments):
+    from types import SimpleNamespace
+
+    from app.runtime.task_state import active_task_run
+    from app.workspace.tools import ToolInvocationContext
+
+    token = active_task_run.set(SimpleNamespace(named_file_scope=[], tool_read_budget_tokens=run_budget)) \
+        if run_budget is not None else None
+    try:
+        return adapter._workspace_read_file({"workspace_id": env.ws, "path": "long.txt", **arguments},
+                                            ToolInvocationContext(scope=env.scope))
+    finally:
+        if token is not None:
+            active_task_run.reset(token)
+
+
+def _span(out):
+    rng = (out.get("content") or out).get("range") or out.get("range")
+    return rng["end"] - rng["start"]
+
+
+def test_r1_default_read_page_grows_with_the_remaining_run_budget(tmp_path):
+    env, adapter = _read_env(tmp_path)
+    big = _read(env, adapter, 200_000)            # a 256k route with a short prompt
+    assert _span(big) == 32_000 * 3                # page = min(schema max 32k, half the remaining budget) tokens
+    small = _read(env, adapter, 3_000)             # little room left
+    assert _span(small) == 1_500 * 3 and small["has_more"] is True
+
+
+def test_r1_an_explicit_page_size_is_capped_by_the_remaining_run_budget(tmp_path):
+    env, adapter = _read_env(tmp_path)
+    out = _read(env, adapter, 3_000, max_tokens=32_000)
+    assert _span(out) == 1_500 * 3 and out["has_more"] is True
+
+
+def test_r1_without_a_run_budget_the_previous_default_is_kept(tmp_path):
+    env, adapter = _read_env(tmp_path)
+    assert _span(_read(env, adapter, None)) == 2_000 * 3
+
+
+def test_r1_the_model_step_records_the_remaining_input_budget():
+    from types import SimpleNamespace
+
+    from app.runtime.graph import record_tool_read_budget
+
+    state = SimpleNamespace(tool_read_budget_tokens=None)
+    record_tool_read_budget(state, input_budget=240_000, prompt_tokens=40_000)
+    assert state.tool_read_budget_tokens == 200_000
+    record_tool_read_budget(state, input_budget=None, prompt_tokens=40_000)
+    assert state.tool_read_budget_tokens is None
+    record_tool_read_budget(state, input_budget=10_000, prompt_tokens=12_000)
+    assert state.tool_read_budget_tokens == 0
