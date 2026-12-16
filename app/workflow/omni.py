@@ -353,6 +353,14 @@ class OmniRuntimeBridge:
     def shared_services(self, agent_request: Any, scope: Any, *,
                         allow_unstored_workspace: bool = False) -> Optional[OmniSharedServices]:
         """Build OmniSharedServices + OmniToolRuntime from the single shared component holder."""
+        # CLOSE-03 ADDENDUM 01 F04: one initialization pass reads the .agcore listing once.
+        from app.library.project import control_plane_pass
+
+        with control_plane_pass():
+            return self._shared_services(agent_request, scope, allow_unstored_workspace=allow_unstored_workspace)
+
+    def _shared_services(self, agent_request: Any, scope: Any, *,
+                         allow_unstored_workspace: bool = False) -> Optional[OmniSharedServices]:
         context: Dict[str, Any] = {}
         workspace_id = str(getattr(agent_request, "workspace_id", "") or "") or None
         skills_engine = self.skills

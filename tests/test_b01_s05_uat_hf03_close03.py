@@ -380,3 +380,42 @@ def test_f01_the_model_is_told_up_front_about_files_outside_the_registered_range
         assert "[Workspace 범위]" not in "\n".join(services.guidance_lines())
     finally:
         current_execution_scope.reset(token)
+
+
+# --------------------------------------------------------------------------- ADDENDUM 01 F04: run initialization cost
+def test_f04_one_initialization_pass_lists_the_control_plane_once_and_reads_each_revision_once(project_env, monkeypatch):
+    from app.core.auth import current_execution_scope
+    from app.library import project as project_mod
+
+    manager = project_env["project"].manager()
+    calls = {"subtree": 0, "read": 0}
+    real_subtree, real_read = manager.list_subtree, manager.read_file
+    monkeypatch.setattr(manager, "list_subtree", lambda *a, **k: (calls.__setitem__("subtree", calls["subtree"] + 1), real_subtree(*a, **k))[1])
+    monkeypatch.setattr(manager, "read_file", lambda *a, **k: (calls.__setitem__("read", calls["read"] + 1), real_read(*a, **k))[1])
+    project_mod._CONTENT_CACHE.clear()
+    services, token = _services(project_env, "안녕")
+    current_execution_scope.reset(token)
+    first = dict(calls)
+    assert first["subtree"] == 1                                   # QA3/c02fb3c: one listing per file read
+    calls.update(subtree=0, read=0)
+    services, token = _services(project_env, "안녕")
+    current_execution_scope.reset(token)
+    assert calls["subtree"] == 1 and calls["read"] == 0            # unchanged revisions are not read again
+    assert services.context["skill_manifest"]["total"] > 0
+
+
+def test_f04_an_edited_skill_is_read_again_and_access_is_checked_every_pass(project_env, monkeypatch):
+    from app.core.auth import current_execution_scope
+    from app.library import project as project_mod
+
+    project, ws, scope = project_env["project"], project_env["workspace"], project_env["scope"]
+    before = project.read(ws, scope, ".agcore/skills/alpha/SKILL.md")
+    project.write(ws, scope, ".agcore/skills/alpha/SKILL.md", before["text"].replace("description:", "description: 수정됨"),
+                  expected_content_hash=before["content_hash"])
+    after = project.read(ws, scope, ".agcore/skills/alpha/SKILL.md")
+    assert after["content_hash"] != before["content_hash"] and "수정됨" in after["text"]
+    manager = project.manager()
+    monkeypatch.setattr(manager, "list_subtree", lambda *a, **k: (_ for _ in ()).throw(PermissionError("access revoked")))
+    with pytest.raises(PermissionError):
+        with project_mod.control_plane_pass():
+            project.read(ws, scope, ".agcore/skills/alpha/SKILL.md")   # cached text is never served without a listing

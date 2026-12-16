@@ -38,8 +38,10 @@ import json
 import re
 import sqlite3
 import heapq
+import contextvars
 import threading
 from collections import OrderedDict
+from contextlib import contextmanager
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -53,6 +55,32 @@ __all__ = ["ProjectCustomizations", "ProjectError", "MemoryEntry", "MEMORY_CATEG
            "ProductMemory", "get_project_customizations", "turn_memory_context"]
 
 ROOT = ".agcore"
+
+# CLOSE-03 ADDENDUM 01 F04: run initialization read the same control-plane listing ~28 times and the same
+# files ~25 times per run. (1) Within one initialization pass the listing is taken once (access is checked on
+# that call); (2) file text is cached by (file_id, revision, content_hash) — immutable content, so no stale
+# read is possible; authorization still comes from the listing taken for every pass.
+_LISTING_MEMO: contextvars.ContextVar[Optional[Dict[Tuple[str, str], Dict[str, Any]]]] = contextvars.ContextVar(
+    "agcore_project_listing_memo", default=None)
+_CONTENT_CACHE: "OrderedDict[Tuple[str, str, int, str], str]" = OrderedDict()
+_CONTENT_CACHE_LOCK = threading.Lock()
+_CONTENT_CACHE_MAX_ENTRIES = 512
+_CONTENT_CACHE_MAX_TEXT = 256 * 1024
+
+
+@contextmanager
+def control_plane_pass():
+    """One run-initialization pass: the .agcore listing is read at most once per (workspace, caller)."""
+
+    token = _LISTING_MEMO.set({})
+    try:
+        yield
+    finally:
+        _LISTING_MEMO.reset(token)
+
+
+def _scope_key(scope: Any) -> str:
+    return "|".join(str(getattr(scope, attr, "") or "") for attr in ("tenant_id", "owner_id", "service_id", "role"))
 MEMORY_CATEGORIES = ("architecture", "decisions", "known-issues", "lessons-learned")
 _ENTRY_META = re.compile(r"<!--\s*agcore:memory\s+(.*?)-->", re.S)
 _META_PAIR = re.compile(r'(\w+)=("([^"]*)"|\S+)')
@@ -320,6 +348,15 @@ class ProjectCustomizations:
 
     # -- raw files ----------------------------------------------------------------------
     def _files(self, workspace_id: str, scope: Any) -> Dict[str, Any]:
+        memo = _LISTING_MEMO.get()
+        if memo is not None:
+            key = (workspace_id, _scope_key(scope))
+            if key not in memo:
+                memo[key] = self._files_uncached(workspace_id, scope)
+            return memo[key]
+        return self._files_uncached(workspace_id, scope)
+
+    def _files_uncached(self, workspace_id: str, scope: Any) -> Dict[str, Any]:
         out: Dict[str, Any] = {}
         manager = self.manager()
         store = getattr(manager, "store", None)
@@ -348,10 +385,28 @@ class ProjectCustomizations:
         item = self._files(workspace_id, scope).get(rel)
         if item is None:
             return None
+        listed_rev = getattr(item, "revision", None)
+        listed_hash = getattr(item, "content_hash", None)
+        key = None
+        if listed_hash and listed_rev is not None and (revision is None or int(revision) == int(listed_rev)):
+            key = (workspace_id, item.file_id, int(listed_rev), str(listed_hash))
+            with _CONTENT_CACHE_LOCK:
+                cached = _CONTENT_CACHE.get(key)
+                if cached is not None:
+                    _CONTENT_CACHE.move_to_end(key)
+            if cached is not None:
+                return {"path": rel, "file_id": item.file_id, "text": cached, "content_hash": listed_hash,
+                        "revision": int(listed_rev)}
         manager = self.manager()
         cap = int(getattr(getattr(manager, "settings", None), "max_file_bytes", 0) or 0) or 512 * 1024
         content = manager.read_file(workspace_id, item.file_id, scope, revision=revision, max_bytes=cap)
         text = content.text if content.text is not None else content.bytes.decode("utf-8", errors="replace")
+        if key is not None and content.content_hash == key[3] and int(content.revision) == key[2] \
+                and len(text) <= _CONTENT_CACHE_MAX_TEXT:
+            with _CONTENT_CACHE_LOCK:
+                _CONTENT_CACHE[key] = text
+                while len(_CONTENT_CACHE) > _CONTENT_CACHE_MAX_ENTRIES:
+                    _CONTENT_CACHE.popitem(last=False)
         return {"path": rel, "file_id": item.file_id, "text": text, "content_hash": content.content_hash,
                 "revision": content.revision}
 
