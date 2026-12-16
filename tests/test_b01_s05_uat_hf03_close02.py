@@ -643,17 +643,23 @@ def _tokens(out):
     return context_manager.estimate_tokens(_window(out))
 
 
-def test_r1_default_read_page_grows_with_the_remaining_run_budget(tmp_path):
+def test_r1_default_read_page_in_a_run_is_a_fixed_6k_capped_by_the_remaining_budget(tmp_path):
     env, adapter = _read_env(tmp_path)
-    big = _read(env, adapter, 200_000)            # a 256k route with a short prompt
-    assert 31_000 <= _tokens(big) <= 32_000        # page = min(schema max 32k, half the remaining budget) tokens
-    small = _read(env, adapter, 3_000)             # little room left
+    big = _read(env, adapter, 200_000)            # a 256k route with a short prompt: the fixed default, not 32k
+    assert 5_900 <= _tokens(big) <= 6_000
+    small = _read(env, adapter, 3_000)             # little room left: half of what remains
     assert 1_400 <= _tokens(small) <= 1_500 and small["has_more"] is True
+
+
+def test_r1_an_explicit_large_page_is_allowed_up_to_the_cap(tmp_path):
+    env, adapter = _read_env(tmp_path)
+    out = _read(env, adapter, 200_000, max_tokens=32_000)
+    assert 31_000 <= _tokens(out) <= 32_000
 
 
 def test_r1_a_korean_page_is_sized_by_its_token_cost_not_three_chars_per_token(tmp_path):
     env, adapter = _read_env(tmp_path)
-    out = _read(env, adapter, 200_000)
+    out = _read(env, adapter, 200_000, max_tokens=32_000)
     # Hangul is ~1 estimated token per character: 32k tokens must not become 96k characters (~3x over budget).
     assert len(_window(out)) < 40_000 and _tokens(out) <= 32_000
 
@@ -703,7 +709,8 @@ def test_r1_reads_in_one_step_share_the_remaining_budget(tmp_path):
     run = SimpleNamespace(named_file_scope=[], tool_read_budget_tokens=40_000)
     token = active_task_run.set(run)
     try:
-        pages = [adapter._workspace_read_file({"workspace_id": env.ws, "path": "long.txt", "offset_chars": offset},
+        pages = [adapter._workspace_read_file({"workspace_id": env.ws, "path": "long.txt", "offset_chars": offset,
+                                               "max_tokens": 32_000},
                                               ToolInvocationContext(scope=env.scope)) for offset in (0, 50_000, 100_000)]
     finally:
         active_task_run.reset(token)

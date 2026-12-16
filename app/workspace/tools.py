@@ -183,7 +183,8 @@ TOOL_MANIFEST: Dict[str, Any] = {
                     "max_chunks": {"type": "integer", "minimum": 1, "maximum": 50, "default": 8},
                     "cursor": {"type": "string", "description": "이전 응답의 next_cursor"},
                     "include_indexed_text": {"type": "boolean", "description": "(호환) mode=indexed_chunks와 같습니다."},
-                    "max_tokens": {"type": "integer", "minimum": 64, "maximum": 32000},
+                    "max_tokens": {"type": "integer", "minimum": 64, "maximum": 32000,
+                                   "description": "페이지 크기(토큰). 기본 6000, 남은 컨텍스트에 맞춰 줄어듭니다."},
                     "offset_chars": {"type": "integer", "minimum": 0, "default": 0, "description": "(호환) 텍스트 파일 문자 오프셋"},
                 },
                 ["workspace_id"],
@@ -516,9 +517,11 @@ def _named_file_scope() -> List[str]:
     return [str(item) for item in (getattr(state, "named_file_scope", None) or [])]
 
 
-#: CLOSE-02 R1: a read page is sized from the run's remaining input budget, not a fixed 2,000 tokens.
-READ_PAGE_MAX_TOKENS = 32_000      # the tool schema's own maximum for max_tokens
-READ_PAGE_DEFAULT_TOKENS = 2_000   # used only when no budget is known (no run, no provider contract)
+#: CLOSE-02 R1c: a fixed default page inside a run, capped by the run's remaining input budget.
+#: Large default pages were measured to cost more (every later step resends them) without better coverage.
+READ_PAGE_RUN_DEFAULT_TOKENS = 6_000   # default page inside an agent run (tokens, measured in UTF-8 bytes / 3)
+READ_PAGE_MAX_TOKENS = 32_000          # the tool schema's own maximum for max_tokens
+READ_PAGE_LEGACY_DEFAULT_TOKENS = 2_000  # outside a run / without a provider contract (unchanged API behaviour)
 READ_PAGE_MIN_TOKENS = 64
 
 
@@ -550,8 +553,8 @@ def _spend_run_read_budget(tokens: int) -> None:
 
 
 def _read_page_tokens(requested: Any, context_budget: Optional[int]) -> int:
-    """Page size for workspace.read_file. Half of the run's remaining input budget is the default and the cap,
-    so a long file is read in as few pages as the provider allows without crowding out the answer."""
+    """Page size for workspace.read_file: a fixed default (6k tokens in a run), never more than half of the run's
+    remaining input budget (and the schema maximum). An explicit max_tokens is honoured up to the same cap."""
     cap: Optional[int] = None
     run_budget = _run_read_budget()
     if run_budget is not None:
@@ -560,10 +563,10 @@ def _read_page_tokens(requested: Any, context_budget: Optional[int]) -> int:
         cap = min(cap, int(context_budget)) if cap is not None else int(context_budget)
     if requested:
         size = int(requested)
-    elif cap is not None:
-        size = cap
+    elif run_budget is not None:
+        size = READ_PAGE_RUN_DEFAULT_TOKENS
     else:
-        size = READ_PAGE_DEFAULT_TOKENS
+        size = READ_PAGE_LEGACY_DEFAULT_TOKENS
     if cap is not None:
         size = min(size, cap)
     return max(1, size)  # an explicit smaller request is honoured as before; the floor applies to the cap only
