@@ -45,7 +45,10 @@ def library_workflows() -> List[Dict[str, Any]]:
     return out
 
 
-def project_workflows(workspace_id: Optional[str], scope: Any) -> List[Dict[str, Any]]:
+def project_workflows(workspace_id: Optional[str], scope: Any, *, include_disabled: bool = False
+                      ) -> List[Dict[str, Any]]:
+    """Workspace workflow definitions. ``include_disabled`` (CLOSE-03 ADDENDUM 02 R04, catalogue reporting only)
+    keeps disabled items, marked ``enabled: False``; the run path and the API list keep excluding them."""
     if not workspace_id:
         return []
     from app.library.project import get_project_customizations
@@ -54,22 +57,26 @@ def project_workflows(workspace_id: Optional[str], scope: Any) -> List[Dict[str,
     out = []
     for item in project.items(workspace_id, scope, "workflows"):
         found = project.read(workspace_id, scope, item["path"])
-        if not found or not project.item_enabled(
-            workspace_id, scope, "workflows", item["id"], {item["path"].rsplit("/", 1)[-1]: found["text"]}
-        ):
+        if not found:
             continue
+        enabled = project.item_enabled(
+            workspace_id, scope, "workflows", item["id"], {item["path"].rsplit("/", 1)[-1]: found["text"]})
+        if not enabled and not include_disabled:
+            continue
+        marker = {} if enabled else {"enabled": False}
         try:
             definition = json.loads(found["text"])
         except json.JSONDecodeError as exc:
             out.append({"id": item["id"], "source": "project", "definition": {}, "checksum": found["content_hash"],
-                        "validation": {"errors": [f"invalid_json: {exc.msg}"], "warnings": [], "capabilities": []}})
+                        "validation": {"errors": [f"invalid_json: {exc.msg}"], "warnings": [], "capabilities": []},
+                        **marker})
             continue
         validation = validate_workflow(definition, known_capabilities=_known())
         if not isinstance(definition, Mapping) or definition.get("id") != item["id"]:
             validation["errors"].append("workflow_id_mismatch")
         out.append({"id": item["id"], "source": "project", "path": item["path"],
                     "definition": definition if isinstance(definition, Mapping) else {},
-                    "checksum": found["content_hash"], "validation": validation})
+                    "checksum": found["content_hash"], "validation": validation, **marker})
     return out
 
 

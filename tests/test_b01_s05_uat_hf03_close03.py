@@ -645,3 +645,72 @@ def test_r06_a_scope_limited_read_makes_the_run_partial_not_failed():
     assert _r06_gate([a], {"c1": retryable}).outcome == "tool_failed_unrecovered"     # only a final refusal
     w = _t("workspace.patch_file", "quota_exceeded", call="c1", workspace_id="w", path="/x.md")
     assert _r06_gate([w], {"c1": limited}).status == "failed"                          # never a write
+
+
+# --------------------------------------------------------------------------- ADDENDUM 02 R04: catalogue contract
+def _r04_workflow(wid):
+    return json.dumps({"id": wid, "name": f"WF {wid}", "version": "1.0.0",
+                       "inputs": [{"name": "subject", "type": "string", "required": True}], "approval_gates": ["lookup"],
+                       "steps": [{"step_id": "lookup", "capability": "workspace.rag.search",
+                                  "input_bindings": {"query": "$context.inputs.subject"}}]})
+
+
+def _r04_pages(runtime, kind):
+    pages, cursor = [], None
+    while True:
+        # list_catalogue is what skill.list executes (A2 covers the tool wiring); the fixture's rule caps tool calls
+        payload = runtime.list_catalogue(kind, cursor)
+        pages.append(payload)
+        cursor = payload.get("next_cursor")
+        if cursor is None:
+            return pages
+
+
+def test_r04_every_mode_pages_the_whole_authoritative_catalogue_with_real_validity(project_env, monkeypatch):
+    from app.api.workflows_library import _summary, library_workflows, project_workflows
+    from app.core.auth import current_execution_scope
+
+    project, ws, scope = project_env["project"], project_env["workspace"], project_env["scope"]
+    monkeypatch.setattr(project_env["manager"].settings, "max_files_per_workspace", 1000, raising=False)
+    for i in range(105):
+        project.write(ws, scope, f".agcore/workflows/wf-{i:03d}.json", _r04_workflow(f"wf-{i:03d}"))
+    project.write(ws, scope, ".agcore/workflows/wf-bad-json.json", "{not json")
+    project.write(ws, scope, ".agcore/workflows/wf-mismatch.json", _r04_workflow("another-id"))
+    project.write(ws, scope, project._activation_path("workflows", "wf-000"),
+                  json.dumps({"active_checksum": "sha256:" + "0" * 64}))          # changed since activation
+    services, token = _services(project_env, "hello")
+    try:
+        runtime = services.tool_runtime
+        authority = [*project_workflows(ws, scope, include_disabled=True), *library_workflows()]
+        expected = {(i["id"], i["source"]): _summary(i)["valid"] for i in authority}
+        for kind in ("workflows", "all"):
+            pages = _r04_pages(runtime, kind)
+            listed = [(w["id"], w["source"]) for p in pages for w in p.get("workflows", [])]
+            assert len(listed) == len(set(listed)) and set(listed) == set(expected)          # no gap, no duplicate
+            assert pages[0]["workflows_total"] == len(expected) > 100
+            assert all(p["complete"] is False for p in pages[:-1]) and pages[-1]["complete"] is True
+            valid = {(w["id"], w["source"]): w["valid"] for p in pages for w in p.get("workflows", [])}
+            assert valid == expected                                                    # validity is the API's
+            assert valid[("wf-bad-json", "project")] is False and valid[("wf-mismatch", "project")] is False
+            disabled = [w for p in pages for w in p.get("workflows", []) if w["id"] == "wf-000"]
+            assert disabled and disabled[0]["enabled"] is False
+            if kind == "all":
+                skills = [s["name"] for p in pages for s in p.get("skills", [])]
+                assert len(skills) == len(set(skills)) == pages[0]["skills_total"]
+        assert "wf-000" not in {i["id"] for i in project_workflows(ws, scope)}           # run/API path unchanged
+    finally:
+        current_execution_scope.reset(token)
+
+
+def test_r04_an_unreadable_workflow_source_is_degraded_not_complete(project_env, monkeypatch):
+    import app.api.workflows_library as wl
+    from app.core.auth import current_execution_scope
+
+    services, token = _services(project_env, "hello")
+    try:
+        monkeypatch.setattr(wl, "library_workflows", lambda: (_ for _ in ()).throw(OSError("disk")))
+        pages = _r04_pages(services.tool_runtime, "all")
+        assert pages[-1]["complete"] is False and pages[0]["workflows_total"] is None
+        assert pages[0]["sources"]["workflows"] == "degraded"
+    finally:
+        current_execution_scope.reset(token)

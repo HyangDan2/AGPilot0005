@@ -1392,34 +1392,49 @@ class OmniToolRuntime:
             "degraded" if degraded else ("ok" if workspace_id else "not_bound"))
         if degraded:
             out["degraded"] = [dict(degraded)]
+        # CLOSE-03 ADDENDUM 02 R04: one ordered sequence (skills, then workflows) paged by an integer cursor, so
+        # every mode lists every item exactly once; totals and next_cursor/complete say where the list ends.
+        entries: List[Tuple[str, Dict[str, Any]]] = []
         if kind in ("skills", "all"):
             skills = sorted(self.skills.discover_skills(), key=lambda s: (getattr(s, "scope", "") != "workspace", s.name))
-            page = skills[start:start + SKILL_LIST_PAGE]
-            out["skills"] = [{"name": s.name, "scope": getattr(s, "scope", None) or "global",
-                              "description": (getattr(s, "description", "") or "")[:200],
-                              "version": getattr(s, "version", None)} for s in page]
+            entries += [("skills", {"name": s.name, "scope": getattr(s, "scope", None) or "global",
+                                    "description": (getattr(s, "description", "") or "")[:200],
+                                    "version": getattr(s, "version", None)}) for s in skills]
             out["skills_total"] = len(skills)
-            if start + SKILL_LIST_PAGE < len(skills):
-                out["next_cursor"] = start + SKILL_LIST_PAGE
             conflicts = getattr(self.skills, "project_conflicts", None) or []
             if conflicts:  # present in the Workspace but not usable: say why
                 out["unavailable_skills"] = [{"name": str(c.get("skill")), "reason": str(c.get("code"))} for c in conflicts]
-        if kind in ("workflows", "all") and start == 0:
+        workflows_known = True
+        if kind in ("workflows", "all"):
             try:
-                from app.api.workflows_library import library_workflows, project_workflows
+                from app.api.workflows_library import _summary, library_workflows, project_workflows
                 from app.core.auth import current_execution_scope
 
                 scope = current_execution_scope.get()
-                items = [*(project_workflows(workspace_id, scope) if workspace_id else []), *library_workflows()]
-                out["workflows"] = [{"id": item.get("id"), "source": item.get("source"),
-                                     "name": (item.get("definition") or {}).get("name") or item.get("name"),
-                                     "valid": item.get("valid", True)} for item in items][:100]
+                items = [*(project_workflows(workspace_id, scope, include_disabled=True) if workspace_id else []),
+                         *library_workflows()]
+                for item in items:
+                    summary = _summary(item)  # the API's own validity contract: valid = no validation errors
+                    entries.append(("workflows", {
+                        "id": summary["id"], "source": summary["source"], "name": summary["name"],
+                        "version": summary["version"], "valid": summary["valid"], "errors": summary["errors"],
+                        "enabled": item.get("enabled", True), "checksum": summary["checksum"]}))
+                out["workflows_total"] = len(items)
                 out["sources"]["workflows"] = "ok"
             except Exception:  # noqa: BLE001 - reported, not "no workflows"
                 logger.warning("skill_list_workflows_failed", exc_info=True)
+                workflows_known = False
+                out["workflows_total"] = None
                 out["sources"]["workflows"] = "degraded"
                 out.setdefault("degraded", []).append({"code": "workspace_catalogue_degraded", "source": "workflows",
                                                        "retryable": True})
+        page = entries[start:start + SKILL_LIST_PAGE]
+        for section in ("skills", "workflows"):
+            if (section == "skills" and kind in ("skills", "all")) or (section == "workflows" and kind in ("workflows", "all")):
+                out[section] = [entry for sec, entry in page if sec == section]
+        if start + SKILL_LIST_PAGE < len(entries):
+            out["next_cursor"] = start + SKILL_LIST_PAGE
+        out["complete"] = "next_cursor" not in out and workflows_known and not degraded
         return out
 
     def load_skill(self, name: str, reference: Any = None) -> Dict[str, Any]:
