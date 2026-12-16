@@ -419,3 +419,15 @@ def test_f04_an_edited_skill_is_read_again_and_access_is_checked_every_pass(proj
     with pytest.raises(PermissionError):
         with project_mod.control_plane_pass():
             project.read(ws, scope, ".agcore/skills/alpha/SKILL.md")   # cached text is never served without a listing
+
+
+def test_f05_one_catalogue_build_lists_the_control_plane_once(project_env, monkeypatch):
+    from app.api import commands
+
+    manager = project_env["project"].manager()
+    calls = {"subtree": 0}
+    real = manager.list_subtree
+    monkeypatch.setattr(manager, "list_subtree", lambda *a, **k: (calls.__setitem__("subtree", calls["subtree"] + 1), real(*a, **k))[1])
+    out = commands._list_commands_sync(project_env["workspace"], project_env["scope"], True, True)
+    assert out["catalogue_status"]["state"] in ("ok", "partial")
+    assert calls["subtree"] == 1

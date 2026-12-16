@@ -158,6 +158,15 @@ async def list_commands(workspace_id: Optional[str] = Query(default=None),
 
 def _list_commands_sync(workspace_id: Optional[str], scope: ExecutionScope, workflow: bool,
                         verification: bool) -> Dict[str, Any]:
+    # CLOSE-03 ADDENDUM 01 F05: one catalogue build lists the .agcore subtree once (access checked on that call).
+    from app.library.project import control_plane_pass
+
+    with control_plane_pass():
+        return _list_commands_pass(workspace_id, scope, workflow, verification)
+
+
+def _list_commands_pass(workspace_id: Optional[str], scope: ExecutionScope, workflow: bool,
+                        verification: bool) -> Dict[str, Any]:
     writable: Optional[bool] = None
     if workspace_id:
         try:
