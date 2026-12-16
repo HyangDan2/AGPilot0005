@@ -176,3 +176,112 @@ def test_a2_an_unreadable_workspace_catalogue_is_degraded_not_empty(project_env,
     out = commands._dynamic(project_env["scope"], project_env["workspace"])
     assert out["errors"]["skills"] == "workspace_catalogue_degraded"
     assert out["skills"]  # Global entries are still listed
+
+
+# --------------------------------------------------------------------------- A5 schema-driven file references
+def _xlsx_manifest(nested: bool):
+    ref = {"type": "string", "x-workspace-ref": {"content_field": "file_content_base64"}}
+    props = {"params": {"type": "object", "properties": {"file_ref": ref}, "required": ["file_ref"]}} if nested \
+        else {"file_ref": ref}
+    return {"version": "1.0.0", "tools": [{
+        "name": "office.xlsx.analyze", "description": "Analyze xlsx", "side_effect": "read", "permission": "read",
+        "approval_required": False, "input_schema": {"type": "object", "properties": props},
+        "endpoint": {"method": "POST", "path": "/api/v1/xlsx/analyze"}}]}
+
+
+async def _a5_runtime(monkeypatch, nested=False, bind=True):
+    import httpx
+
+    from app.core.auth import ConversationWorkspace, current_execution_scope, current_run_workspace_binding
+    from app.tools.dynamic_discovery import DynamicCapabilityDiscovery
+    from app.workflow.omni_tools import OmniToolRuntime
+    from app.workflow.registry import UnifiedToolRegistry
+    from app.workflow.safety import ExecutionContext
+    from app.workspace.runtime import get_runtime as get_workspace_runtime
+    from tests.test_r36_pre_step2_contract_alignment import _scope
+
+    scope = _scope(owner="close03-a5")
+    runtime = get_workspace_runtime()
+    ws = runtime.manager.create_workspace(scope, name="close03-a5")
+    folder = runtime.manager.create_folder(ws.workspace_id, scope, "같은이름")
+    top = runtime.manager.upload_file(ws.workspace_id, scope, "매출 보고서.xlsx", [b"TOP"], overwrite=True)
+    runtime.manager.upload_file(ws.workspace_id, scope, "매출 보고서.xlsx", [b"NESTED"], overwrite=True,
+                                parent_id=folder.file_id)
+    sent = []
+
+    async def fake_request(self, method, url, **kwargs):
+        sent.append(kwargs.get("json"))
+        return httpx.Response(200, json={"capability": "office.xlsx.analyze", "ok": True, "data": {"echo": kwargs.get("json")}},
+                              request=httpx.Request(method, url))
+
+    async def fake_get(self, url, **kwargs):
+        return httpx.Response(200, json=_xlsx_manifest(nested))
+    monkeypatch.setattr(httpx.AsyncClient, "request", fake_request)
+    monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
+    reg = UnifiedToolRegistry()
+    await DynamicCapabilityDiscovery(reg, agtools_base_url="http://127.0.0.1:2150", service_token="t").sync_agtools_from_http(
+        manifest_path="/api/v1/tools/manifest", manifest_group="tools_manifest")
+    ctx = ExecutionContext(tenant_id=scope.tenant_id, owner_id=scope.owner_id, service_id=scope.service_id,
+                           workspace_id=ws.workspace_id if bind else None)
+    rt = OmniToolRuntime(registry=reg, context=ctx, service_id=scope.service_id,
+                         workspace_id=ws.workspace_id if bind else None, execution_id="run-a5",
+                         exclusive_definitions=True, side_effects_require_approval=False)
+    tokens = [current_execution_scope.set(scope)]
+    if bind:
+        tokens.append(current_run_workspace_binding.set(
+            ConversationWorkspace(workspace_id=ws.workspace_id, conversation_id="conv-a5")))
+    return rt, sent, top, tokens
+
+
+def _reset(tokens):
+    from app.core.auth import current_execution_scope, current_run_workspace_binding
+
+    if len(tokens) > 1:
+        current_run_workspace_binding.reset(tokens[1])
+    current_execution_scope.reset(tokens[0])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nested", [False, True])
+async def test_a5_a_workspace_path_or_file_id_is_resolved_to_pinned_bytes(monkeypatch, nested):
+    import base64
+
+    rt, sent, top, tokens = await _a5_runtime(monkeypatch, nested=nested)
+    try:
+        for ref, expected in (("매출 보고서.xlsx", b"TOP"), (top.file_id, b"TOP"), ("같은이름/매출 보고서.xlsx", b"NESTED")):
+            args = {"params": {"file_ref": ref}} if nested else {"file_ref": ref}
+            await rt.execute("office.xlsx.analyze", args)
+            body = sent[-1]["params"] if nested else sent[-1]
+            assert base64.b64decode(body["file_content_base64"]) == expected
+            assert body["file_ref"].startswith("wf_")
+    finally:
+        _reset(tokens)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ref,reason", [("없는파일.xlsx", None), ("wf_doesnotexist01", None), ("../escape.xlsx", None)])
+async def test_a5_an_unresolvable_reference_fails_closed_before_upstream(monkeypatch, ref, reason):
+    from app.workflow.omni_tools import OmniToolError
+
+    rt, sent, _top, tokens = await _a5_runtime(monkeypatch)
+    try:
+        with pytest.raises(OmniToolError) as caught:
+            await rt.execute("office.xlsx.analyze", {"file_ref": ref})
+        assert caught.value.code == "file_resolution_failed" and sent == []
+    finally:
+        _reset(tokens)
+
+
+@pytest.mark.asyncio
+async def test_a5_without_a_workspace_a_file_reference_is_refused_but_an_agtools_document_id_passes(monkeypatch):
+    from app.workflow.omni_tools import OmniToolError
+
+    rt, sent, _top, tokens = await _a5_runtime(monkeypatch, bind=False)
+    try:
+        with pytest.raises(OmniToolError) as caught:
+            await rt.execute("office.xlsx.analyze", {"file_ref": "매출 보고서.xlsx"})
+        assert caught.value.context.get("reason") == "workspace_context_required" and sent == []
+        await rt.execute("office.xlsx.analyze", {"file_ref": "doc_abc123def456"})
+        assert sent[-1] == {"file_ref": "doc_abc123def456"}
+    finally:
+        _reset(tokens)
