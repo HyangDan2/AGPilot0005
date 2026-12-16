@@ -176,3 +176,32 @@ async def test_h06_raw_agent_inventory_requires_authentication(monkeypatch, tmp_
     assert (await _get("/api/v1/agent/agents", headers=False)).status_code in (401, 403)  # QA5: 200
     ok = await _get("/api/v1/agent/agents")
     assert ok.status_code == 200 and ok.json()["agents"][0]["inventory"] == "registered"
+
+
+# --------------------------------------------------------------------------- WP-B: U01/U04/U05
+
+
+async def test_u01_general_conversation_lists_global_library_workflows(monkeypatch, tmp_path):
+    from app.api import workflows_library
+
+    _catalogue_env(monkeypatch, tmp_path, "glob", ["math.calculate"])
+    monkeypatch.setattr(workflows_library, "library_workflows", lambda: [
+        {"id": "g-wf", "source": "library", "definition": {"name": "G", "workspace_required": True},
+         "checksum": "c", "validation": {"errors": [], "warnings": []}}])
+    payload = (await _get("/api/v1/commands")).json()
+    assert [(w["id"], w["source"], w["workspace_required"]) for w in payload["dynamic"]["workflows"]] == [("g-wf", "library", True)]
+    assert payload["dynamic"]["errors"] == {}
+
+
+async def test_u05_a_listing_failure_is_reported_not_returned_as_an_empty_list(monkeypatch, tmp_path):
+    from app.api import workflows_library
+
+    _catalogue_env(monkeypatch, tmp_path, "err", ["math.calculate"])
+
+    def boom():
+        raise RuntimeError("library unavailable")
+
+    monkeypatch.setattr(workflows_library, "library_workflows", boom)
+    payload = (await _get("/api/v1/commands")).json()
+    assert payload["dynamic"]["workflows"] == []
+    assert payload["dynamic"]["errors"] == {"workflows": "catalogue_unavailable"}  # QA5: silently empty

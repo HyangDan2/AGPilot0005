@@ -12,12 +12,15 @@ the skills of the Library plus the bound workspace, ``/mcp`` the servers this ca
 """
 from __future__ import annotations
 
+import logging
+
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, Query
 
 from app.core.auth import ExecutionScope, require_authenticated_caller
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["commands"])
 
 COMMANDS: List[Dict[str, Any]] = [
@@ -239,7 +242,9 @@ def caller_catalogue(scope: ExecutionScope, workspace_id: Optional[str]) -> List
 
 
 async def _dynamic(scope: ExecutionScope, workspace_id: Optional[str]) -> Dict[str, List[Dict[str, Any]]]:
-    out: Dict[str, List[Dict[str, Any]]] = {"workflows": [], "skills": [], "mcp": []}
+    # HF03 WP-B (U05): a source that could not be listed is reported in ``errors`` so a client can tell
+    # "nothing usable" from "could not load" (QA5 swallowed both into an empty list).
+    out: Dict[str, Any] = {"workflows": [], "skills": [], "mcp": [], "errors": {}}
     try:
         from app.api.workflows_library import _summary, library_workflows, project_workflows
 
@@ -249,7 +254,8 @@ async def _dynamic(scope: ExecutionScope, workspace_id: Optional[str]) -> Dict[s
                              "workspace_required": bool(item["definition"].get("workspace_required"))}
                             for item in items]
     except Exception:  # noqa: BLE001
-        pass
+        logger.warning("commands_dynamic_workflows_failed", exc_info=True)
+        out["errors"]["workflows"] = "catalogue_unavailable"
     try:
         from app.workflow.omni import get_omni_bridge
 
@@ -269,5 +275,6 @@ async def _dynamic(scope: ExecutionScope, workspace_id: Optional[str]) -> Dict[s
                                            service_id=str(scope.service_id) if scope.service_id else None)
                 out["mcp"] = [{"server_id": name} for name in sorted(bridge.mcp.servers(context))]
     except Exception:  # noqa: BLE001
-        pass
+        logger.warning("commands_dynamic_skills_failed", exc_info=True)
+        out["errors"]["skills"] = "catalogue_unavailable"
     return out
