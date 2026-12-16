@@ -56,16 +56,71 @@ __all__ = ["ProjectCustomizations", "ProjectError", "MemoryEntry", "MEMORY_CATEG
 
 ROOT = ".agcore"
 
-# CLOSE-03 ADDENDUM 01 F04: run initialization read the same control-plane listing ~28 times and the same
-# files ~25 times per run. (1) Within one initialization pass the listing is taken once (access is checked on
-# that call); (2) file text is cached by (file_id, revision, content_hash) — immutable content, so no stale
-# read is possible; authorization still comes from the listing taken for every pass.
+# CLOSE-03 ADDENDUM 01 F04 / ADDENDUM 02 R02: (1) within one initialization pass the .agcore listing is taken
+# once — it only locates files, it is never the authorization; (2) every read checks the caller's access to that
+# one file, the delegated scope and the Workspace lifecycle, and takes the CURRENT revision/hash; (3) only
+# server-stored (immutable blob) revisions are cached, keyed by (workspace, file_id, revision, content_hash);
+# folder-backed files can change on disk before a sync, so they are read and hash-verified every time and a
+# mismatch is a conflict, never cached; (4) the cache has an entry and a total byte budget (LRU).
 _LISTING_MEMO: contextvars.ContextVar[Optional[Dict[Tuple[str, str], Dict[str, Any]]]] = contextvars.ContextVar(
     "agcore_project_listing_memo", default=None)
-_CONTENT_CACHE: "OrderedDict[Tuple[str, str, int, str], str]" = OrderedDict()
+_CONTENT_CACHE: "OrderedDict[Tuple[str, str, int, str], Tuple[str, int]]" = OrderedDict()
 _CONTENT_CACHE_LOCK = threading.Lock()
 _CONTENT_CACHE_MAX_ENTRIES = 512
 _CONTENT_CACHE_MAX_TEXT = 256 * 1024
+_CONTENT_CACHE_BYTES = [0]
+
+
+def content_cache_budget() -> int:
+    """Total byte budget (conservative estimate of retained text + key overhead). AGCORE_PROJECT_CONTENT_CACHE_BYTES."""
+    import os
+
+    try:
+        return max(0, int(os.environ.get("AGCORE_PROJECT_CONTENT_CACHE_BYTES", str(32 * 1024 * 1024))))
+    except ValueError:
+        return 32 * 1024 * 1024
+
+
+def _entry_cost(text: str) -> int:
+    import sys
+
+    return sys.getsizeof(text) + 256  # str object incl. header + key tuple/OrderedDict node overhead
+
+
+def content_cache_stats() -> Dict[str, int]:
+    with _CONTENT_CACHE_LOCK:
+        return {"entries": len(_CONTENT_CACHE), "bytes": _CONTENT_CACHE_BYTES[0], "budget": content_cache_budget()}
+
+
+def _cache_put(key: Tuple[str, str, int, str], text: str) -> None:
+    cost = _entry_cost(text)
+    budget = content_cache_budget()
+    if len(text) > _CONTENT_CACHE_MAX_TEXT or cost > budget:
+        return  # one oversized item is never cached
+    with _CONTENT_CACHE_LOCK:
+        old = _CONTENT_CACHE.pop(key, None)
+        if old is not None:
+            _CONTENT_CACHE_BYTES[0] -= old[1]
+        _CONTENT_CACHE[key] = (text, cost)
+        _CONTENT_CACHE_BYTES[0] += cost
+        while _CONTENT_CACHE and (len(_CONTENT_CACHE) > _CONTENT_CACHE_MAX_ENTRIES or _CONTENT_CACHE_BYTES[0] > budget):
+            _k, (_t, c) = _CONTENT_CACHE.popitem(last=False)
+            _CONTENT_CACHE_BYTES[0] -= c
+
+
+def _cache_get(key: Tuple[str, str, int, str]) -> Optional[str]:
+    with _CONTENT_CACHE_LOCK:
+        hit = _CONTENT_CACHE.get(key)
+        if hit is None:
+            return None
+        _CONTENT_CACHE.move_to_end(key)
+        return hit[0]
+
+
+def _cache_clear() -> None:
+    with _CONTENT_CACHE_LOCK:
+        _CONTENT_CACHE.clear()
+        _CONTENT_CACHE_BYTES[0] = 0
 
 
 @contextmanager
@@ -385,30 +440,35 @@ class ProjectCustomizations:
         item = self._files(workspace_id, scope).get(rel)
         if item is None:
             return None
-        listed_rev = getattr(item, "revision", None)
-        listed_hash = getattr(item, "content_hash", None)
-        key = None
-        if listed_hash and listed_rev is not None and (revision is None or int(revision) == int(listed_rev)):
-            key = (workspace_id, item.file_id, int(listed_rev), str(listed_hash))
-            with _CONTENT_CACHE_LOCK:
-                cached = _CONTENT_CACHE.get(key)
-                if cached is not None:
-                    _CONTENT_CACHE.move_to_end(key)
-            if cached is not None:
-                return {"path": rel, "file_id": item.file_id, "text": cached, "content_hash": listed_hash,
-                        "revision": int(listed_rev)}
         manager = self.manager()
         cap = int(getattr(getattr(manager, "settings", None), "max_file_bytes", 0) or 0) or 512 * 1024
-        content = manager.read_file(workspace_id, item.file_id, scope, revision=revision, max_bytes=cap)
-        text = content.text if content.text is not None else content.bytes.decode("utf-8", errors="replace")
-        if key is not None and content.content_hash == key[3] and int(content.revision) == key[2] \
-                and len(text) <= _CONTENT_CACHE_MAX_TEXT:
-            with _CONTENT_CACHE_LOCK:
-                _CONTENT_CACHE[key] = text
-                while len(_CONTENT_CACHE) > _CONTENT_CACHE_MAX_ENTRIES:
-                    _CONTENT_CACHE.popitem(last=False)
-        return {"path": rel, "file_id": item.file_id, "text": text, "content_hash": content.content_hash,
-                "revision": content.revision}
+        if revision is not None or not hasattr(manager, "read_file_bytes"):
+            content = manager.read_file(workspace_id, item.file_id, scope, revision=revision, max_bytes=cap)
+            text = content.text if content.text is not None else content.bytes.decode("utf-8", errors="replace")
+            return {"path": rel, "file_id": item.file_id, "text": text, "content_hash": content.content_hash,
+                    "revision": content.revision}
+        # R02: per-read authorization of this one file (delegated scope, owner/tenant/service) and lifecycle,
+        # and its CURRENT revision — never the memoized listing's.
+        meta = manager.get_file_metadata(workspace_id, item.file_id, scope)
+        manager._require_open(manager._workspace_record(workspace_id, scope))
+        current_rev, current_hash = int(meta.revision), str(meta.content_hash or "")
+        immutable = getattr(getattr(meta, "content_origin", None), "value", str(getattr(meta, "content_origin", ""))) == "blob"
+        key = (workspace_id, item.file_id, current_rev, current_hash)
+        if immutable and current_hash:
+            cached = _cache_get(key)
+            if cached is not None:
+                return {"path": rel, "file_id": item.file_id, "text": cached, "content_hash": current_hash,
+                        "revision": current_rev}
+        data, got_rev, got_hash = manager.read_file_bytes(workspace_id, item.file_id, scope, revision=current_rev,
+                                                         max_bytes=cap)  # hash-verified bytes of that revision
+        from app.workspace.textutil import decode_text
+
+        text = decode_text(data)[0] if data else ""
+        if text is None:
+            text = data.decode("utf-8", errors="replace")
+        if immutable and got_hash == current_hash and int(got_rev) == current_rev:
+            _cache_put(key, text)
+        return {"path": rel, "file_id": item.file_id, "text": text, "content_hash": got_hash, "revision": int(got_rev)}
 
     def write(self, workspace_id: str, scope: Any, rel: str, text: str, *,
               expected_content_hash: Optional[str] = None, create_only: bool = False) -> Dict[str, Any]:

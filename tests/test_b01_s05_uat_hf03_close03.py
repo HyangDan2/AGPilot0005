@@ -425,7 +425,7 @@ def test_f04_one_initialization_pass_lists_the_control_plane_once_and_reads_each
     real_subtree, real_read = manager.list_subtree, manager.read_file
     monkeypatch.setattr(manager, "list_subtree", lambda *a, **k: (calls.__setitem__("subtree", calls["subtree"] + 1), real_subtree(*a, **k))[1])
     monkeypatch.setattr(manager, "read_file", lambda *a, **k: (calls.__setitem__("read", calls["read"] + 1), real_read(*a, **k))[1])
-    project_mod._CONTENT_CACHE.clear()
+    project_mod._cache_clear()
     services, token = _services(project_env, "안녕")
     current_execution_scope.reset(token)
     first = dict(calls)
@@ -464,3 +464,78 @@ def test_f05_one_catalogue_build_lists_the_control_plane_once(project_env, monke
     out = commands._list_commands_sync(project_env["workspace"], project_env["scope"], True, True)
     assert out["catalogue_status"]["state"] in ("ok", "partial")
     assert calls["subtree"] == 1
+
+
+# --------------------------------------------------------------------------- ADDENDUM 02 R02: cache integrity
+def test_r02_a_cache_hit_still_checks_access_and_lifecycle(project_env, monkeypatch):
+    from app.library import project as project_mod
+    from app.workspace.manager import WorkspaceFailure
+
+    project, ws, scope = project_env["project"], project_env["workspace"], project_env["scope"]
+    manager = project.manager()
+    project_mod._cache_clear()
+    first = project.read(ws, scope, ".agcore/skills/alpha/SKILL.md")
+    assert project_mod.content_cache_stats()["entries"] >= 1           # cached (server-stored revision)
+    monkeypatch.setattr(manager, "get_file_metadata",
+                        lambda *a, **k: (_ for _ in ()).throw(WorkspaceFailure(project_mod_err(), "revoked")))
+    with pytest.raises(WorkspaceFailure):
+        project.read(ws, scope, ".agcore/skills/alpha/SKILL.md")       # revoked: no cached text served
+    monkeypatch.undo()
+    monkeypatch.setattr(manager, "_require_open", lambda record: (_ for _ in ()).throw(WorkspaceFailure(project_mod_err(), "closed")))
+    with pytest.raises(WorkspaceFailure):
+        project.read(ws, scope, ".agcore/skills/alpha/SKILL.md")       # closed Workspace: no cached text
+    monkeypatch.undo()
+    assert project.read(ws, scope, ".agcore/skills/alpha/SKILL.md")["text"] == first["text"]
+
+
+def project_mod_err():
+    from app.workspace.contracts import WorkspaceErrorCode
+
+    return WorkspaceErrorCode.FILE_NOT_FOUND
+
+
+def test_r02_bytes_that_do_not_match_the_revision_are_refused_and_never_cached(project_env, monkeypatch):
+    from app.library import project as project_mod
+    from app.workspace.manager import WorkspaceFailure
+
+    project, ws, scope = project_env["project"], project_env["workspace"], project_env["scope"]
+    manager = project.manager()
+    project_mod._cache_clear()
+    monkeypatch.setattr(manager, "_read_content", lambda *a, **k: b"tampered bytes")
+    with pytest.raises(WorkspaceFailure) as caught:
+        project.read(ws, scope, ".agcore/skills/alpha/SKILL.md")
+    assert caught.value.error.code.value == "content_conflict"
+    assert project_mod.content_cache_stats()["entries"] == 0
+
+
+def test_r02_folder_backed_files_are_verified_on_every_read_and_not_cached(project_env, monkeypatch):
+    from app.library import project as project_mod
+    from app.workspace.contracts import ContentOrigin
+
+    project, ws, scope = project_env["project"], project_env["workspace"], project_env["scope"]
+    manager = project.manager()
+    real_meta, reads = manager.get_file_metadata, {"n": 0}
+    monkeypatch.setattr(manager, "get_file_metadata",
+                        lambda *a, **k: real_meta(*a, **k).model_copy(update={"content_origin": ContentOrigin.EXTERNAL}))
+    real_bytes = manager.read_file_bytes
+    monkeypatch.setattr(manager, "read_file_bytes", lambda *a, **k: (reads.__setitem__("n", reads["n"] + 1), real_bytes(*a, **k))[1])
+    project_mod._cache_clear()
+    for _ in range(3):
+        project.read(ws, scope, ".agcore/skills/alpha/SKILL.md")
+    assert reads["n"] == 3 and project_mod.content_cache_stats()["entries"] == 0
+
+
+def test_r02_the_cache_has_a_total_byte_budget(monkeypatch):
+    from app.library import project as project_mod
+
+    project_mod._cache_clear()
+    monkeypatch.setenv("AGCORE_PROJECT_CONTENT_CACHE_BYTES", str(64 * 1024))
+    for i in range(40):
+        project_mod._cache_put(("ws", f"f{i}", 1, f"h{i}"), "x" * 8000)
+    stats = project_mod.content_cache_stats()
+    assert stats["bytes"] <= 64 * 1024 and 0 < stats["entries"] < 40
+    assert project_mod._cache_get(("ws", "f0", 1, "h0")) is None        # oldest evicted (LRU)
+    assert project_mod._cache_get(("ws", "f39", 1, "h39")) is not None
+    project_mod._cache_put(("ws", "big", 1, "hb"), "y" * (200 * 1024))
+    assert project_mod._cache_get(("ws", "big", 1, "hb")) is None        # oversized item never cached
+    project_mod._cache_clear()
