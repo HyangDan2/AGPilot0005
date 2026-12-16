@@ -356,6 +356,22 @@ def _read_recovered(tr: Any, subsequent: List[Any], shared_runtime: Any, results
     return False
 
 
+def _scope_limited_lookup(trace: Any, content: Any, shared_runtime: Any) -> bool:
+    """CLOSE-03 ADDENDUM 02 R06: a read-only lookup the tool itself refused because the target is outside the
+    registered range (context.scope_limited, effect not_applied, not retryable) changed nothing and is not an
+    infrastructure failure: the run is answered as partial (scope_incomplete), not failed."""
+    if not _is_read_tool(shared_runtime, trace.tool_name) or not isinstance(content, str):
+        return False
+    try:
+        parsed = json.loads(content) or {}
+    except (TypeError, ValueError):
+        return False
+    error = parsed.get("error") if isinstance(parsed, dict) else None
+    context = (error or {}).get("context") if isinstance(error, dict) else None
+    return (isinstance(context, dict) and context.get("scope_limited") is True
+            and context.get("effect") == "not_applied" and context.get("retryable") is False)
+
+
 def _preflight_refused(trace: Any, content: Any, shared_runtime: Any) -> bool:
     spec = _spec(shared_runtime, trace.tool_name)
     if spec is None or getattr(spec, "source", None) != "builtin" or not isinstance(content, str):
@@ -555,8 +571,12 @@ def verify_actual_delivery(
     # (b) a subsequent DIFFERENT fallback tool produced a verified artifact of THIS run that
     #     corresponds to that fallback call (never an unrelated pre-existing artifact or mismatched path).
     tool_results = {m.tool_call_id: m.content for m in tool_messages if getattr(m, "tool_call_id", None)}
+    scope_limited: List[str] = []
     for idx, tr in enumerate(state.traces):
         if tr.status != "failed":
+            continue
+        if _scope_limited_lookup(tr, tool_results.get(tr.tool_call_id), shared_runtime):
+            scope_limited.append(tr.error_code or "scope_limited")
             continue
         subsequent = state.traces[idx + 1 :]
         # DC-02: a failed read with a correctable argument code is recovered by the same tool only under the
@@ -610,6 +630,9 @@ def verify_actual_delivery(
     # 5. Grounded final answer required
     if not (state.final_answer or "").strip():
         return DeliveryVerdict(status="failed", partial=False, outcome="empty_answer", reasons=["empty_answer"])
+    if scope_limited:
+        return DeliveryVerdict(status="completed", partial=True, outcome="scope_incomplete",
+                               reasons=sorted(set(scope_limited)), verified_artifacts=verified_artifacts)
 
     return DeliveryVerdict(
         status="completed",

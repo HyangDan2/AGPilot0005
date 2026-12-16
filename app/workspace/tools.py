@@ -884,15 +884,56 @@ class WorkspaceToolAdapter:
             ]
         return result
 
+    def _unregistered_path_failure(self, workspace_id: str, path: Any) -> Optional[WorkspaceFailure]:
+        """CLOSE-03 ADDENDUM 02 R06: a path that is not registered but exists in the folder because the last
+        scan excluded it (file-count quota / unreadable) is reported as such — one confined stat of that path,
+        no scan, no registration — so the model can answer that the file is outside the registered range
+        instead of that it does not exist. Anything else keeps the original failure."""
+
+        if not isinstance(path, str) or not path.strip():
+            return None
+        try:
+            record = self.manager.store.get_workspace(workspace_id) or {}
+            if not self.manager._is_folder_backed(record) or self.manager._is_local_browser(record):
+                return None
+            scan = self.manager.scan_status(workspace_id)
+            reasons = dict(scan.get("excluded_reasons") or {})
+            if not scan.get("excluded"):
+                return None
+            from app.workspace import folder as folderfs
+
+            rel = path.strip().lstrip("/")
+            entry = folderfs.stat_relative(self.manager._root_path(record), rel)
+            if entry is None or not entry.is_file:
+                return None
+        except Exception:  # noqa: BLE001 - only a confirmed exclusion changes the answer
+            return None
+        reason = "quota_exceeded" if reasons.get("quota_exceeded") else (sorted(reasons) or ["excluded"])[0]
+        code = WorkspaceErrorCode.QUOTA_EXCEEDED if reason == "quota_exceeded" else WorkspaceErrorCode.FILE_NOT_FOUND
+        return WorkspaceFailure(
+            code,
+            "This file exists in the folder but is outside the registered range of this Workspace "
+            f"({reason}); it cannot be read, listed or searched here. Do not say it does not exist.",
+            path=rel, registered=False, reason=reason, excluded_count=int(scan.get("excluded") or 0),
+            retryable=False, effect="not_applied", scope_limited=True,
+        )
+
     def _workspace_read_file(self, arguments: Dict[str, Any], context: ToolInvocationContext) -> Dict[str, Any]:
         workspace_id = self._require(arguments, "workspace_id")
-        identity = resolve_file(
-            self.manager,
-            workspace_id,
-            context.scope,
-            file_id=arguments.get("file_id"),
-            path=arguments.get("path"),
-        )
+        try:
+            identity = resolve_file(
+                self.manager,
+                workspace_id,
+                context.scope,
+                file_id=arguments.get("file_id"),
+                path=arguments.get("path"),
+            )
+        except WorkspaceFailure as failure:
+            if failure.error.code == WorkspaceErrorCode.FILE_NOT_FOUND and not arguments.get("file_id"):
+                excluded = self._unregistered_path_failure(workspace_id, arguments.get("path"))
+                if excluded is not None:
+                    raise excluded from None
+            raise
         max_tokens = int(arguments.get("max_tokens") or min(2000, context.context_budget or 2000))
         if context.context_budget:
             max_tokens = min(max_tokens, int(context.context_budget))

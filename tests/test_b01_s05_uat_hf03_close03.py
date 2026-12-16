@@ -590,3 +590,58 @@ def test_r03_a_coverage_lookup_failure_keeps_the_caveat(tmp_path, monkeypatch):
     monkeypatch.setattr(manager, "scan_status", lambda *_: (_ for _ in ()).throw(RuntimeError("db down")))
     listing = adapter._workspace_find_files({"workspace_id": ws.workspace_id, "glob": "*.md"}, ctx)
     assert listing["listing_coverage"]["complete"] is None and "does not exist" in listing["listing_coverage"]["note"]
+
+
+# --------------------------------------------------------------------------- ADDENDUM 02 R06: excluded-file read
+def test_r06_reading_an_excluded_file_is_a_structured_scope_limited_error(tmp_path):
+    manager, indexer, scope, ws, adapter, ctx, root = _quota_env(tmp_path, 43)
+    registered = {f.name for f in manager.list_files(ws.workspace_id, scope, recursive=True)}
+    excluded = sorted(str(p.relative_to(root)) for p in root.rglob("*.md") if p.name not in registered)[0]
+    count_before = len(manager.list_files(ws.workspace_id, scope, recursive=True))
+    out = adapter.invoke("workspace_read_file", {"workspace_id": ws.workspace_id, "path": "/" + excluded}, ctx)
+    err = out["error"]
+    assert out["status"] == "error" and err["code"] == "quota_exceeded"
+    assert err["context"].items() >= {"scope_limited": True, "effect": "not_applied", "retryable": False,
+                                   "registered": False, "reason": "quota_exceeded"}.items()
+    assert "Do not say it does not exist" in err["message"]
+    assert len(manager.list_files(ws.workspace_id, scope, recursive=True)) == count_before   # nothing registered
+    # a genuinely absent file and a traversal keep the ordinary failure
+    for path in ("/없는파일_zz.md", "../outside.md"):
+        out = adapter.invoke("workspace_read_file", {"workspace_id": ws.workspace_id, "path": path}, ctx)
+        assert out["status"] == "error" and not (out["error"].get("context") or {}).get("scope_limited")
+
+
+def _r06_gate(traces, results, answer="등록 범위 밖 파일이라 읽을 수 없습니다"):
+    from types import SimpleNamespace
+
+    from app.runtime.delivery_gate import verify_actual_delivery
+    from app.schemas.gateway import GatewayMessage
+    from tests.test_b01_s02_u26_gate1_locator_recovery import _Registry
+
+    msgs = [GatewayMessage(role="tool", name=t.tool_name, tool_call_id=t.tool_call_id, content=results[t.tool_call_id])
+            for t in traces]
+    state = SimpleNamespace(traces=traces, messages=msgs, status="completed", final_answer=answer, run_id="r",
+                            required_artifacts=[], inferred_required_artifacts=[], shared_context={},
+                            workspace_id="w", execution_scope=None, backing_store=None)
+    return verify_actual_delivery(state, shared_runtime=SimpleNamespace(registry=_Registry(), pending_approval=None,
+                                                                         written_artifacts=[], office=None))
+
+
+def test_r06_a_scope_limited_read_makes_the_run_partial_not_failed():
+    import json
+
+    from tests.test_b01_s02_u26_gate1_locator_recovery import _t
+
+    limited = json.dumps({"error": {"code": "quota_exceeded", "message": "outside", "context": {
+        "scope_limited": True, "effect": "not_applied", "retryable": False}}, "code": "quota_exceeded"})
+    plain = json.dumps({"error": {"code": "file_not_found", "message": "nope", "context": {}}, "code": "file_not_found"})
+    a = _t("workspace.read_file", "quota_exceeded", call="c1", workspace_id="w", path="/매출 보고서.md")
+    v = _r06_gate([a], {"c1": limited})
+    assert (v.status, v.partial, v.outcome) == ("completed", True, "scope_incomplete")
+    b = _t("workspace.read_file", "file_not_found", call="c1", workspace_id="w", path="/없는.md")
+    assert _r06_gate([b], {"c1": plain}).outcome == "tool_failed_unrecovered"         # existing policy kept
+    assert _r06_gate([a], {"c1": limited}, answer="").outcome == "empty_answer"        # still needs an answer
+    retryable = limited.replace('"retryable": false', '"retryable": true')
+    assert _r06_gate([a], {"c1": retryable}).outcome == "tool_failed_unrecovered"     # only a final refusal
+    w = _t("workspace.patch_file", "quota_exceeded", call="c1", workspace_id="w", path="/x.md")
+    assert _r06_gate([w], {"c1": limited}).status == "failed"                          # never a write
