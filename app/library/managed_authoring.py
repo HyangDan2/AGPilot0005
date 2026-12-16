@@ -445,6 +445,45 @@ def activation_preview(workspace_id: str, scope: Any, kind: str, item_id: str) -
     return "\n\n".join(f"── {name} ──\n{files[name]}" for name in order)
 
 
+PREVIEW_FILE_CHARS = 4000
+PREVIEW_TOTAL_CHARS = 16000
+
+
+def activation_preview_snapshot(workspace_id: str, scope: Any, kind: str, item_id: str,
+                                bound_checksum: Optional[str]) -> Dict[str, Any]:
+    """HF03 WP-C (H11): the activation card's content, taken from one read and checked against the checksum
+    the approval binds. Every file is listed (name, size, sha256) even when its text is shortened, every
+    omission is stated, and a configuration that no longer matches the bound checksum is shown as changed
+    (the activation itself is refused by the same checksum: fail closed)."""
+    import hashlib
+
+    from app.library.definitions import checksum_files
+
+    binding = activation_binding(workspace_id, scope, kind, item_id)
+    if binding is None:
+        return {"status": "unavailable", "manifest": [], "text": "", "truncated": False, "checksum": None}
+    files = binding["files"]
+    current = checksum_files(files)
+    order = sorted(files, key=lambda name: (name != "SKILL.md", name))
+    manifest = [{"name": name, "size": len(files[name].encode("utf-8")),
+                 "sha256": hashlib.sha256(files[name].encode("utf-8")).hexdigest()} for name in order]
+    parts, used, truncated = [], 0, False
+    for name in order:
+        text = files[name]
+        room = max(0, min(PREVIEW_FILE_CHARS, PREVIEW_TOTAL_CHARS - used))
+        shown = text[:room]
+        used += len(shown)
+        note = ""
+        if len(shown) < len(text):
+            truncated = True
+            note = (f"\n… (이 파일은 전체 {len(text)}자 중 {len(shown)}자만 표시 · {len(text) - len(shown)}자 생략 — "
+                    "승인은 생략된 부분을 포함한 전체 내용과 해시에 적용됩니다)")
+        parts.append(f"── {name} ──\n{shown}{note}")
+    status = "ok" if not bound_checksum or bound_checksum == current else "changed"
+    return {"status": status, "manifest": manifest, "text": "\n\n".join(parts), "truncated": truncated,
+            "checksum": current}
+
+
 MANAGED_AUTHORING_TOOL_NAMES = (
     "project.memory_save",
     "project.skill_draft_save",

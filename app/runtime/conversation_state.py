@@ -54,6 +54,34 @@ REREAD_MARKER = "이어 읽던 파일이 바뀌었습니다."
 DONE_MARKER = "대화에서 읽던 문서는 이미 끝까지 읽었습니다."
 
 
+# HF03 WP-C (H03): bare agreement words. Alone they answer the latest question, whatever it was; they mean
+# "continue reading" only when that latest answer offered to continue.
+_AGREEMENT_WORDS = re.compile(r"^(ㅇㅇ+|ㅇㅋ|응+|네+|예|좋아|그래|진행|ok|okay|yes|go)$", re.IGNORECASE)
+_OFFER = re.compile(r"(계속|나머지|이어서|더 볼까|진행할까)")
+
+
+def is_bare_agreement(message: str) -> bool:
+    """True when every word of a short follow-up is a plain agreement (ㅇㅇ, 응, 네, 좋아, ok ...)."""
+    if not is_continuation(message):
+        return False
+    words = re.sub(r"[.!?~,]", " ", (message or "").strip()).split()
+    return all(_AGREEMENT_WORDS.match(_SUFFIX.sub("", word) or word) for word in words)
+
+
+def continuation_accepted(state: Dict[str, Any], message: str) -> bool:
+    """An explicit continuation (계속, 다음 페이지, ㅇㅇ 계속해줘) always continues; a bare agreement continues
+    only when the latest answer offered to continue (QA5: a stale offer from an earlier turn forced a read)."""
+    if not is_continuation(message):
+        return False
+    if not is_bare_agreement(message):
+        return True
+    state = state or {}
+    if "last_answer_offered_continuation" in state:
+        return bool(state["last_answer_offered_continuation"])
+    # a state saved before HF03 has only the pending offer: keep its behaviour (no reset of stored state)
+    return bool((state.get("pending") or {}).get("answer_offered"))
+
+
 def is_continuation(message: str) -> bool:
     """Short follow-ups such as 계속, ㅇㅇ, 다음 페이지, 나머지 항목도, ㅇㅇ 계속해줘."""
     text = (message or "").strip()
@@ -166,7 +194,11 @@ def context_message(state: Dict[str, Any], notes: List[str], user_message: str) 
         lines.append(f"- {doc.get('name')} (file_id={doc['file_id']}, rev {doc.get('revision')}): {position}")
     lines.extend(f"- 주의: {note}" for note in notes)
     pending = state.get("pending")
-    if is_continuation(user_message):
+    accepted = continuation_accepted(state, user_message)
+    if is_continuation(user_message) and not accepted:
+        lines.append("사용자의 짧은 동의는 직전 답변의 질문에 대한 답입니다. 직전 답변이 문서 이어 읽기를 제안하지 "
+                     "않았으므로 읽기 위치를 근거로 작업을 이어가지 말고, 직전 답변에서 제안한 내용을 따르세요.")
+    if accepted:
         if pending:
             where = (f"cursor={pending['cursor']}" if pending.get("cursor")
                      else f"page_range={pending.get('page_range')}")
@@ -193,7 +225,7 @@ def context_message(state: Dict[str, Any], notes: List[str], user_message: str) 
             lines.append("이어 읽을 수 있는 문서가 여러 개입니다. 어느 문서를 계속할지 사용자에게 먼저 확인하세요.")
         else:
             lines.append("이어갈 작업이 명확하지 않으면 무엇을 계속할지 사용자에게 확인하세요.")
-    if is_continuation(user_message):
+    if accepted:
         lines.append("문서 내용은 이번 실행에서 도구로 읽은 결과만 답하세요. 읽지 않은 페이지의 내용을 짐작해 쓰지 마세요.")
     lines.append("파일 삭제·덮어쓰기·외부 실행은 이 상태와 무관하게 별도 승인이 필요합니다.")
     return "\n".join(lines)
@@ -239,6 +271,8 @@ def _next_pages(result: Dict[str, Any]) -> Optional[str]:
 def update_after_run(state: Dict[str, Any], *, workspace_id: Optional[str], messages, final_answer: str) -> Dict[str, Any]:
     state = dict(state or {"workspace_id": workspace_id, "documents": [], "pending": None})
     state["workspace_id"] = workspace_id
+    # HF03 WP-C (H03): recorded on every run, so an offer from an earlier turn does not outlive a newer answer.
+    state["last_answer_offered_continuation"] = bool(_OFFER.search(final_answer or ""))
     documents = {d["file_id"]: d for d in state.get("documents", [])}
     order = [d["file_id"] for d in state.get("documents", [])]
     last_with_more = None
@@ -260,7 +294,7 @@ def update_after_run(state: Dict[str, Any], *, workspace_id: Optional[str], mess
         state["pending"] = {"kind": "continue_reading", "file_id": last_with_more["file_id"],
                             "cursor": last_with_more["next_cursor"], "page_range": last_with_more.get("next_pages"),
                             "offered_at": time.time(),
-                            "answer_offered": bool(re.search(r"(계속|나머지|이어서|더 볼까|진행할까)", final_answer or ""))}
+                            "answer_offered": bool(_OFFER.search(final_answer or ""))}
         state["task_state"] = "in_progress"
     elif _tool_results(messages):
         state["pending"] = None

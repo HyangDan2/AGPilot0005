@@ -115,6 +115,9 @@ class AgentRunRequest(BaseModel):
     required_artifacts: List[RequiredArtifactSpec] = Field(default_factory=list, max_length=16)
     # -- WO-B01-S05-UAT-HF01 WP-G: explicit structured output format contract (optional)
     output_format: Optional[OutputFormatContract] = None
+    # -- WO-B01-S05-UAT-HF03 WP-C (H05/H10): the user's persona preference. User input: it shapes tone and
+    # role only, is placed below every system rule and never changes tools, scope, approval or ACL.
+    persona: Optional[str] = Field(default=None, max_length=4000)
 
     @field_validator("document_examples")
     @classmethod
