@@ -149,6 +149,15 @@ async def list_commands(workspace_id: Optional[str] = Query(default=None),
     # (Public may hide workflow commands), which is why it is reported rather than assumed.
     workflow = os.environ.get("AGCORE_WORKFLOW_COMMANDS_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
     verification = os.environ.get("AGCORE_VERIFICATION_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
+    # CLOSE-03 A1/A4 (U01/U04): the catalogue reads SQLite and the Workspace control plane; it runs in the
+    # thread pool so a large Workspace never stalls the event loop (other requests, SSE heartbeats).
+    from starlette.concurrency import run_in_threadpool
+
+    return await run_in_threadpool(_list_commands_sync, workspace_id, scope, workflow, verification)
+
+
+def _list_commands_sync(workspace_id: Optional[str], scope: ExecutionScope, workflow: bool,
+                        verification: bool) -> Dict[str, Any]:
     writable: Optional[bool] = None
     if workspace_id:
         try:
@@ -170,7 +179,7 @@ async def list_commands(workspace_id: Optional[str] = Query(default=None),
                                   workspace_writable=writable, workflow=workflow, verification=verification,
                                   tool_reasons=reasons, catalogue_state=catalogue_status["state"]))
         commands.append(item)
-    dynamic = await _dynamic(scope, workspace_id)
+    dynamic = _dynamic(scope, workspace_id)
     return {"schema": "agcore.commands/2", "groups": GROUP_TITLES, "commands": commands, "dynamic": dynamic,
             "allowed_tools": allowed, "catalogue": catalogue, "catalogue_status": catalogue_status,
             "policy_notices": _policy_notices(scope),
@@ -342,7 +351,7 @@ def _policy_notices(scope: ExecutionScope) -> List[Dict[str, Any]]:
                         "관리 콘솔의 도구 정책에서 추가할 수 있습니다."}]
 
 
-async def _dynamic(scope: ExecutionScope, workspace_id: Optional[str]) -> Dict[str, List[Dict[str, Any]]]:
+def _dynamic(scope: ExecutionScope, workspace_id: Optional[str]) -> Dict[str, List[Dict[str, Any]]]:
     # HF03 WP-B (U05): a source that could not be listed is reported in ``errors`` so a client can tell
     # "nothing usable" from "could not load" (QA5 swallowed both into an empty list).
     out: Dict[str, Any] = {"workflows": [], "skills": [], "skill_conflicts": [], "mcp": [], "errors": {}}

@@ -21,6 +21,9 @@ import hashlib
 import json
 import re
 import time
+import logging
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/agent", tags=["Agent"])
 
@@ -302,18 +305,22 @@ async def create_agent_run(req: AgentRunRequest, request: Request):
     from app.library.workflows import WorkflowInputError
 
     try:
+        # CLOSE-03 A4 (U04): run initialization reads the Workspace control plane and SQLite; it runs in the
+        # thread pool so it never blocks the event loop (other streams, heartbeats, first SSE of other runs).
         try:
-            bridge = get_omni_bridge(create=True)
+            bridge = await run_in_threadpool(get_omni_bridge, create=True)
         except Exception as exc:  # noqa: BLE001
-            raise HarnessInitializationError(f"omni_bridge_error: {exc}") from exc
+            logger.warning("run_initialization_failed stage=omni_bridge", exc_info=True)
+            raise HarnessInitializationError("omni_bridge_error") from exc
         if bridge is None:
             raise HarnessInitializationError("omni_bridge_unavailable")
         try:
-            shared_services = bridge.shared_services(req, scope)
+            shared_services = await run_in_threadpool(bridge.shared_services, req, scope)
         except WorkflowInputError as exc:
             raise HTTPException(422, detail={"code": exc.code}) from exc
         except Exception as exc:  # noqa: BLE001
-            raise HarnessInitializationError(f"shared_services_error: {exc}") from exc
+            logger.warning("run_initialization_failed stage=shared_services", exc_info=True)
+            raise HarnessInitializationError("shared_services_error") from exc
         if shared_services is None or getattr(shared_services, "tool_runtime", None) is None:
             raise HarnessInitializationError("omni_tool_runtime_unavailable")
         try:

@@ -76,3 +76,29 @@ def test_a1_recursive_listing_paths_are_unchanged(project_env):
     listed = manager.list_files(ws, scope, recursive=True)
     for item in listed:
         assert item.path == manager._display_path(ws, manager.store.get_file(ws, item.file_id))
+
+
+def test_a4_the_commands_catalogue_is_built_off_the_event_loop(monkeypatch):
+    import asyncio
+    import threading
+
+    from app.api import commands
+    from app.core.auth import ExecutionScope as Scope
+
+    seen = {}
+
+    def fake(scope, workspace_id):
+        seen["thread"] = threading.current_thread()
+        try:
+            asyncio.get_running_loop()
+            seen["in_loop"] = True
+        except RuntimeError:
+            seen["in_loop"] = False
+        return [], {"state": "ok", "errors": []}
+    monkeypatch.setattr(commands, "caller_catalogue_with_status", fake)
+    monkeypatch.setattr(commands, "_dynamic", lambda scope, ws: {"workflows": [], "skills": [], "errors": {}})
+    scope = Scope(tenant_id="t", owner_id="o", service_id="svc", role="user", authenticated=True,
+                  auth_source="dev_local", principal_kind="user")
+    out = asyncio.run(commands.list_commands(workspace_id=None, scope=scope))
+    assert out["catalogue_status"]["state"] == "ok"
+    assert seen["in_loop"] is False and seen["thread"] is not threading.main_thread()
