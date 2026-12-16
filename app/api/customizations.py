@@ -28,6 +28,8 @@ from app.library.project import (
 router = APIRouter(tags=["customizations"])
 
 
+# CLOSE-03 A1 (U01): every handler here does synchronous SQLite/.agcore work and awaits nothing, so they are
+# plain ``def`` handlers (FastAPI runs them in the thread pool) instead of blocking the event loop.
 def _http(exc: Exception) -> HTTPException:
     if isinstance(exc, ProjectError):
         return HTTPException(status_code=exc.status, detail={"code": exc.code, "message": str(exc), "retryable": False,
@@ -139,22 +141,22 @@ BASE = "/projects/{workspace_id}/customizations"
 
 
 @router.get(BASE)
-async def overview(workspace_id: str, scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
+def overview(workspace_id: str, scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
     return _call(get_project_customizations().overview, workspace_id, scope)
 
 
 @router.post(BASE + "/init")
-async def initialize(workspace_id: str, scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
+def initialize(workspace_id: str, scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
     return _call(get_project_customizations().initialize, workspace_id, scope)
 
 
 @router.get(BASE + "/runtime")
-async def runtime(workspace_id: str, scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
+def runtime(workspace_id: str, scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
     return _call(runtime_view, workspace_id, scope)
 
 
 @router.get(BASE + "/file")
-async def read_file(workspace_id: str, path: str = Query(...), revision: Optional[int] = Query(default=None),
+def read_file(workspace_id: str, path: str = Query(...), revision: Optional[int] = Query(default=None),
                     scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
     found = _call(get_project_customizations().read, workspace_id, scope, path, revision=revision)
     if found is None:
@@ -163,7 +165,7 @@ async def read_file(workspace_id: str, path: str = Query(...), revision: Optiona
 
 
 @router.put(BASE + "/file")
-async def write_file(workspace_id: str, body: FileBody,
+def write_file(workspace_id: str, body: FileBody,
                      scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
     from app.library.definitions import validate_item
     from app.library.project import _kind_of
@@ -188,7 +190,7 @@ async def write_file(workspace_id: str, body: FileBody,
 
 
 @router.delete(BASE + "/file")
-async def delete_file(workspace_id: str, path: str = Query(...),
+def delete_file(workspace_id: str, path: str = Query(...),
                       scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
     if is_authoring_state_path(path):
         raise HTTPException(403, detail={"code": "authoring_state_managed"})
@@ -197,19 +199,19 @@ async def delete_file(workspace_id: str, path: str = Query(...),
 
 
 @router.get(BASE + "/history")
-async def history(workspace_id: str, path: str = Query(...),
+def history(workspace_id: str, path: str = Query(...),
                   scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
     return {"path": path, "revisions": _call(get_project_customizations().history, workspace_id, scope, path)}
 
 
 @router.get(BASE + "/diff")
-async def diff(workspace_id: str, path: str = Query(...), base: int = Query(...), target: Optional[int] = Query(default=None),
+def diff(workspace_id: str, path: str = Query(...), base: int = Query(...), target: Optional[int] = Query(default=None),
                scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
     return _call(get_project_customizations().diff, workspace_id, scope, path, base, target)
 
 
 @router.get(BASE + "/items/{kind}")
-async def items(workspace_id: str, kind: str, scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
+def items(workspace_id: str, kind: str, scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
     project = get_project_customizations()
     records = _call(project.items, workspace_id, scope, kind)
     if kind == "skills":
@@ -224,7 +226,7 @@ async def items(workspace_id: str, kind: str, scope: ExecutionScope = Depends(re
 
 
 @router.put(BASE + "/items/{kind}/{item_id}")
-async def save_item(workspace_id: str, kind: str, item_id: str, body: ItemBody,
+def save_item(workspace_id: str, kind: str, item_id: str, body: ItemBody,
                     scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
     from app.api.library import known_capabilities
 
@@ -235,7 +237,7 @@ async def save_item(workspace_id: str, kind: str, item_id: str, body: ItemBody,
 
 
 @router.post(BASE + "/items/{kind}/{item_id}/preview")
-async def preview_item(workspace_id: str, kind: str, item_id: str, body: ItemBody,
+def preview_item(workspace_id: str, kind: str, item_id: str, body: ItemBody,
                        scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
     from app.api.library import known_capabilities
 
@@ -251,7 +253,7 @@ def _require_user(scope: ExecutionScope) -> None:
 
 
 @router.post(BASE + "/items/{kind}/{item_id}/activation")
-async def activate_item(workspace_id: str, kind: str, item_id: str, body: ActivationBody,
+def activate_item(workspace_id: str, kind: str, item_id: str, body: ActivationBody,
                         scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
     _require_user(scope)
     result = _call(get_project_customizations().set_item_enabled, workspace_id, scope, kind, item_id,
@@ -260,7 +262,7 @@ async def activate_item(workspace_id: str, kind: str, item_id: str, body: Activa
 
 
 @router.post(BASE + "/items/{kind}/{item_id}/rollback")
-async def restore_item(workspace_id: str, kind: str, item_id: str, body: RollbackBody,
+def restore_item(workspace_id: str, kind: str, item_id: str, body: RollbackBody,
                        scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
     from app.api.library import known_capabilities
 
@@ -272,45 +274,45 @@ async def restore_item(workspace_id: str, kind: str, item_id: str, body: Rollbac
 
 
 @router.get(BASE + "/memory")
-async def list_memory(workspace_id: str, query: str = Query(default=""),
+def list_memory(workspace_id: str, query: str = Query(default=""),
                       scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
     entries = _call(get_project_customizations().memory_entries, workspace_id, scope, query=query)
     return {"categories": list(MEMORY_CATEGORIES), "entries": entries}
 
 
 @router.post(BASE + "/memory", status_code=201)
-async def add_memory(workspace_id: str, body: MemoryBody,
+def add_memory(workspace_id: str, body: MemoryBody,
                      scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
     return _call(get_project_customizations().add_memory, workspace_id, scope, category=body.category, title=body.title,
                  body=body.body, source=body.source, verified=body.verified, force=body.force)
 
 
 @router.patch(BASE + "/memory/{entry_id}")
-async def update_memory(workspace_id: str, entry_id: str, body: MemoryPatch,
+def update_memory(workspace_id: str, entry_id: str, body: MemoryPatch,
                         scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
     return _call(get_project_customizations().update_memory, workspace_id, scope, entry_id, **body.model_dump())
 
 
 @router.delete(BASE + "/memory/{entry_id}")
-async def delete_memory(workspace_id: str, entry_id: str,
+def delete_memory(workspace_id: str, entry_id: str,
                         scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
     return _call(get_project_customizations().delete_memory, workspace_id, scope, entry_id)
 
 
 @router.get(BASE + "/memory/context")
-async def memory_context(workspace_id: str, query: str = Query(...),
+def memory_context(workspace_id: str, query: str = Query(...),
                          scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
     """Exactly the block a turn with this message would receive (for the UI preview)."""
     return _call(get_project_customizations().memory_context, workspace_id, scope, query)
 
 
 @router.get(BASE + "/export")
-async def export_bundle(workspace_id: str, scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
+def export_bundle(workspace_id: str, scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
     return _call(get_project_customizations().export_bundle, workspace_id, scope)
 
 
 @router.post(BASE + "/import")
-async def import_bundle(workspace_id: str, body: ImportBody,
+def import_bundle(workspace_id: str, body: ImportBody,
                         scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
     result = _call(get_project_customizations().import_bundle, workspace_id, scope, body.bundle, overwrite=body.overwrite)
     return {**result, "runtime": _call(runtime_view, workspace_id, scope)}
@@ -342,7 +344,7 @@ class SessionNote(BaseModel):
 
 
 @router.get("/memory/session")
-async def list_session(conversation_id: str = Query(...),
+def list_session(conversation_id: str = Query(...),
                        branch_id: str = Query("main", pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"),
                        scope: ExecutionScope = Depends(require_authenticated_caller),
                        include_history: bool = Query(False)) -> Dict[str, Any]:
@@ -355,7 +357,7 @@ async def list_session(conversation_id: str = Query(...),
 
 
 @router.post("/memory/session", status_code=201)
-async def add_session(body: SessionNote, scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
+def add_session(body: SessionNote, scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
     from app.library.secret_scan import find_secrets
 
     if find_secrets(f"{body.title}\n{body.body}"):
@@ -377,7 +379,7 @@ async def add_session(body: SessionNote, scope: ExecutionScope = Depends(require
 
 
 @router.delete("/memory/session/{entry_id}")
-async def delete_session(entry_id: str, conversation_id: str = Query(...),
+def delete_session(entry_id: str, conversation_id: str = Query(...),
                          branch_id: str = Query("main", pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"),
                          scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
     deleted = get_project_customizations().sessions.delete(scoped_session_memory_key(scope, conversation_id, branch_id), entry_id)
@@ -393,13 +395,13 @@ class ProductNote(BaseModel):
 
 
 @router.get("/memory/product")
-async def list_product(scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
+def list_product(scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
     entries = get_project_customizations().product.list(str(scope.tenant_id or ""), str(scope.service_id or ""))
     return {"entries": [entry.as_dict() for entry in entries], "editable": bool(getattr(scope, "is_admin", False))}
 
 
 @router.post("/memory/product", status_code=201)
-async def add_product(body: ProductNote, scope: ExecutionScope = Depends(require_admin_caller)) -> Dict[str, Any]:
+def add_product(body: ProductNote, scope: ExecutionScope = Depends(require_admin_caller)) -> Dict[str, Any]:
     from app.library.secret_scan import find_secrets
 
     if find_secrets(f"{body.title}\n{body.body}"):
@@ -416,7 +418,7 @@ async def add_product(body: ProductNote, scope: ExecutionScope = Depends(require
 
 
 @router.delete("/memory/product/{entry_id}")
-async def delete_product(entry_id: str, scope: ExecutionScope = Depends(require_admin_caller)) -> Dict[str, Any]:
+def delete_product(entry_id: str, scope: ExecutionScope = Depends(require_admin_caller)) -> Dict[str, Any]:
     store = get_project_customizations().product
     tenant, service = str(scope.tenant_id or ""), str(scope.service_id or "")
     entries = store.list(tenant, service)

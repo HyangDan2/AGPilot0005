@@ -160,14 +160,14 @@ def workflow_guidance(selection: Mapping[str, Any], workspace_id: Optional[str],
 
 
 @router.get("")
-async def list_definitions(workspace_id: Optional[str] = Query(default=None),
+def list_definitions(workspace_id: Optional[str] = Query(default=None),
                            scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
     items = [*project_workflows(workspace_id, scope), *library_workflows()]
     return {"workflows": [_summary(item) for item in items]}
 
 
 @router.get("/{workflow_id}")
-async def get_definition(workflow_id: str, workspace_id: Optional[str] = Query(default=None),
+def get_definition(workflow_id: str, workspace_id: Optional[str] = Query(default=None),
                          source: Optional[str] = Query(default=None),
                          scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
     item = _find(workflow_id, workspace_id, scope, source)
@@ -181,7 +181,7 @@ class ValidateBody(BaseModel):
 
 
 @router.post("/validate")
-async def validate(body: ValidateBody, scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
+def validate(body: ValidateBody, scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
     result = validate_workflow(body.definition, known_capabilities=_known())
     return {"ok": not result["errors"], **result}
 
@@ -196,7 +196,7 @@ class CloneBody(BaseModel):
 
 
 @router.post("/{workflow_id}/clone", status_code=201)
-async def clone(workflow_id: str, body: CloneBody,
+def clone(workflow_id: str, body: CloneBody,
                 scope: ExecutionScope = Depends(require_authenticated_caller)) -> Dict[str, Any]:
     from app.library.project import ProjectError, get_project_customizations
 
