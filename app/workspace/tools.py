@@ -534,6 +534,21 @@ def _run_read_budget() -> Optional[int]:
     return int(value) if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
 
+def _spend_run_read_budget(tokens: int) -> None:
+    """Reads in one model step share the step's remaining budget: each page is deducted before the next is sized."""
+    try:
+        from app.runtime.task_state import active_task_run
+
+        state = active_task_run.get()
+    except Exception:  # noqa: BLE001
+        return
+    if state is not None and _run_read_budget() is not None:
+        try:
+            state.tool_read_budget_tokens = max(0, int(state.tool_read_budget_tokens) - max(0, int(tokens)))
+        except Exception:  # noqa: BLE001 - a read never fails on bookkeeping
+            pass
+
+
 def _read_page_tokens(requested: Any, context_budget: Optional[int]) -> int:
     """Page size for workspace.read_file. Half of the run's remaining input budget is the default and the cap,
     so a long file is read in as few pages as the provider allows without crowding out the answer."""
@@ -1064,6 +1079,7 @@ class WorkspaceToolAdapter:
         except ReaderError as exc:
             raise _read_failure(WorkspaceFailure(exc.code, exc.message, file_id=identity.file_id, **exc.context),
                                 identity.file_id, content.revision) from None
+        _spend_run_read_budget(len((result.get("text") or "").encode("utf-8")) // 3)
         return {
             "file_id": identity.file_id,
             "path": relative_path_of(identity),

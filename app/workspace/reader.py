@@ -215,14 +215,16 @@ class DocumentReader:
             position = {"offset": max(0, int(arguments["offset_chars"]))}
 
         effective = self._route(mode, kind, pages, position, identity, content)
-        budget_chars = max(32, int(max_tokens) * 3)
+        # CLOSE-02 R1: the page budget is in UTF-8 bytes (3 per estimated token, the runtime's own estimator), so a
+        # Hangul page costs what was asked for instead of ~3x (one Hangul character is 3 bytes, about one token).
+        budget_bytes = max(32, int(max_tokens) * 3)
         if effective == "raw_text":
-            result = self._raw_text(content, position, budget_chars, sanitize)
+            result = self._raw_text(content, position, budget_bytes, sanitize)
         elif effective == "indexed_chunks":
             limit = max(1, min(int(arguments.get("max_chunks") or 8), MAX_CHUNKS))
-            result = self._indexed(identity, content, workspace_id, position, limit, budget_chars, sanitize)
+            result = self._indexed(identity, content, workspace_id, position, limit, budget_bytes, sanitize)
         else:
-            result = self._direct(identity, content, pages, position, budget_chars, sanitize)
+            result = self._direct(identity, content, pages, position, budget_bytes, sanitize)
 
         sheet_ranges = result.pop("_sheet_ranges", None)
         cursor = None
@@ -288,12 +290,13 @@ class DocumentReader:
 
     # -- paths ---------------------------------------------------------------------------
     @staticmethod
-    def _raw_text(content, position, budget_chars, sanitize) -> Dict[str, Any]:
+    def _raw_text(content, position, budget_bytes, sanitize) -> Dict[str, Any]:
         text = content.text or ""
         start = int(position.get("offset", 0))
         if start > len(text):
             raise ReaderError(WorkspaceErrorCode.CURSOR_INVALID, "offset beyond the end of the file")
-        window = text[start:start + budget_chars]
+        # every character is at least one byte: cut the candidate at the byte budget on a character boundary
+        window = text[start:start + budget_bytes].encode("utf-8")[:budget_bytes].decode("utf-8", errors="ignore")
         end = start + len(window)
         more = end < len(text)
         return {
@@ -305,7 +308,7 @@ class DocumentReader:
             "_position": {"offset": end},
         }
 
-    def _indexed(self, identity, content, workspace_id, position, limit, budget_chars, sanitize) -> Dict[str, Any]:
+    def _indexed(self, identity, content, workspace_id, position, limit, budget_bytes, sanitize) -> Dict[str, Any]:
         start = int(position.get("chunk", 0))
         rows, total = self.store.chunk_window(identity.file_id, content.revision, start, limit)
         if total and start >= total:
@@ -315,9 +318,10 @@ class DocumentReader:
             if row["workspace_id"] != workspace_id:
                 continue
             body = sanitize(row["content"])
-            if chunks and used + len(body) > budget_chars:
+            size = len(body.encode("utf-8"))
+            if chunks and used + size > budget_bytes:
                 break
-            used += len(body)
+            used += size
             chunks.append({
                 "chunk_index": row["chunk_index"], "chunk_id": row["chunk_id"], "citation_id": row.get("citation_id"),
                 "pdf_page_number": row.get("page_number"), "section": row.get("section"),
@@ -334,7 +338,7 @@ class DocumentReader:
             "_position": {"chunk": last + 1},
         }
 
-    def _direct(self, identity, content, pages, position, budget_chars, sanitize) -> Dict[str, Any]:
+    def _direct(self, identity, content, pages, position, budget_bytes, sanitize) -> Dict[str, Any]:
         if self._parse_inline is None:
             raise ReaderError(WorkspaceErrorCode.PARSER_FAILED, "document parser unavailable", recovery="indexed_chunks")
         mime = PARSEABLE.get(PurePosixPath(identity.name).suffix.lower()) or identity.mime_type or "application/octet-stream"
@@ -342,7 +346,7 @@ class DocumentReader:
         try:
             response = self._parse_inline(
                 name=identity.name, mime_type=mime, data=content.bytes,
-                pages=pages, cursor=position.get("inner"), max_chars=max(256, min(budget_chars, 400000)),
+                pages=pages, cursor=position.get("inner"), max_chars=max(256, min(budget_bytes // 3, 400000)),  # script unknown before parsing: worst case 3 bytes/char
             )
         except ReaderError:
             raise

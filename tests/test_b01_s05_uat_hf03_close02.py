@@ -633,28 +633,50 @@ def _read(env, adapter, run_budget, **arguments):
             active_task_run.reset(token)
 
 
-def _span(out):
-    rng = (out.get("content") or out).get("range") or out.get("range")
-    return rng["end"] - rng["start"]
+def _window(out):
+    return out.get("text") or (out.get("content") or {}).get("text") or ""
+
+
+def _tokens(out):
+    from app.runtime.context import context_manager
+
+    return context_manager.estimate_tokens(_window(out))
 
 
 def test_r1_default_read_page_grows_with_the_remaining_run_budget(tmp_path):
     env, adapter = _read_env(tmp_path)
     big = _read(env, adapter, 200_000)            # a 256k route with a short prompt
-    assert _span(big) == 32_000 * 3                # page = min(schema max 32k, half the remaining budget) tokens
+    assert 31_000 <= _tokens(big) <= 32_000        # page = min(schema max 32k, half the remaining budget) tokens
     small = _read(env, adapter, 3_000)             # little room left
-    assert _span(small) == 1_500 * 3 and small["has_more"] is True
+    assert 1_400 <= _tokens(small) <= 1_500 and small["has_more"] is True
+
+
+def test_r1_a_korean_page_is_sized_by_its_token_cost_not_three_chars_per_token(tmp_path):
+    env, adapter = _read_env(tmp_path)
+    out = _read(env, adapter, 200_000)
+    # Hangul is ~1 estimated token per character: 32k tokens must not become 96k characters (~3x over budget).
+    assert len(_window(out)) < 40_000 and _tokens(out) <= 32_000
+
+
+def test_r1_an_ascii_page_keeps_three_chars_per_token(tmp_path):
+    from app.workspace.tools import ToolInvocationContext
+
+    env, adapter = _read_env(tmp_path)
+    env.manager.upload_file(env.ws, env.scope, "en.txt", [("lorem ipsum dolor sit amet " * 20_000).encode()])
+    out = adapter._workspace_read_file({"workspace_id": env.ws, "path": "en.txt", "max_tokens": 2_000},
+                                       ToolInvocationContext(scope=env.scope))
+    assert len(_window(out)) == 6_000
 
 
 def test_r1_an_explicit_page_size_is_capped_by_the_remaining_run_budget(tmp_path):
     env, adapter = _read_env(tmp_path)
     out = _read(env, adapter, 3_000, max_tokens=32_000)
-    assert _span(out) == 1_500 * 3 and out["has_more"] is True
+    assert _tokens(out) <= 1_500 and out["has_more"] is True
 
 
 def test_r1_without_a_run_budget_the_previous_default_is_kept(tmp_path):
     env, adapter = _read_env(tmp_path)
-    assert _span(_read(env, adapter, None)) == 2_000 * 3
+    assert 1_900 <= _tokens(_read(env, adapter, None)) <= 2_000
 
 
 def test_r1_the_model_step_records_the_remaining_input_budget():
@@ -669,3 +691,21 @@ def test_r1_the_model_step_records_the_remaining_input_budget():
     assert state.tool_read_budget_tokens is None
     record_tool_read_budget(state, input_budget=10_000, prompt_tokens=12_000)
     assert state.tool_read_budget_tokens == 0
+
+
+def test_r1_reads_in_one_step_share_the_remaining_budget(tmp_path):
+    from types import SimpleNamespace
+
+    from app.runtime.task_state import active_task_run
+    from app.workspace.tools import ToolInvocationContext
+
+    env, adapter = _read_env(tmp_path)
+    run = SimpleNamespace(named_file_scope=[], tool_read_budget_tokens=40_000)
+    token = active_task_run.set(run)
+    try:
+        pages = [adapter._workspace_read_file({"workspace_id": env.ws, "path": "long.txt", "offset_chars": offset},
+                                              ToolInvocationContext(scope=env.scope)) for offset in (0, 50_000, 100_000)]
+    finally:
+        active_task_run.reset(token)
+    spent = sum(_tokens(page) for page in pages)
+    assert spent <= 40_000 and _tokens(pages[0]) > _tokens(pages[1]) > _tokens(pages[2])
