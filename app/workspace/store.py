@@ -653,6 +653,31 @@ class WorkspaceStore:
         with self.read() as conn:
             return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
+    def list_subtree(self, workspace_id: str, folder_id: str) -> List[Dict[str, Any]]:
+        """CLOSE-03 A1: live descendants of one folder (the folder itself included), one indexed recursive query.
+
+        Used for the ``.agcore`` control plane so catalogue and run start never enumerate the whole Workspace.
+        Deleted folders are not descended into."""
+        sql = (
+            "WITH RECURSIVE sub(file_id) AS ("
+            " SELECT file_id FROM workspace_file WHERE workspace_id=? AND file_id=? AND deleted_at IS NULL"
+            " UNION ALL"
+            " SELECT f.file_id FROM workspace_file f JOIN sub ON f.parent_id=sub.file_id"
+            " WHERE f.workspace_id=? AND f.deleted_at IS NULL)"
+            " SELECT * FROM workspace_file WHERE workspace_id=? AND file_id IN (SELECT file_id FROM sub)"
+            " ORDER BY kind DESC, name COLLATE NOCASE ASC"
+        )
+        with self.read() as conn:
+            return [dict(r) for r in conn.execute(sql, (workspace_id, folder_id, workspace_id, workspace_id)).fetchall()]
+
+    def find_root_entry_exact(self, workspace_id: str, name: str) -> Optional[Dict[str, Any]]:
+        """CLOSE-03 A1: a live top-level entry whose stored name is exactly ``name`` (no case folding)."""
+        with self.read() as conn:
+            return _row(conn.execute(
+                "SELECT * FROM workspace_file WHERE workspace_id=? AND parent_id IS NULL AND name=? AND deleted_at IS NULL",
+                (workspace_id, name),
+            ).fetchone())
+
     def update_file(self, workspace_id: str, file_id: str, fields: Dict[str, Any]) -> None:
         if not fields:
             return

@@ -265,7 +265,8 @@ class WorkspaceManager:
             guard += 1
         return "/" + "/".join(reversed(parts))
 
-    def file_identity(self, record: Dict[str, Any], provider: Optional[WorkspaceStorageProvider] = None) -> FileIdentity:
+    def file_identity(self, record: Dict[str, Any], provider: Optional[WorkspaceStorageProvider] = None,
+                      *, path: Optional[str] = None) -> FileIdentity:
         workspace_id = record["workspace_id"]
         status = record.get("index_status")
         origin = record.get("origin") or ContentOrigin.BLOB.value
@@ -280,7 +281,7 @@ class WorkspaceManager:
             parent_id=record["parent_id"],
             kind=FileKind(record["kind"]),
             name=record["name"],
-            path=self._display_path(workspace_id, record),
+            path=path if path is not None else self._display_path(workspace_id, record),
             mime_type=record.get("mime_type"),
             size_bytes=int(record.get("size_bytes") or 0),
             content_hash=record.get("content_hash"),
@@ -1284,9 +1285,47 @@ class WorkspaceManager:
         rows = self.store.list_files(workspace_id, parent_id, recursive, include_deleted)
         from app.workspace.pins import permits_file
 
-        return [identity for row in rows if permits_file((identity := self.file_identity(row, provider)).file_id)]
+        # CLOSE-03 A1: display paths from the rows already fetched (one query), not one parent query per level per row.
+        paths = self._paths_from_rows(workspace_id, rows)
+        return [identity for row in rows
+                if permits_file((identity := self.file_identity(row, provider, path=paths.get(row["file_id"]))).file_id)]
 
     list_workspace_files = list_files
+
+    def list_subtree(self, workspace_id: str, scope: ScopeView, folder_id: str) -> List[FileIdentity]:
+        """CLOSE-03 A1: the live descendants of one folder (folder included), with the same access check and pins
+        as :meth:`list_files`, without enumerating the rest of the Workspace."""
+        record = self._workspace_record(workspace_id, scope)
+        provider = WorkspaceStorageProvider(record.get("storage_provider") or "server_managed")
+        rows = self.store.list_subtree(workspace_id, folder_id)
+        from app.workspace.pins import permits_file
+
+        paths = self._paths_from_rows(workspace_id, rows)
+        return [identity for row in rows
+                if permits_file((identity := self.file_identity(row, provider, path=paths.get(row["file_id"]))).file_id)]
+
+    def _paths_from_rows(self, workspace_id: str, rows: List[Dict[str, Any]]) -> Dict[str, str]:
+        """Display path per row, resolved inside the fetched set; a parent outside it falls back to the store."""
+        by_id = {row["file_id"]: row for row in rows}
+        memo: Dict[str, str] = {}
+
+        def resolve(row: Dict[str, Any], depth: int = 0) -> str:
+            known = memo.get(row["file_id"])
+            if known is not None:
+                return known
+            parent_id = row.get("parent_id")
+            if not parent_id:
+                value = "/" + row["name"]
+            elif parent_id in by_id and depth < 64:
+                value = resolve(by_id[parent_id], depth + 1).rstrip("/") + "/" + row["name"]
+            else:
+                value = self._display_path(workspace_id, row)
+            memo[row["file_id"]] = value
+            return value
+
+        for row in rows:
+            resolve(row)
+        return memo
 
     def list_workspace_files(
         self,

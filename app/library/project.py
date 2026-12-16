@@ -326,7 +326,17 @@ class ProjectCustomizations:
         if store is not None and hasattr(store, "find_file_by_name") and store.find_file_by_name(workspace_id, None, ROOT) is None:
             manager.get_workspace(workspace_id, scope)  # access is still checked for an empty project
             return out
-        for item in manager.list_files(workspace_id, scope, recursive=True):
+        # CLOSE-03 A1 (U01): read only the control-plane subtree. Access and pins are checked by the manager on
+        # every call (no cached authorization); the whole-Workspace enumeration stays for explicit browsing only.
+        root = store.find_root_entry_exact(workspace_id, ROOT) if hasattr(store, "find_root_entry_exact") else None
+        if root is not None and hasattr(manager, "list_subtree"):
+            listing = manager.list_subtree(workspace_id, scope, root["file_id"])
+        elif root is None and hasattr(store, "find_root_entry_exact"):
+            manager.get_workspace(workspace_id, scope)
+            return out  # only a differently-cased root exists, which was never the project root
+        else:
+            listing = manager.list_files(workspace_id, scope, recursive=True)
+        for item in listing:
             if getattr(item.kind, "value", item.kind) != "file":
                 continue
             rel = (item.relative_path or item.path or "").lstrip("/")
