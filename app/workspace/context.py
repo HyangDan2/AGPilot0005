@@ -105,6 +105,7 @@ class ContextAssembler:
                 status=ContextStatus.EMPTY_WORKSPACE,
                 budget_tokens=budget,
                 degraded=search.degraded,
+                semantic_coverage=search.semantic_coverage,
             )
         if (self.settings.evidence_distillation_enabled and self.settings.adaptive_distillation_enabled and
                 not search.results and search.semantic and not search.degraded and not file_ids):
@@ -237,6 +238,7 @@ class ContextAssembler:
                 truncated=truncated,
                 retrieved=search.results,
                 degraded=search.degraded,
+                semantic_coverage=search.semantic_coverage,
                 injection_suspected=injection_hits,
             )
 
@@ -252,6 +254,7 @@ class ContextAssembler:
             sources=sources,
             retrieved=search.results,
             degraded=search.degraded,
+            semantic_coverage=search.semantic_coverage,
             injection_suspected=injection_hits,
             excerpts=excerpts,
             untrusted_data=True,

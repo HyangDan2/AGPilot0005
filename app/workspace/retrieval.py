@@ -400,6 +400,12 @@ class WorkspaceRetriever:
 
         if keyword_future is not None:
             keyword_results = keyword_future.result()
+        semantic_coverage = self._semantic_coverage(workspace_id, embedding_ready, effective)
+        if semantic_coverage is not None and semantic_coverage["state"] == "partial":
+            # ADDENDUM 01 AD-4: while reindex is required, only vectors under the current key (files
+            # first embedded in this process) are searched, fused with keyword results; the old key's
+            # vectors are never read (C-3). Said in the response, not hidden.
+            provider_status.embedding = "partial_reindex_required"
         if effective is SearchMode.KEYWORD:
             results = keyword_results
         elif effective is SearchMode.VECTOR:
@@ -432,7 +438,27 @@ class WorkspaceRetriever:
             no_answer=not evidence["found"] and not file_ids,
             evidence=evidence,
             semantic=semantic,
+            semantic_coverage=semantic_coverage,
         )
+
+    #: ADDENDUM 01 AD-4: what the user is told while a reindex is pending.
+    PARTIAL_SEMANTIC_NOTE = "의미 검색은 일부 파일만 적용 중, 재색인 필요"
+    NO_SEMANTIC_NOTE = "의미 검색 대기 중(키워드 검색), 재색인 필요"
+
+    def _semantic_coverage(self, workspace_id: str, embedding_ready: bool, effective: SearchMode) -> Optional[Dict[str, Any]]:
+        if not embedding_ready:
+            return None
+        from app.workspace.index_identity import reindex_required
+
+        if not reindex_required(self.embedder, self.store, workspace_id):
+            return None
+        key = self._index_key()
+        active = self.store.count_vectors(workspace_id, key) if key else 0
+        missing = max(0, self.store.count_chunks(workspace_id) - active)
+        partial = active > 0 and effective is not SearchMode.KEYWORD
+        return {"state": "partial" if partial else "none", "reindex_required": True,
+                "active_vectors": active, "missing_vectors": missing,
+                "message": self.PARTIAL_SEMANTIC_NOTE if partial else self.NO_SEMANTIC_NOTE}
 
     def _evidence(self, results: Sequence[SearchResult], semantic: bool) -> Dict[str, Any]:
         """Retrieval-stage evidence decision (WO-R34 WP-04): is anything here actually about the query?"""

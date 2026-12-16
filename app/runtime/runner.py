@@ -246,9 +246,14 @@ def _attachment_inventory_message(inventory: List[DocumentReference], total: int
     return "\n".join(lines)
 
 
+#: ADDENDUM 01 AD-5 A3-b: an expired approval whose turn can no longer be resumed.
+NOT_RESUMABLE_REASON = "approval_expired_not_resumable"
+NOT_RESUMABLE_MESSAGE = "이 요청은 다시 실행할 수 없어요. 새로 요청해 주세요."
+
+
 LENGTH_RULE = (
-    "글자 수·분량을 말할 때는 어림하지 말고 text.measure 결과(공백 포함/제외)로만 말하세요. "
-    "'N자로 써 줘' 요청은 작성한 뒤 text.measure로 재고, 요청의 ±5% 밖이면 한 번 고쳐 쓴 뒤 측정값을 알려 주세요."
+    "글자 수·분량 질문이나 'N자로 써 줘' 요청에는 text.measure를 사용하세요. "
+    "기본 글자 수는 공백 포함(chars_with_spaces)이며, 공백 제외 값은 함께 보여 주기만 하세요."
 )
 
 
@@ -1604,10 +1609,44 @@ class AgentRunner:
         state.delivery_verdict = {"status": "needs_input", "partial": False, "outcome": "approval_expired",
                                   "reasons": ["approval_expired"], "verified_artifacts": []}
         session.finished_at = time.time()
+        if self._later_turn_exists(session):  # AD-5 A3-b: the conversation already moved on
+            await self._mark_not_resumable(session)
+            return
         pause = session.event_bus.publish_pause("run.needs_input", "needs_input", {
             "run_id": state.run_id, "reason": "approval_expired", "expired_approval_id": approval_id,
             "tool_name": pending.tool_name, "actions": ["renew_approval", "cancel"],
             "message": "승인 요청이 만료되었습니다. '다시 요청'으로 새 승인 카드를 받을 수 있습니다."})
+        if pause is not None:
+            await session.project_child(pause.data)
+
+    def _later_turn_exists(self, session: AgentRunSession) -> bool:
+        """AD-5 A3-b: has a later turn been started in this run's conversation (same principal)?"""
+        state = session.state
+        cid = (state.conversation_id or "").strip()
+        if not cid:
+            return False
+        for other in list(self.sessions.values()):
+            o = other.state
+            if (other is not session and (o.conversation_id or "").strip() == cid
+                    and o.tenant_id == state.tenant_id and o.owner_id == state.owner_id
+                    and o.service_id == state.service_id
+                    and getattr(o, "parent_run_id", None) is None
+                    and other.created_at > session.created_at):
+                return True
+        return False
+
+    async def _mark_not_resumable(self, session: AgentRunSession) -> None:
+        state = session.state
+        session.expired_approval = None
+        state.status = "needs_input"
+        state.termination_reason = NOT_RESUMABLE_REASON
+        state.error = None
+        state.delivery_verdict = {"status": "needs_input", "partial": False, "outcome": NOT_RESUMABLE_REASON,
+                                  "reasons": [NOT_RESUMABLE_REASON], "verified_artifacts": []}
+        session.event_bus.resume_pause()
+        pause = session.event_bus.publish_pause("run.needs_input", "needs_input", {
+            "run_id": state.run_id, "reason": NOT_RESUMABLE_REASON, "actions": [],
+            "message": NOT_RESUMABLE_MESSAGE})
         if pause is not None:
             await session.project_child(pause.data)
 
@@ -1629,9 +1668,16 @@ class AgentRunner:
         if session.fence.is_terminal or state.status == "cancelled":
             raise ValueError("run_cancelled")
         expired = getattr(session, "expired_approval", None)
-        if state.status != "needs_input" or state.termination_reason != "approval_expired" or expired is None:
+        if state.status == "needs_input" and state.termination_reason == NOT_RESUMABLE_REASON:
+            return session
+        if state.status != "needs_input" or state.termination_reason != "approval_expired":
             raise ValueError(f"run_not_renewable:{state.status}")
         shared = state.shared_runtime
+        if expired is None or shared is None or self._later_turn_exists(session):
+            # ADDENDUM 01 AD-5 A3-b: the conversation moved on (or the paused checkpoint is gone); a new
+            # card for an old turn would act out of order. Still needs_input, never a failure.
+            await self._mark_not_resumable(session)
+            return session
         if shared is None or getattr(shared, "registry", None) is None or shared.registry.get(expired.tool_name) is None:
             raise ValueError(f"capability_unavailable:{expired.tool_name}")
         policy = getattr(shared, "tool_policy", None)

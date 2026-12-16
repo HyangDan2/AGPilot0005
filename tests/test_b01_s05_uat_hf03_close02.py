@@ -60,6 +60,56 @@ def test_u01_a_new_file_after_a_restart_gets_vectors_while_old_vectors_wait(tmp_
     assert len(calls) == n
 
 
+def test_u01_ad4_while_reindex_is_required_search_mixes_current_key_vectors_with_keywords(tmp_path, monkeypatch):
+    """ADDENDUM 01 AD-4: restart -> 5 new files -> a query returns K2 vector hits for the new files plus
+    keyword hits on the old file, with 0 use of the old key (K1); the response says so (missing_vectors)."""
+    calls = []
+    emb, settings = _gateway(tmp_path, _profile(**UNKNOWN), calls=calls)
+    env = _env(tmp_path, emb, settings)
+    k1 = emb.index_key
+    emb2, _ = _restart(tmp_path, _profile(**UNKNOWN), monkeypatch, calls)
+    idx2 = WorkspaceIndexer(env.manager, settings, ParagraphIngestor(), embedder=emb2)
+    ret2 = WorkspaceRetriever(env.store, settings, emb2)
+    new_ids = set()
+    for i in range(5):
+        new_ids.add(env.manager.upload_file(env.ws, env.scope, f"new{i}.txt",
+                                            [f"새 규정 {i}: 숙박비 증빙은 영수증으로 제출한다.".encode()]).file_id)
+    idx2.run_pending(limit=20)
+    k2 = emb2.index_key
+    assert k2 != k1 and ":fp-" in k1 and ":fp-" in k2
+    keys_read = []
+    for name in ("vector_rows_by_ids", "load_vectors"):
+        original = getattr(env.store, name)
+
+        def spy(ws, key, *a, _o=original, **kw):
+            keys_read.append(key)
+            return _o(ws, key, *a, **kw)
+        monkeypatch.setattr(env.store, name, spy)
+    cache_get = ret2.vector_cache.get
+
+    def cache_spy(store, ws, key, *a, **kw):
+        keys_read.append(key)
+        return cache_get(store, ws, key, *a, **kw)
+    monkeypatch.setattr(ret2.vector_cache, "get", cache_spy)
+
+    r = ret2.search(env.ws, "숙박비 상한", mode=SearchMode.HYBRID, top_k=10)
+    assert r.mode_effective is SearchMode.HYBRID                     # qa2/close02-v1: keyword only
+    vector_files = {x.file_id for x in r.results if "vector" in (x.matched_by or [])}
+    assert vector_files == new_ids                                   # 5 K2 vector hits, all new files
+    old = [x for x in r.results if x.file_name == "policy.txt"]
+    assert old and all("vector" not in (x.matched_by or []) for x in old) and all("keyword" in x.matched_by for x in old)
+    assert keys_read and set(keys_read) == {k2}                      # K1 is never read
+    cov = r.semantic_coverage
+    assert cov["state"] == "partial" and cov["missing_vectors"] == 2 and "재색인 필요" in cov["message"]
+    assert r.provider_status.embedding == "partial_reindex_required"
+    # after an explicit reindex: one K2 space, no notice
+    idx2.reindex(env.ws, env.scope)
+    idx2.run_pending(limit=20)
+    idx2.backfill_vectors(env.ws)
+    after = ret2.search(env.ws, "숙박비 상한", mode=SearchMode.HYBRID, top_k=10)
+    assert after.semantic_coverage is None and after.provider_status.embedding == "ok"
+
+
 def test_u01_a_file_without_vectors_is_not_plain_ready_and_the_cause_is_classified(tmp_path):
     def handler(request):
         if request.url.path.endswith("/embedding-profile"):
@@ -156,6 +206,43 @@ def test_u03_the_workspace_in_use_is_indexed_first_and_others_wait(tmp_path):
     assert env.indexer.status(other, env.scope).waiting_reason is None
 
 
+def test_u03_ad5_a_then_b_then_a_switches_without_duplicate_jobs(tmp_path):
+    """ADDENDUM 01 AD-5 U03: A indexing, then a request on B -> B first; when B's queue is empty, A
+    resumes; switching focus never creates or repeats a job."""
+    emb, settings = _gateway(tmp_path, _profile())
+    env = _env(tmp_path, emb, settings)
+    a = env.ws
+    b = env.manager.create_workspace(env.scope, "b").workspace_id
+    for i in range(3):
+        env.manager.upload_file(a, env.scope, f"a{i}.txt", [f"A 문서 {i}".encode()])
+    for i in range(2):
+        env.manager.upload_file(b, env.scope, f"b{i}.txt", [f"B 문서 {i}".encode()])
+    jobs_before = {ws: len(env.store.list_jobs(ws)) for ws in (a, b)}
+    order = []
+
+    def step():
+        job = env.indexer._claim()
+        if job is None:
+            return None
+        order.append(job["workspace_id"])
+        env.indexer._process(job)
+        return job
+
+    env.indexer.focus(a)
+    step()                                                  # A is indexing
+    env.indexer.focus(b)                                    # the user asks something on B
+    step(); step()                                          # B goes first until its queue is empty
+    while step() is not None:
+        pass                                                # then A resumes
+    assert order == [a, b, b, a, a]
+    for ws in (a, b):
+        jobs = env.store.list_jobs(ws)
+        assert len(jobs) == jobs_before[ws]                 # focus switches added no job
+        keys = [(j["file_id"], j["file_revision"]) for j in jobs]
+        assert len(keys) == len(set(keys))                  # 0 duplicate jobs
+        assert {j["state"] for j in jobs} == {"READY"}
+
+
 # --------------------------------------------------------------------------- U04 questions during indexing
 
 
@@ -236,6 +323,20 @@ def test_u05_two_candidates_are_asked_about_never_widened():
     assert unique is None and len(candidates) == 2
     unique, _ = named_workspace_files("2025/A_보고서.pdf 요약", same)
     assert unique is not None and unique.document_id == "wf_25"
+
+
+def test_u05_ad5_a_generic_noun_stem_never_sets_scope():
+    """ADDENDUM 01 AD-5 U05: with only 보고서.pdf, "새 보고서 초안 써줘" scopes nothing."""
+    from app.knowledge.references import named_workspace_files
+
+    for name in ("보고서.pdf", "문서.docx", "파일.txt", "요약.md", "자료.pdf", "회의록.hwp", "Report.pdf",
+                 "document.md", "FILE.txt"):
+        unique, candidates = named_workspace_files(f"새 {name.split('.')[0]} 초안 써줘", [_ref("wf_g", name)])
+        assert unique is None and candidates == [], name
+    unique, _ = named_workspace_files("새 보고서 초안 써줘", [_ref("wf_g", "보고서.pdf"), _ref("wf_q", "분기_보고서.pdf")])
+    assert unique is None                                                  # a partial name never matches
+    unique, _ = named_workspace_files("분기 보고서 요약", [_ref("wf_g", "보고서.pdf"), _ref("wf_q", "분기_보고서.pdf")])
+    assert unique is not None and unique.document_id == "wf_q"            # a specific stem still scopes
 
 
 def test_u05_retrieval_without_file_ids_stays_on_the_named_file(tmp_path):
@@ -358,6 +459,57 @@ async def test_a3_an_approval_wait_is_not_a_failed_tool_and_expiry_needs_input_n
         assert [d["approval_id"] for d in done["approval_decisions"]] == [pa["approval_id"]]
 
 
+async def test_a3b_ad5_a_later_turn_after_expiry_makes_renew_not_resumable(monkeypatch):
+    """ADDENDUM 01 AD-5 A3-b: once the conversation has a later turn, "다시 요청" issues no card;
+    the run stays needs_input (approval_expired_not_resumable), never failed, no run.failed."""
+    from app.main import app
+    from tests.test_b01_s05_uat_hf03_close01 import _paused
+    from tests.test_r35_fix002_a2_http_gate import _auth_headers, _wait_for_status
+
+    headers = _auth_headers(tenant="tenant-a", user="alice", service="hd2ai-beta")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+        run_id, paused = await _paused(client, monkeypatch, "a3b", "a3b.md", headers)
+        from app.runtime.runner import runner
+
+        session = runner.get_session(run_id)
+        await runner._expire_approval(session, paused["pending_approval"]["approval_id"])
+        later = await client.post("/api/v1/agent/runs", headers=headers, json={
+            "message": "다른 질문", "workspace_id": session.state.workspace_id, "conversation_id": "conv-a3b"})
+        assert later.status_code in (200, 201, 202), later.text
+        await _wait_for_status(client, later.json()["run_id"], headers, {"completed", "partial", "failed"})
+        renewed = await client.post(f"/api/v1/agent/runs/{run_id}/approval/renew", headers=headers)
+        assert renewed.status_code == 200, renewed.text
+        body = renewed.json()
+        assert body["status"] == "needs_input" and body["reason"] == "approval_expired_not_resumable"
+        assert body["pending_approval"] is None and "새로 요청" in body["message"]
+        snap = (await client.get(f"/api/v1/agent/runs/{run_id}", headers=headers)).json()
+        assert snap["status"] == "needs_input" and snap["error"] is None
+        assert snap["termination_reason"] == "approval_expired_not_resumable"
+        assert not [e for _, e in session.event_bus._buffer if e.event == "run.failed"]
+        again = await client.post(f"/api/v1/agent/runs/{run_id}/approval/renew", headers=headers)
+        assert again.json()["pending_approval"] is None                         # still no card
+
+
+async def test_a3b_ad5_after_an_app_restart_an_expired_turn_is_not_resumable(monkeypatch):
+    from app.main import app
+    from tests.test_b01_s05_uat_hf03_close01 import _paused
+    from tests.test_r35_fix002_a2_http_gate import _auth_headers
+
+    headers = _auth_headers(tenant="tenant-a", user="alice", service="hd2ai-beta")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+        run_id, paused = await _paused(client, monkeypatch, "a3r", "a3r.md", headers)
+        from app.runtime.runner import runner
+
+        session = runner.get_session(run_id)
+        await runner._expire_approval(session, paused["pending_approval"]["approval_id"])
+        runner.sessions.pop(run_id)                                              # process restart: memory gone
+        renewed = await client.post(f"/api/v1/agent/runs/{run_id}/approval/renew", headers=headers)
+        assert renewed.status_code == 410
+        body = renewed.json()
+        assert body["status"] == "needs_input" and body["reason"] == "approval_expired_not_resumable"
+        assert body["pending_approval"] is None
+
+
 def test_a3_a_tool_that_answers_approval_required_releases_its_ledger_claim():
     from app.workflow.omni_tools import OmniToolError, OmniToolRuntime
     from app.workflow.registry import UnifiedToolRegistry, UnifiedToolSpec
@@ -397,16 +549,19 @@ def test_a3_a_synced_empty_assistant_message_is_pending_not_failed(tmp_path):
     assert archive_status_for({"role": "user", "content": "hi"}) == "complete"
 
 
-def test_a2_an_unmeasured_length_claim_is_marked_as_an_estimate_and_a_measured_one_is_not():
-    from app.runtime.truthfulness import check_length_claim
-    from app.schemas.gateway import FunctionCall, GatewayMessage, ToolCall
+def test_a2_ad6_no_claim_regex_or_auto_rewrite_only_the_measure_rule():
+    """ADDENDUM 01 AD-6: no "추정" claim check, no hard-coded N자 regex, no ±5% rewrite; the rule only
+    points length questions / N자 requests at text.measure, default unit chars_with_spaces."""
+    from types import SimpleNamespace
 
-    assert check_length_claim("작성한 글은 1,000자입니다.", [])["values"] == [1000]
-    measured = [GatewayMessage(role="assistant", content="", tool_calls=[ToolCall(id="m1", function=FunctionCall(name="text.measure", arguments="{}"))]),
-                GatewayMessage(role="tool", name="text.measure", tool_call_id="m1",
-                               content=json.dumps({"chars_with_spaces": 1012, "chars_without_spaces": 780}))]
-    assert check_length_claim("공백 포함 1,012자, 공백 제외 780자입니다.", measured) is None
-    assert check_length_claim("3자 회의 결과입니다.", []) is None
+    import app.runtime.truthfulness as truth
+    from app.runtime.runner import LENGTH_RULE
+
+    assert not hasattr(truth, "check_length_claim") and not hasattr(truth, "_LENGTH_CLAIM")
+    state = SimpleNamespace(final_answer="작성한 글은 1,000자입니다.", messages=[], status="completed", claim_checks=[])
+    assert truth.apply(state) is None and state.final_answer == "작성한 글은 1,000자입니다."
+    assert "text.measure" in LENGTH_RULE and "chars_with_spaces" in LENGTH_RULE
+    assert "±" not in LENGTH_RULE and "고쳐" not in LENGTH_RULE
 
 
 def test_u03_the_open_workspace_is_focused_only_when_the_client_asks(tmp_path):

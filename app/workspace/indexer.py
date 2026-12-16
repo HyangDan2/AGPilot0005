@@ -612,6 +612,7 @@ class WorkspaceIndexer:
             embedder_status.model_revision = ident["model_revision"]
             embedder_status.index_state = ident["state"]
             embedder_status.missing_vectors = ident["missing_vectors"]
+            embedder_status.active_vectors = ident["active_vectors"]
             embedder_status.stale_vectors = sum(ident["stale"].values())
             if ident["state"] == "building" and embedder_status.degraded_reason is None:
                 embedder_status.degraded_reason = "index_building"

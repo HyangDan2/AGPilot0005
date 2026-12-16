@@ -338,6 +338,11 @@ def _name_key(value: str) -> str:
     return _NAME_SEPARATORS.sub("", unicodedata.normalize("NFC", value or "").casefold())
 
 
+#: ADDENDUM 01 AD-5 U05: a file whose stem is one generic noun never sets a scope ("새 보고서 초안 써줘"
+#: must not scope to 보고서.pdf). Compared after the same normalization as the names.
+GENERIC_NAME_STEMS = frozenset({"보고서", "문서", "파일", "요약", "자료", "회의록", "report", "document", "file"})
+
+
 def named_workspace_files(message: str, refs: Sequence[DocumentReference]) -> Tuple[Optional[DocumentReference], List[DocumentReference]]:
     """CLOSE-02 U05: the Workspace file(s) the message names by file name (extension optional) or by path.
 
@@ -351,6 +356,8 @@ def named_workspace_files(message: str, refs: Sequence[DocumentReference]) -> Tu
     hits: List[Tuple[int, int, DocumentReference]] = []   # (strength, key length, ref)
     for ref in refs:
         if ref.source_type is not ReferenceSourceType.WORKSPACE_FILE or not ref.name:
+            continue
+        if _name_key(_NAME_EXTENSION.sub("", ref.name)) in _GENERIC_KEYS:
             continue
         path = getattr(ref, "path", None) or ""
         best = None
@@ -375,6 +382,9 @@ def named_workspace_files(message: str, refs: Sequence[DocumentReference]) -> Tu
     kept = [h for h in hits if h[1] == longest or not any(keys[id(h[2])] in k and keys[id(h[2])] != k for k in longer)]
     candidates = [h[2] for h in kept]
     return (candidates[0] if len(candidates) == 1 else None), candidates
+
+
+_GENERIC_KEYS = frozenset(_name_key(word) for word in GENERIC_NAME_STEMS)
 
 
 def match_mentions(message: str, reference: DocumentReference) -> List[str]:

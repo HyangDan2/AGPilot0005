@@ -568,9 +568,15 @@ async def renew_agent_run_approval(run_id: str, request: Request):
     scope = require_authenticated_caller(request)
     if classify_principal(scope) != "user":
         raise HTTPException(status_code=403, detail="approval_requires_user_principal")
+    from app.runtime.runner import NOT_RESUMABLE_MESSAGE, NOT_RESUMABLE_REASON
+
     session = runner.get_session(run_id)
     if session is None:
-        raise HTTPException(status_code=404, detail="SESSION_NOT_FOUND")
+        # ADDENDUM 01 AD-5 A3-b: the paused checkpoint did not survive (e.g. app restart). Nothing is
+        # executed or revealed; the client shows "start a new request" and keeps the turn as needs_input.
+        return JSONResponse(status_code=410, content={
+            "run_id": run_id, "status": "needs_input", "reason": NOT_RESUMABLE_REASON,
+            "message": NOT_RESUMABLE_MESSAGE, "pending_approval": None})
     require_run_session(session, request)
     try:
         updated = await runner.renew_approval(run_id, scope)
@@ -584,6 +590,8 @@ async def renew_agent_run_approval(run_id: str, request: Request):
         "run_id": run_id, "status": updated.state.status,
         "pending_approval": updated.pending_approval_payload,
         "stream_url": f"/api/v1/agent/runs/{run_id}/events",
+        **({"reason": NOT_RESUMABLE_REASON, "message": NOT_RESUMABLE_MESSAGE}
+           if updated.state.termination_reason == NOT_RESUMABLE_REASON else {}),
     })
 
 

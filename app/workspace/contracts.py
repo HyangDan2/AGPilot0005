@@ -566,6 +566,8 @@ class EmbedderStatus(BaseModel):
     model_revision: Optional[str] = None
     index_state: Optional[str] = None  # active | building | unavailable
     missing_vectors: Optional[int] = None
+    #: ADDENDUM 01 AD-4: vectors under the current key (searched even while a reindex is required)
+    active_vectors: Optional[int] = None
     stale_vectors: Optional[int] = None
 
 
@@ -640,6 +642,8 @@ class SearchResponse(BaseModel):
     no_answer: bool = False
     evidence: Optional[Dict[str, Any]] = None
     semantic: Optional[bool] = None
+    #: ADDENDUM 01 AD-4: set only while a reindex is required (which vectors the search could use)
+    semantic_coverage: Optional[Dict[str, Any]] = None
 
 
 class ContextRequest(BaseModel):
@@ -706,6 +710,8 @@ class ContextResponse(BaseModel):
     sources: List[Citation] = Field(default_factory=list)
     retrieved: List[SearchResult] = Field(default_factory=list)
     degraded: bool = False
+    #: ADDENDUM 01 AD-4: carried from the search while a reindex is required
+    semantic_coverage: Optional[Dict[str, Any]] = None
     tentative_evidence: bool = Field(default=False, exclude=True)
     injection_suspected: int = 0
     #: QP-13: the same blocks as structured, explicitly untrusted items.
