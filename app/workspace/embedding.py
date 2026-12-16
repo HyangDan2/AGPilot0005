@@ -259,6 +259,9 @@ def select_embedding_model(capability: Dict[str, Any]) -> Tuple[Optional[str], s
     return None, "embedding_capability_absent"
 
 
+_QUERY_CONTEXT = threading.local()
+
+
 class GatewayEmbeddingProvider:
     """AI Gateway embedding path (``dk/v1`` FIX-01).
 
@@ -285,6 +288,10 @@ class GatewayEmbeddingProvider:
         self.batch_size = max(1, min(int(settings.embedding_batch_size), GATEWAY_MAX_BATCH))
         self.max_input_tokens = int(settings.embedding_max_input_tokens)
         self.timeout = float(settings.embedding_timeout_seconds)
+        # CLOSE-02 U04-b: a question's embedding is short-bounded (then keyword) and goes before index batches.
+        self.query_timeout = min(self.timeout, float(getattr(settings, "embedding_query_timeout_seconds", 5.0) or 5.0))
+        self._queries = threading.Condition()
+        self._queries_in_flight = 0
         self.capability = capability if capability is not None else load_embedding_capability(
             settings.embedding_capability_file or None
         )
@@ -369,11 +376,18 @@ class GatewayEmbeddingProvider:
         body: Dict[str, Any] = {"model": self.model_id, "input": list(texts)}
         if role in getattr(self, "input_types", ()):
             body["input_type"] = role  # declared by the profile; never guessed, never stripped on refusal
-        response = client.post(
-            self._endpoint(),
-            json=body,
-            headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"},
-        )
+        try:
+            response = client.post(
+                self._endpoint(),
+                json=body,
+                headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"},
+                **({"timeout": self.query_timeout} if (role == "query" or getattr(_QUERY_CONTEXT, "active", False))
+                   and getattr(self, "query_timeout", None) else {}),
+            )
+        except httpx.TimeoutException as exc:  # CLOSE-02 U04-a: every transport failure is classified
+            raise EmbeddingUnavailable("embedding_timeout") from exc
+        except httpx.HTTPError as exc:
+            raise EmbeddingUnavailable("embedding_connect_error") from exc
         if response.status_code >= 400:
             # Never silently retry a rate limit; the caller degrades with a visible reason.
             raise EmbeddingUnavailable(
@@ -411,18 +425,32 @@ class GatewayEmbeddingProvider:
             raise EmbeddingUnavailable(self.unavailable_reason or "gateway_unavailable")
         client, owned = (self._client, False) if self._client is not None else (self._http_client(), True)
         vectors: List[List[float]] = []
+        # CLOSE-02 U04-b: a question has priority even when its wire request is the passage request
+        is_query = role == "query" or bool(getattr(_QUERY_CONTEXT, "active", False))
+        if is_query:
+            with self._queries:
+                self._queries_in_flight += 1
         try:
             for start in range(0, len(texts), self.batch_size):
                 batch = [text[: self.max_input_tokens * 4] for text in texts[start : start + self.batch_size]]
                 if not batch:
                     continue
+                if not is_query:
+                    with self._queries:  # an index batch yields to a waiting question (bounded wait)
+                        self._queries.wait_for(lambda: self._queries_in_flight == 0, timeout=self.query_timeout)
                 batch_vectors, dimensions = self._post(client, batch, role)
                 if dimensions and dimensions != self.dimension:
-                    # The model owns its dimension; the index key follows it.
+                    # The model owns its dimension. CLOSE-02 U04-c: a fingerprinted key is derived only by
+                    # ensure_identity (under its lock), never overwritten here by an unfingerprinted one.
                     self.dimension = dimensions
-                    self.index_key = f"{self.model_id}:{dimensions}"
+                    if ":fp-" not in str(getattr(self, "index_key", "")):
+                        self.index_key = f"{self.model_id}:{dimensions}"
                 vectors.extend(_l2(vector) for vector in batch_vectors)
         finally:
+            if is_query:
+                with self._queries:
+                    self._queries_in_flight -= 1
+                    self._queries.notify_all()
             if owned:
                 client.close()
         return vectors
@@ -431,8 +459,14 @@ class GatewayEmbeddingProvider:
         # instruction-tuned models (e.g. Qwen3-Embedding) expect the task instruction on the query only
         query = apply_query_template(getattr(self, "query_template", ""), text)
         # role declared -> input_type=query; otherwise the wire request is the passage request (no input_type)
-        vectors = (self._embed([query], "query") if "query" in getattr(self, "input_types", ())
-                   else self.embed_documents([query]))
+        if "query" in getattr(self, "input_types", ()):
+            vectors = self._embed([query], "query")
+        else:
+            _QUERY_CONTEXT.active = True  # CLOSE-02 U04-b: same wire request, query priority and timeout
+            try:
+                vectors = self.embed_documents([query])
+            finally:
+                _QUERY_CONTEXT.active = False
         if not vectors:
             raise EmbeddingUnavailable("empty_embedding")
         return vectors[0]

@@ -40,6 +40,8 @@ class AgentState(BaseModel):
     document_titles: Dict[str,str] = Field(default_factory=dict)
     # WO-B01-S02 U2.3: active registry attachments of the conversation (not resent by the client).
     available_attachment_ids: List[str] = Field(default_factory=list)
+    # CLOSE-02 U05: the one Workspace file the user named in this message (default retrieval scope).
+    named_file_scope: List[str] = Field(default_factory=list)
     citations: List[Dict[str,Any]] = Field(default_factory=list)
 
     # WO-R21-ADD-01: unified document references + evidence coverage (None when nothing was requested)

@@ -163,6 +163,14 @@ def recovery_suggestion(trace, context: Optional[Dict[str, Any]] = None,
             return {"tools": tools, "change": "this id is a session attachment: read it with a document tool, "
                                               "giving the same id as doc_id"}
         return None
+    if code == "invalid_request" and reason == "reference_type_mismatch" \
+            and (context or {}).get("reference_type") == "workspace_file":
+        # CLOSE-02 U02-c: symmetric to the attachment case above.
+        tools = _visible(("workspace.read_file", "workspace.retrieve"), name, visible)
+        if tools:
+            return {"tools": tools, "change": "this id is a workspace file: read it with workspace_read_file, giving "
+                                              "the same id as file_id (or its path)"}
+        return None
     if code == "invalid_request" and reason == "chunk_not_found" and capability.startswith("document_"):
         tools = _visible(("document.search",), name, visible)
         if tools:

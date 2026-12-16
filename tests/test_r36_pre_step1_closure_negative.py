@@ -230,10 +230,17 @@ async def test_neg_02_result_integrity_failed_payloads_never_succeed(payload: Di
 
     # Trace MUST be failed, never completed; written_artifacts MUST be empty; Ledger MUST be failed
     assert dispatch_res.is_error is True
-    assert dispatch_res.trace.status == "failed"
     assert dispatch_res.trace.error_code == expected_code
     assert rt.written_artifacts == []
     records = ledger.records(run_id="run-res-1")
+    if expected_code == "approval_required":
+        # CLOSE-02 A3-a/A3-c: a call parked for approval is waiting (never completed) and its claim is
+        # released so the approved call runs exactly once; nothing ran, nothing is recorded as done.
+        assert rt.pending_approval is not None
+        assert dispatch_res.trace.status == "awaiting_approval"
+        assert records == []  # the claim was released, not marked done
+        return
+    assert dispatch_res.trace.status == "failed"
     assert len(records) == 1
     assert records[0].status == "failed"
 

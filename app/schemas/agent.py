@@ -150,7 +150,8 @@ class ToolExecutionTrace(BaseModel):
     tool_name: str
     tool_call_id: str
     arguments: Dict[str, Any]
-    status: Literal["running", "completed", "failed"]
+    # CLOSE-02 A3-a: "awaiting_approval" = paused for a person's decision (resumable), never a failure
+    status: Literal["running", "completed", "failed", "awaiting_approval"]
     duration_ms: Optional[int] = None
     result_size_bytes: Optional[int] = None
     tool_revision: Optional[str] = None

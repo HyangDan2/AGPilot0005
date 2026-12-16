@@ -102,6 +102,23 @@ class SyncError(Exception):
         self.detail = {"code": code, **detail}
 
 
+#: CLOSE-02 A3-e: client message status -> archive status. Only an explicit "failed"/"error" is a failure;
+#: an assistant message with no text yet (streaming, awaiting approval, needs input) is "pending".
+_PENDING_STATES = frozenset({"pending", "streaming", "running", "awaiting_approval", "needs_input", "queued"})
+_FAILED_STATES = frozenset({"failed", "error"})
+
+
+def archive_status_for(item: Dict[str, Any]) -> str:
+    status = str(item.get("status") or "").lower()
+    if status in _FAILED_STATES:
+        return "failed"
+    if status == "cancelled":
+        return "cancelled"
+    if item.get("role") == "assistant" and (status in _PENDING_STATES or not (item.get("content") or "")):
+        return "pending"
+    return "complete"
+
+
 def default_path() -> Path:
     explicit = (os.environ.get("AGCORE_CONVERSATION_ARCHIVE_DB") or "").strip()
     if explicit:
@@ -398,7 +415,7 @@ class ConversationArchive:
             parent = item.get("parent_message_id") or head
             if parent != head:
                 raise SyncError("sync_conflict", head_message_id=head, message_id=mid)
-            status = "failed" if item.get("status") == "failed" or (role == "assistant" and not content) else "complete"
+            status = archive_status_for(item)
             self._insert(conn, cid, message_id=mid, branch_id=branch_id, parent_id=parent, role=role,
                          content=content, client_seq=item.get("client_seq"), status=status)
             head = mid

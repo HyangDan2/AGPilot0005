@@ -439,6 +439,7 @@ async def export_artifact(
             "revision": result.revision,
             "content": result.content.decode("utf-8"),
             "size_bytes": len(result.content),
+            "chars_nfc": _chars_nfc(result.content),  # CLOSE-02 A2-c (NFC characters, with whitespace)
             "warnings": result.warnings,
         }
     except CanvasError as exc:
@@ -614,3 +615,9 @@ def manifest() -> Dict[str, Any]:
             "tenant_owner_service_fields": "not accepted in any tool schema",
         },
     }
+
+
+def _chars_nfc(content: bytes) -> int:
+    from app.tools.builtin.text_measure import measure_text
+
+    return int(measure_text(content.decode("utf-8", errors="replace"))["chars_with_spaces"])

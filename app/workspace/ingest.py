@@ -305,7 +305,9 @@ class AGToolsIngestor:
                 )
             }
             try:
-                upload = client.post("/documents", files=files, headers=self._headers())
+                # CLOSE-02 U03-c: parse only; AGCore embeds Workspace chunks itself (no double embedding)
+                upload = client.post("/documents", files=files, headers=self._headers(),
+                                     params={"semantic_index": "false"})
             except httpx.TimeoutException as exc:
                 raise ParserUnavailable(str(exc), reason="parser_timeout") from exc
             except (httpx.ConnectError, httpx.ReadError) as exc:

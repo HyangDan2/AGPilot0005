@@ -487,3 +487,74 @@ class AGToolsHttpAdapter(DocumentAdapter):
 
 # Primary document adapter used across AGCore (fail-closed HTTP only; no mock fallback)
 document_adapter: DocumentAdapter = AGToolsHttpAdapter()
+
+
+# --------------------------------------------------------------------------- CLOSE-02 U02-e
+# Every model-facing document method answers with a canonical error instead of letting a raw exception or
+# an upstream body escape: AGTools off / token missing, timeouts, connection errors and HTTP statuses.
+_DOCUMENT_METHODS = ("get_outline", "read_section", "search", "read_chunk", "list_chunks",
+                     "get_figure_info")
+
+
+def document_error(code: str, reason: str, *, retryable: bool, status: Optional[int] = None) -> Dict[str, Any]:
+    context: Dict[str, Any] = {"reason": reason}
+    if status is not None:
+        context["http_status"] = status
+    return {"error": True, "code": code, "retryable": retryable, "message": reason, "context": context}
+
+
+def _canonical_http(result: Any) -> Any:
+    if not (isinstance(result, dict) and result.get("error") is True):
+        return result
+    code = str(result.get("code") or "")
+    if not code.startswith("http_"):
+        return result
+    try:
+        status = int(code[5:])
+    except ValueError:
+        return document_error("upstream_error", "agtools_http_error", retryable=False)
+    if status == 404:
+        return document_error("file_not_found", "document_not_found", retryable=False, status=status)
+    if status == 409:
+        return document_error("index_not_ready", "document_parsing", retryable=True, status=status)
+    if status == 429:
+        return document_error("rate_limited", "agtools_rate_limited", retryable=True, status=status)
+    if status in (401, 403):
+        return document_error("access_denied", "agtools_refused", retryable=False, status=status)
+    if status >= 500:
+        return document_error("transient_backend", "agtools_server_error", retryable=True, status=status)
+    return document_error("invalid_request", "agtools_rejected_request", retryable=False, status=status)
+
+
+# captured at import: a test may replace this module's ``httpx`` name with a stub
+_HTTPX_TIMEOUT = httpx.TimeoutException
+_HTTPX_ERROR = httpx.HTTPError
+
+
+def _guarded_document_method(fn):
+    import functools
+
+    @functools.wraps(fn)
+    async def wrapper(self, *args, **kwargs):
+        try:
+            return _canonical_http(await fn(self, *args, **kwargs))
+        except _HTTPX_TIMEOUT:
+            return document_error("transient_backend", "agtools_timeout", retryable=True)
+        except _HTTPX_ERROR:
+            return document_error("transient_backend", "agtools_unreachable", retryable=True)
+        except RuntimeError as exc:
+            if str(exc) == "agtools_disabled":
+                return document_error("service_unavailable", "agtools_disabled", retryable=False)
+            if str(exc) == "agtools_token_missing_or_invalid":
+                return document_error("service_unavailable", "agtools_auth_unavailable", retryable=False)
+            raise
+        except ValueError as exc:
+            if str(exc) == "attachment_scope_required":
+                return document_error("access_denied", "attachment_scope_required", retryable=False)
+            raise
+
+    return wrapper
+
+
+for _name in _DOCUMENT_METHODS:
+    setattr(AGToolsHttpAdapter, _name, _guarded_document_method(getattr(AGToolsHttpAdapter, _name)))

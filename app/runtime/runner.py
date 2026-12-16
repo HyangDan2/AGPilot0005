@@ -246,6 +246,47 @@ def _attachment_inventory_message(inventory: List[DocumentReference], total: int
     return "\n".join(lines)
 
 
+LENGTH_RULE = (
+    "글자 수·분량을 말할 때는 어림하지 말고 text.measure 결과(공백 포함/제외)로만 말하세요. "
+    "'N자로 써 줘' 요청은 작성한 뒤 text.measure로 재고, 요청의 ±5% 밖이면 한 번 고쳐 쓴 뒤 측정값을 알려 주세요."
+)
+
+
+WORKSPACE_REQUIRED_TOOLS_NOTE = (
+    "이 대화에는 Workspace가 연결되어 있지 않아 다음 도구를 사용할 수 없습니다: {names}. "
+    "사용자가 스킬·워크플로·메모리를 만들거나 저장해 달라고 하면, Workspace를 연 대화에서 저장할 수 있다고 안내하세요. "
+    "초안 내용을 보여 줄 수는 있지만 저장했다고 말하지 마세요."
+)
+
+
+def workspace_required_note(denied: Dict[str, str]) -> Optional[str]:
+    """CLOSE-02 A1-b: the authoring tools a run without a Workspace cannot use, told to the model (D3)."""
+    names = sorted(name for name, reason in (denied or {}).items()
+                   if reason == "workspace_context_required" and name.startswith("project."))
+    if not names:
+        return None
+    return WORKSPACE_REQUIRED_TOOLS_NOTE.format(names=", ".join(names))
+
+
+def _named_file_scope(message: str, inventory, resolution: ReferenceResolution):
+    """CLOSE-02 U05-a/b: a Workspace file named in the message scopes this turn's retrieval (one file),
+    or is asked about (several). Files the client selected explicitly win; no name, no scope."""
+    from app.knowledge.references import named_workspace_files
+
+    if not inventory or resolution.has_requested:
+        return None, []
+    unique, candidates = named_workspace_files(message or "", inventory)
+    if unique is not None:
+        where = getattr(unique, "path", None) or unique.name
+        return (f"사용자가 지목한 파일: {where} (id={unique.document_id}). 이 질문의 검색·인용은 이 파일로 한정됩니다. "
+                "다른 파일은 사용자가 요청할 때만 읽고, 읽을 때는 이유를 밝히세요."), [unique.document_id]
+    if len(candidates) > 1:
+        names = ", ".join(f"{getattr(c, 'path', None) or c.name} (id={c.document_id})" for c in candidates[:6])
+        return (f"메시지의 파일 이름에 해당하는 파일이 여러 개입니다: {names}. 범위를 넓혀 모두 읽지 말고, "
+                "어느 파일인지 사용자에게 먼저 물어보세요."), []
+    return None, []
+
+
 def _mention_hint_message(resolution: ReferenceResolution) -> Optional[str]:
     """F01 §9.1: references the message seems to name, as a hint only (the model decides)."""
     requested = {ref.document_key for ref in resolution.requested_refs}
@@ -472,6 +513,8 @@ class AgentRunSession:
         self.approval_expiry: Optional[asyncio.TimerHandle] = None
         self.approval_expires_at: Optional[float] = None
         self.pending_approval_payload: Optional[Dict[str, Any]] = None
+        #: CLOSE-02 A3-b: the card that expired (never reusable; renew re-validates and issues a new one)
+        self.expired_approval: Optional[Any] = None
         self.approval_tool_contract: Optional[Dict[str, Any]] = None
         #: HF03 CLOSE-01 F01: authoritative record of each human decision applied on this run
         #: (approval_id + decision), so a client that lost the reply can tell what the server did.
@@ -861,6 +904,12 @@ class AgentRunner:
                 guidance = getattr(effective_shared_services, "guidance_lines", None)
                 for line in (guidance() if callable(guidance) else []):
                     messages.append(GatewayMessage(role="system", content=line))
+            if "text.measure" in active_tool_names:
+                messages.append(GatewayMessage(role="system", content=LENGTH_RULE))
+            if not workspace_id:
+                note = workspace_required_note(dict(getattr(effective_shared_runtime, "denied", {}) or {}))
+                if note:  # CLOSE-02 A1-b (D3: Workspace only): say why, never pretend to save
+                    messages.append(GatewayMessage(role="system", content=note))
             persona_block = persona_preference_block(getattr(req, "persona", None))
             if persona_block:
                 messages.append(GatewayMessage(role="system", content=persona_block))
@@ -870,6 +919,7 @@ class AgentRunner:
                 session_id=req.session_id,
             )
             workspace_inventory: List[DocumentReference] = []
+            named_file_scope: List[str] = []
             workspace_missing: List[tuple] = []
             run_pins: Dict[str, Any] = {}
             if workspace_id is not None and not skip_workspace_open:
@@ -987,6 +1037,14 @@ class AgentRunner:
             hint_line = _mention_hint_message(resolution)
             if hint_line:
                 messages.append(GatewayMessage(role="system", content=hint_line))
+            named_scope_line, named_file_scope = _named_file_scope(req.message, workspace_inventory, resolution)
+            if named_scope_line:
+                messages.append(GatewayMessage(role="system", content=named_scope_line))
+            if workspace_id:
+                try:  # U03-a: the run's Workspace (and a named file in it) is indexed first
+                    _get_workspace_runtime().indexer.focus(workspace_id, named_file_scope)
+                except Exception:  # noqa: BLE001 - priority is an optimisation
+                    pass
             synthesis_reserve = (
                 max(256, int(effective_context_budget * float(settings.SYNTHESIS_RESERVE_RATIO)))
                 if resolution.has_requested else 0
@@ -1143,6 +1201,7 @@ class AgentRunner:
                 approvals=list(req.approvals or ()),
                 document_titles=titles,
                 available_attachment_ids=available_attachment_ids,
+                named_file_scope=named_file_scope,
                 messages=messages,
                 references=resolution,
                 reference_pins={file_id: pin.as_dict() for file_id, pin in run_pins.items()},
@@ -1400,7 +1459,7 @@ class AgentRunner:
                    for field in ("tenant_id", "owner_id", "service_id"))
         ):
             raise PermissionError("steering_scope_mismatch")
-        if session.fence.is_terminal or state.status not in ("queued", "running", "awaiting_approval"):
+        if session.fence.is_terminal or state.status not in ("queued", "running", "awaiting_approval", "needs_input"):
             raise ValueError("run_not_steerable")
         instruction = instruction.strip()
         if not instruction:
@@ -1440,27 +1499,154 @@ class AgentRunner:
             await self._dispatch_shared_hook(session, HookEvent.ON_ERROR, {**payload, **state.error})
         await self._dispatch_shared_hook(session, HookEvent.SESSION_END, payload)
 
+    async def _park_for_approval(self, session: AgentRunSession, shared_runtime: Any, pending_approval: Any) -> None:
+        """Park the run on ``pending_approval``: bind the card to the live target/contract, give it a fresh
+        approval id and TTL, publish the pause. Also used by CLOSE-02 A3-b renew (re-validated, new card)."""
+        state = session.state
+        from dataclasses import replace as _dc_replace
+
+        recorded_contract_rev = ((state.context_report or {}).get("provider_contract") or {}).get("contract_revision")
+        recorded_file_id = pending_approval.target_file_id
+        recorded_target_rev = pending_approval.target_revision
+        cand_file_id = (pending_approval.arguments or {}).get("file_id")
+        cand_path = next((pending_approval.arguments.get(key) for key in ("path", "output_path", "target_path")
+                          if isinstance(pending_approval.arguments.get(key), str)), None)
+        if (cand_file_id or cand_path) and state.workspace_id and state.execution_scope is not None:
+            try:
+                from app.workspace.runtime import get_runtime as _get_ws_runtime
+                from app.workspace.tools import resolve_file
+
+                ws_ident = resolve_file(
+                    _get_ws_runtime().manager, state.workspace_id, state.execution_scope,
+                    file_id=str(cand_file_id) if cand_file_id else None, path=cand_path,
+                )
+                recorded_file_id = str(ws_ident.file_id)
+                recorded_target_rev = int(ws_ident.revision)
+            except Exception:  # noqa: BLE001 - preserve a verified target supplied by the runtime
+                pass
+        bound_checksum = None
+        if (pending_approval.tool_name == "project.item_activate"
+                and (pending_approval.arguments or {}).get("enabled", True)):
+            # CLOSE-04 F03: bind the approval to every file that would go live, as shown on the card.
+            from app.library.managed_authoring import activation_binding
+
+            binding = activation_binding(
+                str((pending_approval.arguments or {}).get("workspace_id") or state.workspace_id or ""),
+                state.execution_scope, str((pending_approval.arguments or {}).get("kind") or ""),
+                str((pending_approval.arguments or {}).get("item_id") or ""))
+            bound_checksum = binding["checksum"] if binding else None
+        pol_dec = shared_runtime.policy_for(pending_approval.tool_name, arguments=pending_approval.arguments)
+        pending_approval = _dc_replace(
+            pending_approval,
+            content_checksum=bound_checksum,
+            approval_id="apreq_" + uuid.uuid4().hex,
+            capability=pol_dec.capability or pending_approval.tool_name,
+            contract_revision=str(recorded_contract_rev) if recorded_contract_rev is not None else None,
+            target_file_id=recorded_file_id,
+            target_revision=recorded_target_rev,
+        )
+        shared_runtime.pending_approval = pending_approval
+        spec = shared_runtime.registry.get(pending_approval.tool_name)
+        session.approval_tool_contract = pending_approval.tool_contract or (spec.model_dump() if spec is not None else None)
+        ttl = getattr(getattr(shared_runtime, "approvals", None), "default_ttl_seconds", 300)
+        session.approval_expires_at = time.time() + ttl
+        session.finished_at = None
+
+        state.status = "awaiting_approval"
+        state.delivery_verdict = {
+            "status": "awaiting_approval",
+            "partial": False,
+            "outcome": "awaiting_human_approval",
+            "reasons": ["awaiting_approval"],
+            "verified_artifacts": [],
+        }
+        pause_payload = _build_approval_preview_payload(pending_approval, state, session)
+        session.pending_approval_payload = pause_payload
+        pause_event = session.event_bus.publish_pause(
+            "run.awaiting_approval",
+            "awaiting_approval",
+            pause_payload,
+        )
+        if pause_event is not None:
+            await session.project_child(pause_event.data)
+        session.approval_expiry = asyncio.get_running_loop().call_later(
+            ttl, lambda: asyncio.create_task(self._expire_approval(session, pending_approval.approval_id)),
+        )
+        from app.workflow.hooks import HookEvent
+
+        await self._dispatch_shared_hook(
+            session, HookEvent.ON_APPROVAL_REQUIRED,
+            {"run_id": state.run_id, "approval_id": pending_approval.approval_id,
+             "capability": pending_approval.capability, "status": "awaiting_approval"},
+        )
+
     async def _expire_approval(self, session: AgentRunSession, approval_id: str) -> None:
+        """CLOSE-02 A3-b (PO D4): an unanswered approval card expires into ``needs_input``, not failure.
+
+        The expired card is never reused: its approval id stops verifying, the paused call stays unexecuted,
+        and the user may ask for a new card (``renew_approval``: re-validated, new id, new TTL). Not a failed
+        run: no run.failed, no ON_ERROR hook, nothing archived as failed."""
         state = session.state
         shared = state.shared_runtime
         pending = getattr(shared, "pending_approval", None)
         if state.status != "awaiting_approval" or pending is None or pending.approval_id != approval_id:
             return
-        if not session.fence.try_finalize("failed"):
+        if session.fence.is_terminal:
             return
         session.clear_approval_deadline()
+        session.expired_approval = pending
         shared.pending_approval = None
-        state.paused_tool_calls = []
+        session.pending_approval_payload = None
         state.pending_tool_calls = []
-        state.status = "failed"
-        state.error = {"code": "approval_expired", "message": "승인 요청이 만료되었습니다.", "retryable": False}
-        state.delivery_verdict = None
+        state.status = "needs_input"
+        state.termination_reason = "approval_expired"
+        state.error = None
+        state.delivery_verdict = {"status": "needs_input", "partial": False, "outcome": "approval_expired",
+                                  "reasons": ["approval_expired"], "verified_artifacts": []}
         session.finished_at = time.time()
-        archived = _archive_assistant(state, "failed", "")
-        await session.emit("run.failed", {**state.error, **({"conversation": archived} if archived else {})})
-        await self._finish_run_hooks(session)
-        await session.project_child()
-        session.terminal.set()
+        pause = session.event_bus.publish_pause("run.needs_input", "needs_input", {
+            "run_id": state.run_id, "reason": "approval_expired", "expired_approval_id": approval_id,
+            "tool_name": pending.tool_name, "actions": ["renew_approval", "cancel"],
+            "message": "승인 요청이 만료되었습니다. '다시 요청'으로 새 승인 카드를 받을 수 있습니다."})
+        if pause is not None:
+            await session.project_child(pause.data)
+
+    async def renew_approval(self, run_id: str, caller_scope: Any) -> AgentRunSession:
+        """CLOSE-02 A3-b: a new approval card for a run whose card expired. The same call is re-validated
+        (live policy, registered tool, current target revision/contract) and gets a new id and TTL; the
+        expired id is never accepted again. Nothing executes until the user approves the new card."""
+        session = self.get_session(run_id)
+        if session is None:
+            raise KeyError(f"run_not_found:{run_id}")
+        state = session.state
+        if (
+            getattr(caller_scope, "tenant_id", None) != state.tenant_id
+            or getattr(caller_scope, "owner_id", None) != state.owner_id
+            or getattr(caller_scope, "service_id", None) != state.service_id
+            or not getattr(caller_scope, "authenticated", False)
+        ):
+            raise PermissionError("renew_scope_mismatch")
+        if session.fence.is_terminal or state.status == "cancelled":
+            raise ValueError("run_cancelled")
+        expired = getattr(session, "expired_approval", None)
+        if state.status != "needs_input" or state.termination_reason != "approval_expired" or expired is None:
+            raise ValueError(f"run_not_renewable:{state.status}")
+        shared = state.shared_runtime
+        if shared is None or getattr(shared, "registry", None) is None or shared.registry.get(expired.tool_name) is None:
+            raise ValueError(f"capability_unavailable:{expired.tool_name}")
+        policy = getattr(shared, "tool_policy", None)
+        checker = getattr(policy, "is_tool_allowed", None)
+        if callable(checker):
+            spec = shared.registry.get(expired.tool_name)
+            allowed, reason = checker(getattr(spec, "qualified_name", None) or expired.tool_name, state.service_id)
+            if not allowed:
+                raise ValueError(f"tool_not_permitted:{reason or 'denied'}")
+        session.expired_approval = None
+        state.termination_reason = None
+        state.delivery_verdict = None
+        session.event_bus.resume_pause()
+        await self._park_for_approval(session, shared, expired)
+        return session
 
     async def _dispatch_shared_hook(self, session: AgentRunSession, event: Any, payload: Dict[str, Any]) -> None:
         """FIX-02 P1: fire a common lifecycle hook on the Omni path (fail-open)."""
@@ -1598,83 +1784,8 @@ class AgentRunner:
             # cannot be bypassed by omitting optional client fields.
             pending_approval = getattr(shared_runtime, "pending_approval", None) if shared_runtime is not None else None
             if pending_approval is not None:
-                from dataclasses import replace as _dc_replace
-
-                recorded_contract_rev = ((state.context_report or {}).get("provider_contract") or {}).get("contract_revision")
-                recorded_file_id = pending_approval.target_file_id
-                recorded_target_rev = pending_approval.target_revision
-                cand_file_id = (pending_approval.arguments or {}).get("file_id")
-                cand_path = next((pending_approval.arguments.get(key) for key in ("path", "output_path", "target_path")
-                                  if isinstance(pending_approval.arguments.get(key), str)), None)
-                if (cand_file_id or cand_path) and state.workspace_id and state.execution_scope is not None:
-                    try:
-                        from app.workspace.runtime import get_runtime as _get_ws_runtime
-                        from app.workspace.tools import resolve_file
-
-                        ws_ident = resolve_file(
-                            _get_ws_runtime().manager, state.workspace_id, state.execution_scope,
-                            file_id=str(cand_file_id) if cand_file_id else None, path=cand_path,
-                        )
-                        recorded_file_id = str(ws_ident.file_id)
-                        recorded_target_rev = int(ws_ident.revision)
-                    except Exception:  # noqa: BLE001 - preserve a verified target supplied by the runtime
-                        pass
-                bound_checksum = None
-                if (pending_approval.tool_name == "project.item_activate"
-                        and (pending_approval.arguments or {}).get("enabled", True)):
-                    # CLOSE-04 F03: bind the approval to every file that would go live, as shown on the card.
-                    from app.library.managed_authoring import activation_binding
-
-                    binding = activation_binding(
-                        str((pending_approval.arguments or {}).get("workspace_id") or state.workspace_id or ""),
-                        state.execution_scope, str((pending_approval.arguments or {}).get("kind") or ""),
-                        str((pending_approval.arguments or {}).get("item_id") or ""))
-                    bound_checksum = binding["checksum"] if binding else None
-                pol_dec = shared_runtime.policy_for(pending_approval.tool_name, arguments=pending_approval.arguments)
-                pending_approval = _dc_replace(
-                    pending_approval,
-                    content_checksum=bound_checksum,
-                    approval_id="apreq_" + uuid.uuid4().hex,
-                    capability=pol_dec.capability or pending_approval.tool_name,
-                    contract_revision=str(recorded_contract_rev) if recorded_contract_rev is not None else None,
-                    target_file_id=recorded_file_id,
-                    target_revision=recorded_target_rev,
-                )
-                shared_runtime.pending_approval = pending_approval
-                spec = shared_runtime.registry.get(pending_approval.tool_name)
-                session.approval_tool_contract = pending_approval.tool_contract or (spec.model_dump() if spec is not None else None)
-                ttl = getattr(getattr(shared_runtime, "approvals", None), "default_ttl_seconds", 300)
-                session.approval_expires_at = time.time() + ttl
-                session.finished_at = None
-
-                state.status = "awaiting_approval"
-                state.delivery_verdict = {
-                    "status": "awaiting_approval",
-                    "partial": False,
-                    "outcome": "awaiting_human_approval",
-                    "reasons": ["awaiting_approval"],
-                    "verified_artifacts": [],
-                }
-                pause_payload = _build_approval_preview_payload(pending_approval, state, session)
-                session.pending_approval_payload = pause_payload
-                pause_event = session.event_bus.publish_pause(
-                    "run.awaiting_approval",
-                    "awaiting_approval",
-                    pause_payload,
-                )
-                if pause_event is not None:
-                    await session.project_child(pause_event.data)
-                session.approval_expiry = asyncio.get_running_loop().call_later(
-                    ttl, lambda: asyncio.create_task(self._expire_approval(session, pending_approval.approval_id)),
-                )
+                await self._park_for_approval(session, shared_runtime, pending_approval)
                 parked = True
-                from app.workflow.hooks import HookEvent
-
-                await self._dispatch_shared_hook(
-                    session, HookEvent.ON_APPROVAL_REQUIRED,
-                    {"run_id": state.run_id, "approval_id": pending_approval.approval_id,
-                     "capability": pending_approval.capability, "status": "awaiting_approval"},
-                )
                 return
 
             # A-05 / A2-04: Actual Delivery Hard Gate executed inside _run_loop() before run.completed

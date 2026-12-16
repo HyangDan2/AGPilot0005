@@ -24,6 +24,7 @@ BUILTIN_TOOLS = [
     "system.evidence_restore",
     "system.get_datetime",
     "math.calculate",
+    "text.measure",
     "document.get_outline",
     "document.read_section",
     "document.search",
@@ -126,6 +127,7 @@ DEFAULT_POLICY: Dict[str, Any] = {
                 "document.get_figure_info",
                 "web.search",
                 "math.calculate",
+                "text.measure",
                 "system.get_datetime",
                 "system.evidence_restore",
                 "system.delegate",
@@ -180,6 +182,7 @@ DEFAULT_POLICY: Dict[str, Any] = {
                 "document.read_chunk",
                 "document.get_figure_info",
                 "math.calculate",
+                "text.measure",
                 "system.get_datetime",
                 "system.evidence_restore",
                 "system.delegate",
@@ -250,7 +253,7 @@ def auth_headers(auth_preset: str, service_id: Optional[str] = None, owner_id: O
     return {}
 
 
-POLICY_MIGRATION_VERSION = 4
+POLICY_MIGRATION_VERSION = 5
 #: HF03 WP-A: the managed default AGTools address; the deployment's AGCORE_AGTOOLS_URL replaces it.
 MANAGED_AGTOOLS_BASE_URL = "http://127.0.0.1:8006"
 _S05_HF02_MANAGED_DEFAULT_TOOLS = (
@@ -266,6 +269,8 @@ _MANAGED_TOOLS_BY_VERSION = {
     3: ("project.item_activate",),
     # HF03 WP-A (U11): AGTools manifest tools the managed full profile never listed.
     4: ("web.fetch", "docx.to_markdown", "docx.from_markdown"),
+    # CLOSE-02 A2-b: the read-only length measurement (a "N자" answer comes from it, not an estimate).
+    5: ("text.measure",),
 }
 
 

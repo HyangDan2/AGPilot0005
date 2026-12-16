@@ -42,6 +42,28 @@ def _citation_id(workspace_id: str, file_id: str, revision: int, chunk_id: str) 
     return f"cit_{digest[:12]}"
 
 
+def classify_embedding_error(exc: BaseException) -> str:
+    """CLOSE-02 U01-c: a stable cause for a file whose vectors were not written (no secrets, no paths)."""
+    import re as _re
+
+    import httpx as _httpx
+
+    from app.workspace.embedding import EmbeddingUnavailable
+
+    if isinstance(exc, EmbeddingUnavailable):
+        code = str(exc) or "embedding_unavailable"
+        code = {"gateway_rate_limited": "embedding_http_429"}.get(code, code)
+        code = _re.sub(r"^gateway_http_", "embedding_http_", code)
+        return code if _re.fullmatch(r"[a-z0-9_:]{3,64}", code) else "embedding_unavailable"
+    if isinstance(exc, _httpx.TimeoutException):
+        return "embedding_timeout"
+    if isinstance(exc, _httpx.HTTPStatusError):
+        return f"embedding_http_{exc.response.status_code}"
+    if isinstance(exc, _httpx.HTTPError):
+        return "embedding_connect_error"
+    return f"embedding_failed:{type(exc).__name__}"[:64]
+
+
 class WorkspaceIndexer:
     def __init__(
         self,
@@ -61,9 +83,45 @@ class WorkspaceIndexer:
         self.embedder = embedder
         self.clock = clock
         self._lock = threading.RLock()
+        # CLOSE-02 U03-a: the workspace the user is using now (and the files a turn named) go first.
+        self._focus: Dict[str, float] = {}
+        self._focus_files: Dict[str, float] = {}
         self._stop = threading.Event()
         self._worker: Optional[threading.Thread] = None
         manager.add_file_listener(self._on_file_changed)
+
+    # ------------------------------------------------------------------ priority (CLOSE-02 U03-a)
+    FOCUS_TTL_SECONDS = 300.0
+
+    def focus(self, workspace_id: str, file_ids: Optional[List[str]] = None) -> None:
+        """The user is looking at / asking about ``workspace_id``: its jobs are claimed first and other
+        workspaces wait until it is idle for FOCUS_TTL_SECONDS. Named files go first inside it."""
+        now = time.monotonic()
+        with self._lock:
+            self._focus[workspace_id] = now
+            for fid in file_ids or ():
+                self._focus_files[fid] = now
+
+    def focused_workspaces(self) -> List[str]:
+        now = time.monotonic()
+        with self._lock:
+            live = {ws: at for ws, at in self._focus.items() if now - at <= self.FOCUS_TTL_SECONDS}
+            self._focus = live
+            return [max(live, key=live.get)] if live else []
+
+    def _focused_files(self) -> List[str]:
+        now = time.monotonic()
+        with self._lock:
+            self._focus_files = {f: at for f, at in self._focus_files.items() if now - at <= self.FOCUS_TTL_SECONDS}
+            return sorted(self._focus_files, key=self._focus_files.get, reverse=True)[:50]
+
+    def _claim(self) -> Optional[Dict[str, Any]]:
+        focused, files = self.focused_workspaces(), self._focused_files()
+        job = self.store.claim_next_job(self.clock(), prefer=focused, prefer_files=files)
+        if job is None and focused:
+            # work-conserving: other workspaces wait only while the one in use still has work
+            job = self.store.claim_next_job(self.clock(), prefer_files=files)
+        return job
 
     # ------------------------------------------------------------------ queue
     def _on_file_changed(self, workspace_id: str, record: Optional[Dict[str, Any]]) -> None:
@@ -138,7 +196,7 @@ class WorkspaceIndexer:
         self.reconcile(workspace_id)
         processed = 0
         while processed < max(1, limit):
-            job = self.store.claim_next_job(self.clock())
+            job = self._claim()
             if job is None:
                 break
             # The queue is process-wide; a claimed job is always processed so no job is lost.
@@ -327,7 +385,9 @@ class WorkspaceIndexer:
 
             embedding_error: Optional[str] = None
             if self.embedder is not None:
-                embedding_error = self._embed_chunks(workspace_id, file_id, revision, chunk_rows, reusable)
+                # CLOSE-02 U01-a: these chunks were just extracted in this process, so embedding them is not a
+                # reuse of unprovable vectors; the restart block applies to old vectors (backfill) only.
+                embedding_error = self._embed_chunks(workspace_id, file_id, revision, chunk_rows, reusable, True)
 
             coverage = IndexCoverage(indexed_chunks=len(chunk_rows), extracted_chunks=len(result.chunks))
             partial = coverage.indexed_chunks < coverage.extracted_chunks
@@ -415,7 +475,7 @@ class WorkspaceIndexer:
 
     def _embed_chunks(
         self, workspace_id: str, file_id: str, revision: int, rows: List[Dict[str, Any]],
-        reusable: Optional[Dict[str, Any]] = None,
+        reusable: Optional[Dict[str, Any]] = None, fresh: bool = False,
     ) -> Optional[str]:
         embedder = self.embedder
         if embedder is None:
@@ -426,8 +486,8 @@ class WorkspaceIndexer:
             ensure_identity(embedder, self.settings, self.store)
             if not getattr(embedder, "available", False):
                 return getattr(embedder, "unavailable_reason", None) or "embedding_unavailable"
-            if reindex_required(embedder, self.store, workspace_id):
-                return "index_reindex_required"   # HF01 WP-04: keyword-ready; vectors wait for an explicit reindex
+            if not fresh and reindex_required(embedder, self.store, workspace_id):
+                return "index_reindex_required"   # HF01 WP-04: old vectors wait for an explicit reindex
             reuse = (reusable or {}).get("vectors") or {}
             if reuse and (reusable or {}).get("index_key") != getattr(embedder, "index_key", None):
                 reuse = {}
@@ -479,8 +539,8 @@ class WorkspaceIndexer:
                 by_id = {row["chunk_id"]: row["content_hash"] for row in rows}
                 self.store.remember_embeddings(workspace_id, index_key, [(by_id[cid], d, blob) for cid, _w, _k, d, blob in prepared if cid in by_id])
             return None
-        except Exception:
-            return "embedding_failed"
+        except Exception as exc:  # noqa: BLE001 - CLOSE-02 U01-c: classified, never a raw message
+            return classify_embedding_error(exc)
 
     # ------------------------------------------------------------------ public API
     def reindex(self, workspace_id: str, scope: Any, file_id: Optional[str] = None) -> List[IndexJob]:
@@ -529,6 +589,12 @@ class WorkspaceIndexer:
     def status(self, workspace_id: str, scope: Any) -> IndexSummary:
         self.manager.get_workspace(workspace_id, scope)
         counts = self.store.status_counts(workspace_id)
+        keyword_only = self.store.count_keyword_only(workspace_id)
+        waiting_reason = None
+        focused = self.focused_workspaces()
+        if (focused and workspace_id not in focused and counts.get(IndexState.PENDING.value, 0)
+                and any(self.store.count_jobs("PENDING", ws) for ws in focused)):
+            waiting_reason = "another_workspace_in_use"
         embedder = self.embedder
         embedder_status = EmbedderStatus(
             provider=getattr(embedder, "provider_name", "none") if embedder else "none",
@@ -567,6 +633,8 @@ class WorkspaceIndexer:
             chunks_total=self.store.count_chunks(workspace_id),
             embedder=embedder_status,
             retrieval_modes=modes,
+            keyword_only=keyword_only,
+            waiting_reason=waiting_reason,
             **self._scan_fields(workspace_id),
         )
 
@@ -635,7 +703,7 @@ class WorkspaceIndexer:
                     if not futures:
                         self.backfill_vectors()
                     while not self._stop.is_set() and len(futures) < concurrency:
-                        job = self.store.claim_next_job(self.clock())
+                        job = self._claim()
                         if job is None:
                             break
                         futures.append(pool.submit(self._process, job))

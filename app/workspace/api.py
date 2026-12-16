@@ -532,10 +532,14 @@ def list_events(
 @guarded
 def index_status(
     workspace_id: str,
+    focus: bool = False,
     scope: ExecutionScope = Depends(get_scope),
     runtime: WorkspaceRuntime = Depends(get_workspace_runtime),
 ) -> Dict[str, Any]:
-    return runtime.indexer.status(workspace_id, scope).model_dump(mode="json")
+    summary = runtime.indexer.status(workspace_id, scope)  # scope-checked before any priority change
+    if focus:  # CLOSE-02 U03-a: the workspace the user has open is indexed first
+        runtime.indexer.focus(workspace_id)
+    return summary.model_dump(mode="json")
 
 
 @router.post("/{workspace_id}/index/reindex", status_code=202)

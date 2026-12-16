@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 import uuid
 from typing import Any, Dict, Optional
 
@@ -129,12 +130,20 @@ def apply_identity(embedder: Any, settings: Any, store: Optional[Any] = None) ->
     return key
 
 
+_IDENTITY_LOCK = threading.RLock()
+
+
 def ensure_identity(embedder: Any, settings: Any, store: Any) -> Optional[str]:
     """Re-validate the identity before every index/search use (C-3 guard 6): a profile change,
     a dimension learned from the provider or a settings change yields a new fingerprint and key."""
 
     if embedder is None:
         return None
+    with _IDENTITY_LOCK:  # CLOSE-02 U04-c: identity changes happen once, under one lock
+        return _ensure_identity(embedder, settings, store)
+
+
+def _ensure_identity(embedder: Any, settings: Any, store: Any) -> Optional[str]:
     doc = fingerprint_document(embedder, settings)
     sha = fingerprint_sha(doc)
     seen = getattr(embedder, "_identity_seen", None)
@@ -175,8 +184,8 @@ def reindex_required(embedder: Any, store: Any, workspace_id: str) -> bool:
         keys = store.vector_keys(workspace_id)
     except Exception:
         return False
-    if keys.get(key):
-        return False                       # this process already built (part of) its index
+    # CLOSE-02 U01-a: vectors this process created for new or changed files do not lift the block; the
+    # previous process's vectors are still unprovable, so only an explicit reindex authorises their rebuild.
     mine = _without_epoch(doc)
     for other, count in keys.items():
         if other == key or not count:

@@ -746,6 +746,7 @@ def register_native_builtins(registry: UnifiedToolRegistry) -> List[str]:
     from app.runtime.task_state import TaskPlan, update_task_plan
     from app.runtime.tool_evidence import RESTORE, restore_evidence
     from app.tools.builtin.math import calculate
+    from app.tools.builtin.text_measure import text_measure
     from app.tools.builtin.system import echo, get_datetime
 
     registered: List[str] = []
@@ -845,6 +846,33 @@ def register_native_builtins(registry: UnifiedToolRegistry) -> List[str]:
                 source="builtin",
             ),
             calculate,
+        ),
+        (
+            UnifiedToolSpec(
+                name="measure",
+                namespace="text",
+                version="1.0.0",
+                description="글자 수·단어 수·줄 수·바이트를 정확히 셉니다(NFC 기준, 공백 포함/제외 모두). 텍스트를 주거나 "
+                            "Workspace 파일(workspace_id, file_id)을 지정합니다. 'N자' 같은 길이는 어림하지 말고 이 도구 결과로 말하세요.",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "text": {"type": "string", "description": "잴 텍스트"},
+                        "workspace_id": {"type": "string"},
+                        "file_id": {"type": "string", "description": "잴 Workspace 파일 id (text 대신)"},
+                    },
+                    "additionalProperties": False,
+                },
+                output_schema={"type": "object"},
+                capability="text.measure",
+                permission="read",
+                side_effect="read",
+                timeout_seconds=30.0,
+                error_contract={"type": "object", "error_codes": ["invalid_arguments", "file_not_readable", "access_denied"]},
+                approval_required=False,
+                source="builtin",
+            ),
+            text_measure,
         ),
     ]
     specs.extend([

@@ -46,13 +46,16 @@ def test_unknown_revision_restart_needs_explicit_reindex_and_never_loops(tmp_pat
     assert r.provider_status.embedding == "reindex_required" and r.degradation_reason == "vector_index_empty"
     assert calls == []                                     # not even the query is embedded
     assert all("vector" not in (x.matched_by or []) for x in r.results)   # no cross-fingerprint read
-    # a new upload in this workspace is keyword-ready, its vectors wait too
+    # WO-B01-S05-UAT-HF03-CLOSE-02 U01-a (PO-ordered contract change): a file first indexed in this process
+    # is embedded under this process's key (no reuse of unprovable vectors); only the old vectors wait.
     env.manager.upload_file(env.ws, env.scope, "new.txt", ["항공권은 이코노미석이 원칙이다.".encode()])
     idx2.run_pending(limit=10)
-    assert calls == []
+    assert len(calls) == 1                                         # the new file's one chunk, nothing old
     with env.store.read() as conn:
         errs = {r[0]: r[1] for r in conn.execute("SELECT name, index_error FROM workspace_file WHERE workspace_id=?", (env.ws,))}
-    assert errs["new.txt"] == "index_reindex_required"            # cause recorded on the file
+    assert errs["new.txt"] is None
+    assert idx2.index_identity_status(env.ws)["state"] == "reindex_required"   # the old file still waits
+    calls.clear()
 
     # ---- explicit reindex (existing API path) rebuilds once
     idx2.reindex(env.ws, env.scope)

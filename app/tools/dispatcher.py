@@ -8,6 +8,20 @@ from app.schemas.agent import ToolExecutionTrace
 from app.schemas.gateway import ToolCall
 from app.tools.policy import tool_policy
 
+import re as _re
+
+_FILE_NAME = _re.compile(r".+\.(pdf|docx?|pptx?|xlsx?|xlsm|md|txt|csv|hwpx?|json|html?)$", _re.IGNORECASE)
+
+
+def _looks_like_workspace_file(doc_id: Any) -> bool:
+    """CLOSE-02 U02-c: a ``wf_`` id or a file name (not an attachment or AGTools document id)."""
+    from app.knowledge.references import is_workspace_reference_id
+
+    value = str(doc_id or "")
+    if value.startswith("att-"):
+        return False
+    return is_workspace_reference_id(value) or bool(_FILE_NAME.fullmatch(value))
+
 class DispatchResult:
     def __init__(
         self,
@@ -210,6 +224,19 @@ class ToolDispatcher:
         # U2.6-HF01 FIX-03: an omitted doc_id is a missing required argument (refused by the schema
         # validator with a canonical error), not an out-of-run document; a supplied id is scope-checked.
         if (func_name.startswith("document.") and allowed_document_ids is not None
+                and args.get("doc_id") not in (None, "") and args.get("doc_id") not in allowed_document_ids
+                and _looks_like_workspace_file(args.get("doc_id"))):
+            # CLOSE-02 U02-c: a Workspace file id/name on a document tool is a correctable argument (read it
+            # with workspace_read_file), symmetric to an attachment id on a Workspace tool.
+            trace.status = "failed"
+            trace.error_code = "invalid_request"
+            trace.error_message = "This id is a workspace file; document tools read session attachments only."
+            payload = {"error": True, "code": "invalid_request", "retryable": False,
+                       "message": "this id is a workspace file, not a session attachment; read it with workspace_read_file",
+                       "context": {"reason": "reference_type_mismatch", "reference_type": "workspace_file",
+                                   "expected_reference_type": "session_attachment", "file_id": str(args.get("doc_id"))}}
+            return DispatchResult(call_id, func_name, json.dumps(payload, ensure_ascii=False), trace, is_error=True)
+        if (func_name.startswith("document.") and allowed_document_ids is not None
                 and args.get("doc_id") not in (None, "") and args.get("doc_id") not in allowed_document_ids):
             trace.status = "failed"
             # WO-B01-S02 U2.4 (§7.1, §9.3): canonical ``file_not_found`` (existence not disclosed);
@@ -294,6 +321,10 @@ class ToolDispatcher:
             trace.status = "failed"
             trace.duration_ms = int((time.monotonic() - start_time) * 1000)
             trace.error_code = str(getattr(exc, "code", "tool_denied"))
+            if (trace.error_code in ("approval_required", "awaiting_approval")
+                    and getattr(shared, "pending_approval", None) is not None):
+                # CLOSE-02 A3-a: the runtime parked this call for approval; it waits, it did not fail
+                trace.status = "awaiting_approval"
             trace.error_message = str(exc)
             payload = {"error": True, "code": trace.error_code, "message": str(exc)}
             if hasattr(exc, "retryable"):

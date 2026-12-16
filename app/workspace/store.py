@@ -996,14 +996,26 @@ class WorkspaceStore:
         with self.read() as conn:
             return int(conn.execute(sql, params).fetchone()["c"])
 
-    def claim_next_job(self, at: str) -> Optional[Dict[str, Any]]:
-        """Move the oldest PENDING job to INDEXING (atomic within one transaction)."""
+    def claim_next_job(self, at: str, prefer: Optional[Sequence[str]] = None,
+                       prefer_files: Optional[Sequence[str]] = None) -> Optional[Dict[str, Any]]:
+        """Move the next PENDING job to INDEXING (atomic within one transaction).
 
+        CLOSE-02 U03-a: with ``prefer`` (the workspace in use) only its jobs are claimed and the other
+        workspaces wait; ``prefer_files`` (files a turn named) go first. Without either: oldest first."""
+
+        where = "j.state='PENDING' AND w.lifecycle_state='open' AND w.status != 'deleted'"
+        params: List[Any] = []
+        if prefer:
+            where += f" AND j.workspace_id IN ({','.join('?' * len(prefer))})"
+            params.extend(prefer)
+        order = "j.created_at ASC, j.job_id ASC"
+        if prefer_files:
+            order = f"CASE WHEN j.file_id IN ({','.join('?' * len(prefer_files))}) THEN 0 ELSE 1 END, " + order
         with self.write() as conn:
             row = conn.execute(
                 "SELECT j.* FROM workspace_index_job j JOIN workspace w ON w.workspace_id=j.workspace_id "
-                "WHERE j.state='PENDING' AND w.lifecycle_state='open' AND w.status != 'deleted' "
-                "ORDER BY j.created_at ASC, j.job_id ASC LIMIT 1"
+                f"WHERE {where} ORDER BY {order} LIMIT 1",
+                (*params, *(prefer_files or ())),
             ).fetchone()
             if row is None:
                 return None
@@ -1012,6 +1024,18 @@ class WorkspaceStore:
                 (at, row["job_id"]),
             )
             return dict(conn.execute("SELECT * FROM workspace_index_job WHERE job_id=?", (row["job_id"],)).fetchone())
+
+    def count_keyword_only(self, workspace_id: str) -> int:
+        """CLOSE-02 U01-b: files that are searchable by keyword but have no vectors because embedding
+        failed or waits (the cause is in index_error); never shown as a plain, fully ready file."""
+
+        with self.read() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM workspace_file WHERE workspace_id=? AND kind='file' AND index_status IN ('READY','PARTIAL') "
+                "AND (index_error LIKE 'embedding%' OR index_error LIKE 'gateway%' OR index_error='index_reindex_required')",
+                (workspace_id,),
+            ).fetchone()
+        return int(row[0] or 0)
 
     def finish_job(
         self,

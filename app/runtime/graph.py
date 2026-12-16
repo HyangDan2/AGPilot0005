@@ -73,13 +73,27 @@ def _attachment_tool_definitions(tools: list[ToolDefinition], refs: list[str]) -
             continue
         properties = dict(properties)
         properties["doc_id"] = {**properties["doc_id"], "enum": list(refs),
-                                "description": "Session attachment id (att-...) from this conversation's attachment "
-                                               "list. A workspace file id (wf_...) is read with workspace_* tools."}
+                                "description": "Document id from this run's attachment list (or a referenced AGTools "
+                                               "document). A workspace file id (wf_...) is read with workspace_* tools."}
         required = [key for key in function.parameters.get("required", []) if key != "doc_id"]
         parameters = {**function.parameters, "properties": properties, "required": ["doc_id", *required],
                       "additionalProperties": False}
         definitions.append(tool.model_copy(update={"function": function.model_copy(update={"parameters": parameters})}))
     return definitions
+
+
+def document_scoped_tools(tools: list[ToolDefinition], state: AgentState) -> tuple[list[ToolDefinition], Optional[str]]:
+    """CLOSE-02 U02-a/b: ``document.*`` tools are offered only with a document this run may read.
+
+    The dispatcher accepts only ``document_tool_refs`` ids, so with none every ``document.*`` call would be
+    refused: the tools are not offered and the reason is reported (catalogue may differ from per-turn
+    exposure, F02). With some, ``doc_id`` is limited to exactly those ids, with or without a Workspace."""
+
+    refs = document_tool_refs(state)
+    if not refs:
+        kept = [tool for tool in tools if not tool.function.name.startswith("document.")]
+        return kept, ("no_document_reference" if len(kept) != len(tools) else None)
+    return _attachment_tool_definitions(tools, refs), None
 
 
 def _request_text(state: AgentState) -> str:
@@ -312,13 +326,16 @@ async def model_node(
                 )
             )
             known.add(str(name))
-    attachment_ids = attachment_refs(state)
     # WO-R36-PRE STEP 1 (FIX-03): Do not force document.get_outline or tool_choice="required"
     # based on document references; let the Autonomous Harness choose tools freely.
     if allowed_tools_override is not None:
         tools = [tool for tool in tools if tool.function.name in allowed_tools_override]
-    if state.workspace_binding is not None and attachment_ids:
-        tools = _attachment_tool_definitions(tools, attachment_ids)
+    tools, document_hidden = document_scoped_tools(tools, state)
+    if document_hidden and state.context_report is not None:
+        exposure = dict(state.context_report.get("tool_exposure") or {})
+        reasons = dict(exposure.get("hidden_reasons") or {})
+        reasons["document.*"] = document_hidden
+        state.context_report["tool_exposure"] = {**exposure, "hidden_reasons": reasons}
 
     # WO-R21-ADD-01: a draft answer produced before the requested references were read is not
     # streamed — bounded enrichment reads the missing references and the grounded answer follows.
@@ -809,7 +826,7 @@ async def tool_node(
                                                       _recovery_suggestion(res.trace, context, visible_tools))
                 res.content = json.dumps(payload, ensure_ascii=False)
         new_traces.append(res.trace)
-        if tracker is not None:
+        if tracker is not None and res.trace.status != "awaiting_approval":  # CLOSE-02 A3-a: not evidence
             try:
                 spec_obj = (
                     state.shared_runtime.registry.get(res.name)

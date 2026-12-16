@@ -1202,7 +1202,12 @@ class OmniToolRuntime:
                         "side_effect_outcome_unconfirmed", "The external or irreversible outcome could not be verified.",
                         retryable=False,
                     ) from exc
-                self.execution_ledger.fail(run_key, step_key, "policy_error", idempotency_key=idem_key, scope_key=scope_key)
+                if (isinstance(exc, OmniToolError) and exc.code == "approval_required"
+                        and self.pending_approval is not None):
+                    # CLOSE-02 A3-c: nothing ran; the claim is released so the approved call runs exactly once
+                    self.execution_ledger.release(run_key, step_key, idempotency_key=idem_key, scope_key=scope_key)
+                else:
+                    self.execution_ledger.fail(run_key, step_key, "policy_error", idempotency_key=idem_key, scope_key=scope_key)
             raise
         except (ScopeViolation, ApprovalError) as exc:
             if side_effect in SIDE_EFFECT_STEPS:

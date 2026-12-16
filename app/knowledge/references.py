@@ -326,6 +326,57 @@ def _name_tokens(name: str) -> List[str]:
     return seen
 
 
+_NAME_SEPARATORS = re.compile(r"[\s_\-·]+")
+_NAME_EXTENSION = re.compile(r"\.[A-Za-z0-9]{1,8}$")
+NAMED_FILE_MIN_CHARS = 3
+
+
+def _name_key(value: str) -> str:
+    """NFC, case-folded, with spaces/``_``/``-`` treated alike (removed) — how a person types a file name."""
+    import unicodedata
+
+    return _NAME_SEPARATORS.sub("", unicodedata.normalize("NFC", value or "").casefold())
+
+
+def named_workspace_files(message: str, refs: Sequence[DocumentReference]) -> Tuple[Optional[DocumentReference], List[DocumentReference]]:
+    """CLOSE-02 U05: the Workspace file(s) the message names by file name (extension optional) or by path.
+
+    Returns ``(unique, candidates)``: ``unique`` when exactly one file is named (it becomes the turn's
+    default retrieval scope), otherwise ``None`` with the candidates to ask about (empty: no file named).
+    A name contained in a longer named name (``A_보고서`` in ``A_보고서_부록``) yields to the longer one; a
+    path match beats a bare name match. This is a scope, never a forced read (F01 §9.1 stays)."""
+    haystack = _name_key(message)
+    if not haystack:
+        return None, []
+    hits: List[Tuple[int, int, DocumentReference]] = []   # (strength, key length, ref)
+    for ref in refs:
+        if ref.source_type is not ReferenceSourceType.WORKSPACE_FILE or not ref.name:
+            continue
+        path = getattr(ref, "path", None) or ""
+        best = None
+        if path:
+            path_key = _name_key(_NAME_EXTENSION.sub("", path.lstrip("/")))
+            if "/" in path_key and len(path_key) >= NAMED_FILE_MIN_CHARS and path_key in haystack:
+                best = (2, len(path_key))
+        if best is None:
+            for key in {_name_key(ref.name), _name_key(_NAME_EXTENSION.sub("", ref.name))}:
+                if len(key) >= NAMED_FILE_MIN_CHARS and key in haystack:
+                    best = max(best or (0, 0), (1, len(key)))
+        if best is not None:
+            hits.append((best[0], best[1], ref))
+    if not hits:
+        return None, []
+    top = max(h[0] for h in hits)
+    hits = [h for h in hits if h[0] == top]
+    longest = max(h[1] for h in hits)
+    # drop names that are only part of a longer named name
+    keys = {id(h[2]): _name_key(_NAME_EXTENSION.sub("", h[2].name)) for h in hits}
+    longer = [k for k in keys.values() if len(k) == longest]
+    kept = [h for h in hits if h[1] == longest or not any(keys[id(h[2])] in k and keys[id(h[2])] != k for k in longer)]
+    candidates = [h[2] for h in kept]
+    return (candidates[0] if len(candidates) == 1 else None), candidates
+
+
 def match_mentions(message: str, reference: DocumentReference) -> List[str]:
     """Which parts of ``reference`` the message names (empty list when it names none)."""
 

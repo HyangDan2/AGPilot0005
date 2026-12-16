@@ -18,6 +18,7 @@ EventType = Literal[
     "run.completed",
     "run.awaiting_approval",
     "run.awaiting_clarification",
+    "run.needs_input",  # CLOSE-02 A3-b: approval expired; resumable with a renewed card
     "run.steering",
     "run.task_state",
     "run.child",

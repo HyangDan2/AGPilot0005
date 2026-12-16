@@ -173,6 +173,7 @@ async def list_commands(workspace_id: Optional[str] = Query(default=None),
     dynamic = await _dynamic(scope, workspace_id)
     return {"schema": "agcore.commands/2", "groups": GROUP_TITLES, "commands": commands, "dynamic": dynamic,
             "allowed_tools": allowed, "catalogue": catalogue, "catalogue_status": catalogue_status,
+            "policy_notices": _policy_notices(scope),
             "catalogue_scope": {"service_id": scope.service_id, "workspace_bound": bool(workspace_id),
                                 "basis": "runtime", "rules": "library+workspace",
                                 # what a single model turn sees may be fewer: context budget / discovery
@@ -315,6 +316,30 @@ def _caller_catalogue(scope: ExecutionScope, workspace_id: Optional[str]) -> Tup
         return [], ["catalogue_unavailable"]
     finally:
         current_execution_scope.reset(token)
+
+
+def _policy_notices(scope: ExecutionScope) -> List[Dict[str, Any]]:
+    """CLOSE-02 A1-c: a customised profile that never received the managed authoring tools is reported
+    (never silently re-added: the administrator's profile is kept; they add the tools themselves)."""
+    from app.library.managed_authoring import MANAGED_AUTHORING_TOOL_NAMES
+    from app.tools.policy import tool_policy
+
+    try:
+        data = tool_policy.load()
+        profile_id = (data.get("service_bindings") or {}).get(scope.service_id or "", "")
+        profile = (data.get("profiles") or {}).get(profile_id) or {}
+    except Exception:  # noqa: BLE001 - the catalogue status already reports an unreadable profile
+        return []
+    if not profile.get("custom"):
+        return []
+    listed = set(profile.get("tools") or [])
+    disabled = set(profile.get("disabled_tools") or [])
+    missing = [name for name in MANAGED_AUTHORING_TOOL_NAMES if name not in listed and name not in disabled]
+    if not missing:
+        return []
+    return [{"code": "managed_tools_missing", "profile": profile_id, "tools": missing,
+             "message": "이 서비스의 도구 프로필에 스킬·워크플로·메모리 저장 도구가 포함되어 있지 않습니다. "
+                        "관리 콘솔의 도구 정책에서 추가할 수 있습니다."}]
 
 
 async def _dynamic(scope: ExecutionScope, workspace_id: Optional[str]) -> Dict[str, List[Dict[str, Any]]]:

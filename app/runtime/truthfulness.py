@@ -201,18 +201,62 @@ def check_save_claim(final_answer: str, messages: Iterable[Any]) -> Optional[Dic
     return {"code": "unverified_save_claim", "notice": notice, "download_only": download_only}
 
 
-def apply(state) -> Optional[Dict[str, Any]]:
-    """Run the checks on a finished run; mutate the answer/status and return the finding."""
+_LENGTH_CLAIM = re.compile(r"(?<![\d.,])(\d{1,3}(?:,\d{3})+|\d{2,7})\s*(?:자|글자)(?![가-힣]*(?:로|를|이내|내외|정도로|으로)\s*(?:써|작성|요약|줄여|맞춰))")
+LENGTH_CLAIM_MIN = 20
 
-    finding = check_save_claim(state.final_answer or "", state.messages)
-    if finding is None:
+
+def check_length_claim(final_answer: str, messages: Iterable[Any]) -> Optional[Dict[str, Any]]:
+    """CLOSE-02 A2-d: a character count stated in the answer must be a text.measure value from this run.
+
+    A stated "N자" with no matching measurement is marked as an estimate (the answer is kept; status is
+    unchanged). Numbers below LENGTH_CLAIM_MIN are not length claims (e.g. "3자 회의")."""
+    claimed = []
+    for match in _LENGTH_CLAIM.finditer(final_answer or ""):
+        value = int(match.group(1).replace(",", ""))
+        if value >= LENGTH_CLAIM_MIN:
+            claimed.append(value)
+    if not claimed:
         return None
-    state.final_answer = (state.final_answer or "").rstrip() + "\n\n" + finding["notice"]
-    if state.status == "completed":
-        state.status = "partial"
+    measured = set()
+    for item in _tool_results(messages):
+        payload = item.get("payload") or {}
+        if item.get("name") in ("text.measure", "text_measure") and not payload.get("error"):
+            for key in ("chars_with_spaces", "chars_without_spaces"):
+                if isinstance(payload.get(key), int):
+                    measured.add(payload[key])
+        length = payload.get("length") if isinstance(payload.get("length"), dict) else None
+        if length:
+            measured.update(v for k, v in length.items() if k.startswith("chars_nfc") and isinstance(v, int))
+    unverified = sorted({v for v in claimed if v not in measured})
+    if not unverified:
+        return None
+    shown = ", ".join(f"{v:,}자" for v in unverified)
+    return {"code": "unmeasured_length_claim", "values": unverified,
+            "notice": f"⚠ 확인 결과: 답변의 글자 수({shown})는 측정 도구로 확인한 값이 아닌 추정입니다."}
+
+
+def apply(state) -> Optional[Dict[str, Any]]:
+    """Run the checks on a finished run; mutate the answer/status and return the finding (its notice is
+    every notice appended, in order)."""
+
+    answer = state.final_answer or ""
+    length = check_length_claim(answer, state.messages)  # CLOSE-02 A2-d: marks an estimate, status unchanged
+    finding = check_save_claim(answer, state.messages)
+    if length is None and finding is None:
+        return None
     checks = list(getattr(state, "claim_checks", None) or [])
-    checks.append({"code": finding["code"], "download_only": finding["download_only"],
-                   **({"unverified_targets": finding["unverified_targets"]} if finding.get("unverified_targets") else {}),
-                   **({"unconfirmable_targets": finding["unconfirmable_targets"]} if finding.get("unconfirmable_targets") else {})})
+    notices = []
+    if finding is not None:
+        notices.append(finding["notice"])
+        if state.status == "completed":
+            state.status = "partial"
+        checks.append({"code": finding["code"], "download_only": finding["download_only"],
+                       **({"unverified_targets": finding["unverified_targets"]} if finding.get("unverified_targets") else {}),
+                       **({"unconfirmable_targets": finding["unconfirmable_targets"]} if finding.get("unconfirmable_targets") else {})})
+    if length is not None:
+        notices.append(length["notice"])
+        checks.append({"code": length["code"], "values": length["values"]})
+    state.final_answer = answer.rstrip() + "\n\n" + "\n\n".join(notices)
     state.claim_checks = checks
-    return finding
+    primary = finding if finding is not None else length
+    return {**primary, "notice": "\n\n".join(notices)}

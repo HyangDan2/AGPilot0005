@@ -557,6 +557,36 @@ async def get_agent_events(run_id: str, request: Request):
         },
     )
 
+@router.post("/runs/{run_id}/approval/renew")
+async def renew_agent_run_approval(run_id: str, request: Request):
+    """CLOSE-02 A3-b (PO D4): ask for a new approval card after the previous one expired.
+
+    The call is re-validated and parked again with a new approval id and TTL; nothing executes here.
+    """
+    from app.workflow.safety import classify_principal
+
+    scope = require_authenticated_caller(request)
+    if classify_principal(scope) != "user":
+        raise HTTPException(status_code=403, detail="approval_requires_user_principal")
+    session = runner.get_session(run_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="SESSION_NOT_FOUND")
+    require_run_session(session, request)
+    try:
+        updated = await runner.renew_approval(run_id, scope)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return JSONResponse(status_code=200, content={
+        "run_id": run_id, "status": updated.state.status,
+        "pending_approval": updated.pending_approval_payload,
+        "stream_url": f"/api/v1/agent/runs/{run_id}/events",
+    })
+
+
 @router.post("/runs/{run_id}/approve")
 async def approve_agent_run(run_id: str, body: RunApprovalRequest, request: Request):
     """A2-03: Authenticated human approval / denial endpoint for paused agent runs.

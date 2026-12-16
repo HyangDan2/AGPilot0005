@@ -496,6 +496,26 @@ class ToolInvocationContext:
     extra: Dict[str, Any] = field(default_factory=dict)
 
 
+def _length_of(text: str) -> Dict[str, Any]:
+    """CLOSE-02 A2-c: NFC character counts (with/without whitespace) and bytes, each with its unit."""
+    from app.tools.builtin.text_measure import measure_text
+
+    m = measure_text(text or "")
+    return {"chars_nfc": m["chars_with_spaces"], "chars_nfc_without_spaces": m["chars_without_spaces"],
+            "utf8_bytes": m["utf8_bytes"], "unit": m["unit"]}
+
+
+def _named_file_scope() -> List[str]:
+    """CLOSE-02 U05: the run's named-file scope (``AgentState.named_file_scope``), if any."""
+    try:
+        from app.runtime.task_state import active_task_run
+
+        state = active_task_run.get()
+    except Exception:  # noqa: BLE001 - outside a run there is no scope
+        return []
+    return [str(item) for item in (getattr(state, "named_file_scope", None) or [])]
+
+
 def relative_path_of(identity: FileIdentity) -> str:
     """Workspace-relative path of a file (root-relative, no leading slash)."""
 
@@ -1094,6 +1114,15 @@ class WorkspaceToolAdapter:
         file_ids = list(arguments.get("file_ids") or [])
         if arguments.get("file_id") and arguments["file_id"] not in file_ids:
             file_ids.append(arguments["file_id"])  # WP-03: one contract for file_id / file_ids
+        scope_note: Optional[Dict[str, Any]] = None
+        named = _named_file_scope()
+        if named:
+            if not file_ids:
+                # CLOSE-02 U05-a/c: the file the user named is this turn's default scope (not a forced read).
+                file_ids = list(named)
+                scope_note = {"source": "named_in_message", "file_ids": list(named)}
+            elif set(file_ids) - set(named):
+                scope_note = {"source": "model_widened", "named_file_ids": list(named), "file_ids": list(file_ids)}
         stale: List[Dict[str, Any]] = []
         response = self.assembler.build(
             workspace_id,
@@ -1106,6 +1135,8 @@ class WorkspaceToolAdapter:
         )
         include_context = bool(arguments.get("include_context", True))
         payload = response.model_dump(mode="json")
+        if scope_note is not None:
+            payload["scope"] = scope_note
         if response.tentative_evidence:
             payload["tentative_evidence"] = True
         payload["mode_effective"] = payload.get("mode_effective") or mode.value
@@ -1218,6 +1249,7 @@ class WorkspaceToolAdapter:
         result = self.manager.write_file(workspace_id, context.scope, request)
         payload = result.model_dump(mode="json")
         payload["created"] = existing is None
+        payload["length"] = _length_of(content)  # CLOSE-02 A2-c: characters next to bytes, with their unit
         payload["injection_suspected"] = detect_injection(content)
         payload["file"] = payload.get("file") or {}
         payload["file"]["path"] = "/" + rel
@@ -1457,6 +1489,7 @@ class WorkspaceToolAdapter:
             "content_hash": content_hash,
             "diff": _unified_diff(rel, text, updated),
             "replacements": replacements,
+            "length": _length_of(updated),  # CLOSE-02 A2-c
             "no_change": False,
         }
 
@@ -1907,3 +1940,22 @@ def install_workspace_tools(tool_registry: Any) -> List[str]:
         tool_registry.register(u_spec, handler=handler_fn, supersede=True)
         installed.append(tool_name)
     return installed
+
+
+def file_text_for_measure(runtime: Any, workspace_id: str, file_id: str, scope: Any, *, max_pages: int = 200):
+    """CLOSE-02 A2-b: the whole current text of one Workspace file, read the same way workspace.read_file
+    reads it (paging with its own cursor), for text.measure. Read-only; bounded by ``max_pages`` reads."""
+    adapter = runtime.tools
+    identity = resolve_file(adapter.manager, workspace_id, scope, file_id=file_id)
+    content = adapter.manager.read_file(workspace_id, identity.file_id, scope)
+    parts: List[str] = []
+    arguments: Dict[str, Any] = {"mode": "auto"}
+    for _ in range(max_pages):
+        result = adapter.reader.read(identity=identity, content=content, workspace_id=workspace_id,
+                                     arguments=arguments, max_tokens=100_000, sanitize=lambda text: text)
+        parts.append(str(result.get("text") or ""))
+        cursor = result.get("next_cursor")
+        if not result.get("has_more") or not cursor:
+            break
+        arguments = {"mode": "auto", "cursor": cursor}
+    return identity, "".join(parts)

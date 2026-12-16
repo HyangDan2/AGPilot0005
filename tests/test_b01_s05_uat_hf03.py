@@ -74,7 +74,7 @@ async def test_u11_manifest_sync_registers_agtools_tools_at_the_deployment_addre
 def test_u11_policy_v4_adds_manifest_tools_to_the_managed_full_profile_only(tmp_path):
     from app.tools.policy import POLICY_MIGRATION_VERSION
 
-    assert POLICY_MIGRATION_VERSION == 4
+    assert POLICY_MIGRATION_VERSION >= 4  # CLOSE-02 adds v5 (text.measure); the v4 step below is unchanged
     base = {"schema": 1, "providers": {}, "migration_version": 3, "profiles": {
         "admin-full": {"tools": ["document.search", "web.search"], "disabled_tools": ["docx.from_markdown"]},
         "public-safe": {"tools": ["document.search"]},

@@ -590,6 +590,10 @@ class IndexSummary(BaseModel):
     files_committed: int = 0
     scan_partial: bool = False
     scan_error: Optional[str] = None
+    # CLOSE-02 (additive): files searchable by keyword only (vectors missing, cause in index_error), and
+    # why this workspace's pending files are not being indexed right now.
+    keyword_only: int = 0
+    waiting_reason: Optional[str] = None
 
 
 # --------------------------------------------------------------------------------------

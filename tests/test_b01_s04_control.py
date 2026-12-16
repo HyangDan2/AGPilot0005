@@ -131,10 +131,14 @@ async def test_paused_batch_only_executes_approved_remaining_calls(monkeypatch, 
             assert steered.status_code == 202, steered.text
             assert steered.json()["invalidated_approval_id"] == approval_id
 
-        final = await _wait_for_status(client, run_id, headers, {"completed", "failed", "partial"})
-        assert final["status"] == ("failed" if action == "expire" else "completed"), final
+        # CLOSE-02 A3-b (PO D4): an expired card leaves the run needing input (renewable), not failed
+        final = await _wait_for_status(client, run_id, headers, {"completed", "failed", "partial", "needs_input"})
+        assert final["status"] == ("needs_input" if action == "expire" else "completed"), final
         if action == "expire":
-            assert final["error"]["code"] == "approval_expired"
+            assert final["termination_reason"] == "approval_expired" and final["error"] is None
+            stale = await client.post(f"{base}/approve", headers=headers, json={
+                "expected_approval_id": approval_id, "expected_args_hash": gate["data"]["args_hash"]})
+            assert stale.status_code == 409  # the expired card is never reusable
         if action == "steer":
             assert any(message.content == "Continue without the pending change." for message in prompts[-1]["messages"])
         expected = [("prepare", "before")]
