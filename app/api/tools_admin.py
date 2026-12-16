@@ -99,6 +99,8 @@ async def upsert_provider(provider_id: str, body: ProviderUpsert):
         "base_url": base_url,
         "manifest_path": body.manifest_path if kind == "http" else None,
         "auth_preset": body.auth_preset if kind == "http" else "none",
+        # HF03 WP-A: an administrator's address is never replaced by the deployment default.
+        **({"base_url_source": "admin"} if kind == "http" else {}),
     }
     tool_policy.save(policy)
     await tool_policy.sync_provider(provider_id, registry)

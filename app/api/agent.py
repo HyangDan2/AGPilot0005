@@ -806,9 +806,15 @@ async def get_run_trajectory(run_id: str, request: Request):
 
 
 @router.get("/agents")
-async def list_agents():
-    """Lists registered agents and their allowed tools from the single UnifiedToolRegistry."""
+async def list_agents(request: Request):
+    """Lists registered agents and the raw registry inventory (names only; not the caller's runnable set).
+
+    HF03 WP-A (H06): authenticated like every other catalogue view; the caller-visible, policy- and
+    scope-filtered catalogue is ``GET /api/v1/commands`` (``catalogue``).
+    """
     from app.workflow.omni import get_omni_bridge
+
+    require_authenticated_caller(request)
 
     bridge = get_omni_bridge()
     specs = bridge.registry.list_specs() if bridge.registry is not None else []
@@ -819,6 +825,7 @@ async def list_agents():
                 "name": "General Assistant Agent",
                 "description": "다양한 도구를 활용할 수 있는 범용 에이전트",
                 "allowed_tools": [s.qualified_name for s in specs],
+                "inventory": "registered",
                 "capabilities": ["agent.run"],
             }
         ]

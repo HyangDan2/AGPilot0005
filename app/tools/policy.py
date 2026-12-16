@@ -162,6 +162,10 @@ DEFAULT_POLICY: Dict[str, Any] = {
                 "office.xlsx.analyze",
                 "office.docx.compare",
                 "office.pptx.generate",
+                # HF03 WP-A (v4): AGTools manifest tools the full profile omitted (U11)
+                "web.fetch",
+                "docx.to_markdown",
+                "docx.from_markdown",
             ],
             "max_tool_calls": 16,
         },
@@ -246,7 +250,9 @@ def auth_headers(auth_preset: str, service_id: Optional[str] = None, owner_id: O
     return {}
 
 
-POLICY_MIGRATION_VERSION = 3
+POLICY_MIGRATION_VERSION = 4
+#: HF03 WP-A: the managed default AGTools address; the deployment's AGCORE_AGTOOLS_URL replaces it.
+MANAGED_AGTOOLS_BASE_URL = "http://127.0.0.1:8006"
 _S05_HF02_MANAGED_DEFAULT_TOOLS = (
     "system.delegate",
     "project.memory_save",
@@ -258,7 +264,43 @@ _S05_HF02_MANAGED_DEFAULT_TOOLS = (
 _MANAGED_TOOLS_BY_VERSION = {
     2: _S05_HF02_MANAGED_DEFAULT_TOOLS,
     3: ("project.item_activate",),
+    # HF03 WP-A (U11): AGTools manifest tools the managed full profile never listed.
+    4: ("web.fetch", "docx.to_markdown", "docx.from_markdown"),
 }
+
+
+def deployment_agtools_base_url() -> Optional[str]:
+    """The AGTools address the deployment declared (AGCORE_AGTOOLS_URL), as a provider base URL."""
+    raw = os.environ.get("AGCORE_AGTOOLS_URL", "").strip().rstrip("/")
+    if not raw:
+        return None
+    if raw.endswith("/api/v1"):
+        raw = raw[: -len("/api/v1")].rstrip("/")
+    try:
+        return validate_provider_url(raw)
+    except ValueError:
+        return None
+
+
+def resolve_managed_provider_url(provider_id: str, prov: Dict[str, Any]) -> bool:
+    """HF03 WP-A (U11): the managed ``agtools`` provider follows the deployment's declared address.
+
+    QA5 stored the first-boot default (:8006) while the desktop runs AGTools on its own port, so every
+    manifest sync failed and no AGTools tool was ever registered. Only the managed default (or an
+    address this function itself recorded) is replaced; an address an administrator set is kept.
+    """
+    if provider_id != "agtools" or prov.get("kind") != "http":
+        return False
+    if prov.get("base_url_source") == "admin":
+        return False
+    if prov.get("base_url") not in (None, "", MANAGED_AGTOOLS_BASE_URL) and prov.get("base_url_source") != "deployment":
+        return False
+    declared = deployment_agtools_base_url()
+    if not declared or declared == prov.get("base_url"):
+        return False
+    prov["base_url"] = declared
+    prov["base_url_source"] = "deployment"
+    return True
 
 
 class ToolPolicyStore:
@@ -447,6 +489,7 @@ class ToolPolicyStore:
             self.save(policy)
             return prov
 
+        resolve_managed_provider_url(provider_id, prov)
         base_url = validate_provider_url(prov["base_url"])
         manifest_path = prov.get("manifest_path") or "/api/v1/tools/manifest"
         url = base_url + manifest_path

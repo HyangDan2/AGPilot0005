@@ -32,13 +32,13 @@ COMMANDS: List[Dict[str, Any]] = [
      "examples": ["/fetch https://example.com 핵심 요약"]},
     {"name": "doc", "group": "execution", "title": "문서 분석", "usage": "/doc <질문>",
      "description": "첨부·Workspace 문서의 구조를 읽고 근거와 함께 답합니다.",
-     "handler": {"kind": "agent_run", "tools": ["document.search", "workspace_retrieve"]},
-     "requires": {"tools_any": ["document.search", "document.get_outline", "workspace_retrieve"]},
+     "handler": {"kind": "agent_run", "tools": ["document.search", "workspace.retrieve"]},
+     "requires": {"tools_any": ["document.search", "document.get_outline", "workspace.retrieve"]},
      "examples": ["/doc 이 보고서의 매출 추이 요약"]},
     {"name": "rag", "group": "execution", "title": "근거 검색", "usage": "/rag <주제>",
      "description": "첨부 문서와 Workspace에서 관련 문단을 검색합니다.",
-     "handler": {"kind": "agent_run", "tools": ["workspace_retrieve", "document.search"]},
-     "requires": {"tools_any": ["workspace_retrieve", "document.search"]}, "examples": ["/rag 계약 위약금 조항"]},
+     "handler": {"kind": "agent_run", "tools": ["workspace.retrieve", "document.search"]},
+     "requires": {"tools_any": ["workspace.retrieve", "document.search"]}, "examples": ["/rag 계약 위약금 조항"]},
     {"name": "agent", "group": "execution", "title": "다단계 작업", "usage": "/agent <목표>",
      "description": "계획을 세우고 승인·체크포인트가 있는 워크플로로 실행합니다.",
      "handler": {"kind": "agent_run", "execution_mode": "workflow"}, "requires": {"workflow": True},
@@ -51,6 +51,14 @@ COMMANDS: List[Dict[str, Any]] = [
      "description": "Library·프로젝트 스킬의 절차를 적용해 요청을 수행합니다.",
      "handler": {"kind": "agent_run", "skill_argument": True}, "requires": {}, "dynamic": "skills",
      "examples": ["/skill report-generation 3분기 실적 보고서"]},
+    # HF03 WP-B (U02): explicit pickers over the same selection state as the composer `+` menu.
+    {"name": "skills", "group": "execution", "title": "스킬 선택", "usage": "/skills",
+     "description": "사용 가능한 스킬(Global·Workspace)을 골라 이번 요청에 적용합니다.",
+     "handler": {"kind": "selection", "target": "skills"}, "requires": {}, "dynamic": "skills", "examples": ["/skills"]},
+    {"name": "workflows", "group": "execution", "title": "워크플로 선택", "usage": "/workflows",
+     "description": "사용 가능한 워크플로(Global·Workspace)를 골라 입력값과 함께 실행합니다.",
+     "handler": {"kind": "selection", "target": "workflows"}, "requires": {"workflow": True}, "dynamic": "workflows",
+     "examples": ["/workflows"]},
     {"name": "canvas", "group": "execution", "title": "캔버스 문서", "usage": "/canvas <요청>",
      "description": "캔버스에 편집 가능한 문서를 만듭니다.",
      "handler": {"kind": "canvas"}, "requires": {"tools_any": ["canvas.create_artifact"]},
@@ -122,10 +130,7 @@ async def list_commands(workspace_id: Optional[str] = Query(default=None),
 
     from app.tools.policy import tool_policy
 
-    try:
-        allowed = tool_policy.allowed_tools_for_service(scope.service_id)
-    except Exception:  # noqa: BLE001 - an unreadable policy allows nothing
-        allowed = []
+    del tool_policy  # HF03 WP-A (H06): availability comes from the runtime catalogue, not the raw profile
     # The R3 workflow API is always served by AGCore; a client also applies its own release profile
     # (Public may hide workflow commands), which is why it is reported rather than assumed.
     workflow = os.environ.get("AGCORE_WORKFLOW_COMMANDS_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
@@ -138,6 +143,8 @@ async def list_commands(workspace_id: Optional[str] = Query(default=None),
             writable = bool(get_project_customizations().access(workspace_id, scope)["writable"])
         except Exception:  # noqa: BLE001 - an inaccessible workspace is "not bound" for availability
             workspace_id = None
+    catalogue = caller_catalogue(scope, workspace_id)
+    allowed = [item["name"] for item in catalogue if item["available"]]
     commands = []
     for command in COMMANDS:
         item = {key: value for key, value in command.items() if key != "requires"}
@@ -147,8 +154,88 @@ async def list_commands(workspace_id: Optional[str] = Query(default=None),
                                   workspace_writable=writable, workflow=workflow, verification=verification))
         commands.append(item)
     dynamic = await _dynamic(scope, workspace_id)
-    return {"schema": "agcore.commands/1", "groups": GROUP_TITLES, "commands": commands, "dynamic": dynamic,
-            "allowed_tools": allowed}
+    return {"schema": "agcore.commands/2", "groups": GROUP_TITLES, "commands": commands, "dynamic": dynamic,
+            "allowed_tools": allowed, "catalogue": catalogue,
+            "catalogue_scope": {"service_id": scope.service_id, "workspace_bound": bool(workspace_id),
+                                "basis": "runtime"}}
+
+
+_REASONS = {
+    "workspace_context_required": "Workspace를 연결한 대화에서 사용할 수 있습니다.",
+    "not_permitted_for_scope": "이 서비스의 도구 정책에서 허용되지 않았습니다.",
+    "feature_disabled": "이 설치에서 해당 기능이 꺼져 있습니다.",
+    "not_registered": "도구 제공 서비스가 이 도구를 등록하지 않았습니다(서비스 연결·동기화 상태를 확인하세요).",
+}
+_INTERNAL = {"system.echo", "system.task_plan_update"}
+
+
+def caller_catalogue(scope: ExecutionScope, workspace_id: Optional[str]) -> List[Dict[str, Any]]:
+    """HF03 WP-A (H06/U11): the caller's catalogue from the same runtime eligibility a run uses.
+
+    One entry per registered tool plus every tool the service profile names but no provider registered;
+    each says whether this caller can run it here and why not. No input schema is exposed.
+    """
+    import types
+
+    from app.core.auth import current_execution_scope
+    from app.tools.policy import tool_policy
+    from app.workflow.registry import canvas_tools_enabled
+    from app.workflow.omni import get_omni_bridge
+
+    bridge = get_omni_bridge()
+    if bridge.registry is None:
+        return []
+    token = current_execution_scope.set(scope)
+    try:
+        request = types.SimpleNamespace(workspace_id=workspace_id, agent_id="general-agent",
+                                        conversation_id=None, session_id=None)
+        runtime = bridge.build_tool_runtime(request, scope, {})
+        eligible = {spec.qualified_name: spec for spec in runtime.exposed_specs()}
+        denied = dict(runtime.denied)
+        stale = getattr(bridge.registry, "tool_stale_reason", None)
+        items: List[Dict[str, Any]] = []
+        for spec in bridge.registry.list_specs():
+            name = spec.qualified_name
+            if name in _INTERNAL:
+                continue
+            reason_code = None if name in eligible else denied.get(name, "not_permitted_for_scope")
+            stale_reason = stale(name) if callable(stale) and spec.source == "agtools" else None
+            if reason_code is None and stale_reason:
+                reason_code = "stale"
+            items.append({
+                "name": name, "capability": spec.capability, "description": spec.description,
+                "version": spec.version, "source": spec.source, "permission": spec.permission,
+                "side_effect": spec.side_effect,
+                "approval_required": bool(runtime.policy_for(name, spec=spec).approval_required),
+                "requires_workspace": bool(spec.requires_workspace_context),
+                "available": reason_code is None, "reason_code": reason_code,
+                "reason": "" if reason_code is None else _REASONS.get(reason_code, str(stale_reason or reason_code)),
+            })
+        registered = {item["name"] for item in items} | _INTERNAL
+        try:
+            profile = (tool_policy.load().get("profiles") or {}).get(
+                (tool_policy.load().get("service_bindings") or {}).get(scope.service_id or "", ""), {})
+            named = [str(n) for n in (profile.get("tools") or [])]
+        except Exception:  # noqa: BLE001
+            named = []
+        from app.runtime.truthfulness import _capability_name  # legacy workspace_<op> spelling
+
+        spelled = {(_capability_name(n) if n.startswith("workspace.") else n) for n in registered}
+        for name in named:
+            canonical = "workspace." + name[len("workspace_"):] if name.startswith("workspace_") else name
+            if canonical in registered or name in spelled:
+                continue
+            # only a tool family behind a known feature flag is "feature_disabled"; anything else has no provider
+            code = "feature_disabled" if name.startswith("canvas.") and not canvas_tools_enabled() else "not_registered"
+            items.append({"name": name, "capability": name, "description": "", "version": None, "source": None,
+                          "permission": None, "side_effect": None, "approval_required": None,
+                          "requires_workspace": None, "available": False, "reason_code": code,
+                          "reason": _REASONS[code]})
+        return sorted(items, key=lambda item: item["name"])
+    except Exception:  # noqa: BLE001 - an unreadable catalogue lists nothing as available (fail closed)
+        return []
+    finally:
+        current_execution_scope.reset(token)
 
 
 async def _dynamic(scope: ExecutionScope, workspace_id: Optional[str]) -> Dict[str, List[Dict[str, Any]]]:
@@ -157,7 +244,9 @@ async def _dynamic(scope: ExecutionScope, workspace_id: Optional[str]) -> Dict[s
         from app.api.workflows_library import _summary, library_workflows, project_workflows
 
         items = [*project_workflows(workspace_id, scope), *library_workflows()]
-        out["workflows"] = [{k: v for k, v in _summary(item).items() if k in ("id", "source", "name", "description", "inputs", "valid", "checksum")}
+        keep = ("id", "source", "name", "description", "version", "inputs", "valid", "checksum", "errors")
+        out["workflows"] = [{**{k: v for k, v in _summary(item).items() if k in keep},
+                             "workspace_required": bool(item["definition"].get("workspace_required"))}
                             for item in items]
     except Exception:  # noqa: BLE001
         pass
