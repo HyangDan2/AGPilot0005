@@ -1824,12 +1824,18 @@ class WorkspaceManager:
         revision: Optional[int] = None,
         *,
         max_bytes: int,
+        _validated_record: Optional[Dict[str, Any]] = None,
     ) -> Tuple[bytes, int, str]:
         """CLOSE-03 ADDENDUM 02 R01: the bytes of one revision for a tool upstream, with the same access,
         lifecycle, pin and size checks as ``read_file`` and no text decoding. The actual bytes must hash to the
-        revision's recorded content hash (an external edit not yet synced is a conflict, never sent)."""
+        revision's recorded content hash (an external edit not yet synced is a conflict, never sent).
+        ``_validated_record`` (REV.01 A1, internal): the row the same caller just obtained through
+        ``_file_record`` for this scope in this call; it is used instead of a second identical lookup."""
 
-        record = self._file_record(workspace_id, file_id, scope)
+        record = _validated_record
+        if (record is None or record.get("file_id") != file_id
+                or record.get("workspace_id", workspace_id) != workspace_id):
+            record = self._file_record(workspace_id, file_id, scope)
         if record["kind"] != FileKind.FILE.value:
             raise WorkspaceFailure(WorkspaceErrorCode.INVALID_REQUEST, "folder has no content")
         workspace = self._workspace_record(workspace_id, scope)

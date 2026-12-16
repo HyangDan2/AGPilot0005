@@ -478,7 +478,7 @@ class ProjectCustomizations:
                 return {"path": rel, "file_id": item.file_id, "text": cached, "content_hash": current_hash,
                         "revision": current_rev}
         data, got_rev, got_hash = manager.read_file_bytes(workspace_id, item.file_id, scope, revision=current_rev,
-                                                         max_bytes=cap)  # hash-verified bytes of that revision
+                                                         max_bytes=cap, _validated_record=record)  # hash-verified bytes of that revision
         from app.workspace.textutil import decode_text
 
         text = decode_text(data)[0] if data else ""
