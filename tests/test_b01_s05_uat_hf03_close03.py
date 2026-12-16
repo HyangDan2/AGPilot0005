@@ -102,3 +102,77 @@ def test_a4_the_commands_catalogue_is_built_off_the_event_loop(monkeypatch):
     out = asyncio.run(commands.list_commands(workspace_id=None, scope=scope))
     assert out["catalogue_status"]["state"] == "ok"
     assert seen["in_loop"] is False and seen["thread"] is not threading.main_thread()
+
+
+def _services(project_env, message):
+    from types import SimpleNamespace
+
+    from app.core.auth import current_execution_scope
+    from app.workflow.omni import get_omni_bridge
+
+    scope = project_env["scope"]
+    token = current_execution_scope.set(scope)
+    try:
+        return get_omni_bridge().shared_services(
+            SimpleNamespace(workspace_id=project_env["workspace"], message=message), scope), token
+    except Exception:
+        current_execution_scope.reset(token)
+        raise
+
+
+def _activate_all(project_env):
+    project, ws, scope = project_env["project"], project_env["workspace"], project_env["scope"]
+    for name in ("alpha", "beta"):
+        found = project.read(ws, scope, f".agcore/skills/{name}/SKILL.md")
+        project.set_item_enabled(ws, scope, "skills", name, True, expected_content_hash=found["content_hash"]) \
+            if hasattr(project, "set_item_enabled") else None
+
+
+def test_a2_the_model_sees_the_whole_catalogue_without_matching_the_users_words(project_env):
+    from app.core.auth import current_execution_scope
+
+    services, token = _services(project_env, "스킬 뭐 있냐?")
+    try:
+        text = "\n".join(services.guidance_lines())
+        manifest = services.context["skill_manifest"]
+        names = {item["name"] for item in manifest["items"]}
+        assert manifest["total"] == len(services.tool_runtime.skills.discover_skills()) > 0
+        assert "[스킬 카탈로그]" in text and "skill.list" in text
+        assert names <= {s.name for s in services.tool_runtime.skills.discover_skills()}
+    finally:
+        current_execution_scope.reset(token)
+
+
+def test_a2_skill_list_pages_the_catalogue_and_reports_sources(project_env):
+    import asyncio
+
+    from app.core.auth import current_execution_scope
+
+    services, token = _services(project_env, "hello")
+    try:
+        runtime = services.tool_runtime
+        assert "skill.list" in runtime.tool_names()
+        assert any(d["function"]["name"] == "skill.list" for d in runtime.definitions())
+        out = asyncio.run(runtime.execute("skill.list", {"kind": "all"}))
+        payload = out.get("result", out) if isinstance(out, dict) else out
+        assert payload["skills_total"] == len(runtime.skills.discover_skills())
+        assert payload["sources"]["workspace_skills"] in ("ok", "not_bound")
+        assert "workflows" in payload
+    finally:
+        current_execution_scope.reset(token)
+
+
+def test_a2_an_unreadable_workspace_catalogue_is_degraded_not_empty(project_env, monkeypatch):
+    from app.api import commands
+    from app.library.scoped import DegradedSkillCatalogue
+    from app.workflow.omni import get_omni_bridge
+
+    project = project_env["project"]
+    monkeypatch.setattr(project, "skill_files", lambda *a, **k: (_ for _ in ()).throw(OSError("disk")))
+    base = get_omni_bridge().skills
+    engine = get_scoped_catalog().engine_for(base, project_env["workspace"], project_env["scope"])
+    assert isinstance(engine, DegradedSkillCatalogue) and engine.catalogue_degraded["retryable"] is True
+    assert [s.name for s in engine.discover_skills()] == [s.name for s in base.discover_skills()]  # Global stays
+    out = commands._dynamic(project_env["scope"], project_env["workspace"])
+    assert out["errors"]["skills"] == "workspace_catalogue_degraded"
+    assert out["skills"]  # Global entries are still listed

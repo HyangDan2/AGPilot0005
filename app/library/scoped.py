@@ -33,6 +33,29 @@ def _digest(groups: Mapping[str, Mapping[str, str]]) -> str:
     return digest.hexdigest()
 
 
+import logging
+
+logger = logging.getLogger(__name__)
+
+
+class DegradedSkillCatalogue:
+    """CLOSE-03 A2 (U02): the Library skills, explicitly marked as missing this Workspace's skills.
+
+    Behaves like the shared engine for every read, and carries ``catalogue_degraded`` so the catalogue API,
+    ``skill.list`` and the model guidance say the Workspace part could not be read (retryable), instead of
+    silently presenting the Library list as the complete catalogue."""
+
+    def __init__(self, base: Any, *, source: str, reason: str) -> None:
+        self._base = base
+        self.catalogue_degraded = {"code": "workspace_catalogue_degraded", "source": source, "reason": reason,
+                                   "retryable": True}
+        self.project_conflicts: List[Dict[str, Any]] = []
+        self.project_skills: List[str] = []
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._base, name)
+
+
 class ScopedSkillCatalog:
     def __init__(self, project: Any) -> None:
         self.project = project
@@ -44,8 +67,9 @@ class ScopedSkillCatalog:
             return base
         try:
             groups = self.project.skill_files(workspace_id, scope, enabled_only=True)
-        except Exception:  # noqa: BLE001 - an unreadable project falls back to the Library only
-            return base
+        except Exception:  # noqa: BLE001 - reported as degraded, never as "this Workspace has no skills"
+            logger.warning("workspace_catalogue_degraded workspace=%s", workspace_id, exc_info=True)
+            return DegradedSkillCatalogue(base, source="workspace", reason="workspace_skills_unreadable")
         if not groups:
             return base
         checksum = _digest(groups)

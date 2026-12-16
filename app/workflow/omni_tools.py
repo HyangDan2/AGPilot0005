@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
@@ -37,6 +38,8 @@ from app.workflow.ledger import ExecutionLedger, SIDE_EFFECT_STEPS
 from app.workflow.registry import UnifiedToolRegistry, UnifiedToolSpec
 from app.workflow.safety import ApprovalBinding, ApprovalError, ScopeViolation, approval_args_hash
 
+logger = logging.getLogger(__name__)
+
 __all__ = [
     "OmniToolRuntime",
     "OmniToolError",
@@ -47,6 +50,9 @@ __all__ = [
 ]
 
 SKILL_LOAD_TOOL = "skill.load"
+#: CLOSE-03 A2 (U02): read-only, paginated discovery of the caller's complete Skill/Workflow catalogue.
+SKILL_LIST_TOOL = "skill.list"
+SKILL_LIST_PAGE = 30
 CATALOG_DISCOVER_TOOL = "catalog.discover"
 _CATALOG_PAGE_SIZE = 12
 _CATALOG_INPUT_SCHEMA = {
@@ -620,6 +626,7 @@ class OmniToolRuntime:
                     names.append(SKILL_LOAD_TOOL)
             except Exception:  # noqa: BLE001
                 pass
+            names.append(SKILL_LIST_TOOL)
         return names
 
     def model_tool_names(self) -> List[str]:
@@ -670,6 +677,7 @@ class OmniToolRuntime:
                         "description": (
                             "Load one skill's body (and optional reference) on demand. "
                             "Available skills: " + ", ".join(item.name for item in summaries[:12])
+                            + (f" (+{len(summaries) - 12} more; see skill.list)" if len(summaries) > 12 else "")
                         ),
                         "parameters": {
                             "type": "object",
@@ -681,10 +689,22 @@ class OmniToolRuntime:
                         },
                     },
                 })
+        if self.skills is not None:
+            definitions.append({"type": "function", "function": {
+                "name": SKILL_LIST_TOOL,
+                "description": ("List every Skill and Workflow this conversation can use (Global and this Workspace), "
+                                "with scope, description and status, page by page. Use it to answer what skills or "
+                                "workflows exist; an unreadable source is reported, not shown as empty."),
+                "parameters": {"type": "object", "properties": {
+                    "kind": {"type": "string", "enum": ["skills", "workflows", "all"]},
+                    "cursor": {"type": "integer", "minimum": 0}}},
+            }})
         self.last_definitions = definitions
         return definitions
 
     def handles(self, name: str) -> bool:
+        if name == SKILL_LIST_TOOL:
+            return self.skills is not None
         if name == CATALOG_DISCOVER_TOOL and self._catalog_enabled():
             return True
         if name == SKILL_LOAD_TOOL:
@@ -812,7 +832,8 @@ class OmniToolRuntime:
             self.rules.check_tool(*_rule_names(name, spec))
         except RuleViolation:
             raise
-        if spec is None and name != SKILL_LOAD_TOOL and not (name == CATALOG_DISCOVER_TOOL and self._catalog_enabled()):
+        if spec is None and name not in (SKILL_LOAD_TOOL, SKILL_LIST_TOOL) and not (
+                name == CATALOG_DISCOVER_TOOL and self._catalog_enabled()):
             raise OmniToolError("tool_not_exposed", name)
         if spec is not None and not self._policy_allows(spec):
             raise OmniToolError("capability_not_permitted", name)
@@ -1016,6 +1037,15 @@ class OmniToolRuntime:
             self.note_tool_call(name)
             self.dispatched_calls.append({"capability": name, "arguments": dict(args)})
             out = self.discover_catalog(args)
+            await self.after_tool_call(name)
+            return out
+
+        if name == SKILL_LIST_TOOL:
+            self.check_tool(name, args)
+            await self.before_tool_call(name, args)
+            self.dispatched_calls.append({"capability": name, "arguments": dict(args)})
+            out = self.list_catalogue(str(args.get("kind") or "all"), args.get("cursor"))
+            self.note_tool_call(name)
             await self.after_tool_call(name)
             return out
 
@@ -1349,6 +1379,48 @@ class OmniToolRuntime:
             ]
         except Exception:  # noqa: BLE001
             return []
+
+    def list_catalogue(self, kind: str = "all", cursor: Any = None) -> Dict[str, Any]:
+        """CLOSE-03 A2 (U02): the complete current catalogue, paginated; a failed source is reported, never empty."""
+        if self.skills is None:
+            raise OmniToolError("skills_unavailable")
+        start = max(0, int(cursor or 0))
+        out: Dict[str, Any] = {"sources": {}}
+        degraded = getattr(self.skills, "catalogue_degraded", None)
+        workspace_id = self._authoritative_scope_values().get("workspace_id")
+        out["sources"]["workspace_skills"] = (
+            "degraded" if degraded else ("ok" if workspace_id else "not_bound"))
+        if degraded:
+            out["degraded"] = [dict(degraded)]
+        if kind in ("skills", "all"):
+            skills = sorted(self.skills.discover_skills(), key=lambda s: (getattr(s, "scope", "") != "workspace", s.name))
+            page = skills[start:start + SKILL_LIST_PAGE]
+            out["skills"] = [{"name": s.name, "scope": getattr(s, "scope", None) or "global",
+                              "description": (getattr(s, "description", "") or "")[:200],
+                              "version": getattr(s, "version", None)} for s in page]
+            out["skills_total"] = len(skills)
+            if start + SKILL_LIST_PAGE < len(skills):
+                out["next_cursor"] = start + SKILL_LIST_PAGE
+            conflicts = getattr(self.skills, "project_conflicts", None) or []
+            if conflicts:  # present in the Workspace but not usable: say why
+                out["unavailable_skills"] = [{"name": str(c.get("skill")), "reason": str(c.get("code"))} for c in conflicts]
+        if kind in ("workflows", "all") and start == 0:
+            try:
+                from app.api.workflows_library import library_workflows, project_workflows
+                from app.core.auth import current_execution_scope
+
+                scope = current_execution_scope.get()
+                items = [*(project_workflows(workspace_id, scope) if workspace_id else []), *library_workflows()]
+                out["workflows"] = [{"id": item.get("id"), "source": item.get("source"),
+                                     "name": (item.get("definition") or {}).get("name") or item.get("name"),
+                                     "valid": item.get("valid", True)} for item in items][:100]
+                out["sources"]["workflows"] = "ok"
+            except Exception:  # noqa: BLE001 - reported, not "no workflows"
+                logger.warning("skill_list_workflows_failed", exc_info=True)
+                out["sources"]["workflows"] = "degraded"
+                out.setdefault("degraded", []).append({"code": "workspace_catalogue_degraded", "source": "workflows",
+                                                       "retryable": True})
+        return out
 
     def load_skill(self, name: str, reference: Any = None) -> Dict[str, Any]:
         """Load a skill body (and one reference resource) only when it is asked for."""

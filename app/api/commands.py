@@ -384,6 +384,10 @@ def _dynamic(scope: ExecutionScope, workspace_id: Optional[str]) -> Dict[str, Li
             # A Workspace skill that is invalid or has a Library skill's name is not used; say so.
             out["skill_conflicts"] = [{"skill": str(c.get("skill", "")), "code": str(c.get("code", ""))}
                                       for c in (getattr(engine, "project_conflicts", None) or [])]
+            degraded = getattr(engine, "catalogue_degraded", None)
+            if degraded:  # CLOSE-03 A2: Global entries stay listed; the Workspace part is reported as unreadable
+                out["errors"]["skills"] = "workspace_catalogue_degraded"
+                out["degraded"] = [dict(degraded)]
             if bridge.mcp is not None:
                 from app.workflow.safety import ExecutionContext
 

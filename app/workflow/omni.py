@@ -136,6 +136,17 @@ class OmniSharedServices:
             rendered = ", ".join(str(item.get("name")) for item in skills[:8] if isinstance(item, Mapping))
             if rendered:
                 lines.append(f"[공통 스킬] 사용 가능한 스킬: {rendered}")
+        # CLOSE-03 A2 (U02): a bounded manifest of the whole catalogue, independent of the user's wording.
+        manifest = self.context.get("skill_manifest") or {}
+        if manifest:
+            names = ", ".join(f"{item['name']}({item['scope']})" for item in manifest.get("items", []))
+            total = int(manifest.get("total") or 0)
+            more = f" 외 {total - len(manifest.get('items', []))}개" if total > len(manifest.get("items", [])) else ""
+            lines.append(f"[스킬 카탈로그] 사용 가능한 스킬 {total}개: {names or '없음'}{more}. "
+                         "전체 목록·워크플로·사용할 수 없는 항목은 skill.list로 확인하세요.")
+            if manifest.get("degraded"):
+                lines.append("[스킬 카탈로그] 이 Workspace의 스킬 목록을 읽지 못했습니다. Workspace 스킬이 없다고 답하지 말고 "
+                             "읽지 못했다고 알리세요.")
         rules = self.context.get("rules") or {}
         if isinstance(rules, Mapping) and rules:
             rendered_rules = ", ".join(f"{key}={value}" for key, value in list(rules.items())[:8])
@@ -371,6 +382,17 @@ class OmniRuntimeBridge:
                 ]
         except Exception:  # noqa: BLE001
             context["skills"] = []
+        try:
+            if skills_engine is not None:
+                every = sorted(skills_engine.discover_skills(),
+                               key=lambda s: (getattr(s, "scope", "") != "workspace", s.name))
+                context["skill_manifest"] = {
+                    "total": len(every),
+                    "items": [{"name": s.name, "scope": getattr(s, "scope", None) or "global"} for s in every[:20]],
+                    "degraded": bool(getattr(skills_engine, "catalogue_degraded", None)),
+                }
+        except Exception:  # noqa: BLE001
+            context["skill_manifest"] = {"total": 0, "items": [], "degraded": True}
         # Workflow input is model guidance and cannot supply execution policy.
         context["rules"] = self.resolve_rules(extra_rules=project_rule_items)
         try:
