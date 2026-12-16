@@ -1673,7 +1673,10 @@ class WorkspaceToolAdapter:
         pending = sum(counts.get(state, 0) for state in ("PENDING", "INDEXING", "STALE"))
         scanning = scan.get("state") in ("queued", "scanning", "committing", "pending")
         unknown = scan.get("scan_applicable", True) and scan.get("state") == "ready" and scan.get("excluded") is None
-        if not pending and not scanning and not scan.get("partial") and not unknown:
+        # REV.01 R03: a failed scan and files whose indexing failed also leave the searchable range incomplete
+        scan_error = scan.get("state") == "error"
+        index_failed = int(counts.get("FAILED", 0) or 0)
+        if not pending and not scanning and not scan.get("partial") and not unknown and not scan_error and not index_failed:
             return payload
         payload["index_coverage"] = self._coverage_block(scan, counts, pending, scanning, listing=False)
         return payload
@@ -1716,6 +1719,12 @@ class WorkspaceToolAdapter:
         elif scan.get("partial"):
             note = ("The last folder scan was incomplete (depth/entry limit): some files may be missing here. "
                     "Absence here is not proof that a file does not exist.")
+        elif scan.get("state") == "error":
+            note = ("The last folder scan failed: the registered range may be incomplete. "
+                    "Absence here is not proof that a file does not exist.")
+        elif counts.get("FAILED"):
+            note = (f"{counts.get('FAILED')} registered file(s) could not be indexed: search does not cover them. "
+                    "Read them directly by path; no match here does not mean the text does not exist.")
         else:
             note = ("Indexing is still in progress: results cover only indexed files. Read files directly "
                     "(workspace_read_file by path) for anything not yet indexed.")
@@ -1726,6 +1735,7 @@ class WorkspaceToolAdapter:
             "files_registered": sum(counts.values()),
             "files_indexed": counts.get("READY", 0) + counts.get("PARTIAL", 0),
             "files_pending_index": pending,
+            "files_index_failed": int(counts.get("FAILED", 0) or 0),
             "files_excluded": excluded,
             "excluded_reasons": reasons,
             "discovery_complete": scan.get("discovery_complete") if finished else None,

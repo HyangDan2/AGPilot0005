@@ -821,3 +821,19 @@ def test_rev01_a1_validation_snapshot_is_one_pass_one_identity_and_never_keeps_f
         assert mg._VALIDATION_SNAPSHOT.get() is None
     finally:
         manager.store.get_workspace = real
+
+
+def test_rev01_r03_scan_error_and_failed_indexing_keep_the_search_caveat(tmp_path, monkeypatch):
+    manager, indexer, scope, ws, adapter, ctx, root = _quota_env(tmp_path, 10)
+    search = lambda: adapter.invoke("workspace_search_text", {"workspace_id": ws.workspace_id, "query": "note"}, ctx)
+    real_status, real_counts = manager.scan_status, manager.store.status_counts
+    monkeypatch.setattr(manager, "scan_status", lambda wid: {**real_status(wid), "state": "error", "error": "root_unavailable"})
+    cov = search()["result"]["index_coverage"]
+    assert cov["complete"] is False and "scan failed" in cov["note"]
+    monkeypatch.setattr(manager, "scan_status", real_status)
+    monkeypatch.setattr(manager.store, "status_counts", lambda wid: {**real_counts(wid), "FAILED": 2})
+    cov = search()["result"]["index_coverage"]
+    assert cov["files_index_failed"] == 2 and "could not be indexed" in cov["note"]
+    monkeypatch.setattr(manager.store, "status_counts", real_counts)
+    note = (search()["result"].get("index_coverage") or {}).get("note", "")
+    assert "scan failed" not in note and "could not be indexed" not in note   # only the real state is reported
