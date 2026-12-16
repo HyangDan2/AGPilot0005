@@ -273,18 +273,14 @@ async def test_a5_an_unresolvable_reference_fails_closed_before_upstream(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_a5_without_a_workspace_any_unowned_reference_is_refused_locally(monkeypatch):
-    # ADDENDUM 02 R01: no name-pattern pass-through; an id that is neither a Workspace file nor a conversation
-    # attachment is refused before any upstream call (A5 forwarded "doc_*" ids unchecked).
-    from app.workflow.omni_tools import OmniToolError
-
+async def test_a5_without_a_workspace_a_reference_is_an_agtools_document_id_checked_upstream(monkeypatch):
+    # REV.01 R01: the declared schema takes "a Workspace path or an AGTools document ID"; with no Workspace bound the
+    # value goes unchanged (no name pattern, no Workspace bytes) and AGTools' owner check (_owned_ref) decides.
     rt, sent, _top, tokens = await _a5_runtime(monkeypatch, bind=False)
     try:
-        for ref in ("매출 보고서.xlsx", "doc_abc123def456"):
-            with pytest.raises(OmniToolError) as caught:
-                await rt.execute("office.xlsx.analyze", {"file_ref": ref})
-            assert caught.value.context.get("reason") == "workspace_context_required"
-        assert sent == []
+        for ref in ("doc_abc123def456", "kb-7f3a9"):
+            await rt.execute("office.xlsx.analyze", {"file_ref": ref})
+            assert sent[-1] == {"file_ref": ref}
     finally:
         _reset(tokens)
 
@@ -476,7 +472,7 @@ def test_r02_a_cache_hit_still_checks_access_and_lifecycle(project_env, monkeypa
     project_mod._cache_clear()
     first = project.read(ws, scope, ".agcore/skills/alpha/SKILL.md")
     assert project_mod.content_cache_stats()["entries"] >= 1           # cached (server-stored revision)
-    monkeypatch.setattr(manager, "get_file_metadata",
+    monkeypatch.setattr(manager, "_file_record",            # the per-read access check (REV.01: no display path)
                         lambda *a, **k: (_ for _ in ()).throw(WorkspaceFailure(project_mod_err(), "revoked")))
     with pytest.raises(WorkspaceFailure):
         project.read(ws, scope, ".agcore/skills/alpha/SKILL.md")       # revoked: no cached text served
@@ -514,11 +510,12 @@ def test_r02_folder_backed_files_are_verified_on_every_read_and_not_cached(proje
 
     project, ws, scope = project_env["project"], project_env["workspace"], project_env["scope"]
     manager = project.manager()
-    real_meta, reads = manager.get_file_metadata, {"n": 0}
-    monkeypatch.setattr(manager, "get_file_metadata",
-                        lambda *a, **k: real_meta(*a, **k).model_copy(update={"content_origin": ContentOrigin.EXTERNAL}))
-    real_bytes = manager.read_file_bytes
-    monkeypatch.setattr(manager, "read_file_bytes", lambda *a, **k: (reads.__setitem__("n", reads["n"] + 1), real_bytes(*a, **k))[1])
+    first = project.read(ws, scope, ".agcore/skills/alpha/SKILL.md")      # real verified bytes (blob) for the stub
+    verified = (first["text"].encode("utf-8"), first["revision"], first["content_hash"])
+    real_record, reads = manager._file_record, {"n": 0}
+    monkeypatch.setattr(manager, "_file_record",
+                        lambda *a, **k: {**real_record(*a, **k), "origin": ContentOrigin.EXTERNAL.value})
+    monkeypatch.setattr(manager, "read_file_bytes", lambda *a, **k: (reads.__setitem__("n", reads["n"] + 1), verified)[1])
     project_mod._cache_clear()
     for _ in range(3):
         project.read(ws, scope, ".agcore/skills/alpha/SKILL.md")
@@ -714,3 +711,113 @@ def test_r04_an_unreadable_workflow_source_is_degraded_not_complete(project_env,
         assert pages[0]["sources"]["workflows"] == "degraded"
     finally:
         current_execution_scope.reset(token)
+
+
+# --------------------------------------------------------------------------- REV.01 residual contracts
+def test_rev01_r01_blob_reads_stop_at_the_cap_while_streaming(project_env, monkeypatch):
+    from app.workspace.manager import WorkspaceFailure
+
+    manager, ws, scope = project_env["manager"], project_env["workspace"], project_env["scope"]
+    ident = manager.upload_file(ws, scope, "big.bin", [b"x" * 4096, b"y" * 4096, b"z" * 4096])
+    seen = {"chunks": 0}
+    real_iter = manager.storage.iter_content
+
+    def counting(*a, **k):
+        for block in real_iter(*a, chunk_size=4096):
+            seen["chunks"] += 1
+            yield block
+    monkeypatch.setattr(manager.storage, "iter_content", counting)
+    monkeypatch.setattr(manager.storage, "read_bytes", lambda *a, **k: pytest.fail("whole-file read under a cap"))
+    record, wsrec = manager._file_record(ws, ident.file_id, scope), manager._workspace_record(ws, scope)
+    with pytest.raises(WorkspaceFailure) as caught:
+        manager._read_content(wsrec, record, int(record["revision"]), max_bytes=5000)
+    assert caught.value.error.code.value == "file_too_large" and seen["chunks"] == 2   # stopped at chunk 2 of 3
+
+
+def test_rev01_r02_a_cache_hit_honours_the_run_pin(project_env):
+    from app.library import project as project_mod
+    from app.workspace.manager import WorkspaceFailure
+    from app.workspace.pins import Pin, current_run_reference_pins
+
+    project, ws, scope = project_env["project"], project_env["workspace"], project_env["scope"]
+    project_mod._cache_clear()
+    first = project.read(ws, scope, ".agcore/skills/alpha/SKILL.md")          # warm the cache
+    fid, rev = first["file_id"], first["revision"]
+    for pin, code in ((Pin(revision=rev + 1), "revision_conflict"),
+                      (Pin(revision=rev, content_hash="sha256:" + "0" * 64), "content_conflict")):
+        token = current_run_reference_pins.set({fid: pin})
+        try:
+            with pytest.raises(WorkspaceFailure) as caught:
+                project.read(ws, scope, ".agcore/skills/alpha/SKILL.md")
+            assert caught.value.error.code.value == code
+        finally:
+            current_run_reference_pins.reset(token)
+    token = current_run_reference_pins.set({fid: Pin(revision=rev, content_hash=first["content_hash"])})
+    try:
+        assert project.read(ws, scope, ".agcore/skills/alpha/SKILL.md")["text"] == first["text"]
+    finally:
+        current_run_reference_pins.reset(token)
+
+
+def test_rev01_r06_exclusion_is_reported_only_for_recorded_paths_and_only_to_the_caller(tmp_path, monkeypatch):
+    from app.workspace.pins import current_delegated_files
+    from tests.test_r2_workspace_am01_folder import Scope
+
+    manager, indexer, scope, ws, adapter, ctx, root = _quota_env(tmp_path, 43)
+    registered = {f.name for f in manager.list_files(ws.workspace_id, scope, recursive=True)}
+    excluded = sorted(str(p.relative_to(root)) for p in root.rglob("*.md") if p.name not in registered)[0]
+    read = lambda path, c=ctx: adapter.invoke("workspace_read_file", {"workspace_id": ws.workspace_id, "path": path}, c)
+    assert read(excluded)["error"]["code"] == "quota_exceeded"
+    # a file added after the scan is unregistered but NOT a recorded exclusion: no exclusion claim
+    (root / "late.md").write_text("late")
+    assert not (read("late.md")["error"].get("context") or {}).get("scope_limited")
+    # a delegated run sees only its selected files: indistinguishable not-found
+    token = current_delegated_files.set(frozenset({"wf_other"}))
+    try:
+        assert not (read(excluded)["error"].get("context") or {}).get("scope_limited")
+    finally:
+        current_delegated_files.reset(token)
+    # another owner learns nothing (no name, reason or count)
+    other = type(ctx)(scope=Scope(owner_id="someone-else"))
+    out = read(excluded, other)
+    assert out["status"] == "error" and not (out["error"].get("context") or {}).get("scope_limited")
+    assert "excluded_count" not in json.dumps(out)
+    # a closed Workspace reveals nothing either
+    from app.workspace.contracts import WorkspaceErrorCode
+    from app.workspace.manager import WorkspaceFailure
+
+    real_open = manager._require_open
+    monkeypatch.setattr(manager, "_require_open", lambda record: (_ for _ in ()).throw(
+        WorkspaceFailure(WorkspaceErrorCode.WORKSPACE_CLOSED, "closed")))
+    assert not (read(excluded)["error"].get("context") or {}).get("scope_limited")
+
+
+def test_rev01_a1_validation_snapshot_is_one_pass_one_identity_and_never_keeps_failures(project_env):
+    from app.workspace import manager as mg
+    from app.workspace.manager import WorkspaceFailure
+
+    manager, ws, scope = project_env["manager"], project_env["workspace"], project_env["scope"]
+    calls = {"n": 0}
+    real = manager.store.get_workspace
+
+    def counting(workspace_id):
+        calls["n"] += 1
+        return real(workspace_id)
+    manager.store.get_workspace = counting
+    try:
+        with mg.validation_snapshot():
+            for _ in range(5):
+                manager._workspace_record(ws, scope)
+            assert calls["n"] == 1                                   # validated once in this pass
+            other = type(scope)(**{**scope.__dict__, "owner_id": "intruder"}) if hasattr(scope, "__dict__") else None
+            if other is not None:
+                with pytest.raises(WorkspaceFailure):
+                    manager._workspace_record(ws, other)            # another identity is checked, and refused
+                with pytest.raises(WorkspaceFailure):
+                    manager._workspace_record(ws, other)            # a failure is never kept
+        manager._workspace_record(ws, scope)
+        manager._workspace_record(ws, scope)
+        assert calls["n"] >= 4                                       # outside a pass: every call checks again
+        assert mg._VALIDATION_SNAPSHOT.get() is None
+    finally:
+        manager.store.get_workspace = real

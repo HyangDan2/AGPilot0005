@@ -127,9 +127,12 @@ def _cache_clear() -> None:
 def control_plane_pass():
     """One run-initialization pass: the .agcore listing is read at most once per (workspace, caller)."""
 
+    from app.workspace.manager import validation_snapshot
+
     token = _LISTING_MEMO.set({})
     try:
-        yield
+        with validation_snapshot():
+            yield
     finally:
         _LISTING_MEMO.reset(token)
 
@@ -447,16 +450,31 @@ class ProjectCustomizations:
             text = content.text if content.text is not None else content.bytes.decode("utf-8", errors="replace")
             return {"path": rel, "file_id": item.file_id, "text": text, "content_hash": content.content_hash,
                     "revision": content.revision}
-        # R02: per-read authorization of this one file (delegated scope, owner/tenant/service) and lifecycle,
-        # and its CURRENT revision — never the memoized listing's.
-        meta = manager.get_file_metadata(workspace_id, item.file_id, scope)
+        # R02 / REV.01: per-read authorization of this one file (owner/tenant/service via _file_record, delegated
+        # scope and run pin via check_read) and the Workspace lifecycle, on the file's CURRENT record — never the
+        # memoized listing's. No display path is built (REV.01 A0: the parent-chain walk of get_file_metadata
+        # was the measured cost); the workspace record comes from this pass's validation snapshot.
+        from app.workspace.pins import check_read
+
+        record = manager._file_record(workspace_id, item.file_id, scope)
         manager._require_open(manager._workspace_record(workspace_id, scope))
-        current_rev, current_hash = int(meta.revision), str(meta.content_hash or "")
-        immutable = getattr(getattr(meta, "content_origin", None), "value", str(getattr(meta, "content_origin", ""))) == "blob"
+        current_rev = int(record["revision"])
+        check_read(item.file_id, None, current_rev)
+        current_hash = str(record.get("content_hash") or "")
+        immutable = (record.get("origin") or "blob") == "blob"
         key = (workspace_id, item.file_id, current_rev, current_hash)
         if immutable and current_hash:
             cached = _cache_get(key)
             if cached is not None:
+                # REV.01 R02: a hit honours this run's pin exactly as the reader does (never the current revision
+                # in place of a pinned one); permits_file and the pinned revision were checked above.
+                pin = check_read(item.file_id, None, current_rev)
+                if pin is not None and pin.content_hash and pin.content_hash != current_hash:
+                    from app.workspace.manager import WorkspaceFailure
+                    from app.workspace.contracts import WorkspaceErrorCode
+
+                    raise WorkspaceFailure(WorkspaceErrorCode.CONTENT_CONFLICT, file_id=item.file_id,
+                                           revision=current_rev, reason="pinned_hash_mismatch")
                 return {"path": rel, "file_id": item.file_id, "text": cached, "content_hash": current_hash,
                         "revision": current_rev}
         data, got_rev, got_hash = manager.read_file_bytes(workspace_id, item.file_id, scope, revision=current_rev,

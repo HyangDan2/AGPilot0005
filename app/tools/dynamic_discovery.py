@@ -643,9 +643,15 @@ class DynamicCapabilityDiscovery:
                                  or (getattr(context, "workspace_id", None) if context is not None else None))
                     except Exception:  # noqa: BLE001
                         scope, ws_id = None, None
-                    if not ws_id or scope is None or not getattr(scope, "authenticated", False):
+                    if scope is None or not getattr(scope, "authenticated", False):
                         raise fail(field, "workspace_context_required",
                                    f"{field} names a file but this conversation has no Workspace or attachment for it")
+                    if not ws_id:
+                        # REV.01 R01: the declared schema takes "a Workspace path or an AGTools document ID". With no
+                        # Workspace bound the value can only be a document ID; it goes unchanged with the caller's
+                        # authenticated owner/tenant headers, and AGTools' own ownership check (_owned_ref) decides.
+                        # No name pattern is applied, and no Workspace bytes are attached.
+                        continue
                     manager = get_runtime().manager
                     from app.workspace.manager import WorkspaceFailure
                     from app.workspace.tools import resolve_file

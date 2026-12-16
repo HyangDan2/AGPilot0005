@@ -49,6 +49,25 @@ def exclusion_fields(errors: List[Dict[str, Any]]) -> Dict[str, Any]:
     complete = not any(str(e.get("code")) in {"max_depth", "scan_truncated"} for e in errors or [])
     return {"excluded": sum(reasons.values()), "excluded_reasons": reasons, "discovery_complete": complete}
 
+_EXCLUDED_PATHS_MAX = 2000
+
+
+def excluded_paths(errors: List[Dict[str, Any]]) -> Tuple[Dict[str, str], bool]:
+    """REV.01 R06: the paths this pass excluded and why (bounded; truncated=True when more were excluded)."""
+    out: Dict[str, str] = {}
+    truncated = False
+    for error in errors or []:
+        reason = _EXCLUSION_REASONS.get(str(error.get("code") or ""))
+        rel = error.get("path")
+        if not reason or not isinstance(rel, str):
+            continue
+        if len(out) >= _EXCLUDED_PATHS_MAX:
+            truncated = True
+            break
+        out[rel] = reason
+    return out, truncated
+
+
 class ScanCancelled(Exception):
     """A background scan was superseded, or its workspace was closed / revoked: nothing more is committed."""
 

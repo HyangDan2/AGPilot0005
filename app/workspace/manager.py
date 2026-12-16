@@ -4,6 +4,8 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import contextlib
+import contextvars
 import hashlib
 import mimetypes
 import os
@@ -59,6 +61,26 @@ _RESERVED_NAMES = {"", ".", ".."}
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+# REV.01 A1: one catalogue / run-initialization pass validates the Workspace record (tenant/owner/service and
+# lifecycle row) once per (manager, workspace, caller identity). The snapshot exists only inside
+# ``validation_snapshot()`` (the pass), is never shared across requests, users or Workspaces, and is dropped when
+# the pass ends or fails. Per-file access, delegation, pins and bytes are still checked on every read.
+_VALIDATION_SNAPSHOT: "contextvars.ContextVar[Optional[Dict[Tuple[Any, ...], Dict[str, Any]]]]" = contextvars.ContextVar(
+    "agcore_workspace_validation_snapshot", default=None)
+
+
+@contextlib.contextmanager
+def validation_snapshot():
+    if _VALIDATION_SNAPSHOT.get() is not None:
+        yield  # nested pass: the outer pass owns the snapshot
+        return
+    token = _VALIDATION_SNAPSHOT.set({})
+    try:
+        yield
+    finally:
+        _VALIDATION_SNAPSHOT.reset(token)
 
 
 class WorkspaceFailure(Exception):
@@ -202,6 +224,10 @@ class WorkspaceManager:
 
     def _workspace_record(self, workspace_id: str, scope: ScopeView) -> Dict[str, Any]:
         tenant, owner, service = self._scope_ids(scope)
+        snapshot = _VALIDATION_SNAPSHOT.get()
+        key = (id(self), workspace_id, tenant, owner, service)
+        if snapshot is not None and key in snapshot:
+            return dict(snapshot[key])
         record = self.store.get_workspace(workspace_id)
         if record is None or record["status"] == WorkspaceStatus.DELETED.value:
             raise WorkspaceFailure(WorkspaceErrorCode.WORKSPACE_NOT_FOUND, workspace_id=workspace_id)
@@ -210,6 +236,8 @@ class WorkspaceManager:
             raise WorkspaceFailure(WorkspaceErrorCode.WORKSPACE_NOT_FOUND, workspace_id=workspace_id)
         if self.settings.service_isolation and record["service_id"] != service:
             raise WorkspaceFailure(WorkspaceErrorCode.WORKSPACE_NOT_FOUND, workspace_id=workspace_id)
+        if snapshot is not None:
+            snapshot[key] = dict(record)  # only a record that passed the checks; failures are never kept
         return record
 
     def workspace_identity(self, record: Dict[str, Any]) -> WorkspaceIdentity:
@@ -1027,8 +1055,13 @@ class WorkspaceManager:
         from app.workspace.sync import exclusion_fields
 
         partial = any(e.get("code") in {"max_depth", "scan_truncated", "unreadable", "file_limit"} for e in result.errors)
+        from app.workspace.sync import excluded_paths
+
+        paths, truncated = excluded_paths(result.errors)
         summary = {"discovered": int(result.scanned), **exclusion_fields(result.errors), "partial": partial,
-                   "finished_at": result.finished_at or stamp, "version": 1}
+                   "finished_at": result.finished_at or stamp, "version": 1,
+                   # REV.01 R06: which paths this pass excluded (bounded), so a lookup can state an exact reason
+                   "excluded_paths": paths, "excluded_paths_truncated": truncated}
         self.store.upsert_watch_state(
             workspace_id,
             {
@@ -1852,14 +1885,21 @@ class WorkspaceManager:
             return data
         tenant = workspace["tenant_id"]
         try:
-            data = self.storage.read_bytes(tenant, workspace["workspace_id"], record["file_id"], revision)
+            if not max_bytes:
+                return self.storage.read_bytes(tenant, workspace["workspace_id"], record["file_id"], revision)
+            # REV.01 R01: bounded streaming read; stop at the first chunk past the cap (never load, then check)
+            chunks: List[bytes] = []
+            total = 0
+            for block in self.storage.iter_content(tenant, workspace["workspace_id"], record["file_id"], revision):
+                total += len(block)
+                if total > max_bytes:
+                    raise WorkspaceFailure(WorkspaceErrorCode.FILE_TOO_LARGE, limit_bytes=max_bytes)
+                chunks.append(block)
+            return b"".join(chunks)
         except StorageError as exc:
             raise WorkspaceFailure(
                 WorkspaceErrorCode.FILE_NOT_FOUND, file_id=record["file_id"], revision=revision
             ) from exc
-        if max_bytes and len(data) > max_bytes:
-            raise WorkspaceFailure(WorkspaceErrorCode.FILE_TOO_LARGE, limit_bytes=max_bytes)
-        return data
 
     def read_revision_bytes(
         self, workspace: Dict[str, Any], record: Dict[str, Any], revision: int

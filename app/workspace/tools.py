@@ -884,7 +884,7 @@ class WorkspaceToolAdapter:
             ]
         return result
 
-    def _unregistered_path_failure(self, workspace_id: str, path: Any) -> Optional[WorkspaceFailure]:
+    def _unregistered_path_failure(self, workspace_id: str, path: Any, scope: Any = None) -> Optional[WorkspaceFailure]:
         """CLOSE-03 ADDENDUM 02 R06: a path that is not registered but exists in the folder because the last
         scan excluded it (file-count quota / unreadable) is reported as such — one confined stat of that path,
         no scan, no registration — so the model can answer that the file is outside the registered range
@@ -893,22 +893,32 @@ class WorkspaceToolAdapter:
         if not isinstance(path, str) or not path.strip():
             return None
         try:
-            record = self.manager.store.get_workspace(workspace_id) or {}
+            from app.workspace.pins import current_delegated_files
+
+            if current_delegated_files.get() is not None:
+                return None  # a delegated run sees only its selected files: keep the indistinguishable not-found
+            # REV.01 R06: the caller's own access and the open lifecycle, re-checked before anything is revealed
+            record = self.manager._workspace_record(workspace_id, scope)
+            self.manager._require_open(record)
             if not self.manager._is_folder_backed(record) or self.manager._is_local_browser(record):
                 return None
-            scan = self.manager.scan_status(workspace_id)
-            reasons = dict(scan.get("excluded_reasons") or {})
-            if not scan.get("excluded"):
-                return None
-            from app.workspace import folder as folderfs
+            import json as _json
 
-            rel = path.strip().lstrip("/")
-            entry = folderfs.stat_relative(self.manager._root_path(record), rel)
+            raw = (self.manager.store.get_watch_state(workspace_id) or {}).get("last_scan_summary")
+            summary = _json.loads(raw) if raw else {}
+            from app.workspace import folder as folderfs
+            from app.workspace.manager import validate_relative_path
+
+            rel = validate_relative_path(path.strip().lstrip("/"))
+            reason = (summary.get("excluded_paths") or {}).get(rel)
+            if reason is None:
+                return None  # not an exclusion this scan recorded: no claim either way
+            entry = folderfs.stat_relative(self.manager._root_path(record), rel)  # confined to the root
             if entry is None or not entry.is_file:
                 return None
+            scan = {"excluded": summary.get("excluded")}
         except Exception:  # noqa: BLE001 - only a confirmed exclusion changes the answer
             return None
-        reason = "quota_exceeded" if reasons.get("quota_exceeded") else (sorted(reasons) or ["excluded"])[0]
         code = WorkspaceErrorCode.QUOTA_EXCEEDED if reason == "quota_exceeded" else WorkspaceErrorCode.FILE_NOT_FOUND
         return WorkspaceFailure(
             code,
@@ -930,7 +940,7 @@ class WorkspaceToolAdapter:
             )
         except WorkspaceFailure as failure:
             if failure.error.code == WorkspaceErrorCode.FILE_NOT_FOUND and not arguments.get("file_id"):
-                excluded = self._unregistered_path_failure(workspace_id, arguments.get("path"))
+                excluded = self._unregistered_path_failure(workspace_id, arguments.get("path"), context.scope)
                 if excluded is not None:
                     raise excluded from None
             raise
