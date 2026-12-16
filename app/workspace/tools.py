@@ -1615,11 +1615,14 @@ class WorkspaceToolAdapter:
         try:
             counts = self.manager.store.status_counts(workspace_id)
             scan = self.manager.scan_status(workspace_id)
-        except Exception:  # noqa: BLE001 - coverage is advisory; never fail the search over it
+        except Exception:  # noqa: BLE001 - never fail the search over it, and never drop the caveat silently
+            payload["index_coverage"] = {"complete": None, "note": "Index coverage could not be determined: "
+                                         "no match does not mean the file or text does not exist."}
             return payload
         pending = sum(counts.get(state, 0) for state in ("PENDING", "INDEXING", "STALE"))
         scanning = scan.get("state") in ("queued", "scanning", "committing", "pending")
-        if not pending and not scanning and not scan.get("partial"):
+        unknown = scan.get("scan_applicable", True) and scan.get("state") == "ready" and scan.get("excluded") is None
+        if not pending and not scanning and not scan.get("partial") and not unknown:
             return payload
         payload["index_coverage"] = self._coverage_block(scan, counts, pending, scanning, listing=False)
         return payload
@@ -1631,10 +1634,13 @@ class WorkspaceToolAdapter:
 
         try:
             scan = self.manager.scan_status(workspace_id)
-            if not scan.get("partial") and scan.get("state") not in ("queued", "scanning", "committing", "pending"):
+            unknown = scan.get("scan_applicable", True) and scan.get("excluded") is None
+            if not scan.get("partial") and not unknown and scan.get("state") not in ("queued", "scanning", "committing", "pending"):
                 return payload
             counts = self.manager.store.status_counts(workspace_id)
-        except Exception:  # noqa: BLE001 - coverage is advisory; never fail the listing over it
+        except Exception:  # noqa: BLE001 - never fail the listing over it, and never drop the caveat silently
+            payload["listing_coverage"] = {"complete": None, "note": "Coverage of this listing could not be determined: "
+                                           "do not conclude that a file does not exist."}
             return payload
         payload["listing_coverage"] = self._coverage_block(scan, counts, 0, scan.get("state") != "ready", listing=True)
         return payload
@@ -1653,6 +1659,9 @@ class WorkspaceToolAdapter:
             note = (f"{excluded} file(s) found in the folder were not registered ({why}); they cannot be listed, "
                     "searched or read here. A name that is not found may be one of them: say it was not found "
                     "in the registered/indexed range, not that it does not exist.")
+        elif scan.get("state") == "ready" and excluded is None and scan.get("scan_applicable", True):
+            note = ("The folder's discovery summary is unknown (no completed scan on record since a restart or "
+                    "upgrade): absence here is not proof that a file does not exist.")
         elif scan.get("partial"):
             note = ("The last folder scan was incomplete (depth/entry limit): some files may be missing here. "
                     "Absence here is not proof that a file does not exist.")

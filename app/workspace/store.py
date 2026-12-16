@@ -254,6 +254,8 @@ CREATE TABLE IF NOT EXISTS workspace_file_capture (
 
 # Columns added after the v1 schema; applied on an existing database too (idempotent).
 _COLUMN_MIGRATIONS = (
+    # CLOSE-03 ADDENDUM 02 R03: summary of the last completed folder scan (JSON; NULL = unknown / legacy)
+    ("workspace_watch_state", "last_scan_summary", "last_scan_summary TEXT"),
     ("workspace", "storage_provider", "storage_provider TEXT NOT NULL DEFAULT 'server_managed'"),
     ("workspace", "root_id", "root_id TEXT"),
     ("workspace", "root_path", "root_path TEXT"),
@@ -523,17 +525,19 @@ class WorkspaceStore:
             "last_error": fields.get("last_error", current.get("last_error")),
             "watching": int(fields.get("watching", current.get("watching") or 0)),
             "updated_at": fields.get("updated_at", current.get("updated_at")),
+            "last_scan_summary": fields.get("last_scan_summary", current.get("last_scan_summary")),
         }
         with self.write() as conn:
             conn.execute(
                 """INSERT INTO workspace_watch_state(workspace_id, last_scan_at, last_change_at,
-                        changes_total, last_error, watching, updated_at)
+                        changes_total, last_error, watching, updated_at, last_scan_summary)
                    VALUES(:workspace_id, :last_scan_at, :last_change_at, :changes_total, :last_error,
-                        :watching, :updated_at)
+                        :watching, :updated_at, :last_scan_summary)
                    ON CONFLICT(workspace_id) DO UPDATE SET
                         last_scan_at=excluded.last_scan_at, last_change_at=excluded.last_change_at,
                         changes_total=excluded.changes_total, last_error=excluded.last_error,
-                        watching=excluded.watching, updated_at=excluded.updated_at""",
+                        watching=excluded.watching, updated_at=excluded.updated_at,
+                        last_scan_summary=excluded.last_scan_summary""",
                 payload,
             )
 

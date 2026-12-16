@@ -928,13 +928,39 @@ class WorkspaceManager:
         status = self.sync_service.scan_status(workspace_id)
         if status["state"] == "idle" and not self._is_folder_backed(self.store.get_workspace(workspace_id) or {}):
             status["state"] = "ready"  # no folder to scan: metadata is written directly
+            status["scan_applicable"] = False
             return status
+        status["scan_applicable"] = True
         if status["state"] == "idle":
             state = self.store.get_watch_state(workspace_id) or {}
-            # After a restart the in-memory state is gone: a completed scan is on record as last_scan_at.
-            status["state"] = "ready" if state.get("last_scan_at") and not state.get("last_error") else (
-                "error" if state.get("last_error") else "pending")
-            status["error"] = state.get("last_error")
+            # After a restart the in-memory state is gone. CLOSE-03 ADDENDUM 02 R03: the last completed scan's
+            # persisted summary is restored; without one (legacy / unreadable) the counts stay UNKNOWN.
+            summary = None
+            raw = state.get("last_scan_summary")
+            if raw:
+                try:
+                    import json as _json
+
+                    parsed = _json.loads(raw)
+                    if isinstance(parsed, dict) and parsed.get("version") == 1:
+                        summary = parsed
+                except ValueError:
+                    summary = None
+            error = state.get("last_error")
+            partial_codes = {"max_depth", "scan_truncated", "unreadable", "file_limit"}
+            only_partial = bool(error) and all(code.strip() in partial_codes for code in str(error).split(";"))
+            if summary is not None and state.get("last_scan_at") and (not error or only_partial):
+                status["state"] = "ready"
+                status.update({"discovered": summary.get("discovered"), "partial": bool(summary.get("partial")),
+                               "excluded": summary.get("excluded"), "excluded_reasons": summary.get("excluded_reasons") or {},
+                               "discovery_complete": summary.get("discovery_complete"),
+                               "finished_at": summary.get("finished_at"), "restored": True})
+                status["error"] = None
+            else:
+                status["state"] = "ready" if state.get("last_scan_at") and not error else (
+                    "error" if error else "pending")
+                status["error"] = error
+                status["summary_unknown"] = True
         return status
 
     def reconcile_admissions(self) -> int:
@@ -996,9 +1022,17 @@ class WorkspaceManager:
         current = self.store.get_watch_state(workspace_id) or {}
         delta = result.created + result.modified + result.moved + result.deleted
         stamp = self.clock()
+        # CLOSE-03 ADDENDUM 02 R03: this pass's own summary (never another generation's in-memory state)
+        import json as _json
+        from app.workspace.sync import exclusion_fields
+
+        partial = any(e.get("code") in {"max_depth", "scan_truncated", "unreadable", "file_limit"} for e in result.errors)
+        summary = {"discovered": int(result.scanned), **exclusion_fields(result.errors), "partial": partial,
+                   "finished_at": result.finished_at or stamp, "version": 1}
         self.store.upsert_watch_state(
             workspace_id,
             {
+                "last_scan_summary": _json.dumps(summary),
                 "last_scan_at": result.finished_at or stamp,
                 "last_change_at": stamp if delta else current.get("last_change_at"),
                 "changes_total": int(current.get("changes_total") or 0) + delta,

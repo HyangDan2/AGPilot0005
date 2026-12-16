@@ -539,3 +539,54 @@ def test_r02_the_cache_has_a_total_byte_budget(monkeypatch):
     project_mod._cache_put(("ws", "big", 1, "hb"), "y" * (200 * 1024))
     assert project_mod._cache_get(("ws", "big", 1, "hb")) is None        # oversized item never cached
     project_mod._cache_clear()
+
+
+# --------------------------------------------------------------------------- ADDENDUM 02 R03: persisted summary
+def _restart(manager):
+    manager.sync_service._scan_state.clear()  # the in-memory scan state is what a process restart loses
+
+
+def test_r03_a_quota_partial_summary_survives_a_restart(tmp_path):
+    manager, indexer, scope, ws, adapter, ctx, root = _quota_env(tmp_path, 43)
+    before = indexer.status(ws.workspace_id, scope)
+    _restart(manager)
+    after = indexer.status(ws.workspace_id, scope)
+    keys = ("discovered_count", "registered_count", "excluded_count", "excluded_reasons", "discovery_complete", "scan_partial")
+    assert {k: getattr(after, k) for k in keys} == {k: getattr(before, k) for k in keys}
+    assert (after.discovered_count, after.excluded_count) == (43, 18)
+    cov = adapter._workspace_find_files({"workspace_id": ws.workspace_id, "glob": "*.md"}, ctx)["listing_coverage"]
+    assert cov["files_excluded"] == 18 and "not that it does not exist" in cov["note"]
+
+
+def test_r03_a_legacy_record_without_a_summary_is_unknown_not_complete(tmp_path):
+    manager, indexer, scope, ws, adapter, ctx, root = _quota_env(tmp_path, 26)
+    with manager.store.write() as conn:
+        conn.execute("UPDATE workspace_watch_state SET last_scan_summary=NULL")   # a pre-R03 database
+    _restart(manager)
+    s = indexer.status(ws.workspace_id, scope)
+    assert s.discovered_count is None and s.excluded_count is None and s.discovery_complete is None
+    listing = adapter._workspace_find_files({"workspace_id": ws.workspace_id, "glob": "*.md"}, ctx)
+    assert "does not exist" in listing["listing_coverage"]["note"]
+
+
+def test_r03_a_corrupt_summary_is_unknown(tmp_path):
+    manager, indexer, scope, ws, adapter, ctx, root = _quota_env(tmp_path, 5)
+    with manager.store.write() as conn:
+        conn.execute("UPDATE workspace_watch_state SET last_scan_summary='{not json'")
+    _restart(manager)
+    assert indexer.status(ws.workspace_id, scope).discovered_count is None
+
+
+def test_r03_a_complete_workspace_after_restart_carries_no_caveat(tmp_path):
+    manager, indexer, scope, ws, adapter, ctx, root = _quota_env(tmp_path, 10)
+    _restart(manager)
+    s = indexer.status(ws.workspace_id, scope)
+    assert (s.discovered_count, s.excluded_count, s.discovery_complete) == (10, 0, True)
+    assert "listing_coverage" not in adapter._workspace_find_files({"workspace_id": ws.workspace_id, "glob": "*.md"}, ctx)
+
+
+def test_r03_a_coverage_lookup_failure_keeps_the_caveat(tmp_path, monkeypatch):
+    manager, indexer, scope, ws, adapter, ctx, root = _quota_env(tmp_path, 10)
+    monkeypatch.setattr(manager, "scan_status", lambda *_: (_ for _ in ()).throw(RuntimeError("db down")))
+    listing = adapter._workspace_find_files({"workspace_id": ws.workspace_id, "glob": "*.md"}, ctx)
+    assert listing["listing_coverage"]["complete"] is None and "does not exist" in listing["listing_coverage"]["note"]
