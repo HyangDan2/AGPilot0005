@@ -143,7 +143,8 @@ async def _get(path, params=None, headers=True):
 
 async def test_h06_commands_report_the_runtime_catalogue_with_reasons_and_no_schemas(monkeypatch, tmp_path):
     ws_id = _catalogue_env(monkeypatch, tmp_path, "cat", [
-        "math.calculate", "system.get_datetime", "workspace_read_file", "web.search", "document.read_section", "canvas.create"])
+        "math.calculate", "system.get_datetime", "workspace_read_file", "web.search", "document.read_section", "canvas.create",
+        "canvas.create_artifact"])
     general = (await _get("/api/v1/commands")).json()
     tools = {item["name"]: item for item in general["catalogue"]}
     assert tools["math.calculate"]["available"] is True
@@ -163,6 +164,9 @@ async def test_h06_commands_report_the_runtime_catalogue_with_reasons_and_no_sch
     assert not commands["/web"]["available"]
     assert "/skills" in commands and "/workflows" in commands
     assert commands["/skills"]["handler"] == {"kind": "selection", "target": "skills"}
+    # an unavailable command says why, from the same catalogue (QA5 always blamed the tool policy)
+    assert commands["/canvas"]["reason"] == "이 설치에서 해당 기능이 꺼져 있습니다."
+    assert commands["/web"]["reason"] == tools["web.search"]["reason"]
 
     bound = (await _get("/api/v1/commands", {"workspace_id": ws_id})).json()
     btools = {item["name"]: item for item in bound["catalogue"]}

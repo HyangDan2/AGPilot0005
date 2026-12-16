@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import logging
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, Query
 
@@ -107,12 +107,20 @@ COMMANDS: List[Dict[str, Any]] = [
 GROUP_TITLES = {"execution": "실행", "learning": "학습", "management": "관리"}
 
 
+_REASON_PRIORITY = ("workspace_context_required", "feature_disabled", "not_permitted_for_scope", "not_registered")
+
+
 def _availability(command: Dict[str, Any], *, allowed_tools: List[str], workspace_bound: bool,
-                  workspace_writable: Optional[bool], workflow: bool, verification: bool) -> Dict[str, Any]:
+                  workspace_writable: Optional[bool], workflow: bool, verification: bool,
+                  tool_reasons: Optional[Dict[str, Tuple[str, str]]] = None) -> Dict[str, Any]:
     requires = command.get("requires") or {}
     tools_any = requires.get("tools_any")
     if tools_any and not any(tool in allowed_tools for tool in tools_any):
-        return {"available": False, "reason": "이 서비스의 도구 정책에서 허용되지 않았습니다."}
+        # HF03 (H06): say why, from the same runtime catalogue (QA5 always said "tool policy")
+        known = [(tool_reasons or {}).get(tool) for tool in tools_any]
+        known = [item for item in known if item and item[1]]
+        known.sort(key=lambda item: _REASON_PRIORITY.index(item[0]) if item[0] in _REASON_PRIORITY else len(_REASON_PRIORITY))
+        return {"available": False, "reason": known[0][1] if known else "이 서비스의 도구 정책에서 허용되지 않았습니다."}
     if requires.get("workspace") and not workspace_bound:
         return {"available": False, "reason": "Workspace를 연결한 대화에서 사용할 수 있습니다."}
     if requires.get("workspace_writable") and not workspace_bound:
@@ -148,13 +156,16 @@ async def list_commands(workspace_id: Optional[str] = Query(default=None),
             workspace_id = None
     catalogue = caller_catalogue(scope, workspace_id)
     allowed = [item["name"] for item in catalogue if item["available"]]
+    reasons = {item["name"]: (item.get("reason_code") or "", item.get("reason") or "") for item in catalogue
+               if not item["available"]}
     commands = []
     for command in COMMANDS:
         item = {key: value for key, value in command.items() if key != "requires"}
         item["command"] = "/" + command["name"]
         item["aliases"] = ["/" + alias for alias in command.get("aliases", [])]
         item.update(_availability(command, allowed_tools=allowed, workspace_bound=bool(workspace_id),
-                                  workspace_writable=writable, workflow=workflow, verification=verification))
+                                  workspace_writable=writable, workflow=workflow, verification=verification,
+                                  tool_reasons=reasons))
         commands.append(item)
     dynamic = await _dynamic(scope, workspace_id)
     return {"schema": "agcore.commands/2", "groups": GROUP_TITLES, "commands": commands, "dynamic": dynamic,
