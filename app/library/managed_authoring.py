@@ -479,7 +479,9 @@ def activation_preview_snapshot(workspace_id: str, scope: Any, kind: str, item_i
             note = (f"\n… (이 파일은 전체 {len(text)}자 중 {len(shown)}자만 표시 · {len(text) - len(shown)}자 생략 — "
                     "승인은 생략된 부분을 포함한 전체 내용과 해시에 적용됩니다)")
         parts.append(f"── {name} ──\n{shown}{note}")
-    status = "ok" if not bound_checksum or bound_checksum == current else "changed"
+    # HF03 CLOSE-01 Q11: no bound checksum means activation will be refused (activation_binding_missing),
+    # so the card must not read as ready either.
+    status = "unbound" if not bound_checksum else ("ok" if bound_checksum == current else "changed")
     return {"status": status, "manifest": manifest, "text": "\n\n".join(parts), "truncated": truncated,
             "checksum": current}
 

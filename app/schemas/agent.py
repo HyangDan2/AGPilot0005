@@ -195,6 +195,8 @@ class AgentRunResponse(BaseModel):
     termination_reason: Optional[str] = None
     pending_clarification: Optional[Dict[str, Any]] = None
     pending_approval: Optional[Dict[str, Any]] = None
+    #: HF03 CLOSE-01 F01: decisions applied on this run, oldest first ({approval_id, decision, decided_at}).
+    approval_decisions: List[Dict[str, Any]] = Field(default_factory=list)
     format_verification: Optional[Dict[str, Any]] = None
     answer: Optional[str] = None
     sources: List[SourceResult] = Field(default_factory=list)

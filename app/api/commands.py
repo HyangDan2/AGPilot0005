@@ -107,14 +107,17 @@ COMMANDS: List[Dict[str, Any]] = [
 GROUP_TITLES = {"execution": "실행", "learning": "학습", "management": "관리"}
 
 
-_REASON_PRIORITY = ("workspace_context_required", "feature_disabled", "not_permitted_for_scope", "not_registered")
+_REASON_PRIORITY = ("workspace_context_required", "feature_disabled", "rule_denied", "not_permitted_for_scope", "not_registered")
 
 
 def _availability(command: Dict[str, Any], *, allowed_tools: List[str], workspace_bound: bool,
                   workspace_writable: Optional[bool], workflow: bool, verification: bool,
-                  tool_reasons: Optional[Dict[str, Tuple[str, str]]] = None) -> Dict[str, Any]:
+                  tool_reasons: Optional[Dict[str, Tuple[str, str]]] = None,
+                  catalogue_state: str = "ok") -> Dict[str, Any]:
     requires = command.get("requires") or {}
     tools_any = requires.get("tools_any")
+    if tools_any and catalogue_state == "unavailable":
+        return {"available": False, "reason": "도구 목록을 확인하지 못해 지금은 사용할 수 없습니다. 잠시 후 다시 시도해 주세요."}
     if tools_any and not any(tool in allowed_tools for tool in tools_any):
         # HF03 (H06): say why, from the same runtime catalogue (QA5 always said "tool policy")
         known = [(tool_reasons or {}).get(tool) for tool in tools_any]
@@ -154,7 +157,7 @@ async def list_commands(workspace_id: Optional[str] = Query(default=None),
             writable = bool(get_project_customizations().access(workspace_id, scope)["writable"])
         except Exception:  # noqa: BLE001 - an inaccessible workspace is "not bound" for availability
             workspace_id = None
-    catalogue = caller_catalogue(scope, workspace_id)
+    catalogue, catalogue_status = caller_catalogue_with_status(scope, workspace_id)
     allowed = [item["name"] for item in catalogue if item["available"]]
     reasons = {item["name"]: (item.get("reason_code") or "", item.get("reason") or "") for item in catalogue
                if not item["available"]}
@@ -165,45 +168,94 @@ async def list_commands(workspace_id: Optional[str] = Query(default=None),
         item["aliases"] = ["/" + alias for alias in command.get("aliases", [])]
         item.update(_availability(command, allowed_tools=allowed, workspace_bound=bool(workspace_id),
                                   workspace_writable=writable, workflow=workflow, verification=verification,
-                                  tool_reasons=reasons))
+                                  tool_reasons=reasons, catalogue_state=catalogue_status["state"]))
         commands.append(item)
     dynamic = await _dynamic(scope, workspace_id)
     return {"schema": "agcore.commands/2", "groups": GROUP_TITLES, "commands": commands, "dynamic": dynamic,
-            "allowed_tools": allowed, "catalogue": catalogue,
+            "allowed_tools": allowed, "catalogue": catalogue, "catalogue_status": catalogue_status,
             "catalogue_scope": {"service_id": scope.service_id, "workspace_bound": bool(workspace_id),
-                                "basis": "runtime"}}
+                                "basis": "runtime", "rules": "library+workspace",
+                                # what a single model turn sees may be fewer: context budget / discovery
+                                "per_turn_exposure": "may_differ"}}
 
 
 _REASONS = {
     "workspace_context_required": "Workspace를 연결한 대화에서 사용할 수 있습니다.",
     "not_permitted_for_scope": "이 서비스의 도구 정책에서 허용되지 않았습니다.",
     "feature_disabled": "이 설치에서 해당 기능이 꺼져 있습니다.",
+    "rule_denied": "Library 또는 이 Workspace의 규칙에서 허용되지 않았습니다.",
     "not_registered": "도구 제공 서비스가 이 도구를 등록하지 않았습니다(서비스 연결·동기화 상태를 확인하세요).",
 }
 _INTERNAL = {"system.echo", "system.task_plan_update"}
 
 
 def caller_catalogue(scope: ExecutionScope, workspace_id: Optional[str]) -> List[Dict[str, Any]]:
+    """HF03 WP-A (H06/U11): the caller's catalogue (entries only); see :func:`caller_catalogue_with_status`."""
+    return caller_catalogue_with_status(scope, workspace_id)[0]
+
+
+def _provider_sync_errors() -> List[str]:
+    """Enabled HTTP tool providers whose last manifest sync failed (their tools may be missing)."""
+    from app.tools.policy import tool_policy
+
+    errors = []
+    for provider_id, prov in sorted(((tool_policy.load().get("providers") or {}).items())):
+        if prov.get("kind") == "http" and prov.get("enabled", True) and prov.get("last_sync_ok") is False:
+            errors.append(f"provider_sync_failed:{provider_id}")
+    return errors
+
+
+def caller_catalogue_with_status(scope: ExecutionScope, workspace_id: Optional[str]) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """HF03 WP-A (H06/U11): the caller's catalogue from the same runtime eligibility a run uses.
 
     One entry per registered tool plus every tool the service profile names but no provider registered;
     each says whether this caller can run it here and why not. No input schema is exposed.
+
+    HF03 CLOSE-01 F06: the second value says whether the list is complete. ``ok`` (a real list, possibly
+    empty), ``partial`` (listed, but a source failed: a provider sync or the service profile), or
+    ``unavailable`` (the catalogue could not be built; nothing is offered). Only stable codes are
+    returned; details go to the server log.
     """
+    entries, errors = _caller_catalogue(scope, workspace_id)
+    if errors and errors[0] in ("runtime_not_ready", "catalogue_unavailable"):
+        return [], {"state": "unavailable", "errors": errors}
+    return entries, {"state": "partial" if errors else "ok", "errors": errors}
+
+
+def _caller_catalogue(scope: ExecutionScope, workspace_id: Optional[str]) -> Tuple[List[Dict[str, Any]], List[str]]:
     import types
 
     from app.core.auth import current_execution_scope
     from app.tools.policy import tool_policy
     from app.workflow.registry import canvas_tools_enabled
+    from app.workflow.authorization import RuleViolation
     from app.workflow.omni import get_omni_bridge
+    from app.workflow.omni_tools import _rule_names
 
     bridge = get_omni_bridge()
     if bridge.registry is None:
-        return []
+        return [], ["runtime_not_ready"]
+    errors: List[str] = []
     token = current_execution_scope.set(scope)
     try:
         request = types.SimpleNamespace(workspace_id=workspace_id, agent_id="general-agent",
                                         conversation_id=None, session_id=None)
-        runtime = bridge.build_tool_runtime(request, scope, {})
+        # HF03 CLOSE-01 F02: the same Library + Workspace rules and scoped skills a run of this caller
+        # resolves (OmniRuntimeBridge.shared_services), so rule-denied tools and rule-forced approvals
+        # read the same here as at execution. Per-turn exposure (provider context budget, discovery)
+        # is deliberately not modelled: it is a per-request choice, not eligibility.
+        skills_engine = bridge.skills
+        project_rule_items: List[Dict[str, Any]] = []
+        if workspace_id:
+            from app.library.project import get_project_customizations
+            from app.library.scoped import get_scoped_catalog, project_rules
+
+            project = get_project_customizations()
+            project.access(workspace_id, scope)
+            skills_engine = get_scoped_catalog().engine_for(bridge.skills, workspace_id, scope)
+            project_rule_items = project_rules(project, workspace_id, scope)
+        rules = bridge.resolve_rules(extra_rules=project_rule_items)
+        runtime = bridge.build_tool_runtime(request, scope, {"rules": rules}, skills=skills_engine)
         eligible = {spec.qualified_name: spec for spec in runtime.exposed_specs()}
         denied = dict(runtime.denied)
         stale = getattr(bridge.registry, "tool_stale_reason", None)
@@ -213,6 +265,11 @@ def caller_catalogue(scope: ExecutionScope, workspace_id: Optional[str]) -> List
             if name in _INTERNAL:
                 continue
             reason_code = None if name in eligible else denied.get(name, "not_permitted_for_scope")
+            if reason_code is None:
+                try:
+                    runtime.rules.check_tool(*_rule_names(name, spec))
+                except RuleViolation:
+                    reason_code = "rule_denied"
             stale_reason = stale(name) if callable(stale) and spec.source == "agtools" else None
             if reason_code is None and stale_reason:
                 reason_code = "stale"
@@ -230,8 +287,15 @@ def caller_catalogue(scope: ExecutionScope, workspace_id: Optional[str]) -> List
             profile = (tool_policy.load().get("profiles") or {}).get(
                 (tool_policy.load().get("service_bindings") or {}).get(scope.service_id or "", ""), {})
             named = [str(n) for n in (profile.get("tools") or [])]
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - reported as a partial catalogue, not as "no tools"
+            logger.warning("commands_catalogue_profile_failed", exc_info=True)
+            errors.append("service_profile_unavailable")
             named = []
+        try:
+            errors.extend(_provider_sync_errors())
+        except Exception:  # noqa: BLE001
+            logger.warning("commands_catalogue_provider_status_failed", exc_info=True)
+            errors.append("provider_status_unavailable")
         from app.runtime.truthfulness import _capability_name  # legacy workspace_<op> spelling
 
         spelled = {(_capability_name(n) if n.startswith("workspace.") else n) for n in registered}
@@ -245,9 +309,10 @@ def caller_catalogue(scope: ExecutionScope, workspace_id: Optional[str]) -> List
                           "permission": None, "side_effect": None, "approval_required": None,
                           "requires_workspace": None, "available": False, "reason_code": code,
                           "reason": _REASONS[code]})
-        return sorted(items, key=lambda item: item["name"])
-    except Exception:  # noqa: BLE001 - an unreadable catalogue lists nothing as available (fail closed)
-        return []
+        return sorted(items, key=lambda item: item["name"]), errors
+    except Exception:  # noqa: BLE001 - fail closed: nothing offered, and the client is told it failed
+        logger.warning("commands_catalogue_failed", exc_info=True)
+        return [], ["catalogue_unavailable"]
     finally:
         current_execution_scope.reset(token)
 
@@ -255,7 +320,7 @@ def caller_catalogue(scope: ExecutionScope, workspace_id: Optional[str]) -> List
 async def _dynamic(scope: ExecutionScope, workspace_id: Optional[str]) -> Dict[str, List[Dict[str, Any]]]:
     # HF03 WP-B (U05): a source that could not be listed is reported in ``errors`` so a client can tell
     # "nothing usable" from "could not load" (QA5 swallowed both into an empty list).
-    out: Dict[str, Any] = {"workflows": [], "skills": [], "mcp": [], "errors": {}}
+    out: Dict[str, Any] = {"workflows": [], "skills": [], "skill_conflicts": [], "mcp": [], "errors": {}}
     try:
         from app.api.workflows_library import _summary, library_workflows, project_workflows
 
@@ -277,8 +342,14 @@ async def _dynamic(scope: ExecutionScope, workspace_id: Optional[str]) -> Dict[s
                 from app.library.scoped import get_scoped_catalog
 
                 engine = get_scoped_catalog().engine_for(engine, workspace_id, scope)
-            out["skills"] = [{"name": s.name, "description": s.description, "scope": s.scope, "version": s.version}
+            # HF03 CLOSE-01 F04: the package checksum the runtime already computes is the item identity a
+            # client uses to notice a changed skill (QA1 clients made up "scope:version").
+            out["skills"] = [{"name": s.name, "description": s.description, "scope": s.scope, "version": s.version,
+                              "checksum": s.checksum}
                              for s in engine.discover_skills()]
+            # A Workspace skill that is invalid or has a Library skill's name is not used; say so.
+            out["skill_conflicts"] = [{"skill": str(c.get("skill", "")), "code": str(c.get("code", ""))}
+                                      for c in (getattr(engine, "project_conflicts", None) or [])]
             if bridge.mcp is not None:
                 from app.workflow.safety import ExecutionContext
 

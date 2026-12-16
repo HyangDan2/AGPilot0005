@@ -113,6 +113,8 @@ def _build_approval_preview_payload(pending_approval: Any, state: Any, session: 
                       "이 승인으로는 활성화되지 않습니다. 다시 저장·검증한 뒤 새로 요청하세요.\n\n")
         elif preview_status == "unavailable":
             header = "⚠ 승인 대상 파일을 읽을 수 없습니다. 이 승인으로는 활성화되지 않습니다.\n\n"
+        elif preview_status == "unbound":
+            header = "⚠ 이 승인 요청에 내용 체크섬이 기록되지 않아 내용을 확인할 수 없습니다. 이 승인으로는 활성화되지 않습니다.\n\n"
         else:
             header = ""
         preview_diff = (header + f"{state_word} 대상: {target_str}\n승인된 내용 해시: {args.get('expected_content_hash')}\n"
@@ -471,8 +473,16 @@ class AgentRunSession:
         self.approval_expires_at: Optional[float] = None
         self.pending_approval_payload: Optional[Dict[str, Any]] = None
         self.approval_tool_contract: Optional[Dict[str, Any]] = None
+        #: HF03 CLOSE-01 F01: authoritative record of each human decision applied on this run
+        #: (approval_id + decision), so a client that lost the reply can tell what the server did.
+        self.approval_decisions: List[Dict[str, Any]] = []
         #: FIX-02 P1: the shared R3 stack (skills/rules/hooks/MCP) for this run, if wired.
         self.shared_services = shared_services
+
+    def record_approval_decision(self, approval_id: Optional[str], decision: str) -> None:
+        if approval_id:
+            self.approval_decisions.append({"approval_id": str(approval_id), "decision": decision,
+                                            "decided_at": time.time()})
 
     def clear_approval_deadline(self) -> None:
         if self.approval_expiry is not None:
@@ -1950,6 +1960,7 @@ class AgentRunner:
         if expected_approval_id is not None and expected_approval_id != getattr(pending, "approval_id", None):
             raise ValueError("approval_id_mismatch")
         session.clear_approval_deadline()
+        session.record_approval_decision(getattr(pending, "approval_id", None), "deny")
         if shared is not None:
             shared.pending_approval = None
         state.paused_tool_calls = []
@@ -2121,6 +2132,7 @@ class AgentRunner:
 
         # All pre-execution revalidations passed -> inject token and resume on the exact same run_id
         session.clear_approval_deadline()
+        session.record_approval_decision(pending.approval_id, "approve")
         shared.approval_grants[pending.tool_name] = supplied_token
         # CLOSE-04 F03: hand the tool the content checksum recorded when the human was shown the card.
         shared.approval_content_checksums[pending.tool_name] = getattr(pending, "content_checksum", None)

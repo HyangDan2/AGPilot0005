@@ -49,14 +49,24 @@ def _capability_name(name: Any) -> Any:
 
 def _tool_results(messages: Iterable[Any]) -> List[Dict[str, Any]]:
     out = []
+    arguments: Dict[str, Dict[str, Any]] = {}  # HF03 CLOSE-01 F05: the call that produced each result
     for message in messages or ():
+        if getattr(message, "role", None) == "assistant":
+            for call in getattr(message, "tool_calls", None) or ():
+                try:
+                    args = json.loads(getattr(getattr(call, "function", None), "arguments", None) or "{}")
+                except (TypeError, ValueError):
+                    args = {}
+                arguments[str(getattr(call, "id", ""))] = args if isinstance(args, dict) else {}
+            continue
         if getattr(message, "role", None) != "tool":
             continue
         try:
             payload = json.loads(getattr(message, "content", "") or "")
         except (TypeError, ValueError):
             payload = None
-        out.append({"name": _capability_name(getattr(message, "name", None)), "payload": payload if isinstance(payload, dict) else {}})
+        out.append({"name": _capability_name(getattr(message, "name", None)), "payload": payload if isinstance(payload, dict) else {},
+                    "arguments": arguments.get(str(getattr(message, "tool_call_id", "") or ""), {})})
     return out
 
 
@@ -75,8 +85,17 @@ def _verified_write(item: Dict[str, Any]) -> bool:
 # HF03 WP-C (H07): a claim that is denied right after the verb ("저장했다고 할 수 없습니다", "저장하지 못했습니다"
 # never matches SAVE_CLAIM; "저장했다고 말할 수 없" does) is not a claim.
 _NEGATED_AFTER = re.compile(r"^[^\n.。]{0,14}?(다고\s*(할|말할|볼)\s*수\s*없|지\s*않|지\s*못|못\s*했|않았|아닙|실패)")
-# a file the claim names: name.ext, or a quoted/backticked name
-_NAMED_FILE = re.compile(r"[`'\"“‘]([^`'\"”’\n]{1,120}\.[A-Za-z0-9]{1,8})[`'\"”’]|([A-Za-z0-9_가-힣()\-]+(?:\.[A-Za-z0-9_가-힣()\-]+)*\.(?:md|txt|docx|xlsx|pptx|pdf|csv|json|html|py|ts|zip|hwp|hwpx))(?![A-Za-z0-9])")
+# a file the claim names: [folder/]name.ext, or a quoted/backticked name (HF03 CLOSE-01 F05: the folder is kept)
+_NAMED_FILE = re.compile(r"[`'\"“‘]([^`'\"”’\n]{1,160}\.[A-Za-z0-9]{1,8})[`'\"”’]|((?:[A-Za-z0-9_가-힣()\-.]+[/\\])*[A-Za-z0-9_가-힣()\-]+(?:\.[A-Za-z0-9_가-힣()\-]+)*\.(?:md|txt|docx|xlsx|pptx|pdf|csv|json|html|py|ts|zip|hwp|hwpx))(?![A-Za-z0-9])")
+
+
+def _norm_path(value: Any) -> str:
+    """A Workspace-relative path in one spelling: '/' separators, no leading './' or '/', case-folded."""
+    path = str(value or "").strip().replace("\\", "/")
+    path = re.sub(r"/{2,}", "/", path)
+    while path.startswith("./"):
+        path = path[2:]
+    return path.lstrip("/").casefold()
 
 
 def _claims(final_answer: str) -> List[re.Match]:
@@ -91,19 +110,32 @@ def _claimed_names(final_answer: str, claims: List[re.Match]) -> List[str]:
         ends = [i for i in (final_answer.find("\n", match.end()), final_answer.find(". ", match.end())) if i != -1]
         sentence = final_answer[start:min(ends) if ends else len(final_answer)]
         for named in _NAMED_FILE.finditer(sentence):
-            name = (named.group(1) or named.group(2) or "").strip().rsplit("/", 1)[-1].lower()
+            name = _norm_path(named.group(1) or named.group(2) or "")
             if name and name not in names:
                 names.append(name)
     return names
 
 
-def _written_names(item: Dict[str, Any]) -> List[str]:
+def _write_identity(item: Dict[str, Any]) -> Dict[str, set]:
+    """HF03 CLOSE-01 F05: what a verified write is known to have written.
+
+    ``paths``: Workspace-relative paths from the result (file.path, path, target_path) or, failing that, the
+    path arguments of the call that produced it; ``names``: file names known without a folder.
+    """
     result = item["payload"].get("result", item["payload"])
-    if not isinstance(result, dict):
-        return []
+    result = result if isinstance(result, dict) else {}
     file = result.get("file") if isinstance(result.get("file"), dict) else {}
-    values = [file.get("name"), file.get("path"), result.get("name"), result.get("path"), result.get("target_path")]
-    return [str(v).rsplit("/", 1)[-1].lower() for v in values if isinstance(v, str) and v]
+    paths = {_norm_path(v) for v in (file.get("path"), result.get("path"), result.get("target_path")) if isinstance(v, str) and v.strip()}
+    if not paths:
+        args = item.get("arguments") or {}
+        paths = {_norm_path(v) for v in (args.get("path"), args.get("file_path"), args.get("target_path")) if isinstance(v, str) and v.strip()}
+    names = {_norm_path(v).rsplit("/", 1)[-1] for v in (file.get("name"), result.get("name")) if isinstance(v, str) and v.strip()}
+    names |= {p.rsplit("/", 1)[-1] for p in paths}
+    return {"paths": paths, "names": names}
+
+
+def _written_names(item: Dict[str, Any]) -> List[str]:
+    return sorted(_write_identity(item)["names"])
 
 
 def check_save_claim(final_answer: str, messages: Iterable[Any]) -> Optional[Dict[str, Any]]:
@@ -122,15 +154,46 @@ def check_save_claim(final_answer: str, messages: Iterable[Any]) -> Optional[Dic
     verified = [item for item in results if item["name"] in WORKSPACE_WRITES and _verified_write(item)]
     claimed = _claimed_names(final_answer, claims)
     if verified:
-        written = {name for item in verified for name in _written_names(item)}
-        missing = [name for name in claimed if name not in written]
-        # a verified write whose result reports no name may be any of the claimed files: only what
-        # exceeds those writes is provably unverified (no false alarm on a save this run did verify)
-        unnamed = sum(1 for item in verified if not _written_names(item))
-        if len(missing) <= unnamed:
+        # HF03 CLOSE-01 F05: compare Workspace-relative paths, not bare names. A claim with a folder needs a
+        # write to that exact path; a bare name needs a write of that file name. A write known only by its
+        # name cannot confirm a claim about a folder ("unconfirmable"), and a write to another path never
+        # counts. A write whose result and call name nothing may stand for one claimed file each (QA1 rule);
+        # beyond that the claims are unconfirmable, not verified.
+        identities = [_write_identity(item) for item in verified]
+        unknown = sum(1 for ident in identities if not ident["paths"] and not ident["names"])
+        missing: List[str] = []
+        unconfirmable: List[str] = []
+        for claim in claimed:
+            base = claim.rsplit("/", 1)[-1]
+            if "/" in claim:
+                if any(claim in ident["paths"] for ident in identities):
+                    continue
+                if any(base in ident["names"] and not ident["paths"] for ident in identities):
+                    unconfirmable.append(claim)
+                    continue
+            elif any(base in ident["names"] for ident in identities):
+                continue
+            missing.append(claim)
+        if missing and unknown:
+            if unknown >= len(missing):
+                missing = []
+            else:
+                unconfirmable.extend(missing)
+                missing = []
+        if not missing and not unconfirmable:
             return None
-        notice = "⚠ 확인 결과: 이번 실행에서 다음 파일의 워크스페이스 저장이 확인되지 않았습니다: " + ", ".join(missing)
-        return {"code": "unverified_save_claim", "notice": notice, "download_only": False, "unverified_targets": missing}
+        parts = []
+        if missing:
+            parts.append("다음 파일의 워크스페이스 저장이 확인되지 않았습니다: " + ", ".join(missing))
+        if unconfirmable:
+            parts.append("다음 파일은 저장 대상을 확인할 수 없습니다: " + ", ".join(unconfirmable))
+        finding = {"code": "unverified_save_claim", "notice": "⚠ 확인 결과: 이번 실행에서 " + " / ".join(parts),
+                   "download_only": False}
+        if missing:
+            finding["unverified_targets"] = missing
+        if unconfirmable:
+            finding["unconfirmable_targets"] = unconfirmable
+        return finding
     download_only = any(item["name"] in DOWNLOAD_ONLY and not item["payload"].get("error") for item in results)
     notice = "⚠ 확인 결과: 이번 실행에서 워크스페이스 저장이 확인되지 않았습니다."
     if download_only:
@@ -149,6 +212,7 @@ def apply(state) -> Optional[Dict[str, Any]]:
         state.status = "partial"
     checks = list(getattr(state, "claim_checks", None) or [])
     checks.append({"code": finding["code"], "download_only": finding["download_only"],
-                   **({"unverified_targets": finding["unverified_targets"]} if finding.get("unverified_targets") else {})})
+                   **({"unverified_targets": finding["unverified_targets"]} if finding.get("unverified_targets") else {}),
+                   **({"unconfirmable_targets": finding["unconfirmable_targets"]} if finding.get("unconfirmable_targets") else {})})
     state.claim_checks = checks
     return finding
