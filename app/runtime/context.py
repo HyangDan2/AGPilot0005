@@ -67,6 +67,8 @@ class CompactionReport:
     stage_reached: int  # 0=none, 1=stub, 2=rolling_summary, 3=hard_prune
     dropped_groups: int
     trimmed: bool
+    before_receipt_projection_tokens: int | None = None
+    after_receipt_projection_tokens: int | None = None
 
 
 def project_pinned_results(messages: List[GatewayMessage], state: Any, min_tokens: int, estimate) -> tuple:

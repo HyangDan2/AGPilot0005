@@ -80,15 +80,41 @@ def _contract(spec) -> str:
 
 
 def _receipt(metadata: dict) -> dict:
-    return {key: metadata[key] for key in ("reference", "sha256", "revision", "size_bytes", "tool", "tool_call_id")}
+    keys = ("reference", "sha256", "revision", "size_bytes", "tool", "tool_call_id", "document")
+    return {key: metadata[key] for key in keys if key in metadata}
+
+
+def document_receipt(name, content):
+    if name not in {"workspace.read_file", "workspace_read_file", "document.read_section", "document.read_chunk"}:
+        return None
+    try:
+        result = json.loads(content)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(result, dict):
+        return None
+    result = result.get("result", result)
+    if not isinstance(result, dict):
+        return None
+    text = result.get("text") or result.get("content")
+    target = result.get("file_id") or result.get("doc_id") or result.get("document_id")
+    if not isinstance(text, str) or not text or not target:
+        return None
+    return {"id": target, "revision": result.get("revision"), "content_hash": result.get("content_hash"),
+            "range": result.get("range") or result.get("returned_char_range") or result.get("source"),
+            "next_cursor": result.get("next_cursor"), "next_offset_chars": result.get("next_offset_chars"),
+            "characters": len(text), "excerpt": text[:160]}
 
 
 def persist(state, result, before: dict | None) -> dict | None:
     key = _key(state)
-    if key is None or result.is_error or result.name == RESTORE or len(result.content) < OFFLOAD_BYTES // 4:
+    if key is None or result.is_error or result.name == RESTORE:
+        return None
+    document = document_receipt(result.name, result.content)
+    if document is None and len(result.content) < OFFLOAD_BYTES // 4:
         return None
     original = result.content.encode("utf-8")
-    if len(original) < OFFLOAD_BYTES:
+    if document is None and len(original) < OFFLOAD_BYTES:
         return None
     runtime = state.shared_runtime
     spec = runtime.registry.get(result.name) if runtime and runtime.registry else None
@@ -105,6 +131,7 @@ def persist(state, result, before: dict | None) -> dict | None:
             "run_id": state.run_id,
             "contract": _contract(spec),
             "dependencies": before,
+            **({"document": document} if document is not None else {}),
         }
         archive().store_tool_evidence(key, (state.archive_ref or {}).get("message_id", ""), metadata, original)
         return _receipt(metadata)
@@ -259,7 +286,15 @@ def _restore_stub(content: str):
             "next_offset": restored.get("next_offset")}
 
 
-def project(messages, receipts, *, retain_latest_slice: bool = True, fits=None, report: dict | None = None):
+def document_calls_in_prompt(messages, receipts):
+    originals = {item["tool_call_id"]: item["sha256"] for item in receipts if item.get("document") is not None}
+    return {message.tool_call_id for message in messages
+            if message.role == "tool" and message.content and message.tool_call_id in originals
+            and _digest(message.content.encode("utf-8")) == originals[message.tool_call_id]}
+
+
+def project(messages, receipts, *, retain_latest_slice: bool = True, fits=None, report: dict | None = None,
+            consumed_calls: set[str] | None = None):
     """Expose durable receipts instead of large tool results only when the prompt needs the room.
 
     ``fits`` (FIX-08) is a predicate over a candidate prompt. Without it every candidate is offloaded
@@ -269,14 +304,20 @@ def project(messages, receipts, *, retain_latest_slice: bool = True, fits=None, 
     by_call = {(item["tool_call_id"], item["sha256"]): item for item in receipts}
     latest = next((message for message in reversed(messages) if message.tool_calls), None)
     active_calls = {call.id for call in latest.tool_calls} if latest and retain_latest_slice else set()
-    originals, slices = [], []
+    originals, slices, consumed = [], [], []
+    receipt_calls = {receipt["tool_call_id"] for receipt in receipts}
     for index, message in enumerate(messages):
         if message.role != "tool" or not message.content:
             continue
         receipt = (by_call.get((message.tool_call_id, _digest(message.content.encode("utf-8"))))
-                   if len(message.content) >= OFFLOAD_BYTES // 4 else None)
+                   if message.tool_call_id in receipt_calls else None)
         if receipt:
-            originals.append((index, {"original_evidence": receipt}, receipt))
+            item = (index, {"original_evidence": receipt}, receipt)
+            if receipt.get("document") is not None and consumed_calls is not None:
+                if message.tool_call_id in consumed_calls:
+                    consumed.append(item)
+            else:
+                originals.append(item)
         elif message.name == RESTORE and message.tool_call_id not in active_calls:
             stub = _restore_stub(message.content)
             if stub:
@@ -292,6 +333,8 @@ def project(messages, receipts, *, retain_latest_slice: bool = True, fits=None, 
         else:
             offloaded_restores.append(output[index].tool_call_id)
 
+    for item in consumed:
+        apply(item)
     if fits is None:
         for item in originals + slices:
             apply(item)
@@ -302,7 +345,7 @@ def project(messages, receipts, *, retain_latest_slice: bool = True, fits=None, 
                 break
     if report is not None:
         retained = {(m.tool_call_id, _digest(m.content.encode("utf-8"))) for m in output
-                    if m.role == "tool" and m.content and len(m.content) >= OFFLOAD_BYTES // 4}
+                    if m.role == "tool" and m.content and m.tool_call_id in receipt_calls}
         report["offloaded_references"] = [r["reference"] for r in offloaded_receipts]
         report["offloaded_restore_calls"] = offloaded_restores
         report["hidden_receipts"] = [r for r in receipts if (r["tool_call_id"], r["sha256"]) not in retained]

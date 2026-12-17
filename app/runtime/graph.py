@@ -201,6 +201,8 @@ async def dispatch_run_model(
         except Exception as exc:
             model_usage["http_status"] = getattr(getattr(exc, "response", None), "status_code", None)
             raise
+        original_calls = tool_evidence.document_calls_in_prompt(msgs, state.durable_evidence)
+        state.consumed_document_calls.update(original_calls)
         if isinstance(result, ModelReply):
             model_usage.update(finish_reason=result.finish_reason, provider=result.provider_id,
                                model=result.model_label, gateway_prompt_estimate=result.prompt_estimate)
@@ -336,6 +338,7 @@ async def model_node(
     evidence_prompt: dict = {}
     prompt_history = tool_evidence.project(
         state.messages, state.durable_evidence, report=evidence_prompt,
+        consumed_calls=state.consumed_document_calls,
         fits=lambda candidate: context_manager.estimate_messages_tokens(
             candidate, route=calibration_key) <= evidence_allocation.soft_threshold,
     )
@@ -344,6 +347,8 @@ async def model_node(
         "offloaded_references": evidence_prompt["offloaded_references"],
         "offloaded_restore_calls": evidence_prompt["offloaded_restore_calls"],
     }
+    receipt_before_tokens = context_manager.estimate_messages_tokens(state.messages, route=calibration_key)
+    receipt_after_tokens = context_manager.estimate_messages_tokens(prompt_history, route=calibration_key)
     if packet and dedup:
         prompt_history = deduplicate_grounding(prompt_history, packet)
     elif projected:
@@ -417,6 +422,8 @@ async def model_node(
         focus=focus,
         preserve_mandatory=True,
     )
+    _report.before_receipt_projection_tokens = receipt_before_tokens
+    _report.after_receipt_projection_tokens = receipt_after_tokens
     # CLOSE-02 R1: what this step leaves for tool results sizes the next read page.
     record_tool_read_budget(state, input_budget=_report.input_budget if effective_input_budget is not None else None,
                             prompt_tokens=_report.after_tokens)
@@ -963,7 +970,8 @@ async def tool_node(
                                              and data['source'].get('sheet') else {})})
             except (ValueError,TypeError,AttributeError):
                 pass
-        if not res.is_error and len(res.content) >= tool_evidence.OFFLOAD_BYTES // 4:
+        if not res.is_error and (len(res.content) >= tool_evidence.OFFLOAD_BYTES // 4
+                                 or tool_evidence.document_receipt(res.name, res.content) is not None):
             receipt = await asyncio.to_thread(tool_evidence.persist, state, res, evidence_before)
             if receipt:
                 receipts.append(receipt)
