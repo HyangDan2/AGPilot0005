@@ -65,6 +65,11 @@ def update_task_plan(plan: str, todos: list[dict], expected_revision: int | None
     projection["run_id"] = state.run_id
     ref = state.archive_ref
     if ref:
-        archive().save_task_state(tuple(ref["key"]), ref["branch_id"], ref["message_id"], state.workspace_id, projection)
+        checkpoint = projection
+        if state.document_coverage.documents:
+            from app.runtime.document_coverage import task_projection
+
+            checkpoint = {**task_projection(state), **projection}
+        archive().save_task_state(tuple(ref["key"]), ref["branch_id"], ref["message_id"], state.workspace_id, checkpoint)
     state.task_state = projection
     return {"task_state": projection, "note": "Task progress does not determine the run or delivery outcome."}

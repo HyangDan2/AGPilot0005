@@ -852,6 +852,7 @@ async def tool_node(
     from app.runtime.recovery import failure_counts as _failure_counts, fingerprint as _fingerprint, \
         recovery_block as _recovery_block, recovery_suggestion as _recovery_suggestion
     prior_failures = _failure_counts(state.traces)
+    document_coverage_changed = False
     approval_pause_codes = {"awaiting_approval", "approval_required"}
     attempted_ids = {result.tool_call_id for result in results if result.trace.error_code not in approval_pause_codes}
     state.usage["tool_dispatch_attempts"] = state.usage.get("tool_dispatch_attempts", 0) + len(attempted_ids)
@@ -879,6 +880,9 @@ async def tool_node(
                                                       _recovery_suggestion(res.trace, context, visible_tools))
                 res.content = json.dumps(payload, ensure_ascii=False)
         new_traces.append(res.trace)
+        if not res.is_error:
+            changed = state.document_coverage.record(res.name, res.content)
+            document_coverage_changed = document_coverage_changed or changed
         if tracker is not None and res.trace.status != "awaiting_approval":  # CLOSE-02 A3-a: not evidence
             try:
                 spec_obj = (
@@ -941,6 +945,14 @@ async def tool_node(
         )
         if on_tool_event:
             await on_tool_event("completed", res, state.step_count)
+
+    if document_coverage_changed and state.archive_ref:
+        from app.runtime.conversation_archive import archive
+        from app.runtime.document_coverage import task_projection
+
+        ref = state.archive_ref
+        await asyncio.to_thread(archive().save_task_state, tuple(ref["key"]), ref["branch_id"],
+                                ref["message_id"], state.workspace_id, task_projection(state))
 
     for refused in refused_calls:
         call = refused["call"]

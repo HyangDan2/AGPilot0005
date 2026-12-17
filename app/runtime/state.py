@@ -5,6 +5,7 @@ from app.core.auth import ConversationWorkspace
 from app.schemas.agent import SourceResult, ToolExecutionTrace
 from app.schemas.gateway import GatewayMessage, ToolCall
 from app.knowledge.references import EvidenceCoverage, ReferenceResolution
+from app.runtime.document_coverage import DocumentCoverage
 
 class AgentState(BaseModel):
     run_id: str
@@ -52,6 +53,7 @@ class AgentState(BaseModel):
     #: WO-B01-S02 U2.2: ``{file_id: {revision, content_hash, origin}}`` fixed at reference resolution.
     reference_pins: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
     evidence: Optional[EvidenceCoverage] = None
+    document_coverage: DocumentCoverage = Field(default_factory=DocumentCoverage)
     enrichment_attempts: int = 0
     recovery_planned: bool = False
     semantic_memory_checked: bool = False

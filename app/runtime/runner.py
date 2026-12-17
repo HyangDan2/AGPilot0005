@@ -1252,6 +1252,10 @@ class AgentRunner:
                 from app.runtime.tool_evidence import recent
 
                 initial_state.durable_evidence = list(reversed(await asyncio.to_thread(recent, initial_state)))
+            if (task_state or {}).get("document_coverage_run_id") == run_id:
+                from app.runtime.document_coverage import DocumentCoverage
+
+                initial_state.document_coverage = DocumentCoverage.model_validate(task_state["document_coverage"])
             session = AgentRunSession(initial_state, shared_services=effective_shared_services)
             initial_state.output_format = req.output_format
             session.parent = parent
@@ -1978,6 +1982,7 @@ class AgentRunner:
                 if state.context_report is not None:
                     terminal_payload["context_report"] = state.context_report
                 terminal_payload["usage"] = state.usage
+                terminal_payload["document_coverage"] = state.document_coverage.report()
                 await session.emit("run.completed", terminal_payload)
             else:
                 if state.evidence is not None:
@@ -2001,6 +2006,8 @@ class AgentRunner:
                     "reason_code": r1_res.get("last_fallback_reason"),
                     "runtime_engine": "langgraph_r1",
                     "usage": state.usage,
+                    "document_coverage": state.document_coverage.report(),
+                    "evidence_coverage": state.evidence.for_report() if state.evidence else None,
                 })
             return
 

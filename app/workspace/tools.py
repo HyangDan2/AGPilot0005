@@ -18,6 +18,7 @@ import asyncio
 import difflib
 import fnmatch
 import hashlib
+import re
 from pathlib import PurePosixPath
 import time
 from dataclasses import dataclass, field
@@ -495,6 +496,20 @@ class ToolInvocationContext:
     context_budget: Optional[int] = None
     conversation_id: Optional[str] = None
     extra: Dict[str, Any] = field(default_factory=dict)
+
+
+def _excerpt_source_range(row, excerpt):
+    """Locate an excerpt in the indexed source only when the text and offsets agree."""
+    body = row.get("content") or ""
+    offset = row.get("offset_start")
+    end = row.get("offset_end")
+    if type(offset) is not int or type(end) is not int or end - offset != len(body):
+        return None
+    literal = excerpt.strip("…")
+    first = body.find(literal) if literal else -1
+    if first < 0 or body.find(literal, first + 1) >= 0:
+        return None
+    return [offset + first, offset + first + len(literal)]
 
 
 def _length_of(text: str) -> Dict[str, Any]:
@@ -1146,7 +1161,7 @@ class WorkspaceToolAdapter:
         workspace_id = self._require(arguments, "workspace_id")
         query = self._require(arguments, "query")
         case_sensitive = bool(arguments.get("case_sensitive", False))
-        needle = query if case_sensitive else query.lower()
+        pattern = re.compile(re.escape(query), 0 if case_sensitive else re.IGNORECASE)
         max_files = max(1, min(int(arguments.get("max_files") or 200), 2000))
         per_file = max(1, min(int(arguments.get("max_matches_per_file") or 5), 50))
         file_ids = set(arguments.get("file_ids") or [])
@@ -1171,7 +1186,7 @@ class WorkspaceToolAdapter:
             if text is None:
                 # WO-R3.1 WO-01/WO-03: a PDF/Office/sheet has no raw text. Search its indexed text of
                 # this revision instead, and say so; never report "no match" for a file not searched.
-                indexed = self._search_indexed_text(identity, revision, content_hash, needle, case_sensitive, per_file)
+                indexed = self._search_indexed_text(identity, revision, content_hash, pattern, per_file)
                 if indexed is None:
                     status = getattr(identity.index_status, "value", identity.index_status) or "NONE"
                     skipped.append({"file_id": identity.file_id, "name": identity.name,
@@ -1181,30 +1196,28 @@ class WorkspaceToolAdapter:
                 continue
             if not text:
                 continue
-            haystack = text if case_sensitive else text.lower()
-            if needle not in haystack:
-                continue
             hits: List[Dict[str, Any]] = []
-            start = 0
             total = 0
-            while True:
-                index = haystack.find(needle, start)
-                if index < 0:
-                    break
+            for match in pattern.finditer(text):
                 total += 1
-                if len(hits) < per_file:
-                    line_number = haystack.count("\n", 0, index) + 1
-                    line_start = haystack.rfind("\n", 0, index) + 1
-                    line_end = haystack.find("\n", index)
-                    if line_end < 0:
-                        line_end = len(haystack)
-                    hits.append(
-                        {
-                            "line": line_number,
-                            "text": sanitize_document_text(text[line_start:line_end])[:300],
-                        }
-                    )
-                start = index + max(1, len(needle))
+                if len(hits) >= per_file:
+                    continue
+                index = match.start()
+                line_start = text.rfind("\n", 0, index) + 1
+                line_end = text.find("\n", match.end())
+                if line_end < 0:
+                    line_end = len(text)
+                # Centre long-line excerpts around the actual match. Coordinates refer to
+                # the original text even when safety sanitization rewrites delimiters.
+                preview_start = max(line_start, index - 150)
+                preview_end = min(line_end, max(match.end(), preview_start + 300))
+                hits.append({
+                    "line": text.count("\n", 0, index) + 1,
+                    "text": sanitize_document_text(text[preview_start:preview_end]),
+                    "returned_char_range": [preview_start, preview_end],
+                })
+            if not total:
+                continue
             matches.append(
                 {
                     "file_id": identity.file_id,
@@ -1214,6 +1227,7 @@ class WorkspaceToolAdapter:
                     "revision": revision,
                     "content_hash": content_hash,
                     "occurrences": total,
+                    "total_chars": len(text),
                     "hits": hits,
                     "injection_suspected": detect_injection(text),
                 }
@@ -1231,7 +1245,7 @@ class WorkspaceToolAdapter:
             "result": "matches" if matches else ("not_searched" if skipped and not matches and scanned == len(skipped) else "no_matches"),
         })
 
-    def _search_indexed_text(self, identity, revision, content_hash, needle, case_sensitive, per_file):
+    def _search_indexed_text(self, identity, revision, content_hash, pattern, per_file):
         """Exact-string search over the indexed chunks of one revision (None when not indexed)."""
 
         status = getattr(identity.index_status, "value", identity.index_status)
@@ -1244,20 +1258,17 @@ class WorkspaceToolAdapter:
         occurrences = 0
         for row in rows:
             body = row.get("content") or ""
-            hay = body if case_sensitive else body.lower()
-            start = hay.find(needle)
-            while start >= 0:
+            for match in pattern.finditer(body):
                 occurrences += 1
                 if len(hits) < per_file:
-                    line_start = hay.rfind("\n", 0, start) + 1
-                    line_end = hay.find("\n", start)
+                    line_start = body.rfind("\n", 0, match.start()) + 1
+                    line_end = body.find("\n", match.end())
                     hits.append({
                         "chunk_index": row.get("chunk_index"),
                         "page": row.get("page_number"),
                         "section": row.get("section"),
                         "text": sanitize_document_text(body[line_start:line_end if line_end >= 0 else len(body)])[:300],
                     })
-                start = hay.find(needle, start + max(1, len(needle)))
         if not occurrences:
             return {}
         return {
@@ -1348,6 +1359,7 @@ class WorkspaceToolAdapter:
                 "pdf_page_number": row.get("page_number"),
                 "citation_ref": row.get("citation_id"),
                 "revision_current": current,
+                "returned_char_range": _excerpt_source_range(row, hit.get("excerpt") or ""),
                 # Pass straight to workspace_read_file as {"file_id", "cursor"}: reads from this chunk.
                 "read_cursor": encode_cursor(
                     hit["file_id"], row["file_revision"], record.get("content_hash") or "",

@@ -1136,6 +1136,8 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
         if terminal_status is not None:
             # CR-09: Record exact emitted Decision/Action/Outcome count in terminal Completion Metadata
             out_features["expected_event_count"] = emitted_count
+            out_features["document_coverage"] = st.document_coverage.report()
+            out_features["evidence_coverage"] = st.evidence.for_report() if st.evidence is not None else None
             out_features["partial_reasons"] = {
                 **(st.evidence.reasons() if st.evidence is not None else {}),
                 **st.verification_partial_reasons,

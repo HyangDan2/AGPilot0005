@@ -216,4 +216,5 @@ class AgentRunResponse(BaseModel):
     evidence_coverage: Optional[Dict[str, Any]] = None
     synthesis_budget: Optional[Dict[str, Any]] = None
     model_usage: List[Dict[str, Any]] = Field(default_factory=list)
+    document_coverage: List[Dict[str, Any]] = Field(default_factory=list)
     task_state: Optional[Dict[str, Any]] = None
