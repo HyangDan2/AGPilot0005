@@ -147,7 +147,7 @@ async def dispatch_run_model(
 ):
     """Dispatch through the current run, including metering and the shared provider boundary."""
     import math
-    from app.core.runtime_config import get_runtime_config
+    from app.core.runtime_config import get_runtime_config, resolve_route_budget
     from app.schemas.gateway import ModelReply
 
     kw = dict(options or {})
@@ -223,7 +223,8 @@ async def dispatch_run_model(
             if boundary.throttled:
                 raise GatewayStreamError("http_429")
             input_tokens = message_tokens + schema_tokens
-            output_ceiling = route_budget.output_ceiling_tokens
+            active_budget = route_budget or resolve_route_budget(state.service_id)
+            output_ceiling = active_budget.output_ceiling_tokens
             if contract is not None:
                 reserve = math.ceil(contract.context_tokens * get_runtime_config().compaction_policy.safety_margin_ratio)
                 output_ceiling = min(output_ceiling, contract.max_output_tokens,

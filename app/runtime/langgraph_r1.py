@@ -488,7 +488,10 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
             st.final_answer = None
             st.error = {"code": code, "message": _constraint_termination_message(code)}
         st.pending_tool_calls = []
+        if kind == "time" and st.status == "failed":
+            return "timeout", "timeout"
         return st.status, st.status
+
     context_compacted = bool(gstate.get("context_compacted", False))
     last_tool_meta = gstate.get("last_tool_meta")
     attempted_sigs = list(gstate.get("attempted_tool_sigs", []))
