@@ -620,7 +620,7 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
 
             if not st.pending_tool_calls:
                 escalated = False
-                if action != ActionType.SAFE_RESPOND.value:
+                if action != ActionType.SAFE_RESPOND.value and not st.runtime_partial_reasons:
                     should_esc, esc_prompt = EscalationGate.evaluate(
                         last_tool_meta,
                         set(attempted_sigs),
@@ -679,6 +679,7 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
                         "partial"
                         if (
                             params.get("terminal_status") == "partial"
+                            or st.verification_partial_reasons
                             or (st.evidence is not None and st.evidence.incomplete)
                             or gstate.get("last_fallback_reason") in {
                                 "tool_call_budget_exceeded",
@@ -1135,6 +1136,10 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
         if terminal_status is not None:
             # CR-09: Record exact emitted Decision/Action/Outcome count in terminal Completion Metadata
             out_features["expected_event_count"] = emitted_count
+            out_features["partial_reasons"] = {
+                **(st.evidence.reasons() if st.evidence is not None else {}),
+                **st.verification_partial_reasons,
+            }
         ctx.trajectory_logger.log_outcome(
             trajectory_id=gstate["trajectory_id"],
             run_id=st.run_id,

@@ -19,6 +19,7 @@ class AgentState(BaseModel):
     format_verification: Optional[Dict[str, Any]] = None
     pending_clarification: Optional[Dict[str, Any]] = None
     termination_reason: Optional[str] = None
+    runtime_partial_reasons: Dict[str, str] = Field(default_factory=dict)
     session_id: Optional[str] = None
     conversation_id: Optional[str] = None
     #: WO-R34 WP-01: archive position of this run's user turn ``{"key", "branch_id", "message_id"}``
@@ -123,8 +124,9 @@ class AgentState(BaseModel):
             elif trace.status == "completed":
                 failures.discard(key)
         if failures:
-            return {"artifact_verification_required": "a candidate could not pass verification and was not saved"}
-        return {}
+            return {**self.runtime_partial_reasons,
+                    "artifact_verification_required": "a candidate could not pass verification and was not saved"}
+        return dict(self.runtime_partial_reasons)
 
     @property
     def workspace_binding(self) -> Optional[ConversationWorkspace]:

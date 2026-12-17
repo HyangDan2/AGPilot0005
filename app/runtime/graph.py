@@ -3,7 +3,7 @@ import asyncio
 import json
 import os
 from typing import Any, Dict, Optional
-from app.gateway.client import AIGatewayClient, gateway_client, gateway_for_service
+from app.gateway.client import AIGatewayClient, GatewayStreamError, gateway_client, gateway_for_service
 from app.runtime.context import BudgetFocus, context_manager, is_context_overflow_error
 from app.runtime.state import AgentState
 from app.gateway.wire import ToolNameCodec
@@ -16,6 +16,9 @@ from app.core.auth import current_run_workspace_binding
 from app.core.session_attachments import is_session_attachment
 from app.config import settings
 from app.knowledge.references import EvidenceTracker, SynthesisBudget, is_workspace_reference_id
+
+
+OUTPUT_LIMIT_REASONS = frozenset({"length", "max_tokens", "output_limit"})
 
 
 def _budget_focus(state: AgentState) -> Optional[BudgetFocus]:
@@ -145,7 +148,7 @@ async def model_node(
     # tool calls autonomously from the exposed OmniToolRuntime catalogue.
 
     # 1. Dynamic budget resolution and 3-stage compaction
-    from app.core.runtime_config import gateway_contract_for, get_effective_route_budget
+    from app.core.runtime_config import gateway_contract_for, get_effective_route_budget, get_runtime_config
     client = state.custom_client or gateway_for_service(state.service_id, gateway_client)
     route_budget, has_contract = await get_effective_route_budget(client, state.service_id)
     contract = gateway_contract_for(client, state.service_id) if has_contract else None
@@ -438,10 +441,12 @@ async def model_node(
     structured_kw = _structured_kwarg_name(client)
     accumulated_usage: Dict[str, int] = {}
     streamed_any_delta = False
+    visible_deltas: list[str] = []
 
     async def _guarded_on_delta(chunk: str):
         nonlocal streamed_any_delta
         streamed_any_delta = True
+        visible_deltas.append(chunk)
         if on_delta is not None:
             await on_delta(chunk)
 
@@ -494,6 +499,8 @@ async def model_node(
                 "provider_prompt_tokens": None,
                 "provider_completion_tokens": None,
                 "finish_reason": None,
+                "reserved_tokens": reservation or None,
+                "requested_max_tokens": kw.get("max_tokens"),
             }
             state.context_report.setdefault("model_usage", []).append(model_usage)
             result = await client.execute(
@@ -525,11 +532,18 @@ async def model_node(
             async with boundary.capacity:
                 if boundary.throttled:
                     raise BudgetRefused("The Provider stopped accepting requests for this run.")
-                input_limit = effective_input_budget or context_manager.budget_tokens
-                output_limit = min(2048, budget.tokens - input_limit)
+                input_tokens = message_tokens + schema_tokens
+                output_ceiling = route_budget.output_ceiling_tokens
+                if contract is not None:
+                    import math
+
+                    reserve = math.ceil(contract.context_tokens * get_runtime_config().compaction_policy.safety_margin_ratio)
+                    output_ceiling = min(output_ceiling, contract.max_output_tokens,
+                                         contract.context_tokens - reserve - input_tokens)
+                output_limit = min(output_ceiling, budget.tokens - input_tokens)
                 if output_limit <= 0:
                     raise BudgetRefused("The remaining run budget cannot accommodate this model request.")
-                reservation = input_limit + output_limit
+                reservation = input_tokens + output_limit
                 budget.consume(model_calls=1, tokens=reservation)
                 kw["max_tokens"] = output_limit
                 fallback_token = require_provider_result.set(True)
@@ -622,6 +636,11 @@ async def model_node(
                 delta_cb=(_guarded_on_delta if on_delta is not None else None) if not pending_enrichment else None,
             )
             break
+        except GatewayStreamError as exc:
+            if exc.code != "output_limit":
+                raise
+            content, tool_calls, finish_reason = "".join(visible_deltas), [], "output_limit"
+            break
         except Exception as exc:
             if context_attempt >= 2 or streamed_any_delta or not is_context_overflow_error(exc):
                 raise
@@ -658,6 +677,7 @@ async def model_node(
     note_limit = int(settings.EVIDENCE_ENRICHMENT_LIMIT)
     while (
         pending_enrichment and allow_tools and not tool_calls and not strict
+        and finish_reason not in OUTPUT_LIMIT_REASONS
         and state.references is not None and state.references.has_requested
         and note_attempts < note_limit
     ):
@@ -696,7 +716,15 @@ async def model_node(
         updates["enrichment_attempts"] = note_attempts
         updates["enrichment_attempted_keys"] = list(dict.fromkeys(list(state.enrichment_attempted_keys or []) + enrichment_keys))
     
-    if tool_calls:
+    if finish_reason in OUTPUT_LIMIT_REASONS:
+        state.runtime_partial_reasons["output_truncated"] = "The model reached its output token limit."
+        # The provider may return unfinished arguments alongside a truncated answer.
+        assistant_msg.tool_calls = None
+        updates["pending_tool_calls"] = []
+        updates["status"] = "partial"
+        updates["final_answer"] = content or ""
+        updates["model_label"] = model_label
+    elif tool_calls:
         updates["status"] = "running"
     else:
         updates["status"] = "completed"
