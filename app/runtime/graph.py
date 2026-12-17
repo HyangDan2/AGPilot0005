@@ -424,6 +424,9 @@ async def model_node(
     )
     _report.before_receipt_projection_tokens = receipt_before_tokens
     _report.after_receipt_projection_tokens = receipt_after_tokens
+    from dataclasses import asdict
+
+    state.context_report.setdefault("compaction", []).append({"step": state.step_count, **asdict(_report)})
     # CLOSE-02 R1: what this step leaves for tool results sizes the next read page.
     record_tool_read_budget(state, input_budget=_report.input_budget if effective_input_budget is not None else None,
                             prompt_tokens=_report.after_tokens)

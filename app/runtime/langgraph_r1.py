@@ -756,13 +756,9 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
             st.tool_call_count = t_res["tool_call_count"]
             st.traces = t_res.get("traces", st.traces)
             st.citations = t_res.get("citations", st.citations)
-            if any(trace.error_code in {"http_429", "gateway_http_429", "qa_gateway_slot_busy"}
-                   for trace in st.traces):
-                if run_fence.try_finalize("failed"):
-                    st.status = terminal_status = outcome = "failed"
-                    st.error = {"code": "gateway_http_429", "message": "The provider stopped accepting requests."}
-                    st.pending_tool_calls = []
-                return {"node_trace": trace, "terminal_status": terminal_status}
+            if any(item.error_code in {"http_429", "gateway_http_429", "qa_gateway_slot_busy"}
+                   for item in st.traces):
+                raise GatewayStreamError("http_429")
             if st.task_state is not previous_task_state:
                 await _emit_with_fence(ctx, "run.task_state", {"run_id": st.run_id, "task_state": st.task_state})
             if t_res.get("evidence") is not None:

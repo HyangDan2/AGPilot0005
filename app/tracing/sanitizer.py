@@ -71,6 +71,23 @@ SAFE_EXACT_KEYS = frozenset(
         "top_k",
         "doc_id",
         "expected_event_count",
+        "model_usage",
+        "step",
+        "dispatch",
+        "estimated_input_tokens",
+        "provider_prompt_tokens",
+        "provider_completion_tokens",
+        "finish_reason",
+        "reserved_tokens",
+        "requested_max_tokens",
+        "gateway_prompt_estimate",
+        "http_status",
+        "document_coverage",
+        "total_chars",
+        "covered_chars",
+        "unread_ranges",
+        "ranges",
+        "ratio",
     }
 )
 
