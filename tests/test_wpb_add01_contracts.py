@@ -1,5 +1,7 @@
 """Offline termination and evidence contract. The gateway only returns injected replies."""
 import json
+import os
+from pathlib import Path
 
 import httpx
 import pytest
@@ -57,7 +59,12 @@ async def test_rest_sse_trajectory_terminal_projection(monkeypatch, reason, expe
         run_id = start.json()["run_id"]
         snapshot = await _wait_for_status(client, run_id, headers, {"completed", "partial", "failed"})
         route = f"/api/v1/agent/runs/{run_id}"
-        events = _parse_sse_events((await client.get(f"{route}/events", headers=headers)).text)
+        stream = (await client.get(f"{route}/events", headers=headers)).text
+        if evidence_dir := os.environ.get("WPB_OFFLINE_EVIDENCE_DIR"):
+            out = Path(evidence_dir)
+            out.mkdir(parents=True, exist_ok=True)
+            (out / f"{reason}.sse").write_text(stream)
+        events = _parse_sse_events(stream)
         terminal, = [event["data"] for event in events if event["event"] in {"run.completed", "run.failed"}]
         trajectory = (await client.get(f"{route}/trajectory", headers=headers)).json()
         assert snapshot["status"] == terminal["terminal_status"] == trajectory["terminal_status"] == expected
@@ -77,7 +84,12 @@ async def test_t05_budget_refusal_is_the_same_in_rest_sse_and_trajectory(monkeyp
         run_id = response.json()["run_id"]
         final = await _wait_for_status(client, run_id, headers, {"failed", "partial", "completed"})
         root = f"/api/v1/agent/runs/{run_id}"
-        replay = _parse_sse_events((await client.get(f"{root}/events", headers=headers)).text)
+        stream = (await client.get(f"{root}/events", headers=headers)).text
+        if evidence_dir := os.environ.get("WPB_OFFLINE_EVIDENCE_DIR"):
+            out = Path(evidence_dir)
+            out.mkdir(parents=True, exist_ok=True)
+            (out / "budget.sse").write_text(stream)
+        replay = _parse_sse_events(stream)
         terminal, = [event["data"] for event in replay if event["event"] == "run.failed"]
         trajectory = (await client.get(f"{root}/trajectory", headers=headers)).json()
         assert final["status"] == terminal["terminal_status"] == trajectory["terminal_status"] == "failed"
