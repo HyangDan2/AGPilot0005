@@ -837,3 +837,32 @@ def test_rev01_r03_scan_error_and_failed_indexing_keep_the_search_caveat(tmp_pat
     monkeypatch.setattr(manager.store, "status_counts", real_counts)
     note = (search()["result"].get("index_coverage") or {}).get("note", "")
     assert "scan failed" not in note and "could not be indexed" not in note   # only the real state is reported
+
+
+# --------------------------------------------------------------------------- Live UAT F-LIVE-07: size-limit exclusion
+def test_live07_a_file_over_the_size_limit_is_an_exclusion_never_reported_as_absent(tmp_path):
+    """Live UAT L09b: a file over max_file_bytes was discovered, never registered, counted as excluded 0, and the
+    model answered "does not exist". It is an exclusion like the quota cut: counted, and a read is a final
+    scope-limited refusal that says the file exists."""
+    from tests.test_b01_s05_uat_hf02_close03_fix11 import _manager
+    from tests.test_r2_workspace_am01_folder import Scope, _make_folder
+    from app.workspace.tools import ToolInvocationContext, WorkspaceToolAdapter
+
+    settings, manager, indexer = _manager(tmp_path, max_file_bytes=1024)
+    scope = Scope()
+    root = _make_folder(tmp_path / "allowed", "size", {"작은.md": "# 작은 파일", "접근_로그.csv": "ts,level\n" + "x" * 4096})
+    ws = manager.open_folder(scope, str(root))
+    adapter, ctx = WorkspaceToolAdapter(manager, None, None, settings=settings), ToolInvocationContext(scope=scope)
+    s = indexer.status(ws.workspace_id, scope)
+    assert (s.discovered_count, s.registered_count, s.excluded_count) == (2, 1, 1)
+    assert s.excluded_reasons == {"file_too_large": 1}
+    found = adapter._workspace_find_files({"workspace_id": ws.workspace_id, "query": "접근_로그.csv"}, ctx)
+    assert found["total"] == 0 and found["listing_coverage"]["files_excluded"] == 1
+    out = adapter.invoke("workspace_read_file", {"workspace_id": ws.workspace_id, "path": "/접근_로그.csv"}, ctx)
+    err = out["error"]
+    assert out["status"] == "error" and err["code"] == "file_too_large"
+    assert err["context"].items() >= {"scope_limited": True, "effect": "not_applied", "retryable": False,
+                                   "registered": False, "reason": "file_too_large"}.items()
+    assert "Do not say it does not exist" in err["message"]
+    out = adapter.invoke("workspace_read_file", {"workspace_id": ws.workspace_id, "path": "/없는파일_zz.csv"}, ctx)
+    assert out["status"] == "error" and not (out["error"].get("context") or {}).get("scope_limited")

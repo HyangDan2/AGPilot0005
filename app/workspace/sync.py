@@ -36,7 +36,9 @@ def _dirname(rel: str) -> Optional[str]:
 
 # CLOSE-03 ADDENDUM 01 F01: scan error code -> exclusion reason. A discovered file that this pass did
 # not register is counted here (counts only; paths stay in the sync result for the caller's scope).
-_EXCLUSION_REASONS = {"file_limit": "quota_exceeded", "unreadable": "unreadable"}
+# HF03 Live UAT F-LIVE-07: a file over the per-file size limit is discovered but never registered; it is an
+# exclusion like the others (counted, path recorded), so the model is told it exists instead of "absent".
+_EXCLUSION_REASONS = {"file_limit": "quota_exceeded", "unreadable": "unreadable", "file_too_large": "file_too_large"}
 
 
 def exclusion_fields(errors: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -188,7 +190,7 @@ class FolderSyncService:
             self._progress(workspace_id, generation, state="error", error=str(exc)[:300], finished_at=self.clock())
             raise
         self._progress(workspace_id, generation, state="ready", partial=bool(result.errors and any(
-            e.get("code") in {"max_depth", "scan_truncated", "unreadable", "file_limit"} for e in result.errors)),
+            e.get("code") in {"max_depth", "scan_truncated", "unreadable", "file_limit", "file_too_large"} for e in result.errors)),
             finished_at=result.finished_at, **exclusion_fields(result.errors))
         return result
 

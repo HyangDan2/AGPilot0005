@@ -919,7 +919,8 @@ class WorkspaceToolAdapter:
             scan = {"excluded": summary.get("excluded")}
         except Exception:  # noqa: BLE001 - only a confirmed exclusion changes the answer
             return None
-        code = WorkspaceErrorCode.QUOTA_EXCEEDED if reason == "quota_exceeded" else WorkspaceErrorCode.FILE_NOT_FOUND
+        code = {"quota_exceeded": WorkspaceErrorCode.QUOTA_EXCEEDED,
+                "file_too_large": WorkspaceErrorCode.FILE_TOO_LARGE}.get(reason, WorkspaceErrorCode.FILE_NOT_FOUND)
         return WorkspaceFailure(
             code,
             "This file exists in the folder but is outside the registered range of this Workspace "
@@ -939,7 +940,9 @@ class WorkspaceToolAdapter:
                 path=arguments.get("path"),
             )
         except WorkspaceFailure as failure:
-            if failure.error.code == WorkspaceErrorCode.FILE_NOT_FOUND and not arguments.get("file_id"):
+            # F-LIVE-07: on-demand registration of a file over the size limit fails as file_too_large first
+            if failure.error.code in (WorkspaceErrorCode.FILE_NOT_FOUND, WorkspaceErrorCode.FILE_TOO_LARGE) \
+                    and not arguments.get("file_id"):
                 excluded = self._unregistered_path_failure(workspace_id, arguments.get("path"), context.scope)
                 if excluded is not None:
                     raise excluded from None
