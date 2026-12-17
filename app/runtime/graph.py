@@ -182,6 +182,14 @@ async def dispatch_run_model(
             "requested_max_tokens": kw.get("max_tokens"),
         }
         state.context_report.setdefault("model_usage", []).append(model_usage)
+        from app.runtime.fence import current_tool_window
+
+        if (window := current_tool_window.get()) is not None:
+            remaining = window.remaining_seconds()
+            if not remaining:
+                raise TimeoutError("tool_timeout")
+            kw["timeout_seconds"] = remaining
+        started = asyncio.get_running_loop().time()
         try:
             result = await client.execute(
                 messages=msgs,
@@ -201,6 +209,8 @@ async def dispatch_run_model(
         except Exception as exc:
             model_usage["http_status"] = getattr(getattr(exc, "response", None), "status_code", None)
             raise
+        finally:
+            model_usage["duration_ms"] = round((asyncio.get_running_loop().time() - started) * 1000, 2)
         original_calls = tool_evidence.document_calls_in_prompt(msgs, state.durable_evidence)
         state.consumed_document_calls.update(original_calls)
         if isinstance(result, ModelReply):

@@ -57,6 +57,8 @@ class AgentState(BaseModel):
     evidence: Optional[EvidenceCoverage] = None
     document_coverage: DocumentCoverage = Field(default_factory=DocumentCoverage)
     document_summary_lock: Any = Field(default_factory=asyncio.Lock, exclude=True)
+    workspace_page_lock: Any = Field(default_factory=asyncio.Lock, exclude=True)
+    document_summary_cache: Dict[tuple, str] = Field(default_factory=dict, exclude=True)
     enrichment_attempts: int = 0
     recovery_planned: bool = False
     semantic_memory_checked: bool = False

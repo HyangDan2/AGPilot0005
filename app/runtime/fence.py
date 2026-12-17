@@ -1,7 +1,10 @@
 """R1-FIX-04: Monotonic Hard Deadline & Atomic Terminal State Fence."""
 from __future__ import annotations
 
+import asyncio
 import threading
+from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Optional
 
 from app.core.clock import Clock, system_clock
@@ -71,3 +74,17 @@ class TerminalStateFence:
         with self._lock:
             self._late_result_count += 1
             return self._late_result_count
+
+
+@dataclass
+class ToolExecutionWindow:
+    """Absolute event-loop deadline and verified read-only progress owned by the dispatcher."""
+
+    deadline: float
+    summary_progress: dict | None = None
+
+    def remaining_seconds(self) -> float:
+        return max(0.0, self.deadline - asyncio.get_running_loop().time())
+
+
+current_tool_window: ContextVar[ToolExecutionWindow | None] = ContextVar("tool_execution_window", default=None)

@@ -1142,7 +1142,11 @@ class WorkspaceToolAdapter:
         except ReaderError as exc:
             raise _read_failure(WorkspaceFailure(exc.code, exc.message, file_id=identity.file_id, **exc.context),
                                 identity.file_id, content.revision) from None
-        _spend_run_read_budget(len((result.get("text") or "").encode("utf-8")) // 3)
+        tokens = len((result.get("text") or "").encode("utf-8")) // 3
+        if context.extra.get("defer_read_budget"):
+            context.extra["read_tokens"] = tokens
+        else:
+            _spend_run_read_budget(tokens)
         return {
             **metadata,
             **result,
@@ -2169,6 +2173,19 @@ def install_workspace_tools(tool_registry: Any) -> List[str]:
                     if out.get("status") == "ok":
                         source, objective, start, end = ctx.extra.pop("summary_input")
                         out["result"] = await summarize(state, source, out["result"], objective, start, end)
+                elif tname in READ_TOOLS:
+                    from app.runtime.task_state import active_task_run
+
+                    state = active_task_run.get()
+                    if tname == "workspace_read_file" and state is not None:
+                        # Serialize only page sizing and spending. Cancellation leaves the read-only worker
+                        # unable to mutate the run budget after the await has been cancelled.
+                        ctx.extra["defer_read_budget"] = True
+                        async with state.workspace_page_lock:
+                            out = await asyncio.to_thread(rt.tools.invoke, tname, safe_args, ctx)
+                            _spend_run_read_budget(ctx.extra.get("read_tokens", 0))
+                    else:
+                        out = await asyncio.to_thread(rt.tools.invoke, tname, safe_args, ctx)
                 else:
                     out = rt.tools.invoke(tname, safe_args, ctx)
                 if verification is not None and out.get("status") == "ok" and isinstance(out.get("result"), dict):

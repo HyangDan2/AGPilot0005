@@ -189,7 +189,7 @@ class ToolDispatcher:
     ) -> DispatchResult:
         func_name = call.function.name
         call_id = call.id
-        timeout_sec = timeout or settings.TOOL_TIMEOUT_SECONDS
+        timeout_sec = settings.TOOL_TIMEOUT_SECONDS if timeout is None else timeout
         
         # 1. Parse arguments (must be JSON object per R1-FIX-12 B)
         try:
@@ -301,17 +301,31 @@ class ToolDispatcher:
         from app.workflow.hooks import HookValidationError
         from app.workflow.omni_tools import OmniToolError
 
-        start_time = time.monotonic()
-        try:
-            async with asyncio.timeout(timeout_sec):
-                from app.workflow.ledger import current_operation_id
+        from app.runtime.fence import ToolExecutionWindow, current_tool_window
+        from app.workflow.ledger import current_operation_id
 
+        start_time = time.monotonic()
+        window = ToolExecutionWindow(asyncio.get_running_loop().time() + timeout_sec)
+        try:
+            async with asyncio.timeout_at(window.deadline):
                 operation = current_operation_id.set(call_id)
+                tool_window = current_tool_window.set(window)
                 try:
                     value = await shared.execute(func_name, args, timeout=timeout_sec)
                 finally:
+                    current_tool_window.reset(tool_window)
                     current_operation_id.reset(operation)
         except asyncio.TimeoutError:
+            if window.summary_progress is not None:
+                from app.runtime.adaptive_reading import timed_out_summary
+
+                value = {"status": "ok", "result": timed_out_summary(window.summary_progress)}
+                trace.duration_ms = int((time.monotonic() - start_time) * 1000)
+                trace.error_code = "tool_timeout"
+                trace.status = "completed"
+                content = json.dumps(value, ensure_ascii=False)
+                trace.result_size_bytes = len(content.encode("utf-8"))
+                return DispatchResult(call_id, func_name, content, trace)
             trace.status = "failed"
             trace.duration_ms = int((time.monotonic() - start_time) * 1000)
             trace.error_code = "tool_timeout"
