@@ -100,7 +100,7 @@ async def test_t06_dispatcher_timeout_preserves_verified_progress():
             }
             await asyncio.sleep(1)
 
-    trace = ToolExecutionTrace(step=1, tool_name="workspace.read_file", tool_call_id="fixture", arguments={})
+    trace = ToolExecutionTrace(step=1, tool_name="workspace.read_file", tool_call_id="fixture", arguments={}, status="running")
     result = await dispatcher._execute_shared(Read(), "fixture", "workspace.read_file", {}, trace, 0.02)
     assert result.trace.error_code == "tool_timeout"
     decoded = json.loads(result.content)["result"]
