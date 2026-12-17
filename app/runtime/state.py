@@ -1,4 +1,5 @@
 """Agent Runtime State Definition for LangGraph."""
+import asyncio
 from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
 from app.core.auth import ConversationWorkspace
@@ -54,6 +55,7 @@ class AgentState(BaseModel):
     reference_pins: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
     evidence: Optional[EvidenceCoverage] = None
     document_coverage: DocumentCoverage = Field(default_factory=DocumentCoverage)
+    document_summary_lock: Any = Field(default_factory=asyncio.Lock, exclude=True)
     enrichment_attempts: int = 0
     recovery_planned: bool = False
     semantic_memory_checked: bool = False

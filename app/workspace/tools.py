@@ -18,6 +18,7 @@ import asyncio
 import difflib
 import fnmatch
 import hashlib
+import json
 import re
 from pathlib import PurePosixPath
 import time
@@ -168,7 +169,9 @@ TOOL_MANIFEST: Dict[str, Any] = {
             "purpose": "inspect",
             "description": (
                 "파일 원본을 토큰 예산 안에서 읽습니다. PDF·DOCX·PPTX·XLSX는 색인이 없어도 원본을 직접 파싱합니다. "
-                "page_range로 PDF 페이지를, start_chunk로 색인 청크를 지정합니다. has_more가 true이면 "
+                "긴 텍스트를 전체 요약하거나 모든 항목을 추출한다면 mode=summarize와 summary_objective를 사용하세요. "
+                "mode=outline은 원문 없이 제목과 문자 범위를 반환합니다. 특정 정보는 검색 후 해당 범위를 읽으세요. "
+                "coverage_scope에 작업 범위를 선언하세요. page_range로 PDF 페이지를, start_chunk로 색인 청크를 지정합니다. has_more가 true이면 "
                 "next_cursor를 그대로 넘겨 이어 읽습니다(검색 결과는 문서 전체를 읽었다는 뜻이 아닙니다). "
                 "페이지 본문·수치·요약은 이 도구로 먼저 읽습니다. (읽기 전용)"
             ),
@@ -178,7 +181,7 @@ TOOL_MANIFEST: Dict[str, Any] = {
                     "file_id": _FILE,
                     "path": _PATH,
                     "revision": {"type": "integer", "minimum": 1},
-                    "mode": {"type": "string", "enum": ["auto", "raw_text", "indexed_chunks", "direct_parse"], "default": "auto"},
+                    "mode": {"type": "string", "enum": ["auto", "raw_text", "indexed_chunks", "direct_parse", "outline", "summarize"], "default": "auto"},
                     "page_range": {"type": "string", "description": "PDF 물리 페이지(1부터). 예: 3, 3-5, 1,4-6"},
                     "start_chunk": {"type": "integer", "minimum": 0},
                     "max_chunks": {"type": "integer", "minimum": 1, "maximum": 50, "default": 8},
@@ -186,7 +189,12 @@ TOOL_MANIFEST: Dict[str, Any] = {
                     "include_indexed_text": {"type": "boolean", "description": "(호환) mode=indexed_chunks와 같습니다."},
                     "max_tokens": {"type": "integer", "minimum": 64, "maximum": 32000,
                                    "description": "페이지 크기(토큰). 기본 6000, 남은 컨텍스트에 맞춰 줄어듭니다."},
-                    "offset_chars": {"type": "integer", "minimum": 0, "default": 0, "description": "(호환) 텍스트 파일 문자 오프셋"},
+                    "offset_chars": {"type": "integer", "minimum": 0, "default": 0, "description": "원문 문자 시작 오프셋"},
+                    "end_offset_chars": {"type": "integer", "minimum": 1, "description": "summarize 범위의 끝 오프셋. 생략하면 문서 끝."},
+                    "summary_objective": {"type": "string", "minLength": 1, "maxLength": 4000,
+                                          "description": "summarize에 필요한 목표와 보존해야 할 정보. 원문은 상위 모델에 전달하지 않습니다."},
+                    "coverage_scope": {"type": "string", "enum": ["all", "range"],
+                                       "description": "작업에 필요한 범위. 문서 전체면 all, 특정 정보만 필요하면 range."},
                 },
                 ["workspace_id"],
             ),
@@ -1083,6 +1091,43 @@ class WorkspaceToolAdapter:
                        "retryable": False, "effect": "not_applied", "scope_limited": True},
                 )
             raise _read_failure(failure, identity.file_id, getattr(identity, "revision", None)) from None
+        metadata = {
+            "file_id": identity.file_id, "path": relative_path_of(identity), "name": identity.name,
+            "mime_type": identity.mime_type, "revision": content.revision,
+            "revision_status": content.revision_status.value, "content_hash": content.content_hash,
+            "index_status": getattr(identity.index_status, "value", identity.index_status),
+        }
+        mode = arguments.get("mode")
+        if mode in {"outline", "summarize"}:
+            if content.text is None:
+                raise WorkspaceFailure(WorkspaceErrorCode.UNSUPPORTED_MEDIA_TYPE,
+                                       "Use the document outline and section tools for parsed files.")
+            if mode == "outline":
+                from app.runtime.adaptive_reading import outline
+
+                headings = outline(content.text)
+                offset = int(arguments.get("offset_chars", 0))
+                available = [item for item in headings if item["end"] > offset]
+                # Return a bounded metadata page and an original-source continuation.
+                page, used = [], 0
+                for item in available:
+                    size = len(json.dumps(item, ensure_ascii=False).encode("utf-8"))
+                    if page and used + size > max_tokens * 3:
+                        break
+                    page.append(item)
+                    used += size
+                next_offset = page[-1]["end"] if len(page) < len(available) else None
+                return {**metadata, "outline": page, "total_chars": len(content.text),
+                        "next_offset_chars": next_offset, "coverage_scope": arguments.get("coverage_scope")}
+            if not context.extra.get("runtime_summary"):
+                raise WorkspaceFailure(WorkspaceErrorCode.INVALID_REQUEST, "Summarize mode requires an active agent run.")
+            start = int(arguments.get("offset_chars", 0))
+            end = int(arguments.get("end_offset_chars", len(content.text)))
+            objective = (arguments.get("summary_objective") or "").strip()
+            if not objective or not 0 <= start < end <= len(content.text):
+                raise WorkspaceFailure(WorkspaceErrorCode.INVALID_REQUEST, "Supply a summary objective and a valid source range.")
+            context.extra["summary_input"] = (content.text, objective, start, end)
+            return {**metadata, "coverage_scope": arguments.get("coverage_scope") or ("all" if start == 0 and end == len(content.text) else "range")}
         if arguments.get("include_indexed_text") and not arguments.get("mode"):
             arguments = {**arguments, "mode": "indexed_chunks"}  # backward compatible flag
         try:
@@ -1099,15 +1144,9 @@ class WorkspaceToolAdapter:
                                 identity.file_id, content.revision) from None
         _spend_run_read_budget(len((result.get("text") or "").encode("utf-8")) // 3)
         return {
-            "file_id": identity.file_id,
-            "path": relative_path_of(identity),
-            "name": identity.name,
-            "mime_type": identity.mime_type,
-            "revision": content.revision,
-            "revision_status": content.revision_status.value,
-            "content_hash": content.content_hash,
-            "index_status": getattr(identity.index_status, "value", identity.index_status),
+            **metadata,
             **result,
+            **({"coverage_scope": arguments["coverage_scope"]} if arguments.get("coverage_scope") else {}),
             "injection_suspected": detect_injection(result.get("text") or ""),
         }
 
@@ -2118,7 +2157,20 @@ def install_workspace_tools(tool_registry: Any) -> List[str]:
                                 return {"error": True, "code": "artifact_verification_required", "saved": False,
                                         "verification": verification}
 
-                out = rt.tools.invoke(tname, safe_args, ctx)
+                if tname == "workspace_read_file" and safe_args.get("mode") == "summarize":
+                    from app.runtime.adaptive_reading import summarize
+                    from app.runtime.task_state import active_task_run
+
+                    state = active_task_run.get()
+                    if state is None:
+                        return {"error": True, "code": "invalid_request", "message": "Summarize mode requires an active agent run."}
+                    ctx.extra["runtime_summary"] = True
+                    out = await asyncio.to_thread(rt.tools.invoke, tname, safe_args, ctx)
+                    if out.get("status") == "ok":
+                        source, objective, start, end = ctx.extra.pop("summary_input")
+                        out["result"] = await summarize(state, source, out["result"], objective, start, end)
+                else:
+                    out = rt.tools.invoke(tname, safe_args, ctx)
                 if verification is not None and out.get("status") == "ok" and isinstance(out.get("result"), dict):
                     out["result"]["verification"] = verification
                 # CP-02 #7: Never report server-side tool success when local_browser requires client_write

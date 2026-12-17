@@ -65,6 +65,10 @@ class DelegationProposal(BaseModel):
 class BudgetRefused(RuntimeError):
     code = "delegation_budget_exceeded"
 
+    def __init__(self, message: str, *, kind: str = "model_calls") -> None:
+        super().__init__(message)
+        self.kind = kind
+
 
 @dataclass
 class ModelBoundary:
@@ -82,8 +86,12 @@ class Budget:
     model_boundary: ModelBoundary = field(default_factory=ModelBoundary, compare=False)
 
     def consume(self, model_calls: int = 0, tool_calls: int = 0, tokens: int = 0) -> None:
-        if model_calls > self.model_calls or tool_calls > self.tool_calls or tokens > self.tokens:
-            raise BudgetRefused("The run does not have sufficient remaining budget.")
+        for kind, requested, remaining in (
+            ("model_calls", model_calls, self.model_calls), ("tool_calls", tool_calls, self.tool_calls),
+            ("tokens", tokens, self.tokens),
+        ):
+            if requested > remaining:
+                raise BudgetRefused("The run does not have sufficient remaining budget.", kind=kind)
         self.model_calls -= model_calls
         self.tool_calls -= tool_calls
         self.tokens -= tokens

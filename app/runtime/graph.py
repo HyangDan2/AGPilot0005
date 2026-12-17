@@ -130,6 +130,147 @@ def _unread_reference_note(state: AgentState) -> tuple[Optional[GatewayMessage],
     return GatewayMessage(role="system", content="\n".join(lines)), [ref.document_key for ref in missing]
 
 
+def structured_reply_options(client) -> dict:
+    import inspect
+
+    parameters = inspect.signature(client.execute).parameters
+    for name in ("_structured", "return_reply"):
+        if name in parameters:
+            return {name: True}
+    return {}
+
+
+async def dispatch_run_model(
+    state, client, msgs, *, route_budget, contract, calibration_key=None,
+    tools_arg=None, choice_arg="none", stream=False, effective_effort=None,
+    on_reasoning_delta=None, delta_cb=None, options=None, purpose="agent",
+):
+    """Dispatch through the current run, including metering and the shared provider boundary."""
+    import math
+    from app.core.runtime_config import get_runtime_config
+    from app.schemas.gateway import ModelReply
+
+    kw = dict(options or {})
+    response_format = kw.get("response_format")
+    if state.context_report is None:
+        state.context_report = {}
+    budget = state.delegation_budget
+    reservation = 0
+    message_tokens = context_manager.estimate_messages_tokens(msgs, route=calibration_key)
+    schema_tokens = (context_manager.estimate_tokens(json.dumps([tool.model_dump(mode="json") for tool in tools_arg],
+                                                                 ensure_ascii=False), route=calibration_key)
+                     if tools_arg else 0)
+
+    async def invoke():
+        state.usage["model_dispatches"] = state.usage.get("model_dispatches", 0) + 1
+        codec = ToolNameCodec(tools_arg)
+        prompt = {"messages": codec.messages(msgs)}
+        if tools_arg:
+            prompt["tools"] = codec.tools(tools_arg)
+        if response_format:
+            prompt["response_format"] = response_format
+        wire_bytes = len(json.dumps(prompt, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        model_usage = {
+            "step": state.step_count,
+            "purpose": purpose,
+            "dispatch": state.usage["model_dispatches"],
+            "estimated_input_tokens": (wire_bytes + 2) // 3,
+            "provider_prompt_tokens": None,
+            "provider_completion_tokens": None,
+            "finish_reason": None,
+            "reserved_tokens": reservation or None,
+            "requested_max_tokens": kw.get("max_tokens"),
+        }
+        state.context_report.setdefault("model_usage", []).append(model_usage)
+        try:
+            result = await client.execute(
+                messages=msgs,
+                tools=tools_arg,
+                tool_choice=choice_arg,
+                stream=stream,
+                reasoning_effort=effective_effort,
+                on_reasoning_delta=on_reasoning_delta,
+                on_content_delta=delta_cb,
+                **kw,
+            )
+        except GatewayStreamError as exc:
+            model_usage["error"] = exc.code
+            if exc.code == "output_limit":
+                model_usage["finish_reason"] = exc.code
+            raise
+        except Exception as exc:
+            model_usage["http_status"] = getattr(getattr(exc, "response", None), "status_code", None)
+            raise
+        if isinstance(result, ModelReply):
+            model_usage.update(finish_reason=result.finish_reason, provider=result.provider_id,
+                               model=result.model_label, gateway_prompt_estimate=result.prompt_estimate)
+            if result.usage is not None:
+                model_usage.update(provider_prompt_tokens=result.usage.prompt_tokens,
+                                   provider_completion_tokens=result.usage.completion_tokens)
+        elif isinstance(result, tuple) and len(result) == 3:
+            model_usage["finish_reason"] = result[2]
+        return result
+
+    if budget is None:
+        raw = await invoke()
+    else:
+        from app.runtime.delegation import BudgetRefused, require_provider_result
+
+        boundary = budget.model_boundary
+        async with boundary.capacity:
+            if boundary.throttled:
+                raise GatewayStreamError("http_429")
+            input_tokens = message_tokens + schema_tokens
+            output_ceiling = route_budget.output_ceiling_tokens
+            if contract is not None:
+                reserve = math.ceil(contract.context_tokens * get_runtime_config().compaction_policy.safety_margin_ratio)
+                output_ceiling = min(output_ceiling, contract.max_output_tokens,
+                                     contract.context_tokens - reserve - input_tokens)
+            output_limit = min(kw.get("max_tokens") or output_ceiling, output_ceiling, budget.tokens - input_tokens)
+            if output_limit <= 0:
+                raise BudgetRefused("The remaining run budget cannot accommodate this model request.", kind="tokens")
+            reservation = input_tokens + output_limit
+            budget.consume(model_calls=1, tokens=reservation)
+            kw["max_tokens"] = output_limit
+            fallback_token = require_provider_result.set(True)
+            try:
+                raw = await invoke()
+            except Exception as exc:
+                if (getattr(getattr(exc, "response", None), "status_code", None) == 429
+                        or getattr(exc, "code", None) in {"rate_limited", "provider_rate_limited", "rate_limit_exceeded",
+                                                         "http_429", "qa_gateway_slot_busy"}):
+                    boundary.throttled = True
+                    raise GatewayStreamError("http_429") from exc
+                raise
+            finally:
+                require_provider_result.reset(fallback_token)
+    if isinstance(raw, ModelReply):
+        if budget is not None:
+            if raw.usage is not None:
+                actual = raw.usage.prompt_tokens + raw.usage.completion_tokens
+                if actual <= reservation:
+                    budget.tokens += reservation - actual
+                else:
+                    try:
+                        budget.consume(tokens=actual - reservation)
+                    except BudgetRefused:
+                        budget.model_boundary.throttled = True
+                        raise
+            else:
+                # FIX-03: Provider omitted usage; charge a conservative estimate rather than refunding 100%
+                # so budget enforcement cannot be defeated while avoiding premature reservation leaks.
+                # FIX-09: the estimate covers input messages, tool schemas and output, and is
+                # recorded as an estimate (never reported as provider usage).
+                output_est = (len(str(raw.content or "")) + len(json.dumps(
+                    [c.model_dump(mode="json") for c in (raw.tool_calls or [])], ensure_ascii=False))) // 3 + 128
+                est_actual = max(64, min(reservation, message_tokens + schema_tokens + output_est))
+                if est_actual < reservation:
+                    budget.tokens += reservation - est_actual
+                state.usage["usage_estimated_dispatches"] = state.usage.get("usage_estimated_dispatches", 0) + 1
+                state.usage["usage_estimated_tokens"] = state.usage.get("usage_estimated_tokens", 0) + est_actual
+    return raw
+
+
 async def model_node(
     state: AgentState,
     on_delta=None,
@@ -148,7 +289,7 @@ async def model_node(
     # tool calls autonomously from the exposed OmniToolRuntime catalogue.
 
     # 1. Dynamic budget resolution and 3-stage compaction
-    from app.core.runtime_config import gateway_contract_for, get_effective_route_budget, get_runtime_config
+    from app.core.runtime_config import gateway_contract_for, get_effective_route_budget
     client = state.custom_client or gateway_for_service(state.service_id, gateway_client)
     route_budget, has_contract = await get_effective_route_budget(client, state.service_id)
     contract = gateway_contract_for(client, state.service_id) if has_contract else None
@@ -427,18 +568,7 @@ async def model_node(
     import inspect
     from app.schemas.gateway import ModelReply
 
-    def _structured_kwarg_name(c) -> Optional[str]:
-        try:
-            params = inspect.signature(c.execute).parameters
-            if "_structured" in params:
-                return "_structured"
-            if "return_reply" in params:
-                return "return_reply"
-            return None
-        except Exception:
-            return None
-
-    structured_kw = _structured_kwarg_name(client)
+    reply_options = structured_reply_options(client)
     accumulated_usage: Dict[str, int] = {}
     streamed_any_delta = False
     visible_deltas: list[str] = []
@@ -471,115 +601,15 @@ async def model_node(
             schema_text = json.dumps([tool.model_dump(mode="json") for tool in tools_arg], ensure_ascii=False)
             state.usage["estimated_tool_schema_tokens"] = state.usage.get("estimated_tool_schema_tokens", 0) + (
                 context_manager.estimate_tokens(schema_text, route=calibration_key))
-        kw = dict(label_options)
-        if structured_kw:
-            kw[structured_kw] = True
+        kw = {**label_options, **reply_options}
         if response_format:
             kw['response_format'] = response_format
-        budget = state.delegation_budget
-        reservation = 0
-        message_tokens = context_manager.estimate_messages_tokens(msgs, route=calibration_key)
-        schema_tokens = (context_manager.estimate_tokens(json.dumps([tool.model_dump(mode="json") for tool in tools_arg],
-                                                                     ensure_ascii=False), route=calibration_key)
-                         if tools_arg else 0)
-
-        async def invoke():
-            state.usage["model_dispatches"] = state.usage.get("model_dispatches", 0) + 1
-            codec = ToolNameCodec(tools_arg)
-            prompt = {"messages": codec.messages(msgs)}
-            if tools_arg:
-                prompt["tools"] = codec.tools(tools_arg)
-            if response_format:
-                prompt["response_format"] = response_format
-            wire_bytes = len(json.dumps(prompt, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-            model_usage = {
-                "step": state.step_count,
-                "dispatch": state.usage["model_dispatches"],
-                "estimated_input_tokens": (wire_bytes + 2) // 3,
-                "provider_prompt_tokens": None,
-                "provider_completion_tokens": None,
-                "finish_reason": None,
-                "reserved_tokens": reservation or None,
-                "requested_max_tokens": kw.get("max_tokens"),
-            }
-            state.context_report.setdefault("model_usage", []).append(model_usage)
-            result = await client.execute(
-                messages=msgs,
-                tools=tools_arg,
-                tool_choice=choice_arg,
-                stream=state.stream,
-                reasoning_effort=effective_effort,
-                on_reasoning_delta=on_reasoning_delta,
-                on_content_delta=delta_cb,
-                **kw,
-            )
-            if isinstance(result, ModelReply):
-                model_usage.update(finish_reason=result.finish_reason, provider=result.provider_id,
-                                   model=result.model_label, gateway_prompt_estimate=result.prompt_estimate)
-                if result.usage is not None:
-                    model_usage.update(provider_prompt_tokens=result.usage.prompt_tokens,
-                                       provider_completion_tokens=result.usage.completion_tokens)
-            elif isinstance(result, tuple) and len(result) == 3:
-                model_usage["finish_reason"] = result[2]
-            return result
-
-        if budget is None:
-            raw = await invoke()
-        else:
-            from app.runtime.delegation import BudgetRefused, require_provider_result
-
-            boundary = budget.model_boundary
-            async with boundary.capacity:
-                if boundary.throttled:
-                    raise BudgetRefused("The Provider stopped accepting requests for this run.")
-                input_tokens = message_tokens + schema_tokens
-                output_ceiling = route_budget.output_ceiling_tokens
-                if contract is not None:
-                    import math
-
-                    reserve = math.ceil(contract.context_tokens * get_runtime_config().compaction_policy.safety_margin_ratio)
-                    output_ceiling = min(output_ceiling, contract.max_output_tokens,
-                                         contract.context_tokens - reserve - input_tokens)
-                output_limit = min(output_ceiling, budget.tokens - input_tokens)
-                if output_limit <= 0:
-                    raise BudgetRefused("The remaining run budget cannot accommodate this model request.")
-                reservation = input_tokens + output_limit
-                budget.consume(model_calls=1, tokens=reservation)
-                kw["max_tokens"] = output_limit
-                fallback_token = require_provider_result.set(True)
-                try:
-                    raw = await invoke()
-                except Exception as exc:
-                    if (getattr(getattr(exc, "response", None), "status_code", None) == 429
-                            or getattr(exc, "code", None) in {"rate_limited", "provider_rate_limited", "rate_limit_exceeded"}):
-                        boundary.throttled = True
-                    raise
-                finally:
-                    require_provider_result.reset(fallback_token)
+        raw = await dispatch_run_model(
+            state, client, msgs, route_budget=route_budget, contract=contract, calibration_key=calibration_key,
+            tools_arg=tools_arg, choice_arg=choice_arg, stream=state.stream, effective_effort=effective_effort,
+            on_reasoning_delta=on_reasoning_delta, delta_cb=delta_cb, options=kw,
+        )
         if isinstance(raw, ModelReply):
-            if budget is not None:
-                if raw.usage is not None:
-                    actual = raw.usage.prompt_tokens + raw.usage.completion_tokens
-                    if actual <= reservation:
-                        budget.tokens += reservation - actual
-                    else:
-                        try:
-                            budget.consume(tokens=actual - reservation)
-                        except BudgetRefused:
-                            budget.model_boundary.throttled = True
-                            raise
-                else:
-                    # FIX-03: Provider omitted usage; charge a conservative estimate rather than refunding 100%
-                    # so budget enforcement cannot be defeated while avoiding premature reservation leaks.
-                    # FIX-09: the estimate covers input messages, tool schemas and output, and is
-                    # recorded as an estimate (never reported as provider usage).
-                    output_est = (len(str(raw.content or "")) + len(json.dumps(
-                        [c.model_dump(mode="json") for c in (raw.tool_calls or [])], ensure_ascii=False))) // 3 + 128
-                    est_actual = max(64, min(reservation, message_tokens + schema_tokens + output_est))
-                    if est_actual < reservation:
-                        budget.tokens += reservation - est_actual
-                    state.usage["usage_estimated_dispatches"] = state.usage.get("usage_estimated_dispatches", 0) + 1
-                    state.usage["usage_estimated_tokens"] = state.usage.get("usage_estimated_tokens", 0) + est_actual
             _merge_usage(raw.usage)
             if raw.model_label:
                 capture_label(raw.model_label)
@@ -883,6 +913,11 @@ async def tool_node(
         if not res.is_error:
             changed = state.document_coverage.record(res.name, res.content)
             document_coverage_changed = document_coverage_changed or changed
+            if changed and res.name in {"workspace.read_file", "workspace_read_file"}:
+                payload = json.loads(res.content)
+                reading = payload.get("result", payload)
+                if reason := reading.get("partial_reason"):
+                    state.runtime_partial_reasons[reason] = "A source segment could not be summarized in full."
         if tracker is not None and res.trace.status != "awaiting_approval":  # CLOSE-02 A3-a: not evidence
             try:
                 spec_obj = (

@@ -10,6 +10,9 @@ class DocumentRead(BaseModel):
     revision: str
     content_hash: str | None = None
     total_chars: int | None = None
+    scope: str | None = None
+    raw_read: bool = False
+    targeted: bool = False
     ranges: list[tuple[int, int]] = Field(default_factory=list)
 
     def include(self, ranges):
@@ -71,12 +74,12 @@ class DocumentCoverage(BaseModel):
         if name == "workspace_search_text":
             for match in payload.get("matches", []):
                 hits = [hit.get("returned_char_range") for hit in match.get("hits", []) if hit.get("text")]
-                changed = self._observe(match, hits) or changed
+                changed = self._observe(match, hits, targeted=True) or changed
             return changed
         if name == "workspace_retrieve":
             for hit in payload.get("retrieved", []):
                 if hit.get("revision_current") and hit.get("excerpt"):
-                    changed = self._observe(hit, [hit.get("returned_char_range")]) or changed
+                    changed = self._observe(hit, [hit.get("returned_char_range")], targeted=True) or changed
             return changed
         if name == "document_search":
             return self._observe(payload, [hit.get("returned_char_range") for hit in payload.get("results", [])
@@ -87,9 +90,16 @@ class DocumentCoverage(BaseModel):
             spans.append((returned.get("start"), returned.get("end")))
         if payload.get("content") and not payload.get("truncated"):
             spans.append(payload.get("returned_char_range"))
-        return self._observe(payload, spans)
+        return self._observe(payload, spans, raw_read=bool(payload.get("text") and returned.get("unit") == "chars"))
 
-    def _observe(self, payload, spans) -> bool:
+    def unverified_full_reads(self):
+        for item in self.documents.values():
+            if not (item.scope == "all" or (item.scope is None and item.raw_read and not item.targeted)):
+                continue
+            if item.report()["ratio"] != 1.0:
+                yield item.document_id
+
+    def _observe(self, payload, spans, *, raw_read=False, targeted=False) -> bool:
         document_id = payload.get("file_id") or payload.get("document_id") or payload.get("doc_id")
         revision = payload.get("revision") or payload.get("file_revision") or payload.get("content_hash")
         if not isinstance(document_id, str) or type(revision) not in (int, str) or not revision:
@@ -101,6 +111,11 @@ class DocumentCoverage(BaseModel):
         if item is None or item.revision != str(revision) or (item.content_hash and digest and item.content_hash != digest):
             item = DocumentRead(document_id=document_id, revision=str(revision), content_hash=digest)
             self.documents[document_id] = item
+        scope = payload.get("coverage_scope")
+        if scope == "all" or (scope == "range" and item.scope is None):
+            item.scope = scope
+        item.raw_read = item.raw_read or raw_read
+        item.targeted = item.targeted or targeted
         if total is not None and all(end <= total for _, end in item.ranges):
             item.total_chars = total
         item.include([span for value in spans if (span := _span(value, item.total_chars)) is not None])
