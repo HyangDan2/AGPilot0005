@@ -20,6 +20,7 @@ from app.core.clock import Clock, system_clock
 from app.gateway.client import GatewayStreamError
 from app.runtime.context import context_manager
 from app.runtime.fence import HardDeadline, TerminalStateFence
+from app.runtime.delegation import BudgetRefused
 from app.runtime.graph import model_node, tool_node
 from app.runtime.policy.ag_policy import (AGPolicy, DefaultAGPolicy, EvidenceStrategy, PolicyProposal, StateView,
                                           action_policy_enabled, adaptive_evidence_policy_enabled)
@@ -471,6 +472,23 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
     terminal_status: Optional[str] = None
     collected_token_usage: Dict[str, int] = {}
     usage_start = len((st.context_report or {}).get("model_usage", []))
+
+    def end_for_budget(kind, code):
+        covered = [document for document in st.document_coverage.documents.values() if document.ranges]
+        has_evidence = bool(covered or (st.evidence is not None and st.evidence.covered))
+        if has_evidence and run_fence.try_finalize("partial"):
+            st.status = "partial"
+            st.runtime_partial_reasons[f"budget_exhausted:{kind}"] = _constraint_termination_message(code)
+            if not st.final_answer:
+                st.final_answer = (
+                    "실행 한도에 도달했습니다. 확인한 자료 범위는 문서 커버리지에 표시됩니다."
+                )
+        elif not has_evidence and run_fence.try_finalize("failed"):
+            st.status = "failed"
+            st.final_answer = None
+            st.error = {"code": code, "message": _constraint_termination_message(code)}
+        st.pending_tool_calls = []
+        return st.status, st.status
     context_compacted = bool(gstate.get("context_compacted", False))
     last_tool_meta = gstate.get("last_tool_meta")
     attempted_sigs = list(gstate.get("attempted_tool_sigs", []))
@@ -677,7 +695,11 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
             await _emit_with_fence(ctx, "step.completed", {"step": st.step_count})
 
             if action == ActionType.SAFE_RESPOND.value and terminal_status is None:
-                if (st.final_answer or "").strip():
+                exhausted = {"tool_call_budget_exceeded": "tool_calls", "step_budget_exceeded": "steps",
+                             "timeout_exceeded": "time"}.get(gstate.get("last_fallback_reason"))
+                if exhausted:
+                    terminal_status, outcome = end_for_budget(exhausted, gstate["last_fallback_reason"])
+                elif (st.final_answer or "").strip():
                     safe_state = (
                         "partial"
                         if (
@@ -1072,12 +1094,11 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
             st.pending_tool_calls = []
 
     except TimeoutError:
-        outcome = "timeout"
-        terminal_status = "timeout"
-        if run_fence.try_finalize("failed"):
-            st.status = "failed"
-            st.error = {"code": "run_timeout", "message": "실행 제한 시간을 초과했습니다."}
-            st.pending_tool_calls = []
+        terminal_status, outcome = end_for_budget("time", "run_timeout")
+    except BudgetRefused as refused:
+        code = {"model_calls": "model_budget_exhausted", "tool_calls": "tool_budget_exhausted",
+                "tokens": "token_budget_exhausted"}.get(refused.kind, refused.code)
+        terminal_status, outcome = end_for_budget(refused.kind, code)
     except GatewayStreamError as gse:
         outcome = "failed"
         terminal_status = "failed"

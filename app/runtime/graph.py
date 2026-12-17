@@ -762,7 +762,7 @@ async def model_node(
         assistant_msg.tool_calls = None
         updates["pending_tool_calls"] = []
         updates["status"] = "partial"
-        updates["final_answer"] = content or ""
+        updates["final_answer"] = content or "The model reached its output limit before it returned answer text."
         updates["model_label"] = model_label
     elif tool_calls:
         updates["status"] = "running"

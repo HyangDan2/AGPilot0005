@@ -1953,6 +1953,7 @@ class AgentRunner:
                     "total_tool_calls": state.tool_call_count,
                     "duration_seconds": round(session.finished_at - start_time, 2),
                     "terminal_status": state.status,
+                    "canonical_outcome": self.canonical_outcome(state),
                     "fallback_applied": bool(r1_res.get("fallback_applied_any", False)),
                     "reason_code": r1_res.get("last_fallback_reason"),
                     "runtime_engine": "langgraph_r1",
@@ -2001,7 +2002,8 @@ class AgentRunner:
                 await session.emit("run.failed", {
                     **state.error,
                     **({"conversation": archived} if archived is not None else {}),
-                    "terminal_status": r1_res.get("terminal_status") or "failed",
+                    "terminal_status": state.status,
+                    "canonical_outcome": self.canonical_outcome(state),
                     "fallback_applied": bool(r1_res.get("fallback_applied_any", False)),
                     "reason_code": r1_res.get("last_fallback_reason"),
                     "runtime_engine": "langgraph_r1",
@@ -2556,7 +2558,8 @@ class AgentRunner:
                 "run_timeout", "timeout", "deadline_exceeded", "hard_deadline_exceeded",
                 "delegation_budget_exceeded", "rate_limited", "provider_rate_limited",
                 "rate_limit_exceeded", "terminated", "interrupted", "approval_expired",
-                "clarification_expired",
+                "clarification_expired", "model_budget_exhausted", "tool_budget_exhausted",
+                "token_budget_exhausted", "tool_call_budget_exceeded", "step_budget_exceeded", "gateway_http_429",
             }
             if code in interrupted_codes:
                 return "INTERRUPTED"

@@ -672,8 +672,8 @@ def verify_actual_delivery(
         return DeliveryVerdict(status="completed", partial=True, outcome="scope_incomplete",
                                reasons=sorted(set(scope_limited)), verified_artifacts=verified_artifacts)
 
-    if state.runtime_partial_reasons:
-        reasons = list(state.runtime_partial_reasons)
+    if runtime_reasons := getattr(state, "runtime_partial_reasons", {}):
+        reasons = list(runtime_reasons)
         return DeliveryVerdict(status="partial", partial=True, outcome=reasons[0], reasons=reasons,
                                verified_artifacts=verified_artifacts)
 
