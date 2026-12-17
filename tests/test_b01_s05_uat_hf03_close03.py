@@ -1014,3 +1014,40 @@ def test_live_delta_d06_canvas_create_is_described_for_canvas_requests_not_works
 
     description = next(t for t in CANVAS_TOOL_MANIFEST if t["name"] == "canvas.create_artifact")["description"]
     assert "workspace.create_file" in description and "요청한 결과물만" in description
+
+
+def test_live_delta_d02_a_browser_binary_is_unreadable_here_not_absent(env):  # noqa: F811
+    """HF03 Live Delta D02: in a Local Browser Workspace the browser lists a binary (로고.png) without its
+    content. It has no revision, so a read / view_page answered file_not_found and the model said the file
+    is missing or broken; the run FAILED. It is the local_browser client_read limit: provider_mismatch,
+    final and scope-limited; text files still read normally."""
+    from app.workspace.contracts import LocalBrowserEntry
+    from app.workspace.manager import WorkspaceErrorCode, WorkspaceFailure
+    from app.workspace.tools import ToolInvocationContext, WorkspaceToolAdapter
+    from tests.test_r2_workspace_am01_folder import _by_rel
+
+    manager, scope = env["manager"], env["scope"]
+    workspace = manager.create_local_browser_workspace(
+        scope, "QA", client_handle_id="h-d02",
+        entries=[LocalBrowserEntry(path="회의록.md", text="# 회의록\n검증 코드: LBW-7731\n"),
+                 LocalBrowserEntry(path="로고.png", size_bytes=1234)],
+    )
+    rows = _by_rel(env, workspace.workspace_id)
+    adapter = WorkspaceToolAdapter(manager, None, None, settings=env["settings"])
+    ctx = ToolInvocationContext(scope=scope)
+    ok = adapter.invoke("workspace_read_file", {"workspace_id": workspace.workspace_id, "path": "회의록.md"}, ctx)
+    assert ok.get("status") != "error" and "LBW-7731" in json.dumps(ok, ensure_ascii=False)
+
+    with pytest.raises(WorkspaceFailure) as caught:
+        manager.read_file(workspace.workspace_id, rows["로고.png"].file_id, scope)
+    assert caught.value.error.code == WorkspaceErrorCode.PROVIDER_MISMATCH
+    for tool in ("workspace_read_file", "workspace_view_page"):
+        out = adapter.invoke(tool, {"workspace_id": workspace.workspace_id, "path": "/로고.png"}, ctx)
+        assert out["status"] == "error" and out["error"]["code"] == "provider_mismatch", tool
+        assert out["error"]["context"].items() >= {
+            "scope_limited": True, "effect": "not_applied", "retryable": False, "client_read_required": True,
+            "reason": "content_not_captured", "registered": True}.items(), tool
+        assert "Do not say it does not exist" in out["error"]["message"]
+    # a path that is really absent keeps file_not_found
+    out = adapter.invoke("workspace_read_file", {"workspace_id": workspace.workspace_id, "path": "없음.png"}, ctx)
+    assert out["error"]["code"] == "file_not_found"

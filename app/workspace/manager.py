@@ -1798,6 +1798,7 @@ class WorkspaceManager:
             raise WorkspaceFailure(WorkspaceErrorCode.INVALID_REQUEST, revision=target)
         row = self.store.get_revision(file_id, target)
         if row is None:
+            self._raise_not_captured(workspace, record)
             raise WorkspaceFailure(WorkspaceErrorCode.FILE_NOT_FOUND, file_id=file_id, revision=target)
         # HF03 Live Delta D04 (F-LIVE-05): a folder file that grew over the per-file limit keeps its last
         # registered revision (the scan cannot hash it) while its size is current. Its bytes are no longer
@@ -1858,6 +1859,7 @@ class WorkspaceManager:
             raise WorkspaceFailure(WorkspaceErrorCode.INVALID_REQUEST, revision=target)
         row = self.store.get_revision(file_id, target)
         if row is None:
+            self._raise_not_captured(workspace, record)
             raise WorkspaceFailure(WorkspaceErrorCode.FILE_NOT_FOUND, file_id=file_id, revision=target)
         if max_bytes and int(row.get("size_bytes") or record.get("size_bytes") or 0) > max_bytes:
             raise WorkspaceFailure(WorkspaceErrorCode.FILE_TOO_LARGE, limit_bytes=max_bytes)  # metadata, before any read
@@ -1869,6 +1871,21 @@ class WorkspaceManager:
             raise WorkspaceFailure(WorkspaceErrorCode.CONTENT_CONFLICT, file_id=file_id, revision=target,
                                    reason="content_changed_since_sync" if expected else "content_hash_unknown")
         return data, target, expected
+
+    def _raise_not_captured(self, workspace: Dict[str, Any], record: Dict[str, Any]) -> None:
+        """HF03 Live Delta D02: a local browser file the browser listed without sending its content
+        (binary, or over the browser size budget) has no revision. It exists; the server cannot read it:
+        the local_browser client_read contract, final and scope-limited, never "not found"."""
+
+        if self._is_local_browser(workspace) and record.get("index_error") == "content_not_captured":
+            raise WorkspaceFailure(
+                WorkspaceErrorCode.PROVIDER_MISMATCH,
+                "This file exists in the browser-connected folder, but the browser did not send its content "
+                "(binary or over the browser size limit); it cannot be read on the server. "
+                "Do not say it does not exist.",
+                file_id=record["file_id"], client_read_required=True, reason="content_not_captured",
+                registered=True, scope_limited=True, effect="not_applied", retryable=False,
+            )
 
     def _read_content(
         self, workspace: Dict[str, Any], record: Dict[str, Any], revision: int, *, max_bytes: int = 0
