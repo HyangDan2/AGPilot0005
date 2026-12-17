@@ -1076,3 +1076,30 @@ def test_live_delta_d02_a_write_to_a_read_only_browser_folder_is_a_known_refusal
         assert "read-only" in out["error"]["message"]
     assert [row.name for row in manager.list_files(workspace.workspace_id, scope, recursive=True)
             if row.name in ("메모.txt", "notes2")] == []
+
+
+def test_live_delta_d03_the_dispatcher_payload_of_a_scope_limited_read_makes_the_run_partial():
+    """HF03 Live Delta D03 / D02: live runs whose only failure was a final scope-limited read refusal still
+    ended FAILED (tool_failed_unrecovered). The gate read only a nested {"error": {"context": ...}} form; the
+    dispatcher sends {"error": true, "code", "message", "retryable", "context"} (top-level context)."""
+    import json
+
+    from tests.test_b01_s02_u26_gate1_locator_recovery import _t
+
+    dispatched = json.dumps({"error": True, "code": "provider_mismatch", "message": "binary not captured",
+                             "retryable": False, "context": {"scope_limited": True, "effect": "not_applied",
+                                                             "retryable": False, "client_read_required": True}})
+    from app.workspace.tools import READ_TOOLS
+
+    assert "workspace_view_page" in READ_TOOLS  # the live registry marks view_page read-only like read_file
+    a2 = _t("workspace.read_file", "file_too_large", call="c1", workspace_id="w", path="/접근_로그.csv")
+    v = _r06_gate([a2], {"c1": dispatched})
+    assert (v.status, v.partial, v.outcome) == ("completed", True, "scope_incomplete")
+    plain = json.dumps({"error": True, "code": "file_not_found", "message": "nope", "retryable": False})
+    assert _r06_gate([a2], {"c1": plain}).outcome == "tool_failed_unrecovered"         # no claim, still failed
+    payload = json.loads(dispatched)
+    payload["context"]["retryable"] = True
+    retry = json.dumps(payload)
+    assert _r06_gate([a2], {"c1": retry}).outcome == "tool_failed_unrecovered"         # only a final refusal
+    w = _t("workspace.create_file", "provider_mismatch", call="c1", workspace_id="w", path="/x.md")
+    assert _r06_gate([w], {"c1": dispatched}).status == "failed"                       # never a write

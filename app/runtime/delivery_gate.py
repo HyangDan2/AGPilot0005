@@ -400,7 +400,12 @@ def _scope_limited_lookup(trace: Any, content: Any, shared_runtime: Any) -> bool
     except (TypeError, ValueError):
         return False
     error = parsed.get("error") if isinstance(parsed, dict) else None
-    context = (error or {}).get("context") if isinstance(error, dict) else None
+    if isinstance(error, dict):
+        context = error.get("context")
+    else:
+        # HF03 Live Delta D03: the dispatcher's own tool-error payload is {"error": true, "code", "message",
+        # "retryable", "context"}; its context is top-level (the nested form above is the adapter's).
+        context = parsed.get("context") if isinstance(parsed, dict) and error is True else None
     return (isinstance(context, dict) and context.get("scope_limited") is True
             and context.get("effect") == "not_applied" and context.get("retryable") is False)
 
