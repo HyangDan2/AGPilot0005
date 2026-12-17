@@ -498,7 +498,15 @@ class WorkspaceManager:
     def _require_writable(self, record: Dict[str, Any]) -> None:
         self._require_open(record, for_write=True)
         if int(record.get("read_only") or 0):
-            raise WorkspaceFailure(WorkspaceErrorCode.READ_ONLY_WORKSPACE, workspace_id=record.get("workspace_id"))
+            # HF03 Live Delta D02: refused before anything is written. The marker keeps the refusal a known
+            # outcome (not "side effect unconfirmed") so the model is told the real limit.
+            raise WorkspaceFailure(
+                WorkspaceErrorCode.READ_ONLY_WORKSPACE,
+                "This Workspace is read-only (a browser-connected local folder is a read-only snapshot); nothing "
+                "was written. Files cannot be created or changed here with any write tool.",
+                workspace_id=record.get("workspace_id"), effect="not_applied", stage="preflight",
+                storage_provider=record.get("storage_provider"),
+            )
 
     def _root_path(self, record: Dict[str, Any], *, for_write: bool = False) -> Path:
         root_path = record.get("root_path") or ""

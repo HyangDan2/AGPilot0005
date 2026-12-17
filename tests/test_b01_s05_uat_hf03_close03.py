@@ -1051,3 +1051,28 @@ def test_live_delta_d02_a_browser_binary_is_unreadable_here_not_absent(env):  # 
     # a path that is really absent keeps file_not_found
     out = adapter.invoke("workspace_read_file", {"workspace_id": workspace.workspace_id, "path": "없음.png"}, ctx)
     assert out["error"]["code"] == "file_not_found"
+
+
+def test_live_delta_d02_a_write_to_a_read_only_browser_folder_is_a_known_refusal(env):  # noqa: F811
+    """HF03 Live Delta D02: create_file on a Local Browser Workspace (read-only) reached the model as
+    side_effect_outcome_unconfirmed, and the model then asked to create a directory. The read-only refusal
+    happens before any write: it carries effect=not_applied / stage=preflight, so the runtime reports it as
+    read_only_workspace with its reason."""
+    import asyncio
+
+    from app.workspace.contracts import LocalBrowserEntry
+    from app.workspace.tools import ToolInvocationContext, WorkspaceToolAdapter
+
+    manager, scope = env["manager"], env["scope"]
+    workspace = manager.create_local_browser_workspace(
+        scope, "QA", client_handle_id="h-d02w", entries=[LocalBrowserEntry(path="notes/a.txt", text="x")])
+    adapter = WorkspaceToolAdapter(manager, None, None, settings=env["settings"])
+    for tool, args in (("workspace_create_file", {"path": "notes/메모.txt", "content": "테스트"}),
+                       ("workspace_create_directory", {"path": "notes2"})):
+        out = adapter.invoke(tool, {"workspace_id": workspace.workspace_id, **args}, ToolInvocationContext(scope=scope))
+        assert out["status"] == "error" and out["error"]["code"] == "read_only_workspace", tool
+        assert out["error"]["context"].items() >= {"effect": "not_applied", "stage": "preflight",
+                                                   "storage_provider": "local_browser"}.items(), tool
+        assert "read-only" in out["error"]["message"]
+    assert [row.name for row in manager.list_files(workspace.workspace_id, scope, recursive=True)
+            if row.name in ("메모.txt", "notes2")] == []
