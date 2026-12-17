@@ -259,6 +259,29 @@ async def test_a5_a_workspace_path_or_file_id_is_resolved_to_pinned_bytes(monkey
 
 
 @pytest.mark.asyncio
+async def test_live_delta_a_workspace_rooted_path_as_listed_is_the_same_file(monkeypatch):
+    """HF03 WPA-LIVE-DELTA (L04/L05 Live): workspace tools list "/매출 보고서.xlsx"; the model passed that
+    form to office.xlsx.analyze and got file_resolution_failed. It is the same Workspace-relative file."""
+    import base64
+
+    from app.workflow.omni_tools import OmniToolError
+
+    rt, sent, _top, tokens = await _a5_runtime(monkeypatch)
+    try:
+        for ref, expected in (("/매출 보고서.xlsx", b"TOP"), ("/같은이름/매출 보고서.xlsx", b"NESTED")):
+            await rt.execute("office.xlsx.analyze", {"file_ref": ref})
+            assert base64.b64decode(sent[-1]["file_content_base64"]) == expected
+        count = len(sent)
+        for bad in ("//매출 보고서.xlsx", "/../escape.xlsx", "/없는파일.xlsx"):
+            with pytest.raises(OmniToolError) as caught:
+                await rt.execute("office.xlsx.analyze", {"file_ref": bad})
+            assert caught.value.code == "file_resolution_failed"
+        assert len(sent) == count  # nothing unresolvable went upstream
+    finally:
+        _reset(tokens)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("ref,reason", [("없는파일.xlsx", None), ("wf_doesnotexist01", None), ("../escape.xlsx", None)])
 async def test_a5_an_unresolvable_reference_fails_closed_before_upstream(monkeypatch, ref, reason):
     from app.workflow.omni_tools import OmniToolError

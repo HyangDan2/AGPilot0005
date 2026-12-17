@@ -659,9 +659,13 @@ class DynamicCapabilityDiscovery:
                     # ADDENDUM 02 R01: no name patterns. The reference is a Workspace file id (exact lookup) or a
                     # Workspace-relative path; anything else is refused here, before any upstream call.
                     ident = None
-                    for kind in ("file_id", "path"):
+                    # HF03 WPA-LIVE-DELTA: Workspace tools display paths workspace-rooted ("/reports/a.xlsx") and
+                    # accept that form back; a reference copied from them is the same relative path. Only that one
+                    # leading "/" is dropped; "//", "..", drives etc. still reach the single path gate and fail.
+                    rooted = candidate[1:] if candidate.startswith("/") and not candidate.startswith("//") else candidate
+                    for kind, value in (("file_id", candidate), ("path", rooted)):
                         try:
-                            ident = resolve_file(manager, str(ws_id), scope, **{kind: candidate})
+                            ident = resolve_file(manager, str(ws_id), scope, **{kind: value})
                             break
                         except WorkspaceFailure as exc:
                             code = getattr(getattr(getattr(exc, "error", None), "code", None), "value", "")
