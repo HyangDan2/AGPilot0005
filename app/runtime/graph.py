@@ -412,24 +412,6 @@ async def model_node(
             "\n\n[Execution state data. Plan claims do not prove completion.]\n" +
             json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))})
         state.context_report["structured_snapshot_step"] = state.step_count
-    hidden_receipts = evidence_prompt["hidden_receipts"]
-    if hidden_receipts:
-        # FIX-08: list only receipts whose original is not in this prompt, with restore progress, and
-        # only suggest restoring when the exact text is actually needed.
-        progress = (state.context_report or {}).get("evidence_restores") or {}
-        listed = [{**receipt, **({"next_offset": progress[receipt["reference"]].get("next_offset")}
-                                 if receipt["reference"] in progress else {})}
-                  for receipt in hidden_receipts[-12:]]
-        current_index = next((i for i in reversed(range(len(prompt_history)))
-                              if prompt_history[i].role == "user"), None)
-        if current_index is not None:
-            current = prompt_history[current_index]
-            prompt_history = list(prompt_history)
-            prompt_history[current_index] = current.model_copy(update={"content":
-                (current.content or "") + "\n\n[Original tool evidence not shown in full. Use system.evidence_restore "
-                "only when the exact text is needed; continue from next_offset and do not re-request ranges "
-                "already in the conversation.]\n" +
-                json.dumps(listed, ensure_ascii=False, separators=(",", ":"))})
     selection_mode = os.environ.get('AGCORE_CONTEXT_SELECTION','').lower()
     if not protected and selection_mode in ('priority','relevance','utility'):
         from app.runtime.context_selection import select_context
@@ -448,6 +430,25 @@ async def model_node(
         focus=focus,
         preserve_mandatory=True,
     )
+    hidden_receipts = evidence_prompt["hidden_receipts"]
+    if hidden_receipts:
+        present = tool_evidence.receipts_in_prompt(pruned_msgs)
+        progress = (state.context_report or {}).get("evidence_restores") or {}
+        # A tool result carrying its own receipt already gives the model the restore key.
+        # Reintroduce only keys that were removed by rolling compaction.
+        listed = [{**receipt, **({"next_offset": progress[receipt["reference"]].get("next_offset")}
+                                  if receipt["reference"] in progress else {})}
+                  for receipt in hidden_receipts[-12:] if receipt["reference"] not in present]
+        current_index = next((i for i in reversed(range(len(pruned_msgs))) if pruned_msgs[i].role == "user"), None)
+        if current_index is not None:
+            current = pruned_msgs[current_index]
+            note = ("\n\n[Original tool evidence is available through system.evidence_restore. Use the earlier "
+                    "receipt's reference, revision and sha256. Continue from next_offset when present.]")
+            if listed:
+                note += "\n" + json.dumps(listed, ensure_ascii=False, separators=(",", ":"))
+            pruned_msgs = list(pruned_msgs)
+            pruned_msgs[current_index] = current.model_copy(update={"content": (current.content or "") + note})
+            _report.after_tokens = context_manager.estimate_messages_tokens(pruned_msgs, route=calibration_key)
     _report.before_receipt_projection_tokens = receipt_before_tokens
     _report.after_receipt_projection_tokens = receipt_after_tokens
     _report.elapsed_ms = round((asyncio.get_running_loop().time() - compaction_started) * 1000, 2)

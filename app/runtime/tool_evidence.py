@@ -286,6 +286,21 @@ def _restore_stub(content: str):
             "next_offset": restored.get("next_offset")}
 
 
+def receipts_in_prompt(messages):
+    references = set()
+    for message in messages:
+        if message.role != "tool" or not (message.content or "").startswith('{"original_evidence"'):
+            continue
+        try:
+            value = json.loads(message.content)
+        except ValueError:
+            continue
+        receipt = value.get("original_evidence")
+        if isinstance(receipt, dict) and isinstance(receipt.get("reference"), str):
+            references.add(receipt["reference"])
+    return references
+
+
 def document_calls_in_prompt(messages, receipts):
     originals = {item["tool_call_id"]: item["sha256"] for item in receipts if item.get("document") is not None}
     return {message.tool_call_id for message in messages
