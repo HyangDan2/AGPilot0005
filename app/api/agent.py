@@ -463,6 +463,7 @@ async def get_agent_run(run_id: str, request: Request):
         },
         evidence_coverage=coverage,
         synthesis_budget=(coverage.get("budget") if coverage else None),
+        model_usage=(state.context_report or {}).get("model_usage", []),
         task_state=state.task_state,
     )
 

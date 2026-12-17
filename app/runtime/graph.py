@@ -6,6 +6,7 @@ from typing import Any, Dict, Optional
 from app.gateway.client import AIGatewayClient, gateway_client, gateway_for_service
 from app.runtime.context import BudgetFocus, context_manager, is_context_overflow_error
 from app.runtime.state import AgentState
+from app.gateway.wire import ToolNameCodec
 from app.runtime import tool_evidence
 from app.schemas.gateway import GatewayMessage, ToolDefinition, ToolFunctionDefinition
 from app.tools.dispatcher import dispatcher
@@ -479,7 +480,23 @@ async def model_node(
 
         async def invoke():
             state.usage["model_dispatches"] = state.usage.get("model_dispatches", 0) + 1
-            return await client.execute(
+            codec = ToolNameCodec(tools_arg)
+            prompt = {"messages": codec.messages(msgs)}
+            if tools_arg:
+                prompt["tools"] = codec.tools(tools_arg)
+            if response_format:
+                prompt["response_format"] = response_format
+            wire_bytes = len(json.dumps(prompt, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            model_usage = {
+                "step": state.step_count,
+                "dispatch": state.usage["model_dispatches"],
+                "estimated_input_tokens": (wire_bytes + 2) // 3,
+                "provider_prompt_tokens": None,
+                "provider_completion_tokens": None,
+                "finish_reason": None,
+            }
+            state.context_report.setdefault("model_usage", []).append(model_usage)
+            result = await client.execute(
                 messages=msgs,
                 tools=tools_arg,
                 tool_choice=choice_arg,
@@ -489,6 +506,15 @@ async def model_node(
                 on_content_delta=delta_cb,
                 **kw,
             )
+            if isinstance(result, ModelReply):
+                model_usage.update(finish_reason=result.finish_reason, provider=result.provider_id,
+                                   model=result.model_label, gateway_prompt_estimate=result.prompt_estimate)
+                if result.usage is not None:
+                    model_usage.update(provider_prompt_tokens=result.usage.prompt_tokens,
+                                       provider_completion_tokens=result.usage.completion_tokens)
+            elif isinstance(result, tuple) and len(result) == 3:
+                model_usage["finish_reason"] = result[2]
+            return result
 
         if budget is None:
             raw = await invoke()
@@ -549,11 +575,7 @@ async def model_node(
                     actual_key, raw.prompt_estimate, raw.usage.prompt_tokens,
                 )
                 if state.context_report is not None:
-                    state.context_report.setdefault("model_usage", []).append({
-                        "provider": raw.provider_id, "model": raw.model_label,
-                        "gateway_prompt_estimate": raw.prompt_estimate, "provider_prompt_tokens": raw.usage.prompt_tokens,
-                        "provider_completion_tokens": raw.usage.completion_tokens, "calibration": factor,
-                    })
+                    state.context_report["model_usage"][-1]["calibration"] = factor
             return raw.content, raw.tool_calls, raw.finish_reason
         return raw
 

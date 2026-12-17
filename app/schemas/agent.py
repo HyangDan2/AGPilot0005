@@ -215,4 +215,5 @@ class AgentRunResponse(BaseModel):
     partial_reasons: Dict[str, str] = Field(default_factory=dict)
     evidence_coverage: Optional[Dict[str, Any]] = None
     synthesis_budget: Optional[Dict[str, Any]] = None
+    model_usage: List[Dict[str, Any]] = Field(default_factory=list)
     task_state: Optional[Dict[str, Any]] = None

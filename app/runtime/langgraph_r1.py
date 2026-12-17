@@ -470,6 +470,7 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
     outcome = "success"
     terminal_status: Optional[str] = None
     collected_token_usage: Dict[str, int] = {}
+    usage_start = len((st.context_report or {}).get("model_usage", []))
     context_compacted = bool(gstate.get("context_compacted", False))
     last_tool_meta = gstate.get("last_tool_meta")
     attempted_sigs = list(gstate.get("attempted_tool_sigs", []))
@@ -1128,6 +1129,9 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
     if ctx.trajectory_logger is not None:
         emitted_count += 1
         out_features = next_sv.to_features_dict()
+        dispatch_usage = (st.context_report or {}).get("model_usage", [])[usage_start:]
+        if dispatch_usage:
+            out_features["model_usage"] = dispatch_usage
         if terminal_status is not None:
             # CR-09: Record exact emitted Decision/Action/Outcome count in terminal Completion Metadata
             out_features["expected_event_count"] = emitted_count
