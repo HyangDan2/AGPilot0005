@@ -205,7 +205,40 @@ def _read_backing_artifact(
         except Exception as exc:  # noqa: BLE001
             return None, f"artifact_storage_error:{file_id or path}:{type(exc).__name__}"
 
-    # 3. Bare artifact_id / unverified path with NO backing-store byte read-back -> FAIL CLOSED
+    # 3. HF03 Live Delta D06 (F-LIVE-11): a Canvas artifact this run created is read back from the Canvas
+    #    store through its own visibility-checked contract and hashed against the revision's recorded hash.
+    artifact_id = art.get("artifact_id")
+    if artifact_id and not path and not file_id and execution_scope is not None:
+        try:
+            from app.canvas.service import get_canvas_service
+
+            expected_rev = art.get("revision")
+            got = get_canvas_service().manager.get(
+                execution_scope, str(artifact_id), revision=int(expected_rev) if expected_rev is not None else None)
+            content = got.get("content")
+            revision_row = got.get("revision") or {}
+            if not isinstance(content, str):
+                return None, f"artifact_unverified:{artifact_id}"
+            raw_bytes = content.encode("utf-8")
+            actual_hash = hashlib.sha256(raw_bytes).hexdigest()
+            stored_hash = str(revision_row.get("content_hash") or "").removeprefix("sha256:")
+            if not stored_hash or stored_hash != actual_hash:
+                return None, f"artifact_hash_mismatch:{artifact_id}"
+            if expected_hash and str(expected_hash).removeprefix("sha256:") != actual_hash:
+                return None, f"artifact_hash_mismatch:{artifact_id}"
+            return {
+                **dict(art),
+                "artifact_id": str(artifact_id),
+                "kind": "canvas_artifact",
+                "bytes": len(raw_bytes),
+                "sha256": actual_hash,
+                "revision": int(revision_row.get("revision") or expected_rev or 1),
+                "verified": True,
+            }, None
+        except Exception as exc:  # noqa: BLE001 - an artifact that cannot be read back is never accepted
+            return None, f"artifact_storage_error:{artifact_id}:{type(exc).__name__}"
+
+    # 4. Bare artifact_id / unverified path with NO backing-store byte read-back -> FAIL CLOSED
     target = path or art.get("artifact_id") or art.get("document_id") or "unknown"
     return None, f"artifact_unverified:{target}"
 

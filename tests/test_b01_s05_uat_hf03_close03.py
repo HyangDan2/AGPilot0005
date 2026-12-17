@@ -889,3 +889,128 @@ def test_live07_a_file_over_the_size_limit_is_an_exclusion_never_reported_as_abs
     assert "Do not say it does not exist" in err["message"]
     out = adapter.invoke("workspace_read_file", {"workspace_id": ws.workspace_id, "path": "/없는파일_zz.csv"}, ctx)
     assert out["status"] == "error" and not (out["error"].get("context") or {}).get("scope_limited")
+
+
+def test_live_delta_d03_an_excluded_file_is_named_by_search_and_survives_a_restart(tmp_path):
+    """HF03 Live Delta D03 (L09b): after an AGCore restart the scan summary of a pass that excluded a file over
+    the size limit was not restored (its last_error was not a known partial code), so the listing said only
+    "scan failed"; a name search returned nothing and the model answered "does not exist". The summary is
+    restored, find_files names the excluded file with its reason, and a read refused by on-demand
+    registration as over the limit is scope-limited even when no scan recorded it yet."""
+    from tests.test_b01_s05_uat_hf02_close03_fix11 import _manager
+    from tests.test_r2_workspace_am01_folder import Scope, _make_folder
+    from app.workspace.tools import ToolInvocationContext, WorkspaceToolAdapter
+
+    settings, manager, indexer = _manager(tmp_path, max_file_bytes=1024)
+    scope = Scope()
+    root = _make_folder(tmp_path / "allowed", "size", {"작은.md": "# 작은 파일", "접근_로그.csv": "ts,level\n" + "x" * 4096})
+    ws = manager.open_folder(scope, str(root))
+    adapter, ctx = WorkspaceToolAdapter(manager, None, None, settings=settings), ToolInvocationContext(scope=scope)
+    manager.sync_service._scan_state.clear()  # a restart: only the persisted summary remains
+    status = manager.scan_status(ws.workspace_id)
+    assert status["state"] == "ready" and status.get("restored") is True
+    assert status["excluded"] == 1 and status["excluded_reasons"] == {"file_too_large": 1} and status["partial"] is True
+
+    found = adapter._workspace_find_files({"workspace_id": ws.workspace_id, "query": "접근_로그"}, ctx)
+    assert found["total"] == 0
+    assert found["excluded_matches"] == [{"path": "/접근_로그.csv", "name": "접근_로그.csv",
+                                          "reason": "file_too_large", "registered": False}]
+    assert "Do not say they do not exist" in found["excluded_note"]
+    assert found["listing_coverage"]["files_excluded"] == 1
+    assert "excluded_matches" not in adapter._workspace_find_files({"workspace_id": ws.workspace_id, "query": "작은"}, ctx)
+
+    # a file grown over the limit after the scan: on-demand registration confirms it, no scan entry yet
+    (root / "새_로그.csv").write_text("ts\n" + "y" * 4096, encoding="utf-8")
+    out = adapter.invoke("workspace_read_file", {"workspace_id": ws.workspace_id, "path": "/새_로그.csv"}, ctx)
+    assert out["status"] == "error" and out["error"]["code"] == "file_too_large"
+    assert out["error"]["context"].items() >= {"scope_limited": True, "effect": "not_applied", "retryable": False,
+                                               "reason": "file_too_large"}.items()
+
+
+def test_live_delta_d04_a_registered_file_grown_over_the_limit_is_refused_as_too_large_not_conflict(tmp_path):
+    """HF03 Live Delta D04 (F-LIVE-05, Live UAT L09 #0): a registered folder file grew over max_file_bytes. The
+    scan kept its old revision/hash (it cannot hash it) while updating size, so every read hashed new bytes
+    against the old revision and failed as content_conflict (a retry signal) and the run FAILED. The read is
+    refused from metadata as file_too_large, final and scope-limited; nothing is migrated or deleted."""
+    import os
+
+    from tests.test_b01_s05_uat_hf02_close03_fix11 import _manager
+    from tests.test_r2_workspace_am01_folder import Scope, _make_folder
+    from app.workspace.manager import WorkspaceErrorCode, WorkspaceFailure
+    from app.workspace.tools import ToolInvocationContext, WorkspaceToolAdapter
+
+    settings, manager, indexer = _manager(tmp_path, max_file_bytes=1024)
+    scope = Scope()
+    root = _make_folder(tmp_path / "allowed", "grow", {"대용량_로그.csv": "ts,level\n1,INFO\n"})
+    ws = manager.open_folder(scope, str(root))
+    adapter, ctx = WorkspaceToolAdapter(manager, None, None, settings=settings), ToolInvocationContext(scope=scope)
+    ok = adapter.invoke("workspace_read_file", {"workspace_id": ws.workspace_id, "path": "/대용량_로그.csv"}, ctx)
+    assert ok.get("status") != "error" and "INFO" in str(ok)
+    target = root / "대용량_로그.csv"
+    target.write_text("ts,level\n" + "2,WARN\n" * 400, encoding="utf-8")
+    os.utime(target, (target.stat().st_atime, target.stat().st_mtime + 5))
+    manager.sync_workspace(ws.workspace_id, scope)
+    file_id = manager.store.get_file_by_rel_path(ws.workspace_id, "대용량_로그.csv")["file_id"]
+    assert manager.store.get_file(ws.workspace_id, file_id)["revision"] == 1  # unchanged registration
+    with pytest.raises(WorkspaceFailure) as caught:
+        manager.read_file(ws.workspace_id, file_id, scope)
+    assert caught.value.error.code == WorkspaceErrorCode.FILE_TOO_LARGE
+    out = adapter.invoke("workspace_read_file", {"workspace_id": ws.workspace_id, "path": "/대용량_로그.csv"}, ctx)
+    assert out["status"] == "error" and out["error"]["code"] == "file_too_large"
+    assert out["error"]["context"].items() >= {"scope_limited": True, "effect": "not_applied", "retryable": False,
+                                               "registered": True, "reason": "file_too_large"}.items()
+    assert out["error"].get("retryable") is False
+
+
+def test_live_delta_d06_a_canvas_artifact_of_the_run_is_verified_by_read_back_not_failed(tmp_path, monkeypatch):
+    """HF03 Live Delta D06 (L14, F-LIVE-11): a run that wrote the requested file and also created a Canvas
+    artifact ended FAILED (artifact_unverified), because the gate had no byte read-back for a Canvas artifact.
+    It is read back through the Canvas store's own visibility-checked contract and hashed against the recorded
+    revision hash; a tampered or unknown artifact, or one with no execution scope, still fails closed."""
+    from app.canvas.config import load_canvas_settings
+    from app.canvas.service import get_canvas_service, reset_canvas_service
+    from app.core.auth import ExecutionScope
+    from app.runtime.delivery_gate import verify_actual_delivery
+    from app.runtime.state import AgentState
+    from app.workflow.omni_tools import OmniToolRuntime, extract_written_artifact
+
+    monkeypatch.setenv("AGCORE_CANVAS_ENABLED", "true")
+    reset_canvas_service()
+    service = get_canvas_service(load_canvas_settings(data_dir=tmp_path / "canvas"), reset=True)
+    scope = ExecutionScope(authenticated=True, auth_source="trusted_proxy", tenant_id="t", owner_id="u",
+                           service_id="hd2ai-beta", role="user")
+    other = ExecutionScope(authenticated=True, auth_source="trusted_proxy", tenant_id="t", owner_id="someone-else",
+                           service_id="hd2ai-beta", role="user")
+    try:
+        artifact, revision, _dup, _meta = service.manager.create(
+            scope, title="매출 요약", artifact_type="markdown", content="# 매출 요약\n- 합계 100\n",
+            creation_source="tool", actor="ai", actor_id="u")
+        tool_result = {"artifact_id": artifact.artifact_id, "revision": revision.revision, "artifact": artifact.model_dump()}
+
+        def verdict(entry, run_scope):
+            rt = OmniToolRuntime()
+            rt.written_artifacts.append(entry)
+            st = AgentState(run_id="r_d06", owner_id="u", tenant_id="t", service_id="hd2ai-beta",
+                            status="completed", final_answer="저장했습니다.", execution_scope=run_scope)
+            return verify_actual_delivery(st, shared_runtime=rt, backing_store=None)
+
+        entry = extract_written_artifact(tool_result, run_id="r_d06")
+        ok = verdict(entry, scope)
+        assert ok.status != "failed", ok.reasons
+        assert ok.verified_artifacts[0]["kind"] == "canvas_artifact" and ok.verified_artifacts[0]["verified"] is True
+
+        assert verdict({**entry, "sha256": "0" * 64}, scope).reasons == [f"artifact_hash_mismatch:{artifact.artifact_id}"]
+        assert verdict(entry, other).reasons[0].startswith(f"artifact_storage_error:{artifact.artifact_id}")
+        assert verdict(entry, None).reasons == [f"artifact_unverified:{artifact.artifact_id}"]
+        assert verdict({"artifact_id": "art_missing", "run_id": "r_d06"}, scope).status == "failed"
+    finally:
+        reset_canvas_service()
+
+
+def test_live_delta_d06_canvas_create_is_described_for_canvas_requests_not_workspace_files():
+    """HF03 Live Delta D06 (L14): "save the result as reports/x.md" also produced an unrequested Canvas artifact.
+    The tool description no longer offers Canvas for any requested output; it points file saves to Workspace."""
+    from app.canvas.tools import CANVAS_TOOL_MANIFEST
+
+    description = next(t for t in CANVAS_TOOL_MANIFEST if t["name"] == "canvas.create_artifact")["description"]
+    assert "workspace.create_file" in description and "요청한 결과물만" in description

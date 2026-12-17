@@ -39,6 +39,9 @@ def _dirname(rel: str) -> Optional[str]:
 # HF03 Live UAT F-LIVE-07: a file over the per-file size limit is discovered but never registered; it is an
 # exclusion like the others (counted, path recorded), so the model is told it exists instead of "absent".
 _EXCLUSION_REASONS = {"file_limit": "quota_exceeded", "unreadable": "unreadable", "file_too_large": "file_too_large"}
+# A pass that reported any of these did not register every discovered file: its result is partial. The
+# live scan and the summary restored after a restart use this one set (HF03 Live Delta D03).
+PARTIAL_SCAN_CODES = frozenset({"max_depth", "scan_truncated", "unreadable", "file_limit", "file_too_large"})
 
 
 def exclusion_fields(errors: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -190,7 +193,7 @@ class FolderSyncService:
             self._progress(workspace_id, generation, state="error", error=str(exc)[:300], finished_at=self.clock())
             raise
         self._progress(workspace_id, generation, state="ready", partial=bool(result.errors and any(
-            e.get("code") in {"max_depth", "scan_truncated", "unreadable", "file_limit", "file_too_large"} for e in result.errors)),
+            e.get("code") in PARTIAL_SCAN_CODES for e in result.errors)),
             finished_at=result.finished_at, **exclusion_fields(result.errors))
         return result
 

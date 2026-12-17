@@ -975,8 +975,9 @@ class WorkspaceManager:
                 except ValueError:
                     summary = None
             error = state.get("last_error")
-            partial_codes = {"max_depth", "scan_truncated", "unreadable", "file_limit"}
-            only_partial = bool(error) and all(code.strip() in partial_codes for code in str(error).split(";"))
+            from app.workspace.sync import PARTIAL_SCAN_CODES
+
+            only_partial = bool(error) and all(code.strip() in PARTIAL_SCAN_CODES for code in str(error).split(";"))
             if summary is not None and state.get("last_scan_at") and (not error or only_partial):
                 status["state"] = "ready"
                 status.update({"discovered": summary.get("discovered"), "partial": bool(summary.get("partial")),
@@ -1052,9 +1053,9 @@ class WorkspaceManager:
         stamp = self.clock()
         # CLOSE-03 ADDENDUM 02 R03: this pass's own summary (never another generation's in-memory state)
         import json as _json
-        from app.workspace.sync import exclusion_fields
+        from app.workspace.sync import PARTIAL_SCAN_CODES, exclusion_fields
 
-        partial = any(e.get("code") in {"max_depth", "scan_truncated", "unreadable", "file_limit"} for e in result.errors)
+        partial = any(e.get("code") in PARTIAL_SCAN_CODES for e in result.errors)
         from app.workspace.sync import excluded_paths
 
         paths, truncated = excluded_paths(result.errors)
@@ -1798,6 +1799,14 @@ class WorkspaceManager:
         row = self.store.get_revision(file_id, target)
         if row is None:
             raise WorkspaceFailure(WorkspaceErrorCode.FILE_NOT_FOUND, file_id=file_id, revision=target)
+        # HF03 Live Delta D04 (F-LIVE-05): a folder file that grew over the per-file limit keeps its last
+        # registered revision (the scan cannot hash it) while its size is current. Its bytes are no longer
+        # that revision: refuse from metadata, before any read, as read_file_bytes does.
+        limit = int(self.settings.max_file_bytes or 0)
+        if (target == current_revision and limit and int(record.get("size_bytes") or 0) > limit
+                and (record.get("origin") or ContentOrigin.BLOB.value) == ContentOrigin.EXTERNAL.value):
+            raise WorkspaceFailure(WorkspaceErrorCode.FILE_TOO_LARGE, file_id=file_id, limit_bytes=limit,
+                                   size_bytes=int(record.get("size_bytes") or 0))
         data = self._read_content(workspace, record, target, max_bytes=max_bytes)
         check_bytes(file_id, pin, target, data)
         # U2.6 PRE-GATE FIX-03: UTF-8 / UTF-16 (BOM) / CP949, binary refused - the attachment contract

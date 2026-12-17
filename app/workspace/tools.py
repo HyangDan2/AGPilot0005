@@ -854,8 +854,36 @@ class WorkspaceToolAdapter:
             scored.append((-score, rel, identity))
         scored.sort(key=lambda item: (item[0], item[1]))
         matches = [self._entry(identity) for _score, _rel, identity in scored[:limit]]
-        return self._with_listing_coverage(
-            workspace_id, {"workspace_id": workspace_id, "matches": matches, "total": len(scored), "limited": len(scored) > limit})
+        payload = {"workspace_id": workspace_id, "matches": matches, "total": len(scored), "limited": len(scored) > limit}
+        excluded = self._excluded_name_matches(workspace_id, context.scope, needle, glob, limit)
+        if excluded:
+            # HF03 Live Delta D03: a name the last scan found but did not register is answered as such
+            payload["excluded_matches"] = excluded
+            payload["excluded_note"] = ("These files exist in the folder but are outside the registered range "
+                                        "(reason given); they cannot be read or searched here. Do not say they "
+                                        "do not exist.")
+        return self._with_listing_coverage(workspace_id, payload)
+
+    def _excluded_name_matches(self, workspace_id: str, scope: Any, needle: str, glob: str, limit: int) -> List[Dict[str, Any]]:
+        """Excluded paths the last scan recorded whose name matches a find_files query (same match rule)."""
+
+        try:
+            recorded = self._recorded_exclusions(workspace_id, scope)
+        except Exception:  # noqa: BLE001 - the registered matches above stand on their own
+            return []
+        if recorded is None:
+            return []
+        out: List[Dict[str, Any]] = []
+        for rel, reason in sorted((recorded[1].get("excluded_paths") or {}).items()):
+            name = rel.rsplit("/", 1)[-1]
+            if glob and not (fnmatch.fnmatch(rel.lower(), glob.lower()) or fnmatch.fnmatch(name.lower(), glob.lower())):
+                continue
+            if needle and needle not in f"{name} {rel}".lower():
+                continue
+            out.append({"path": "/" + rel, "name": name, "reason": str(reason), "registered": False})
+            if len(out) >= limit:
+                break
+        return out
 
     def _workspace_get_file_info(self, arguments: Dict[str, Any], context: ToolInvocationContext) -> Dict[str, Any]:
         workspace_id = self._require(arguments, "workspace_id")
@@ -884,33 +912,47 @@ class WorkspaceToolAdapter:
             ]
         return result
 
-    def _unregistered_path_failure(self, workspace_id: str, path: Any, scope: Any = None) -> Optional[WorkspaceFailure]:
+    def _recorded_exclusions(self, workspace_id: str, scope: Any = None) -> Optional[Tuple[Any, Dict[str, Any]]]:
+        """The caller's folder Workspace record and its last scan summary, or None where exclusions are not
+        revealed (a delegated run sees only its selected files; no folder; a local browser folder).
+        REV.01 R06: the caller's own access and the open lifecycle are re-checked before anything is revealed."""
+
+        from app.workspace.pins import current_delegated_files
+
+        if current_delegated_files.get() is not None:
+            return None
+        record = self.manager._workspace_record(workspace_id, scope)
+        self.manager._require_open(record)
+        if not self.manager._is_folder_backed(record) or self.manager._is_local_browser(record):
+            return None
+        import json as _json
+
+        raw = (self.manager.store.get_watch_state(workspace_id) or {}).get("last_scan_summary")
+        return record, (_json.loads(raw) if raw else {})
+
+    def _unregistered_path_failure(self, workspace_id: str, path: Any, scope: Any = None,
+                                   observed_reason: Optional[str] = None) -> Optional[WorkspaceFailure]:
         """CLOSE-03 ADDENDUM 02 R06: a path that is not registered but exists in the folder because the last
         scan excluded it (file-count quota / unreadable) is reported as such — one confined stat of that path,
         no scan, no registration — so the model can answer that the file is outside the registered range
-        instead of that it does not exist. Anything else keeps the original failure."""
+        instead of that it does not exist. Anything else keeps the original failure.
+
+        HF03 Live Delta D03: ``observed_reason`` is an exclusion this call already confirmed (on-demand
+        registration found the file and refused it as over the size limit); it stands even before a scan
+        has recorded it."""
 
         if not isinstance(path, str) or not path.strip():
             return None
         try:
-            from app.workspace.pins import current_delegated_files
-
-            if current_delegated_files.get() is not None:
-                return None  # a delegated run sees only its selected files: keep the indistinguishable not-found
-            # REV.01 R06: the caller's own access and the open lifecycle, re-checked before anything is revealed
-            record = self.manager._workspace_record(workspace_id, scope)
-            self.manager._require_open(record)
-            if not self.manager._is_folder_backed(record) or self.manager._is_local_browser(record):
-                return None
-            import json as _json
-
-            raw = (self.manager.store.get_watch_state(workspace_id) or {}).get("last_scan_summary")
-            summary = _json.loads(raw) if raw else {}
+            recorded = self._recorded_exclusions(workspace_id, scope)
+            if recorded is None:
+                return None  # a delegated run keeps the indistinguishable not-found
+            record, summary = recorded
             from app.workspace import folder as folderfs
             from app.workspace.manager import validate_relative_path
 
             rel = validate_relative_path(path.strip().lstrip("/"))
-            reason = (summary.get("excluded_paths") or {}).get(rel)
+            reason = (summary.get("excluded_paths") or {}).get(rel) or observed_reason
             if reason is None:
                 return None  # not an exclusion this scan recorded: no claim either way
             entry = folderfs.stat_relative(self.manager._root_path(record), rel)  # confined to the root
@@ -943,7 +985,9 @@ class WorkspaceToolAdapter:
             # F-LIVE-07: on-demand registration of a file over the size limit fails as file_too_large first
             if failure.error.code in (WorkspaceErrorCode.FILE_NOT_FOUND, WorkspaceErrorCode.FILE_TOO_LARGE) \
                     and not arguments.get("file_id"):
-                excluded = self._unregistered_path_failure(workspace_id, arguments.get("path"), context.scope)
+                observed = "file_too_large" if failure.error.code == WorkspaceErrorCode.FILE_TOO_LARGE else None
+                excluded = self._unregistered_path_failure(workspace_id, arguments.get("path"), context.scope,
+                                                           observed_reason=observed)
                 if excluded is not None:
                     raise excluded from None
             raise
@@ -958,6 +1002,17 @@ class WorkspaceToolAdapter:
                 revision=int(arguments["revision"]) if arguments.get("revision") else None,
             )
         except WorkspaceFailure as failure:
+            if failure.error.code == WorkspaceErrorCode.FILE_TOO_LARGE:
+                # HF03 Live Delta D04: a registered file now over the per-file limit exists but cannot be read
+                # here; the refusal is final and changed nothing (never a conflict to retry, never "absent").
+                context_fields = {k: v for k, v in failure.error.context.items() if k != "locator"}
+                failure = WorkspaceFailure(
+                    WorkspaceErrorCode.FILE_TOO_LARGE,
+                    "This file exists in the Workspace but now exceeds the per-file size limit; it cannot be read "
+                    "here. Do not say it does not exist.",
+                    **{**context_fields, "registered": True, "reason": "file_too_large",
+                       "retryable": False, "effect": "not_applied", "scope_limited": True},
+                )
             raise _read_failure(failure, identity.file_id, getattr(identity, "revision", None)) from None
         if arguments.get("include_indexed_text") and not arguments.get("mode"):
             arguments = {**arguments, "mode": "indexed_chunks"}  # backward compatible flag

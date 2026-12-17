@@ -49,7 +49,11 @@ AI_EXPOSED_TOOL_NAMES = tuple(name for name in CANVAS_TOOL_NAMES if name != "can
 CANVAS_TOOL_MANIFEST: List[Dict[str, Any]] = [
     {
         "name": "canvas.create_artifact",
-        "description": "대화/요청 결과물을 Canvas Artifact로 명시적으로 생성합니다 (Markdown, 텍스트, 코드, HTML, JSON).",
+        "description": (
+            "사용자가 Canvas(아티팩트 편집 화면)에서 보거나 편집하기를 요청한 결과물만 Canvas Artifact로 생성합니다 "
+            "(Markdown, 텍스트, 코드, HTML, JSON). Workspace 폴더에 파일로 저장하라는 요청에는 쓰지 않습니다: "
+            "그 경우 workspace.create_file 또는 workspace.update_file을 씁니다."
+        ),
         "read_only": False,
         "side_effect": "creates an artifact and its first revision",
         "parameters": {
