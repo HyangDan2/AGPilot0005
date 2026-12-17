@@ -13,6 +13,8 @@ class DocumentRead(BaseModel):
     scope: str | None = None
     raw_read: bool = False
     targeted: bool = False
+    next_cursor: str | None = None
+    next_offset_chars: int | None = None
     ranges: list[tuple[int, int]] = Field(default_factory=list)
 
     def include(self, ranges):
@@ -108,9 +110,16 @@ class DocumentCoverage(BaseModel):
         total = payload.get("total_chars", (payload.get("total") or {}).get("chars"))
         total = total if type(total) is int and total >= 0 else None
         item = self.documents.get(document_id)
+        if item is not None and isinstance(revision, int) and item.revision.isdecimal() and revision < int(item.revision):
+            return False
         if item is None or item.revision != str(revision) or (item.content_hash and digest and item.content_hash != digest):
             item = DocumentRead(document_id=document_id, revision=str(revision), content_hash=digest)
             self.documents[document_id] = item
+        if "next_cursor" in payload:
+            item.next_cursor = payload["next_cursor"] if isinstance(payload["next_cursor"], str) else None
+        if "next_offset_chars" in payload:
+            offset = payload["next_offset_chars"]
+            item.next_offset_chars = offset if type(offset) is int and offset >= 0 else None
         scope = payload.get("coverage_scope")
         if scope == "all" or (scope == "range" and item.scope is None):
             item.scope = scope

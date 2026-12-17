@@ -380,6 +380,9 @@ class ToolDispatcher:
             trace.error_message = err_msg
             trace.result_size_bytes = len(res_str.encode("utf-8"))
             return DispatchResult(call_id, func_name, res_str, trace, is_error=True)
+        if isinstance(value, dict) and isinstance(value.get("result"), dict):
+            if value["result"].get("provider_dispatch_uncertain") and value["result"].get("partial_reason") == "tool_timeout":
+                trace.error_code = "tool_timeout"
         trace.status = "completed"
         trace.duration_ms = duration_ms
         trace.result_size_bytes = len(res_str.encode("utf-8"))
@@ -433,6 +436,13 @@ class ToolDispatcher:
             for i, r in zip(read_only_indices, ro_res):
                 results[i] = r
 
+        # Side effects wait for the read batch. A terminal provider condition stops the remaining
+        # operations before approval, mutation, or an additional model dispatch.
+        from app.runtime.task_state import active_task_run
+
+        state = active_task_run.get()
+        if state is not None and (state.provider_rate_limited or state.summary_deadline_reached):
+            return [result for result in results if result is not None]
         for i in side_effect_indices:
             results[i] = await self.execute_tool_call(
                 calls[i],

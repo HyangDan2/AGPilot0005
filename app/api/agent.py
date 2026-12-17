@@ -453,14 +453,7 @@ async def get_agent_run(run_id: str, request: Request):
         available_refs=state.references.available_citation_refs if state.references is not None else [],
         unresolved_refs=[item.model_dump(mode="json") for item in state.references.unresolved] if state.references else [],
         missing_references=coverage.get("missing_references", []) if coverage else [],
-        partial_reasons={
-            **(coverage.get("reasons", {}) if coverage else {}),
-            **state.verification_partial_reasons,
-            **({"output_format_mismatch": "; ".join(state.format_verification.get("errors") or [])}
-               if state.format_verification and not state.format_verification.get("ok") else {}),
-            # WO-R3.1 WO-03: runtime claim checks surface as partial reasons.
-            **{check["code"]: "the answer claimed a result this run did not verify" for check in state.claim_checks},
-        },
+        partial_reasons=state.partial_reason_report(),
         evidence_coverage=coverage,
         synthesis_budget=(coverage.get("budget") if coverage else None),
         model_usage=(state.context_report or {}).get("model_usage", []),

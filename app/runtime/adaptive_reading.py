@@ -54,6 +54,10 @@ def _blocks(source, start, end, byte_limit):
 
 
 def timed_out_summary(result):
+    from app.runtime.task_state import active_task_run
+
+    if (state := active_task_run.get()) is not None:
+        state.summary_deadline_reached = True
     return {**result, "partial_reason": "tool_timeout",
             "provider_dispatch_uncertain": bool(result.get("provider_dispatch_uncertain"))}
 
@@ -61,7 +65,7 @@ def timed_out_summary(result):
 async def summarize(state, source, metadata, objective, start, end):
     from app.core.runtime_config import gateway_contract_for, get_effective_route_budget, resolve_route_budget
     from app.runtime.fence import current_tool_window
-    from app.runtime.graph import OUTPUT_LIMIT_REASONS, dispatch_run_model, structured_reply_options
+    from app.runtime.graph import dispatch_run_model, incomplete_completion, structured_reply_options
 
     client = state.custom_client or gateway_for_service(state.service_id)
     route_budget, confirmed = await get_effective_route_budget(client, state.service_id)
@@ -85,6 +89,8 @@ async def summarize(state, source, metadata, objective, start, end):
     try:
         # The provider boundary is shared with the parent; mapped reads within one run remain serial.
         async with state.document_summary_lock:
+            if state.summary_deadline_reached:
+                return timed_out_summary(projected)
             for left, right in _blocks(source, start, end, route_budget.batch_prompt_bytes):
                 key = (*cache_prefix, left, right) if cache_prefix else None
                 if key is not None and key in state.document_summary_cache:
@@ -119,8 +125,9 @@ async def summarize(state, source, metadata, objective, start, end):
                         break
                     projected.pop("provider_dispatch_uncertain", None)
                     content, _, finish = (reply.content, reply.tool_calls, reply.finish_reason) if isinstance(reply, ModelReply) else reply
-                    if finish in OUTPUT_LIMIT_REASONS or finish == "stream_interrupted" or not content:
-                        projected["partial_reason"] = "output_truncated" if finish in OUTPUT_LIMIT_REASONS else "summary_incomplete"
+                    reason = incomplete_completion(finish, stream_incomplete=isinstance(reply, ModelReply) and reply.stream_incomplete)
+                    if reason or not content:
+                        projected["partial_reason"] = reason or "summary_incomplete"
                         break
                     if key is not None:
                         state.document_summary_cache[key] = content

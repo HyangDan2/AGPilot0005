@@ -53,6 +53,7 @@ class _RunContext:
     trajectory_logger: Optional[TrajectoryLogger]
     clock: Clock
     emit: Optional[Callable[[str, Dict[str, Any]], Any]]
+    terminal_outcome_sink: Optional[Callable[[dict], None]] = None
 
 
 class R1GraphState(TypedDict, total=False):
@@ -845,6 +846,7 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
                         "tool_call_id": tr.tool_call_id,
                         "is_error": is_err,
                         "status": tr.status,
+                        "error_code": tr.error_code,
                         "duration_ms": tr.duration_ms,
                         "result_size_bytes": tr.result_size_bytes,
                     },
@@ -939,6 +941,15 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
                     st.paused_tool_calls = remaining
                     terminal_status = "awaiting_approval"
                     outcome = "awaiting_approval"
+            elif st.summary_deadline_reached:
+                # A cancelled provider request may still occupy the transport. Deliver the verified
+                # prefix, if any, without attempting another model call in this run.
+                st.final_answer = st.summary_partial_text
+                if st.final_answer and run_fence.try_finalize("partial"):
+                    st.status = terminal_status = outcome = "partial"
+                elif not st.final_answer and run_fence.try_finalize("failed"):
+                    st.status = terminal_status = outcome = "failed"
+                    st.error = {"code": "tool_timeout", "message": "The document summary reached the tool deadline."}
             elif any_tool_err:
                 outcome = "failed"
             elif any_tool_unknown:
@@ -1172,7 +1183,7 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
                 **(st.evidence.reasons() if st.evidence is not None else {}),
                 **st.verification_partial_reasons,
             }
-        ctx.trajectory_logger.log_outcome(
+        outcome_record = dict(
             trajectory_id=gstate["trajectory_id"],
             run_id=st.run_id,
             decision_id=decision_id,
@@ -1186,6 +1197,10 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
             service_id=constraints_spec.service_id,
             tenant_id=st.tenant_id,
         )
+        if terminal_status not in {None, "awaiting_approval"} and ctx.terminal_outcome_sink is not None:
+            ctx.terminal_outcome_sink(outcome_record)
+        else:
+            ctx.trajectory_logger.log_outcome(**outcome_record)
 
     decision_records=list(gstate.get('decision_records', []))
     if decision_records:
@@ -1269,6 +1284,7 @@ class LangGraphR1Runtime:
         trajectory_id: Optional[str] = None,
         deadline: Optional[HardDeadline] = None,
         fence: Optional[TerminalStateFence] = None,
+        terminal_outcome_sink: Optional[Callable[[dict], None]] = None,
     ) -> R1GraphState:
         tid = trajectory_id or f"traj-{state.run_id}"
         run_deadline = deadline or HardDeadline(constraints.time_budget_seconds, clock=self.clock)
@@ -1284,6 +1300,7 @@ class LangGraphR1Runtime:
             trajectory_logger=self.trajectory_logger,
             clock=self.clock,
             emit=emit,
+            terminal_outcome_sink=terminal_outcome_sink,
         )
         init: R1GraphState = {
             "trajectory_id": tid,

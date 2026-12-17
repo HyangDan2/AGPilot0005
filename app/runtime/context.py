@@ -69,6 +69,7 @@ class CompactionReport:
     trimmed: bool
     before_receipt_projection_tokens: int | None = None
     after_receipt_projection_tokens: int | None = None
+    elapsed_ms: float | None = None
 
 
 def project_pinned_results(messages: List[GatewayMessage], state: Any, min_tokens: int, estimate) -> tuple:
@@ -146,6 +147,7 @@ def execution_snapshot(state: Any, current_user: str, offloaded: List[Dict[str, 
     evidence = [entry.model_dump(mode="json", include={"status", "citation_refs"}) for entry in state.evidence.entries
                 if entry.citation_refs] if state.evidence else []
     artifacts = getattr(state.shared_runtime, "written_artifacts", ())
+    coverage = getattr(state, "document_coverage", None)
     # Scope and digest evidence may be projected, but no principal identifiers, tokens, or arguments.
     return {
         "original_objective": "in_current_message" if state.request_message and state.request_message in current_user
@@ -160,6 +162,7 @@ def execution_snapshot(state: Any, current_user: str, offloaded: List[Dict[str, 
         "file_references": [{key: artifact[key] for key in ("file_id", "path", "revision", "sha256")
                              if key in artifact} for artifact in artifacts],
         "offloaded_references": offloaded,
+        **({"document_coverage": coverage.report()} if coverage and coverage.documents else {}),
         "scope": {"workspace_id": state.workspace_id, "conversation_id": state.conversation_id},
         "execution_state": {"status": state.status, "step": state.step_count, "tool_calls": state.tool_call_count},
     }

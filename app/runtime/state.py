@@ -21,6 +21,9 @@ class AgentState(BaseModel):
     format_verification: Optional[Dict[str, Any]] = None
     pending_clarification: Optional[Dict[str, Any]] = None
     termination_reason: Optional[str] = None
+    provider_rate_limited: bool = False
+    summary_deadline_reached: bool = False
+    summary_partial_text: str | None = Field(default=None, exclude=True)
     runtime_partial_reasons: Dict[str, str] = Field(default_factory=dict)
     session_id: Optional[str] = None
     conversation_id: Optional[str] = None
@@ -134,6 +137,13 @@ class AgentState(BaseModel):
             return {**self.runtime_partial_reasons,
                     "artifact_verification_required": "a candidate could not pass verification and was not saved"}
         return dict(self.runtime_partial_reasons)
+
+    def partial_reason_report(self) -> dict[str, str]:
+        return {
+            **(self.evidence.reasons() if self.evidence is not None else {}),
+            **self.verification_partial_reasons,
+            **{finding["code"]: "the answer claimed a result this run did not verify" for finding in self.claim_checks},
+        }
 
     @property
     def workspace_binding(self) -> Optional[ConversationWorkspace]:

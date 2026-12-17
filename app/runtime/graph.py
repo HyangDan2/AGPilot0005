@@ -19,6 +19,17 @@ from app.knowledge.references import EvidenceTracker, SynthesisBudget, is_worksp
 
 
 OUTPUT_LIMIT_REASONS = frozenset({"length", "max_tokens", "output_limit"})
+COMPLETE_FINISH_REASONS = frozenset({"stop", "end_turn", "tool_calls", "function_call"})
+RATE_LIMIT_CODES = frozenset({"rate_limited", "provider_rate_limited", "rate_limit_exceeded",
+                              "http_429", "qa_gateway_slot_busy"})
+
+
+def incomplete_completion(reason, *, stream_incomplete=False):
+    if reason in OUTPUT_LIMIT_REASONS:
+        return "output_truncated"
+    if stream_incomplete or reason not in COMPLETE_FINISH_REASONS:
+        return "provider_interrupted"
+    return None
 
 
 def _budget_focus(state: AgentState) -> Optional[BudgetFocus]:
@@ -155,6 +166,8 @@ async def dispatch_run_model(
     if state.context_report is None:
         state.context_report = {}
     budget = state.delegation_budget
+    if state.provider_rate_limited:
+        raise GatewayStreamError("http_429")
     reservation = 0
     message_tokens = context_manager.estimate_messages_tokens(msgs, route=calibration_key)
     schema_tokens = (context_manager.estimate_tokens(json.dumps([tool.model_dump(mode="json") for tool in tools_arg],
@@ -201,13 +214,17 @@ async def dispatch_run_model(
                 on_content_delta=delta_cb,
                 **kw,
             )
-        except GatewayStreamError as exc:
-            model_usage["error"] = exc.code
-            if exc.code == "output_limit":
-                model_usage["finish_reason"] = exc.code
-            raise
         except Exception as exc:
-            model_usage["http_status"] = getattr(getattr(exc, "response", None), "status_code", None)
+            upstream_status = getattr(getattr(exc, "response", None), "status_code", None)
+            code = getattr(exc, "code", None)
+            model_usage.update(http_status=upstream_status, error=code)
+            if code == "output_limit":
+                model_usage["finish_reason"] = code
+            if upstream_status == 429 or code in RATE_LIMIT_CODES:
+                state.provider_rate_limited = True
+                if budget is not None:
+                    budget.model_boundary.throttled = True
+                raise GatewayStreamError("http_429") from exc
             raise
         finally:
             model_usage["duration_ms"] = round((asyncio.get_running_loop().time() - started) * 1000, 2)
@@ -248,13 +265,6 @@ async def dispatch_run_model(
             fallback_token = require_provider_result.set(True)
             try:
                 raw = await invoke()
-            except Exception as exc:
-                if (getattr(getattr(exc, "response", None), "status_code", None) == 429
-                        or getattr(exc, "code", None) in {"rate_limited", "provider_rate_limited", "rate_limit_exceeded",
-                                                         "http_429", "qa_gateway_slot_busy"}):
-                    boundary.throttled = True
-                    raise GatewayStreamError("http_429") from exc
-                raise
             finally:
                 require_provider_result.reset(fallback_token)
     if isinstance(raw, ModelReply):
@@ -340,6 +350,7 @@ async def model_node(
     if selected == EvidenceStrategy.ABSTAIN and packet and packet.retrieval_complete and not packet.passages:
         strict = True
     focus = _budget_focus(state)
+    compaction_started = asyncio.get_running_loop().time()
     # FIX-08: offload durable evidence only under real context pressure; restored slices survive
     # later tool calls while the prompt still fits.
     if not state.context_report:
@@ -371,8 +382,9 @@ async def model_node(
     allocation = context_manager.allocate_budget(prompt_history, budget_tokens=effective_input_budget,
                                                  route=calibration_key, focus=focus)
     prompt_tokens = context_manager.estimate_messages_tokens(prompt_history, route=calibration_key)
+    offloaded = []
     if prompt_tokens > allocation.soft_threshold:
-        from app.runtime.context import execution_snapshot, project_pinned_results
+        from app.runtime.context import project_pinned_results
 
         prompt_history, offloaded = project_pinned_results(
             prompt_history, state, allocation.tool_stub_budget,
@@ -384,19 +396,22 @@ async def model_node(
                 "estimated_tokens_removed": prompt_tokens - context_manager.estimate_messages_tokens(
                     prompt_history, route=calibration_key),
             })
-        # Apply the structured snapshot to the active user message so it remains a data payload,
-        # legal provider tool pairs stay together, and system-level authority does not change.
-        current_index = next((index for index in reversed(range(len(prompt_history)))
-                              if prompt_history[index].role == "user"), None)
-        if current_index is not None and (offloaded or getattr(state, "task_state", None) is not None):
-            current = prompt_history[current_index]
-            user_text = current.content or ""
-            snapshot = execution_snapshot(state, user_text, offloaded)
-            prompt_history = list(prompt_history)
-            prompt_history[current_index] = current.model_copy(update={"content": user_text +
-                "\n\n[Execution state data. Plan claims do not prove completion.]\n" +
-                json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))})
-            state.context_report["structured_snapshot_step"] = state.step_count
+    # Apply the structured snapshot to the active user message so it remains a data payload,
+    # legal provider tool pairs stay together, and system-level authority does not change.
+    current_index = next((index for index in reversed(range(len(prompt_history)))
+                          if prompt_history[index].role == "user"), None)
+    if current_index is not None and (offloaded or state.document_coverage.documents
+                                      or (prompt_tokens > allocation.soft_threshold and state.task_state is not None)):
+        from app.runtime.context import execution_snapshot
+
+        current = prompt_history[current_index]
+        user_text = current.content or ""
+        snapshot = execution_snapshot(state, user_text, offloaded)
+        prompt_history = list(prompt_history)
+        prompt_history[current_index] = current.model_copy(update={"content": user_text +
+            "\n\n[Execution state data. Plan claims do not prove completion.]\n" +
+            json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))})
+        state.context_report["structured_snapshot_step"] = state.step_count
     hidden_receipts = evidence_prompt["hidden_receipts"]
     if hidden_receipts:
         # FIX-08: list only receipts whose original is not in this prompt, with restore progress, and
@@ -435,6 +450,7 @@ async def model_node(
     )
     _report.before_receipt_projection_tokens = receipt_before_tokens
     _report.after_receipt_projection_tokens = receipt_after_tokens
+    _report.elapsed_ms = round((asyncio.get_running_loop().time() - compaction_started) * 1000, 2)
     from dataclasses import asdict
 
     state.context_report.setdefault("compaction", []).append({"step": state.step_count, **asdict(_report)})
@@ -641,7 +657,8 @@ async def model_node(
                 )
                 if state.context_report is not None:
                     state.context_report["model_usage"][-1]["calibration"] = factor
-            return raw.content, raw.tool_calls, raw.finish_reason
+            reason = "stream_interrupted" if raw.stream_incomplete and raw.finish_reason not in OUTPUT_LIMIT_REASONS else raw.finish_reason
+            return raw.content, raw.tool_calls, reason
         return raw
 
     # WO-B01-S03 C-4: no grounded-synthesis dispatch, no system answer — the model's own call runs.
@@ -728,7 +745,7 @@ async def model_node(
     note_limit = int(settings.EVIDENCE_ENRICHMENT_LIMIT)
     while (
         pending_enrichment and allow_tools and not tool_calls and not strict
-        and finish_reason not in OUTPUT_LIMIT_REASONS
+        and incomplete_completion(finish_reason) is None
         and state.references is not None and state.references.has_requested
         and note_attempts < note_limit
     ):
@@ -739,12 +756,17 @@ async def model_node(
         note_attempts += 1
         enrichment_keys.extend(keys)
         pruned_msgs = [*pruned_msgs, GatewayMessage(role="assistant", content=content or ""), note]
-        content, tool_calls, finish_reason = await _invoke_client(
-            pruned_msgs,
-            tools_arg=call_tools,
-            choice_arg=call_choice,
-            delta_cb=(_guarded_on_delta if on_delta is not None else None) if note_attempts >= note_limit else None,
-        )
+        try:
+            content, tool_calls, finish_reason = await _invoke_client(
+                pruned_msgs,
+                tools_arg=call_tools,
+                choice_arg=call_choice,
+                delta_cb=(_guarded_on_delta if on_delta is not None else None) if note_attempts >= note_limit else None,
+            )
+        except GatewayStreamError as exc:
+            if exc.code != "output_limit":
+                raise
+            content, tool_calls, finish_reason = "".join(visible_deltas), [], "output_limit"
     if pending_enrichment and not tool_calls and content and on_delta is not None and note_attempts < note_limit:
         # The model answered without reading and no note was left to send: stream the answer now.
         await _guarded_on_delta(content)
@@ -767,13 +789,15 @@ async def model_node(
         updates["enrichment_attempts"] = note_attempts
         updates["enrichment_attempted_keys"] = list(dict.fromkeys(list(state.enrichment_attempted_keys or []) + enrichment_keys))
     
-    if finish_reason in OUTPUT_LIMIT_REASONS:
-        state.runtime_partial_reasons["output_truncated"] = "The model reached its output token limit."
+    if reason := incomplete_completion(finish_reason):
+        detail = ("The model reached its output token limit." if reason == "output_truncated"
+                  else "The model response was interrupted.")
+        state.runtime_partial_reasons[reason] = detail
         # The provider may return unfinished arguments alongside a truncated answer.
         assistant_msg.tool_calls = None
         updates["pending_tool_calls"] = []
         updates["status"] = "partial"
-        updates["final_answer"] = content or "The model reached its output limit before it returned answer text."
+        updates["final_answer"] = content or detail
         updates["model_label"] = model_label
     elif tool_calls:
         updates["status"] = "running"
@@ -939,6 +963,12 @@ async def tool_node(
                 reading = payload.get("result", payload)
                 if reason := reading.get("partial_reason"):
                     state.runtime_partial_reasons[reason] = "A source segment could not be summarized in full."
+                    if reason == "tool_timeout":
+                        res.trace.error_code = "tool_timeout"
+                        state.summary_deadline_reached = True
+                        state.summary_partial_text = "\n\n".join(
+                            item["summary"] for item in reading.get("summaries", []) if item.get("summary")
+                        )
         if tracker is not None and res.trace.status != "awaiting_approval":  # CLOSE-02 A3-a: not evidence
             try:
                 spec_obj = (

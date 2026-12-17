@@ -500,6 +500,18 @@ class HarnessInitializationError(RuntimeError):
 
     code: str = "harness_initialization_failed"
 
+def _terminal_trace_features(state, terminal):
+    coverage = state.evidence
+    return {
+        "canonical_outcome": terminal["canonical_outcome"],
+        "reason_code": (state.error or {}).get("code"),
+        "partial_reason_codes": sorted(terminal["partial_reasons"]),
+        "document_coverage": terminal["document_coverage"],
+        "evidence_coverage": {name: getattr(coverage, name) for name in ("requested", "covered", "missing", "failed")}
+        if coverage is not None else None,
+    }
+
+
 class AgentRunSession:
     def __init__(self, state: AgentState, *, shared_services: Optional[Any] = None):
         self.state = state
@@ -511,6 +523,7 @@ class AgentRunSession:
         self.delegated_count = 0
         self.child_slots: Optional[asyncio.Semaphore] = None
         self.event_bus = RunEventBus(run_id=state.run_id)
+        self.pending_terminal_outcome: dict | None = None
         self.fence = TerminalStateFence()
         self.task: Optional[asyncio.Task] = None
         self.created_at = time.time()
@@ -568,6 +581,9 @@ class AgentRunSession:
             "error": projection.get("error"),
         })
 
+    def record_terminal_outcome(self, record: dict) -> None:
+        self.pending_terminal_outcome = record
+
     async def emit(self, event_name: str, data: Dict[str, Any]):
         from app.runtime.projection import strip_internal_metadata
 
@@ -575,7 +591,22 @@ class AgentRunSession:
         if event_name == "run.started":
             await self.project_child()
         if event_name in ("run.completed", "run.failed", "run.cancelled"):
-            self.event_bus.publish_terminal(event_name, self.state.status, safe_data)
+            state = self.state
+            terminal = {**safe_data, "terminal_status": state.status,
+                        "canonical_outcome": AgentRunner.canonical_outcome(state),
+                        "partial_reasons": state.partial_reason_report(),
+                        "document_coverage": state.document_coverage.report(),
+                        "evidence_coverage": state.evidence.for_report() if state.evidence is not None else None}
+            published = self.event_bus.publish_terminal(event_name, state.status, terminal)
+            if published is not None and self.pending_terminal_outcome is not None:
+                from app.tracing.store import get_trajectory_logger
+
+                record = self.pending_terminal_outcome
+                self.pending_terminal_outcome = None
+                features = {**record["next_state_features"], **_terminal_trace_features(state, terminal)}
+                get_trajectory_logger().log_outcome(
+                    **{**record, "terminal_status": state.status, "outcome": terminal["canonical_outcome"],
+                       "next_state_features": features})
             return
         if self.fence.is_terminal:
             self.fence.record_late_result()
@@ -1820,6 +1851,7 @@ class AgentRunner:
                         emit=session.emit,
                         deadline=run_deadline,
                         fence=session.fence,
+                        terminal_outcome_sink=session.record_terminal_outcome,
                     )
             finally:
                 current_document_examples.reset(examples_token)
@@ -1884,6 +1916,7 @@ class AgentRunner:
                 )
                 if (
                     not fmt_res.ok
+                    and not state.runtime_partial_reasons
                     and state.format_correction_attempts < 1
                     and not run_deadline.is_expired()
                     and (state.delegation_budget is None or state.delegation_budget.model_calls >= 1)
@@ -1923,7 +1956,7 @@ class AgentRunner:
                 state.format_verification = fmt_res.model_dump(mode="json")
                 if not fmt_res.ok:
                     state.status = "partial"
-                    state.verification_partial_reasons["output_format_mismatch"] = "; ".join(fmt_res.errors)
+                    state.runtime_partial_reasons["output_format_mismatch"] = "; ".join(fmt_res.errors)
                     if state.delivery_verdict is not None:
                         state.delivery_verdict.update(status="partial", partial=True, outcome="output_format_mismatch")
                         if "output_format_mismatch" not in state.delivery_verdict["reasons"]:

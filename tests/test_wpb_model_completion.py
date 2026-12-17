@@ -69,3 +69,36 @@ async def test_token_limited_final_answer_is_partial(model_run, reason):
     assert updates["status"] == "partial"
     assert "output_truncated" in state.verification_partial_reasons
     assert updates["final_answer"] == "Partial text"
+
+
+@pytest.mark.asyncio
+async def test_interrupted_provider_with_text_stays_partial(model_run):
+    state, updates, _ = await model_run("stream_interrupted")
+    assert updates["status"] == "partial"
+    assert state.runtime_partial_reasons.keys() == {"provider_interrupted"}
+
+
+@pytest.mark.asyncio
+async def test_429_latches_even_without_delegation():
+    import httpx
+
+    from app.core.runtime_config import compute_recommended_budget
+    from app.gateway.client import GatewayStreamError
+
+    class Port:
+        calls = 0
+
+        async def execute(self, **kwargs):
+            self.calls += 1
+            response = httpx.Response(429, request=httpx.Request("POST", "https://offline.invalid"))
+            response.raise_for_status()
+
+    state = AgentState(run_id="test")
+    port = Port()
+    messages = [GatewayMessage(role="user", content="Test")]
+    route = compute_recommended_budget(32768, 8192)
+    for _ in range(2):
+        with pytest.raises(GatewayStreamError, match="gateway_http_429"):
+            await graph.dispatch_run_model(state, port, messages, route_budget=route, contract=None)
+    assert port.calls == 1
+    assert state.context_report["model_usage"][0]["http_status"] == 429
