@@ -96,7 +96,9 @@ class DocumentCoverage(BaseModel):
 
     def unverified_full_reads(self):
         for item in self.documents.values():
-            if not (item.scope == "all" or (item.scope is None and item.raw_read and not item.targeted)):
+            # Search adds excerpts to the same ledger. It cannot turn an unscoped
+            # raw read into an explicitly targeted task.
+            if not (item.scope == "all" or (item.scope is None and item.raw_read)):
                 continue
             if item.report()["ratio"] != 1.0:
                 yield item.document_id

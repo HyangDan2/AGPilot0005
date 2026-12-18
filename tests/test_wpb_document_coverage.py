@@ -43,3 +43,14 @@ def test_search_and_page_view_do_not_claim_a_full_document():
     assert first["covered_chars"] == 2
     assert second["ratio"] is None
     assert second["unread_ranges"] is None
+
+
+def test_search_excerpts_do_not_downgrade_an_unscoped_partial_raw_read():
+    coverage = DocumentCoverage()
+    coverage.record("workspace.read_file", page(0, 15))
+    coverage.record("workspace.search_text", json.dumps({"matches": [{
+        "file_id": "doc", "revision": 1, "total_chars": 90,
+        "hits": [{"text": "match", "returned_char_range": [55, 60]}],
+    }]}))
+    assert list(coverage.unverified_full_reads()) == ["doc"]
+    assert coverage.report()[0]["unread_ranges"] == [(15, 55), (60, 90)]
