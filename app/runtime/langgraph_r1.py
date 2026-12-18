@@ -624,9 +624,7 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
                 st.model_label = res["model_label"]
             if "final_answer" in res:
                 st.final_answer = res["final_answer"]
-                incomplete = list(st.document_coverage.unverified_full_reads())
-                if incomplete:
-                    st.runtime_partial_reasons["incomplete_read"] = ", ".join(incomplete)
+                st.record_document_completeness()
 
             await _emit_with_fence(
                 ctx,
@@ -944,6 +942,7 @@ async def _execute_node(gstate: R1GraphState, config: RunnableConfig) -> Dict[st
             elif st.summary_deadline_reached:
                 # A cancelled provider request may still occupy the transport. Deliver the verified
                 # prefix, if any, without attempting another model call in this run.
+                st.record_document_completeness()
                 st.final_answer = st.summary_partial_text
                 if st.final_answer and run_fence.try_finalize("partial"):
                     st.status = terminal_status = outcome = "partial"

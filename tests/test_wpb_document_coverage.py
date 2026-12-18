@@ -54,3 +54,23 @@ def test_search_excerpts_do_not_downgrade_an_unscoped_partial_raw_read():
     }]}))
     assert list(coverage.unverified_full_reads()) == ["doc"]
     assert coverage.report()[0]["unread_ranges"] == [(15, 55), (60, 90)]
+
+
+def test_terminal_coverage_reason_is_derived_from_the_current_ranges():
+    from app.runtime.state import AgentState
+
+    state = AgentState(run_id="partial-read")
+    state.runtime_partial_reasons["tool_timeout"] = "A source segment could not be summarized in full."
+    state.document_coverage.record("workspace.read_file", page(0, 15))
+    state.document_coverage.record("workspace.search_text", json.dumps({"matches": [{
+        "file_id": "doc", "revision": 1, "total_chars": 90,
+        "hits": [{"text": "match", "returned_char_range": [55, 60]}],
+    }]}))
+    state.record_document_completeness()
+    assert state.partial_reason_report()["incomplete_read"] == "doc"
+    assert state.document_coverage.report()[0]["unread_ranges"] == [(15, 55), (60, 90)]
+
+    state.document_coverage.record("workspace.read_file", page(15, 90))
+    state.record_document_completeness()
+    assert "incomplete_read" not in state.partial_reason_report()
+    assert "tool_timeout" in state.partial_reason_report()

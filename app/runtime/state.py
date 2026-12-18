@@ -138,6 +138,13 @@ class AgentState(BaseModel):
                     "artifact_verification_required": "a candidate could not pass verification and was not saved"}
         return dict(self.runtime_partial_reasons)
 
+    def record_document_completeness(self) -> None:
+        incomplete = list(self.document_coverage.unverified_full_reads())
+        if incomplete:
+            self.runtime_partial_reasons["incomplete_read"] = ", ".join(incomplete)
+        else:
+            self.runtime_partial_reasons.pop("incomplete_read", None)
+
     def partial_reason_report(self) -> dict[str, str]:
         return {
             **(self.evidence.reasons() if self.evidence is not None else {}),
